@@ -110,6 +110,9 @@ pub enum WorktreeMenuItem {
     Transfer(CliKind),
     Switch(CliKind),
     Drive(DriveMenuItem),
+    /// "Accept dispatched tasks": put the worktree in or out of the dispatch pool (it is
+    /// in when `true`).
+    DispatchPool(bool),
 }
 
 impl WorktreeMenuItem {
@@ -126,6 +129,7 @@ impl WorktreeMenuItem {
             WorktreeMenuItem::Transfer(_) => "transfer",
             WorktreeMenuItem::Switch(_) => "switch",
             WorktreeMenuItem::Drive(d) => d.as_str(),
+            WorktreeMenuItem::DispatchPool(_) => "dispatch-pool",
         }
     }
 }
@@ -208,11 +212,14 @@ impl PendingAction {
     }
 }
 
-/// The lane action a menu entry runs; `None` for focus (it only selects the lane) and the
-/// drive entries (they write the task store without touching the pane).
+/// The lane action a menu entry runs; `None` for focus (it only selects the lane), the
+/// drive entries (they write the task store without touching the pane) and the dispatch
+/// pool toggle (it writes the registry).
 pub fn lane_menu_action(item: WorktreeMenuItem) -> Option<PendingAction> {
     match item {
-        WorktreeMenuItem::Focus | WorktreeMenuItem::Drive(_) => None,
+        WorktreeMenuItem::Focus
+        | WorktreeMenuItem::Drive(_)
+        | WorktreeMenuItem::DispatchPool(_) => None,
         WorktreeMenuItem::Restart => Some(PendingAction::Restart { fresh: false }),
         WorktreeMenuItem::Fresh => Some(PendingAction::Restart { fresh: true }),
         WorktreeMenuItem::Transfer(to) => Some(PendingAction::Transfer { to }),

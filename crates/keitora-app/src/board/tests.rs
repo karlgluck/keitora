@@ -1,7 +1,7 @@
 //! Headless tests for the board in the focus shell, on the mock backend's `normal`
-//! scenario: the view switch, the lanes and the four card cases from the fixture,
-//! selection, Claim and Release round-trips, the ready card's dispatch and its fly-in,
-//! show done, a rail click going back to Focus, a project switch, the row render counts,
+//! scenario: the view switch, the lanes and every card's state from the fixture,
+//! selection, Claim and Release round-trips, one-click Dispatch, a retry that sends and
+//! its fly-in, the backlog toggle and `b`, show done, a rail click going back to Focus, a project switch, the row render counts,
 //! and that no pane takes the keyboard in board view.
 
 use std::sync::Arc;
@@ -359,28 +359,43 @@ fn the_lanes_and_the_four_card_cases_come_from_the_fixture(cx: &mut TestAppConte
     for key in ["main", "alpha", "bravo", "charlie"] {
         assert!(r.exists(cx, ids::board_row(key)), "{key}");
     }
-    // Queued on a busy row; front reserved on an idle row (ready); sent; active.
-    assert!(r.exists(cx, ids::card_badge(15, "queued")));
-    assert!(r.exists(cx, ids::card_dispatch(16)));
-    assert!(r.exists(cx, ids::card_badge(24, "queued")));
-    assert!(r.exists(cx, ids::card_badge(17, "sent")));
-    assert!(r.exists(cx, ids::card(12)));
-    for badge in ["queued", "sent"] {
-        assert!(!r.exists(cx, ids::card_badge(12, badge)));
+    // Every card shows one state: pending behind main's active task; pending on idle
+    // bravo (next, and behind it); sent; active.
+    for (id, badge) in [
+        (15, "pending"),
+        (16, "pending"),
+        (24, "pending"),
+        (17, "sent"),
+        (12, "active"),
+    ] {
+        assert!(r.exists(cx, ids::card_badge(id, badge)), "#{id} {badge}");
     }
     assert!(!r.exists(cx, ids::card_dispatch(12)));
-    // Blocked, the tag overflow, Claim on the Open lane, Release on reserved cards.
+    // Blocked, the tag overflow, the pending reasons, Dispatch and Claim on the Open
+    // lane, Release on reserved cards.
     let texts = r.texts(cx);
     for want in [
         "blocked by #18",
         "+2 more",
         "Open unassigned · drag to a worktree",
-        "Dispatch ↵",
+        "pending",
+        "@main is working on #12",
+        "next on @bravo",
+        "behind 1 card on @bravo",
         "sent ✓",
+        "active",
+        "Dispatch",
+        "backlog 1: off",
+        "idle · 2 queued",
     ] {
         assert!(texts.contains(&want.to_string()), "{want}: {texts:?}");
     }
+    assert!(r.exists(cx, ids::card_dispatch(20)));
     assert!(r.exists(cx, ids::card_claim(20)));
+    assert!(
+        !r.exists(cx, ids::card_dispatch(21)),
+        "a blocked card has no Dispatch"
+    );
     assert!(
         !r.exists(cx, ids::card_claim(21)),
         "a blocked card has no Claim"
@@ -477,10 +492,12 @@ fn a_failed_claim_shows_the_error_inline(cx: &mut TestAppContext) {
 }
 
 #[gpui::test]
-fn the_ready_card_dispatches_and_flies_in_until_the_agent_claims_it(cx: &mut TestAppContext) {
+fn a_retry_on_a_free_lane_sends_and_flies_in_until_the_agent_claims_it(cx: &mut TestAppContext) {
     let r = open(cx, View::Board);
     r.mock.clear_log();
-    r.click(cx, ids::card_dispatch(16));
+    // #16 is bravo's front pending card and bravo is free: a retry sends it.
+    r.board.update(cx, |b, cx| b.menu_dispatch("bravo", 16, cx));
+    cx.run_until_parked();
     let log: Vec<Action> = r.mock.action_log().into_iter().map(|a| a.action).collect();
     assert_eq!(
         log,
@@ -489,25 +506,113 @@ fn the_ready_card_dispatches_and_flies_in_until_the_agent_claims_it(cx: &mut Tes
             task_id: 16
         }]
     );
-    assert!(r.texts(cx).contains(&"dispatched → @bravo".to_string()));
+    assert!(r.texts(cx).contains(&"sent → @bravo".to_string()));
     assert!(r.exists(cx, ids::card_badge(16, "sent")));
     assert!(cx.read(|cx| r.board.read(cx).store().row("bravo").unwrap().flash));
     // The agent claims it: the fly-in and the flash end.
     r.mock.agent_claims(16).unwrap();
     cx.run_until_parked();
     assert_eq!(r.status(cx, 16), TaskStatus::Active);
-    assert!(!r.texts(cx).contains(&"dispatched → @bravo".to_string()));
+    assert!(!r.texts(cx).contains(&"sent → @bravo".to_string()));
     assert!(cx.read(|cx| !r.board.read(cx).store().row("bravo").unwrap().flash));
 }
 
 #[gpui::test]
 fn the_fly_in_ends_after_four_seconds(cx: &mut TestAppContext) {
     let r = open(cx, View::Board);
-    r.click(cx, ids::card_dispatch(16));
+    r.board.update(cx, |b, cx| b.menu_dispatch("bravo", 16, cx));
+    cx.run_until_parked();
     assert!(cx.read(|cx| r.board.read(cx).store().fly_in().is_some()));
     cx.executor().advance_clock(super::FLY_IN_TIME);
     cx.run_until_parked();
     assert!(cx.read(|cx| r.board.read(cx).store().fly_in().is_none()));
+}
+
+#[gpui::test]
+fn a_cards_dispatch_button_lets_the_backend_pick_a_lane(cx: &mut TestAppContext) {
+    let r = open(cx, View::Board);
+    r.mock.clear_log();
+    r.click(cx, ids::card_dispatch(20));
+    let log: Vec<Action> = r.mock.action_log().into_iter().map(|a| a.action).collect();
+    assert_eq!(
+        log,
+        [Action::DispatchApply {
+            worktree: String::new(),
+            task_id: 20
+        }]
+    );
+    assert!(!r.open_ids(cx).contains(&20), "on the picked lane");
+    let shown = cx
+        .read(|cx| crate::toast::shown(cx, crate::toast::Region::Notices))
+        .expect("a toast");
+    assert!(shown.body.contains("#20 to @"), "{}", shown.body);
+    assert_eq!(
+        cx.read(|cx| r.board.read(cx).store().selected()),
+        None,
+        "a button doesn't select"
+    );
+}
+
+#[gpui::test]
+fn shift_d_dispatches_the_selected_card_with_one_click(cx: &mut TestAppContext) {
+    let r = open(cx, View::Board);
+    r.click(cx, ids::card(20));
+    r.mock.clear_log();
+    r.win(cx, |w, cx| w.press("shift-d", cx));
+    cx.run_until_parked();
+    let log: Vec<Action> = r.mock.action_log().into_iter().map(|a| a.action).collect();
+    assert_eq!(
+        log,
+        [Action::DispatchApply {
+            worktree: String::new(),
+            task_id: 20
+        }]
+    );
+}
+
+#[gpui::test]
+fn the_backlog_shows_in_open_on_its_toggle_and_b_moves_a_card_there_and_back(
+    cx: &mut TestAppContext,
+) {
+    let dir = TempDir::new("board-backlog");
+    let state = StateFile::at(dir.file());
+    let r = open_with(cx, View::Board, state.clone());
+    // #23 is in the backlog: hidden until the toggle.
+    assert!(!r.open_ids(cx).contains(&23));
+    r.click(cx, ids::BOARD_BACKLOG_TOGGLE);
+    assert!(state.load_show_backlog(), "saved");
+    assert_eq!(r.open_ids(cx).last(), Some(&23), "after the open cards");
+    assert!(r.exists(cx, ids::card_badge(23, "backlog")));
+    assert!(r.texts(cx).contains(&"backlog 1: on".to_string()));
+    // Its Reopen (scrolled below the fold here, so pressed through the board's hook)
+    // brings it back.
+    assert!(r.exists(cx, ids::card_reopen(23)));
+    r.mock.clear_log();
+    r.board.update(cx, |b, cx| b.reopen(23, cx));
+    cx.run_until_parked();
+    let log: Vec<Action> = r.mock.action_log().into_iter().map(|a| a.action).collect();
+    assert_eq!(log, [Action::TaskReopen { id: 23 }]);
+    assert_eq!(r.status(cx, 23), TaskStatus::Open);
+    // `b` on the selected card moves it to the backlog, and again reopens it.
+    r.click(cx, ids::card(20));
+    r.mock.clear_log();
+    r.win(cx, |w, cx| w.press("b", cx));
+    cx.run_until_parked();
+    assert_eq!(r.status(cx, 20), TaskStatus::Backlog);
+    r.win(cx, |w, cx| w.press("b", cx));
+    cx.run_until_parked();
+    let log: Vec<Action> = r.mock.action_log().into_iter().map(|a| a.action).collect();
+    assert_eq!(
+        log,
+        [
+            Action::TaskBacklog { id: 20 },
+            Action::TaskReopen { id: 20 }
+        ]
+    );
+    assert_eq!(r.status(cx, 20), TaskStatus::Open);
+    // Hidden again with the toggle off.
+    r.click(cx, ids::BOARD_BACKLOG_TOGGLE);
+    assert!(!state.load_show_backlog());
 }
 
 #[gpui::test]

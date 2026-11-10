@@ -35,7 +35,7 @@ use keitora_core::run::DataLayout;
 use keitora_surfaces::contract::World;
 use keitora_surfaces::tasks::Priority;
 use keitora_surfaces::SessionState;
-use keitora_surfaces::{Sessions as _, Tasks as _};
+use keitora_surfaces::{Projects as _, Sessions as _, Tasks as _};
 use keitora_test_home::{FakeSource, TestHome};
 
 use crate::host::LiveHost;
@@ -209,6 +209,10 @@ fn start() -> Option<Rig> {
         crate::sessions::SessionTuning::default(),
     );
     block_on(b.wait_for_sessions()).expect("the live shell server starts");
+    // The main checkout starts outside the dispatch pool, and the world's card sent to it
+    // and never claimed would hold its lane.
+    block_on(b.set_worktree_dispatch(KEY, MAIN, true)).unwrap();
+    block_on(b.task_release(6)).unwrap();
     Some(Rig {
         b,
         server,

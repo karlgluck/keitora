@@ -92,7 +92,11 @@ pub fn side_lane_width(lane: &SideLane, collapsed: bool, m: &dyn Measure) -> f32
     } else {
         8.0 + 13.0
     };
-    let header = label.max(status) + 8.0 + chip + filter + toggle + 8.0;
+    // The Open lane's backlog toggle: its text, 6 px padding a side, its border, a gap.
+    let backlog = lane.backlog.map_or(0.0, |(_, n)| {
+        m.width(&backlog_label(n), 9.5, false) + 12.0 + 2.0 + 8.0
+    });
+    let header = label.max(status) + 8.0 + chip + filter + backlog + toggle + 8.0;
     let cards = if collapsed {
         0.0
     } else {
@@ -105,8 +109,17 @@ pub fn side_lane_width(lane: &SideLane, collapsed: bool, m: &dyn Measure) -> f32
     header.max(cards).clamp(SIDE_MIN, SIDE_MAX)
 }
 
+/// The backlog toggle's text: "backlog", with the count when there is any.
+pub fn backlog_label(count: usize) -> String {
+    if count > 0 {
+        format!("backlog {count}")
+    } else {
+        "backlog".to_string()
+    }
+}
+
 /// Whether a lane's width could differ between `a` and `b`: its text, its cards'
-/// contents, its filter and its collapse. A drag's decision and hover, a selection or
+/// contents, its filter, its backlog toggle and its collapse. A drag's decision and hover, a selection or
 /// the menu don't count.
 pub fn width_changed(a: &LaneProps, b: &LaneProps) -> bool {
     let (x, y) = (&a.lane, &b.lane);
@@ -116,6 +129,7 @@ pub fn width_changed(a: &LaneProps, b: &LaneProps) -> bool {
         || x.count != y.count
         || x.tags.is_empty() != y.tags.is_empty()
         || x.selected_tags.len() != y.selected_tags.len()
+        || x.backlog.map(|(_, n)| n) != y.backlog.map(|(_, n)| n)
         || !same_contents(&x.cards, &y.cards)
 }
 
@@ -162,6 +176,8 @@ pub struct SideLaneView {
     query: SharedString,
     /// The Done lane's collapse toggle: a keyboard stop.
     toggle_focus: FocusHandle,
+    /// The Open lane's backlog toggle: a keyboard stop.
+    backlog_focus: FocusHandle,
     /// The Open lane's tag filter trigger: a keyboard stop (the popover gives the
     /// keyboard back to it on close).
     tag_filter_focus: FocusHandle,
@@ -217,6 +233,7 @@ impl SideLaneView {
             search: None,
             query: SharedString::default(),
             toggle_focus: cx.focus_handle().tab_stop(true),
+            backlog_focus: cx.focus_handle().tab_stop(true),
             tag_filter_focus: cx.focus_handle().tab_stop(true),
             #[cfg(any(test, feature = "perf"))]
             renders: 0,
@@ -624,6 +641,49 @@ impl Render for SideLaneView {
                 .test_support()
                 .map(|d| crate::a11y::tab_stop(d, &toggle_focus, b.accent_text))
         });
+        let backlog_focus = self.backlog_focus.clone();
+        let backlog = lane.backlog.map(|(on, n)| {
+            let board = self.board.clone();
+            let label = backlog_label(n);
+            let hint = if on {
+                "Hide backlog cards".to_string()
+            } else {
+                format!("Show backlog cards ({n}) in Open")
+            };
+            test_text(
+                div()
+                    .id(ids::BOARD_BACKLOG_TOGGLE)
+                    .role(Role::CheckBox)
+                    .aria_label("backlog")
+                    .aria_description(hint)
+                    .aria_toggled(crate::a11y::toggled(on))
+                    .flex_none()
+                    .whitespace_nowrap()
+                    .rounded_full()
+                    .border_1()
+                    .px(px(6.))
+                    .text_size(px(9.5))
+                    .line_height(px(13.))
+                    .cursor_pointer()
+                    .when(on, |d| {
+                        d.border_color(b.accent_pill_border)
+                            .bg(b.accent_dim)
+                            .text_color(b.accent_text)
+                    })
+                    .when(!on, |d| {
+                        d.border_color(b.line)
+                            .text_color(b.tx3)
+                            .hover(|s| s.text_color(b.tx1))
+                    })
+                    .on_click(move |_, _, cx| {
+                        let _ = board.update(cx, |b, cx| b.toggle_show_backlog(cx));
+                    })
+                    .child(label.clone())
+                    .test_support()
+                    .map(|d| crate::a11y::tab_stop(d, &backlog_focus, b.accent_text)),
+                move || format!("{label}: {}", if on { "on" } else { "off" }).into(),
+            )
+        });
         let header = div()
             .flex()
             .flex_none()
@@ -667,6 +727,7 @@ impl Render for SideLaneView {
                 lane.decision
                     .map(|d| decision_chip(self.ids.chip.clone(), d, b)),
             )
+            .children(backlog)
             .children(filter)
             .child(super::count_chip(lane.count, b))
             .children(toggle);

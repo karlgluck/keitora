@@ -173,6 +173,7 @@ mod tests {
             cli: CliKind::Claude,
             status: WorktreeStatus::Available,
             terminated: false,
+            dispatch: true,
             session_state: None,
             attn: None,
             task: None,

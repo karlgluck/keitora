@@ -1607,6 +1607,15 @@ impl RailView {
         let resolved = g.resolved_name.clone();
         match item {
             WorktreeMenuItem::Focus => self.select_lane(key, name, cx),
+            // The pool toggle writes the registry: the worktrees and the board follow.
+            WorktreeMenuItem::DispatchPool(on) => self.dispatch(
+                RailIntent::SetDispatch {
+                    key: key.to_string(),
+                    name: name.to_string(),
+                    dispatch: !on,
+                },
+                cx,
+            ),
             // Drive entries write the task store only: never switch the project.
             WorktreeMenuItem::Drive(d) => {
                 let driver = g

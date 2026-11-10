@@ -61,10 +61,19 @@ impl keitora_surfaces::Tasks for Exec {
         self.write(move |s| tasks::task_release(s, id))
     }
 
-    /// Type the task into its lane's running session on a home's server when the lane can
-    /// take it now; otherwise reserve and queue it there.
+    /// Assign the task to its lane (an empty name auto-picks one from the dispatch pool),
+    /// and type the lane's front pending card into its running session on a home's server
+    /// when the lane is free; otherwise the task waits there, pending.
     fn dispatch_apply(&self, worktree: &str, task_id: i64) -> BackendFuture<DispatchOutcome> {
         let worktree = worktree.to_string();
         self.write(move |s| tasks::dispatch(s, &worktree, task_id))
+    }
+
+    fn task_backlog(&self, id: i64) -> BackendFuture<()> {
+        self.write(move |s| tasks::task_backlog(s, id))
+    }
+
+    fn task_reopen(&self, id: i64) -> BackendFuture<()> {
+        self.write(move |s| tasks::task_reopen(s, id))
     }
 }

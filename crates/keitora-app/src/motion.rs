@@ -83,7 +83,9 @@ pub fn system_reduced_motion() -> Option<bool> {
     None
 }
 
-/// CSS `ease-in-out`, `cubic-bezier(0.42, 0, 0.58, 1)`, at progress `x` in 0..=1.
+/// CSS `ease-in-out`, `cubic-bezier(0.42, 0, 0.58, 1)`, at progress `x` in 0..=1: the
+/// reference the scene's pulses are held to.
+#[cfg(test)]
 pub fn ease_in_out(x: f32) -> f32 {
     let (x1, y1, x2, y2) = (0.42f64, 0.0f64, 0.58f64, 1.0f64);
     let x = f64::from(x.clamp(0.0, 1.0));
@@ -107,6 +109,7 @@ pub fn ease_in_out(x: f32) -> f32 {
 /// How far into a pulse's peak the animation is at phase `t` (0..=1 of the period): 0 at
 /// the ends, 1 at the middle, eased per half as CSS eases between keyframes `0%`, `50%`
 /// and `100%`.
+#[cfg(test)]
 pub fn pulse_level(t: f32) -> f32 {
     let t = t.rem_euclid(1.0);
     let half = if t < 0.5 { t * 2.0 } else { 2.0 - t * 2.0 };
@@ -403,6 +406,7 @@ mod tests {
             cli: keitora_surfaces::CliKind::Claude,
             status: keitora_surfaces::WorktreeStatus::Available,
             terminated: false,
+            dispatch: true,
             session_state: None,
             attn,
             task: None,

@@ -703,7 +703,7 @@ pub struct BoardColors {
     /// A reserved card's dashed rail, and an emphasized one's.
     pub rail_reserved: Hsla,
     pub rail_emph: Hsla,
-    /// The accent pills' border (`sent ✓`, `queued`, the New button).
+    /// The accent pills' border (`sent ✓`, `pending`, the New button).
     pub accent_pill_border: Hsla,
     /// The blocked pill's fill.
     pub blocked_bg: Hsla,

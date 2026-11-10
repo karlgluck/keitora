@@ -1333,6 +1333,8 @@ fn the_worktree_menu_lists_each_lane_states_entries(cx: &mut TestAppContext) {
         ("Transfer to Codex", true),
         ("Switch to Antigravity", false),
         ("Terminate session", true),
+        // The active project's lanes end with the dispatch pool toggle.
+        ("✓ Accept dispatched tasks", true),
     ]);
     assert_eq!(r.menu_rows(cx), main);
     let painted = r.painted_texts(cx);
@@ -1346,18 +1348,30 @@ fn the_worktree_menu_lists_each_lane_states_entries(cx: &mut TestAppContext) {
     r.right_click(cx, ids::lane("my-game", "alpha"));
     let rows = r.menu_rows(cx);
     assert_eq!(rows[2].0, "Transfer to Claude");
-    let tail: Vec<&str> = rows[rows.len() - 3..]
+    let tail: Vec<&str> = rows[rows.len() - 4..]
         .iter()
         .map(|(l, _)| l.as_str())
         .collect();
-    assert_eq!(tail, ["Take over", "Pause driver", "Release"]);
+    assert_eq!(
+        tail,
+        [
+            "Take over",
+            "Pause driver",
+            "Release",
+            "✓ Accept dispatched tasks"
+        ]
+    );
     r.press(cx, "escape");
 
     // A terminated lane can only launch.
     r.right_click(cx, ids::lane("my-game", "charlie"));
     assert_eq!(
         r.menu_rows(cx),
-        s(&[("Launch", true), ("Launch fresh", true)])
+        s(&[
+            ("Launch", true),
+            ("Launch fresh", true),
+            ("✓ Accept dispatched tasks", true)
+        ])
     );
     r.press(cx, "escape");
 
@@ -1380,6 +1394,43 @@ fn the_worktree_menu_lists_each_lane_states_entries(cx: &mut TestAppContext) {
     r.right_click(cx, ids::lane("proj", "charlie"));
     assert!(!r.exists(cx, ids::POPUP_MENU));
     assert_eq!(r.read(cx, |v| v.last_menu().cloned()), before);
+}
+
+/// The worktree menu's pool toggle takes the lane out of the dispatch pool, says so, and
+/// shows unchecked the next time.
+#[gpui::test]
+fn the_dispatch_pool_toggle_takes_a_lane_out_and_back(cx: &mut TestAppContext) {
+    let r = open(cx, "normal");
+    r.mock.clear_log();
+    cx.update(|cx| {
+        r.rail.update(cx, |v, cx| {
+            v.pick_lane_item(
+                "my-game",
+                "bravo",
+                crate::board::lane_state::WorktreeMenuItem::DispatchPool(true),
+                cx,
+            )
+        })
+    });
+    cx.run_until_parked();
+    assert_eq!(
+        r.actions(),
+        [Action::SetWorktreeDispatch {
+            key: "my-game".into(),
+            worktree: "bravo".into(),
+            dispatch: false
+        }]
+    );
+    let shown = cx
+        .read(|cx| crate::toast::shown(cx, crate::toast::Region::Notices))
+        .expect("a toast");
+    assert_eq!(shown.body, "@bravo no longer accepts dispatched tasks");
+    r.right_click(cx, ids::lane("my-game", "bravo"));
+    let rows = r.menu_rows(cx);
+    assert_eq!(
+        rows.last(),
+        Some(&("Accept dispatched tasks".to_string(), true))
+    );
 }
 
 #[gpui::test]

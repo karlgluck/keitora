@@ -181,6 +181,7 @@ pub fn release_reopens(make: Make) {
 pub fn release_clears_a_sent_mark(make: Make) {
     let s = make(&tasks_world().without_server());
     let b = &s.keitora;
+    in_pool(b, "proj");
     block_on(b.tasks.task_release(6)).unwrap();
     assert!(block_on(b.tasks.board_snapshot())
         .unwrap()
@@ -222,6 +223,7 @@ pub fn dispatch_without_a_server_queues(make: Make) {
 pub fn dispatch_refuses_blocked_assigned_or_unknown(make: Make) {
     let s = make(&tasks_world().without_server());
     let b = &s.keitora;
+    in_pool(b, "proj");
     assert!(
         is_invalid(block_on(b.tasks.dispatch_apply("alpha", 2))),
         "blocked"
@@ -243,6 +245,62 @@ pub fn dispatch_refuses_blocked_assigned_or_unknown(make: Make) {
     let again = block_on(b.tasks.dispatch_apply("proj", 6)).unwrap();
     assert!(again.dispatched);
     assert_eq!(again.reason.as_deref(), Some(ALREADY_DISPATCHED));
+}
+
+/// Put the main checkout (`proj`, which starts outside it) in the dispatch pool.
+fn in_pool(b: &Keitora, worktree: &str) {
+    block_on(b.projects.set_worktree_dispatch("proj", worktree, true)).unwrap();
+}
+
+/// The main checkout starts outside the dispatch pool; a lane outside it takes no dispatch
+/// and is never auto-picked, and the board says which lanes are in.
+pub fn dispatch_honours_the_pool(make: Make) {
+    let s = make(&tasks_world().without_server());
+    let b = &s.keitora;
+    let pool = |b: &Keitora| block_on(b.tasks.board_snapshot()).unwrap().pool.unwrap();
+    assert!(!pool(b).contains(&"proj".to_string()), "{:?}", pool(b));
+    assert!(pool(b).contains(&"alpha".to_string()), "{:?}", pool(b));
+    match block_on(b.tasks.dispatch_apply("proj", 1)) {
+        Err(BackendError::Invalid(m)) => assert!(m.contains("not in the dispatch pool"), "{m}"),
+        other => panic!("a lane outside the pool: {other:?}"),
+    }
+    // A one-click Dispatch picks a pool lane and says which.
+    let out = block_on(b.tasks.dispatch_apply("", 1)).unwrap();
+    let picked = out.worktree.clone().expect("the picked lane");
+    assert!(pool(b).contains(&picked), "{picked}");
+    assert_eq!(task_of(b, 1).assigned_to.as_deref(), Some(picked.as_str()));
+    // In and out again.
+    block_on(b.projects.set_worktree_dispatch("proj", "alpha", false)).unwrap();
+    assert!(!pool(b).contains(&"alpha".to_string()));
+    assert!(is_invalid(block_on(b.tasks.dispatch_apply("alpha", 1))));
+    in_pool(b, "alpha");
+    assert!(pool(b).contains(&"alpha".to_string()));
+}
+
+/// Backlog moves a task off the board and its lane; reopen brings it back open. Neither
+/// dispatch nor auto-pick takes a backlog task.
+pub fn backlog_and_reopen(make: Make) {
+    let s = make(&tasks_world().without_server());
+    let b = &s.keitora;
+    block_on(b.tasks.task_backlog(1)).unwrap();
+    let snap = block_on(b.tasks.board_snapshot()).unwrap();
+    assert!(snap.tasks.iter().all(|t| t.id != 1));
+    assert!(snap
+        .backlog
+        .iter()
+        .any(|t| t.id == 1 && t.status == TaskStatus::Backlog));
+    assert!(
+        snap.backlog.iter().any(|t| t.id == 5),
+        "the world's own backlog task"
+    );
+    assert!(is_invalid(block_on(b.tasks.dispatch_apply("", 1))));
+    assert!(is_invalid(block_on(b.tasks.dispatch_apply("alpha", 1))));
+    block_on(b.tasks.task_reopen(1)).unwrap();
+    assert_eq!(task_of(b, 1).status, TaskStatus::Open);
+    assert!(
+        is_invalid(block_on(b.tasks.task_reopen(1))),
+        "not in the backlog"
+    );
 }
 
 /// With no active project the board is empty and there is nothing to write to.
@@ -362,6 +420,14 @@ macro_rules! tasks_contract {
             #[test]
             fn dispatch_refuses_blocked_assigned_or_unknown() {
                 c::tasks::dispatch_refuses_blocked_assigned_or_unknown(&make);
+            }
+            #[test]
+            fn dispatch_honours_the_pool() {
+                c::tasks::dispatch_honours_the_pool(&make);
+            }
+            #[test]
+            fn backlog_and_reopen() {
+                c::tasks::backlog_and_reopen(&make);
             }
             #[test]
             fn no_active_project_has_an_empty_board() {

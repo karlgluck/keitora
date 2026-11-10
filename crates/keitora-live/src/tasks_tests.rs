@@ -37,11 +37,74 @@ fn the_gate_reads_a_hook_row_as_the_rail_shows_it() {
     assert_eq!(gate(&starting), Gate::Starting);
 }
 
-/// A CLI request for a lane whose pane runs no agent names why it can't go.
+/// Only a lane whose gate says go reads idle to the lane rules; anything else holds it.
 #[test]
-fn a_request_for_a_bare_shell_lane_is_refused() {
-    let why = gated_request_refusal(None, 1, "alpha", &[], &Gate::NoAgent);
-    assert!(why.is_some());
+fn the_lane_rules_read_only_a_go_gate_as_idle() {
+    assert_eq!(gate_state(&Gate::Go), "idle");
+    assert_eq!(gate_state(&Gate::Offline), "offline");
+    assert_eq!(gate_state(&Gate::NotIdle("waiting".into())), "waiting");
+    for gate in [Gate::Starting, Gate::SendSettling, Gate::NoAgent] {
+        assert_ne!(gate_state(&gate), "idle", "{gate:?}");
+        assert_ne!(gate_state(&gate), "offline", "{gate:?}");
+    }
+}
+
+/// A pending card's reason names what its tasks hold the lane on first, then the gate's
+/// own reason, then its place in the queue.
+#[test]
+fn a_pending_card_says_what_it_waits_on() {
+    let busy = Gate::NotIdle("busy".into());
+    assert_eq!(
+        pending_outcome_reason("alpha", Some(&LaneHold::Working(6)), &busy, false, 0),
+        "pending: @alpha is working on #6"
+    );
+    assert_eq!(
+        pending_outcome_reason(
+            "alpha",
+            Some(&LaneHold::AwaitingClaim(3)),
+            &Gate::Go,
+            false,
+            1
+        ),
+        "pending: @alpha was sent #3 and has not claimed it yet, behind 1 card"
+    );
+    assert_eq!(
+        pending_outcome_reason(
+            "alpha",
+            Some(&LaneHold::Busy("busy".into())),
+            &busy,
+            false,
+            0
+        ),
+        "alpha busy — reserved"
+    );
+    assert_eq!(
+        pending_outcome_reason("alpha", Some(&LaneHold::Offline), &Gate::Offline, true, 2),
+        "alpha is terminated — reserved, behind 2 cards"
+    );
+    assert_eq!(
+        pending_outcome_reason("alpha", None, &Gate::NoAgent, false, 0),
+        "no agent runs in alpha — reserved"
+    );
+    assert_eq!(
+        pending_outcome_reason("alpha", None, &Gate::Go, false, 1),
+        "pending: behind 1 card on @alpha"
+    );
+}
+
+/// The pump skips a card whose send failed until its session reports again; another card
+/// or a fresh heartbeat is tried.
+#[test]
+fn a_failed_send_waits_for_the_session_to_report_again() {
+    let misses = SendMisses::default();
+    assert!(!misses.skip("proj", "alpha", 5, "hb1"));
+    misses.record("proj", "alpha", 5, "hb1");
+    assert!(misses.skip("proj", "alpha", 5, "hb1"));
+    assert!(!misses.skip("proj", "alpha", 5, "hb2"), "a fresh heartbeat");
+    assert!(!misses.skip("proj", "alpha", 6, "hb1"), "another card");
+    assert!(!misses.skip("proj", "bravo", 5, "hb1"), "another lane");
+    misses.clear("proj", "alpha");
+    assert!(!misses.skip("proj", "alpha", 5, "hb1"));
 }
 
 /// A task DB on this build's schema whose `drive_turns` table is dropped: an older schema.
@@ -135,21 +198,32 @@ fn a_bare_shell_queues_with_its_own_reason() {
 }
 
 #[test]
-fn only_fresh_requests_for_a_lane_running_an_agent_are_taken() {
+fn only_fresh_requests_for_a_lane_running_an_agent_or_an_auto_pick_are_taken() {
     let now = chrono::DateTime::parse_from_rfc3339("2026-03-01T12:00:00Z")
         .unwrap()
         .with_timezone(&chrono::Utc);
-    assert!(takes_request(true, "2026-03-01 11:59:00", now));
+    assert!(takes_request(true, false, "2026-03-01 11:59:00", now));
     assert!(
-        !takes_request(false, "2026-03-01 11:59:00", now),
+        !takes_request(false, false, "2026-03-01 11:59:00", now),
         "a bare shell, or no shell of the app's"
     );
-    assert!(!takes_request(true, "2026-03-01 11:40:00", now), "too old");
     assert!(
-        !takes_request(true, "2026-03-01 12:05:00", now),
+        takes_request(false, true, "2026-03-01 11:59:00", now),
+        "an auto-pick names no lane"
+    );
+    assert!(
+        !takes_request(true, false, "2026-03-01 11:40:00", now),
+        "too old"
+    );
+    assert!(
+        !takes_request(false, true, "2026-03-01 11:40:00", now),
+        "too old"
+    );
+    assert!(
+        !takes_request(true, false, "2026-03-01 12:05:00", now),
         "from the future"
     );
-    assert!(!takes_request(true, "yesterday", now), "unreadable");
+    assert!(!takes_request(true, false, "yesterday", now), "unreadable");
 }
 
 #[test]
@@ -208,66 +282,12 @@ fn the_detail_names_a_terminated_lane_else_the_refusal() {
     assert_eq!(injection_detail(&Ok(()), true), "");
 }
 
-#[test]
-fn a_request_is_refused_by_the_lanes_gate_after_the_tasks_own_refusals() {
-    let wts = vec!["proj".to_string(), "alpha".to_string()];
-    let open = keitora_tasks::TaskWithDeps {
-        task: keitora_tasks::Task {
-            id: 5,
-            title: "t".into(),
-            description: "d".into(),
-            status: "open".into(),
-            priority: "normal".into(),
-            assigned_to: None,
-            created_by: None,
-            tags: vec![],
-            branch: None,
-            pr_url: None,
-            created_at: String::new(),
-            updated_at: String::new(),
-        },
-        blocked_by: vec![],
-        blocks: vec![],
-    };
-    let refuse = |gate: Gate| gated_request_refusal(Some(&open), 5, "alpha", &wts, &gate);
-    assert_eq!(refuse(Gate::Go), None);
-    assert_eq!(
-        refuse(Gate::Offline).as_deref(),
-        Some("@alpha is offline; start its session first (dispatch never launches an agent)")
-    );
-    assert_eq!(
-        refuse(Gate::NotIdle("busy".into())).as_deref(),
-        Some(
-            "@alpha is busy; dispatch only sends to an idle session (queue it on the board instead)"
-        )
-    );
-    assert_eq!(
-        refuse(Gate::Starting).as_deref(),
-        Some("@alpha is not ready for input yet (starting); try again shortly")
-    );
-    assert_eq!(
-        refuse(Gate::SendSettling).as_deref(),
-        Some(
-            "@alpha is not ready for input yet (a send to it is still settling); try again shortly"
-        )
-    );
-    // The task's and the worktree's own refusals come first.
-    assert_eq!(
-        gated_request_refusal(None, 9, "alpha", &wts, &Gate::Starting).as_deref(),
-        Some("task #9 not found")
-    );
-    assert_eq!(
-        gated_request_refusal(Some(&open), 5, "ghost", &wts, &Gate::Go).as_deref(),
-        Some("unknown worktree `ghost`; expected one of: proj, alpha")
-    );
-}
-
 // ── On a Test home with its fake agents launched, over the fake host ──────────────────
 
 // It launches agents, which start on Windows only for now.
 #[cfg(any(windows, target_os = "macos"))]
 mod launched {
-    use keitora_surfaces::{Sessions as _, Tasks as _};
+    use keitora_surfaces::{Projects as _, Sessions as _, Tasks as _};
     use std::sync::Arc;
 
     use futures::executor::block_on;
@@ -359,6 +379,10 @@ mod launched {
             tuning,
         );
         block_on(b.wait_for_sessions()).unwrap();
+        // The main checkout starts outside the dispatch pool; here it takes dispatches.
+        block_on(b.set_worktree_dispatch(KEY, MAIN, true)).unwrap();
+        // The world's card sent to MAIN and never claimed would hold its lane.
+        block_on(b.task_release(6)).unwrap();
         Rig { b, host, sb }
     }
 
@@ -425,12 +449,16 @@ mod launched {
 
     #[test]
     fn a_lane_that_cannot_take_it_now_gets_it_queued() {
-        // Busy: the agent wrote busy.
+        // Busy, and its agent works on #3: the task waits there, pending.
         let r = rig();
         r.running("alpha", Some(SessionState::Busy));
         let out = block_on(r.b.dispatch_apply("alpha", 1)).unwrap();
         assert!(!out.dispatched);
-        assert_eq!(out.reason.as_deref(), Some("alpha busy — reserved"));
+        assert_eq!(
+            out.reason.as_deref(),
+            Some("pending: @alpha is working on #3")
+        );
+        assert_eq!(out.worktree.as_deref(), Some("alpha"));
         assert!(r.typed().is_empty(), "{:?}", r.typed());
         assert_eq!(
             r.last_log(1, "alpha"),
@@ -472,7 +500,7 @@ mod launched {
     }
 
     #[test]
-    fn a_write_the_panes_refuse_leaves_it_queued_with_why() {
+    fn a_write_the_panes_refuse_leaves_it_pending_and_logs_the_failed_send() {
         let r = rig();
         r.running(MAIN, Some(SessionState::Idle));
         // The pane takes the line but not its Enter.
@@ -481,42 +509,100 @@ mod launched {
         assert!(!out.dispatched);
         let reason = out.reason.unwrap();
         let why = reason
-            .strip_prefix("proj: reserved — could not inject (")
-            .and_then(|r| r.strip_suffix(')'))
+            .strip_prefix("could not send to @proj (")
+            .and_then(|r| r.strip_suffix("); it stays pending"))
             .unwrap_or_else(|| panic!("{reason}"));
-        assert_eq!(r.last_log(1, MAIN), Some(("queued".into(), why.into())));
-        assert_eq!(r.assigned(1).as_deref(), Some(MAIN), "it stays reserved");
+        assert_eq!(r.last_log(1, MAIN), Some(("failed".into(), why.into())));
+        assert_eq!(
+            r.assigned(1).as_deref(),
+            Some(MAIN),
+            "it stays pending there"
+        );
+        // The board shows the failed send on the card.
+        let board = block_on(r.b.board_snapshot()).unwrap();
+        assert_eq!(
+            board
+                .failures
+                .iter()
+                .map(|f| (f.task_id, f.worktree.as_str(), f.reason.as_str()))
+                .collect::<Vec<_>>(),
+            vec![(1, MAIN, why)]
+        );
+        // The pump doesn't retry it until the session reports again.
+        r.host.clear();
+        r.b.poll_sessions_once();
+        assert!(r.typed().is_empty(), "{:?}", r.typed());
     }
 
     #[test]
-    fn a_second_dispatch_waits_for_the_first_ones_turn() {
+    fn a_pending_card_goes_out_by_itself_once_the_card_ahead_is_claimed_and_done() {
         let r = rig();
         r.running(MAIN, Some(SessionState::Idle));
         let two = block_on(r.b.task_new("Another", "", Priority::Normal, vec![])).unwrap();
         let three = block_on(r.b.task_new("Yet another", "", Priority::Normal, vec![])).unwrap();
         assert!(block_on(r.b.dispatch_apply(MAIN, 1)).unwrap().dispatched);
         r.host.clear();
-        // Typed a moment ago, its turn not seen yet: the next one queues.
+        // Sent and not claimed yet: the next ones wait on the lane, in order.
         let out = block_on(r.b.dispatch_apply(MAIN, two.id)).unwrap();
         assert_eq!(
             (out.dispatched, out.reason.as_deref()),
-            (false, Some("proj busy — reserved"))
+            (
+                false,
+                Some("pending: @proj was sent #1 and has not claimed it yet")
+            )
+        );
+        let out = block_on(r.b.dispatch_apply(MAIN, three.id)).unwrap();
+        assert_eq!(
+            out.reason.as_deref(),
+            Some("pending: @proj was sent #1 and has not claimed it yet, behind 1 card")
         );
         assert!(r.typed().is_empty(), "{:?}", r.typed());
-        // The agent's turn starts (busy), then ends (idle): the lane takes the next.
+        // The agent's turn: it claims #1 (busy), works, finishes it and goes idle.
         r.sb.write_hook(KEY, MAIN, SessionState::Busy).unwrap();
-        let out = block_on(r.b.dispatch_apply(MAIN, three.id)).unwrap();
-        assert!(!out.dispatched, "busy queues: {out:?}");
-        // Queued on the lane, it is sent once the lane is idle again.
+        block_on(r.b.task_claim(1, MAIN)).unwrap();
+        r.b.poll_sessions_once();
+        assert!(r.typed().is_empty(), "working: {:?}", r.typed());
+        block_on(r.b.task_done(1, MAIN)).unwrap();
         r.sb.write_hook(KEY, MAIN, SessionState::Idle).unwrap();
-        let out = block_on(r.b.dispatch_apply(MAIN, three.id)).unwrap();
-        assert!(out.dispatched, "{out:?}");
+        r.b.poll_sessions_once();
+        // The pump sent the lane's front card, and only it.
         assert_eq!(
             r.typed().len(),
             2,
             "one line and its Enter: {:?}",
             r.typed()
         );
+        assert_eq!(
+            r.last_log(two.id, MAIN),
+            Some(("dispatched".into(), String::new()))
+        );
+        assert_eq!(
+            r.last_log(three.id, MAIN),
+            Some(("queued".into(), String::new()))
+        );
+    }
+
+    #[test]
+    fn a_lane_outside_the_pool_takes_nothing_and_a_one_click_dispatch_picks_a_pool_lane() {
+        let r = rig();
+        r.running(MAIN, Some(SessionState::Idle));
+        block_on(r.b.set_worktree_dispatch(KEY, MAIN, false)).unwrap();
+        match block_on(r.b.dispatch_apply(MAIN, 1)) {
+            Err(BackendError::Invalid(m)) => assert_eq!(
+                m,
+                "@proj is not in the dispatch pool, so it takes no tasks; add it from its \
+                 worktree menu"
+            ),
+            other => panic!("{other:?}"),
+        }
+        assert_eq!(r.assigned(1), None);
+        let pool = block_on(r.b.board_snapshot()).unwrap().pool.unwrap();
+        assert!(!pool.contains(&MAIN.to_string()), "{pool:?}");
+        // Back in: the idle lane is the one picked, and the task goes out.
+        block_on(r.b.set_worktree_dispatch(KEY, MAIN, true)).unwrap();
+        let out = block_on(r.b.dispatch_apply("", 1)).unwrap();
+        assert_eq!(out.worktree.as_deref(), Some(MAIN), "{out:?}");
+        assert!(out.dispatched, "{out:?}");
     }
 
     #[test]
@@ -617,24 +703,16 @@ mod launched {
         r.b.poll_sessions_once();
         assert_eq!(r.request_row(req), applied());
         assert!(r.typed().is_empty(), "{:?}", r.typed());
-        // The gate comes before the reserve: while the send still
-        // settles a request is refused, even for the task already sent.
+        // Asked again, whatever the session does: it is already there, idempotently.
         let again = r.request(1, MAIN);
         assert_eq!(
             r.request_row(again),
-            refused(
-                "@proj is not ready for input yet (a send to it is still settling); try again \
-                 shortly"
-            )
+            ("applied".into(), ALREADY_DISPATCHED.into())
         );
-        // The agent's turn starts and ends: a request for it is applied, idempotently.
         r.sb.write_hook(KEY, MAIN, SessionState::Busy).unwrap();
         let busy = r.request(1, MAIN);
-        assert_eq!(r.request_row(busy).0, "refused");
-        r.sb.write_hook(KEY, MAIN, SessionState::Idle).unwrap();
-        let again = r.request(1, MAIN);
         assert_eq!(
-            r.request_row(again),
+            r.request_row(busy),
             ("applied".into(), ALREADY_DISPATCHED.into())
         );
         assert_eq!(r.assigned(1).as_deref(), Some(MAIN), "still reserved there");
@@ -642,16 +720,18 @@ mod launched {
     }
 
     #[test]
-    fn a_request_a_lane_cannot_take_now_is_refused_and_reserves_nothing() {
+    fn a_request_a_lane_cannot_take_now_assigns_it_pending() {
         let r = rig();
         r.running("alpha", Some(SessionState::Busy));
         let req = r.request(1, "alpha");
         assert_eq!(
             r.request_row(req),
-            refused(
-                "@alpha is busy; dispatch only sends to an idle session (queue it on the board \
-                 instead)"
-            )
+            ("applied".into(), "pending: @alpha is working on #3".into())
+        );
+        assert_eq!(r.assigned(1).as_deref(), Some("alpha"));
+        assert_eq!(
+            r.last_log(1, "alpha"),
+            Some(("queued".into(), String::new()))
         );
         // Not running at all, or no such worktree: no agent runs there, so it is left as
         // filed (for an app that runs one, until it expires).
@@ -663,54 +743,62 @@ mod launched {
                 "{wt}"
             );
         }
-        // A blocked task.
+        // A blocked task, and one held on another lane.
         let req = r.request(2, "alpha");
         assert_eq!(r.request_row(req), refused("task #2 is blocked by #1"));
-        assert_eq!(r.assigned(1), None);
-        assert_eq!(r.last_log(1, "alpha"), None);
         assert!(r.typed().is_empty(), "{:?}", r.typed());
 
-        // Starting: the pane runs but its agent hasn't written.
+        // Starting: the pane runs but its agent hasn't written: assigned, pending.
         let r = rig();
         r.running(MAIN, None);
         let req = r.request(1, MAIN);
         assert_eq!(
             r.request_row(req),
-            refused("@proj is not ready for input yet (starting); try again shortly")
+            ("applied".into(), "proj busy — reserved".into())
         );
+        assert_eq!(r.assigned(1).as_deref(), Some(MAIN));
         assert!(r.typed().is_empty(), "{:?}", r.typed());
+        // A request for a lane outside the pool is refused.
+        block_on(r.b.set_worktree_dispatch(KEY, MAIN, false)).unwrap();
+        let req = r.request(1, MAIN);
+        refused_like(
+            r.request_row(req),
+            "@proj is not in the dispatch pool",
+            "menu",
+        );
     }
 
     #[test]
-    fn a_request_whose_send_misses_undoes_its_reserve_unless_it_was_queued_there() {
+    fn a_request_whose_send_misses_leaves_it_pending_and_logs_the_failed_send() {
         let r = rig();
         r.running(MAIN, Some(SessionState::Idle));
         refuse_enter(&r.host);
         let req = r.request(1, MAIN);
-        refused_like(
-            r.request_row(req),
-            "could not send to @proj (",
-            "); nothing is left reserved",
-        );
-        assert_eq!(r.assigned(1), None);
-        assert_eq!(
-            r.last_log(1, MAIN),
-            Some(("released".into(), "nothing was sent".into()))
-        );
-
-        // A card already queued on the lane stays queued there.
-        let r = rig();
-        r.running(MAIN, Some(SessionState::Busy));
-        assert!(!block_on(r.b.dispatch_apply(MAIN, 1)).unwrap().dispatched);
-        r.sb.write_hook(KEY, MAIN, SessionState::Idle).unwrap();
-        refuse_enter(&r.host);
-        let req = r.request(1, MAIN);
-        refused_like(
-            r.request_row(req),
-            "could not send to @proj (",
-            "); it stays queued on the board as before",
+        let (status, reason) = r.request_row(req);
+        assert_eq!(status, "applied", "{reason}");
+        assert!(
+            reason.starts_with("could not send to @proj (")
+                && reason.ends_with("); it stays pending"),
+            "{reason}"
         );
         assert_eq!(r.assigned(1).as_deref(), Some(MAIN));
+        assert_eq!(r.last_log(1, MAIN).unwrap().0, "failed");
+    }
+
+    #[test]
+    fn an_auto_pick_request_names_the_lane_it_went_to() {
+        let r = rig();
+        r.running(MAIN, Some(SessionState::Idle));
+        let req = r.request(1, "");
+        assert_eq!(r.request_row(req), applied());
+        let row = keitora_tasks::LocalStore::open_read_only(&r.sb.task_db(KEY).to_string_lossy())
+            .unwrap()
+            .dispatch_request_get(req)
+            .unwrap()
+            .unwrap();
+        assert_eq!(row.worktree, MAIN, "the idle pool lane");
+        assert_eq!(r.assigned(1).as_deref(), Some(MAIN));
+        assert_eq!(r.typed().len(), 2, "{:?}", r.typed());
     }
 
     #[test]
@@ -763,7 +851,7 @@ mod launched {
 // It launches agents, which start on Windows only for now.
 #[cfg(any(windows, target_os = "macos"))]
 mod real_projects {
-    use keitora_surfaces::{Sessions as _, Tasks as _};
+    use keitora_surfaces::{Projects as _, Sessions as _, Tasks as _};
     use std::sync::Arc;
 
     use futures::executor::block_on;
@@ -869,6 +957,10 @@ mod real_projects {
             None => crate::real::tests::quiet_sessions(home, opener, parts),
         };
         block_on(b.wait_for_sessions()).unwrap();
+        // The main checkout starts outside the dispatch pool; here it takes dispatches.
+        block_on(b.set_worktree_dispatch(KEY, MAIN, true)).unwrap();
+        // The world's card sent to MAIN and never claimed would hold its lane.
+        block_on(b.task_release(6)).unwrap();
         Rig { b, host, sb }
     }
 

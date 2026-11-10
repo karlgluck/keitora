@@ -124,4 +124,12 @@ impl Tasks for Demo {
             move |st| st.dispatch(&worktree, task_id),
         )
     }
+
+    fn task_backlog(&self, id: i64) -> BackendFuture<()> {
+        self.act(Action::TaskBacklog { id }, move |st| st.backlog(id))
+    }
+
+    fn task_reopen(&self, id: i64) -> BackendFuture<()> {
+        self.act(Action::TaskReopen { id }, move |st| st.reopen(id))
+    }
 }

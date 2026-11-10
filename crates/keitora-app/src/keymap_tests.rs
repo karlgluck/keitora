@@ -549,8 +549,16 @@ fn printable_keys_resolve_by_context(cx: &mut TestAppContext) {
     );
     assert_eq!(resolve(cx, TAG_FIELD, &d), None);
     assert_eq!(resolve(cx, RAIL, &d), None);
-    // Shift+D is not `d`.
-    assert_eq!(resolve(cx, BOARD, &typed("shift-d", Some("D"))), None);
+    // Shift+D is not `d`: it is the one-click Dispatch; `b` moves the card to the backlog.
+    assert_eq!(
+        resolve(cx, BOARD, &typed("shift-d", Some("D"))),
+        Some(name(Box::new(DispatchAutoSelected)))
+    );
+    assert_eq!(
+        resolve(cx, BOARD, &typed("b", Some("b"))),
+        Some(name(Box::new(BacklogSelected)))
+    );
+    assert_eq!(resolve(cx, TAG_FIELD, &typed("b", Some("b"))), None);
 }
 
 /// All nine lane chords resolve to their own lane action, over a pane too.

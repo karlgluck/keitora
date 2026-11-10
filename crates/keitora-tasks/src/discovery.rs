@@ -323,6 +323,8 @@ fn create_worktree_in(
         path: path.clone(),
         status: classify_worktree(&path),
         cli: crate::config::resolve_cli(None, &user),
+        // A freshly created linked worktree is never the main checkout.
+        dispatch: true,
     })
 }
 

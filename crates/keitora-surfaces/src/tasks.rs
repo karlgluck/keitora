@@ -235,12 +235,36 @@ pub struct Reservation {
 
 /// The whole board in one read (`board_snapshot`), stamped with the project (resolved
 /// name) it was read from.
-#[derive(Serialize, Deserialize, Clone, Debug, PartialEq, Eq)]
+#[derive(Serialize, Deserialize, Clone, Debug, Default, PartialEq, Eq)]
 pub struct BoardSnapshot {
     pub project: String,
     pub tasks: Vec<TaskWithDeps>,
     #[serde(default)]
     pub reservations: Vec<Reservation>,
+    /// Backlog tasks, kept apart from `tasks` so nothing that reads the board model sees
+    /// them by accident; the board shows them in the Open lane when its backlog toggle is
+    /// on.
+    #[serde(default)]
+    pub backlog: Vec<TaskWithDeps>,
+    /// Pending cards whose latest send to their lane failed, with the reason.
+    #[serde(default)]
+    pub failures: Vec<DispatchFailure>,
+    /// The project's dispatch pool (the worktrees that may receive dispatches and be
+    /// auto-picked), in config order; `None` when the backend doesn't say (no limit).
+    #[serde(default)]
+    pub pool: Option<Vec<String>>,
+}
+
+/// A pending card whose latest send to its lane failed: nothing reached the session, so
+/// it stays pending there.
+#[derive(Serialize, Deserialize, Clone, Debug, PartialEq, Eq)]
+pub struct DispatchFailure {
+    pub task_id: i64,
+    pub worktree: String,
+    pub reason: String,
+    /// When the send failed (SQLite's UTC `YYYY-MM-DD HH:MM:SS`).
+    #[serde(default)]
+    pub at: String,
 }
 
 /// How a claim landed (`task_claim`'s `outcome`).
@@ -262,13 +286,18 @@ pub struct ClaimResult {
     pub task: Task,
 }
 
-/// The result of `dispatch_apply`: injected (`dispatched`) or only reserved, with a
-/// reason when it was deferred (or `"already dispatched"` on an idempotent re-apply).
+/// The result of `dispatch_apply`: injected (`dispatched`) or only assigned (pending on
+/// the lane), with a reason when it was deferred or its send failed (or `"already
+/// dispatched"` on an idempotent re-apply).
 #[derive(Serialize, Deserialize, Clone, Debug, PartialEq, Eq)]
 pub struct DispatchOutcome {
     pub dispatched: bool,
     #[serde(default)]
     pub reason: Option<String>,
+    /// The lane the task is on: the one picked for a one-click (auto-pick) dispatch.
+    /// `None` when the backend doesn't say.
+    #[serde(default)]
+    pub worktree: Option<String>,
 }
 
 /// The reason an idempotent re-dispatch reports.

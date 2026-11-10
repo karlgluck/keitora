@@ -188,6 +188,8 @@ pub enum Command {
     PerfToggle,
     HelpToggle,
     BoardDispatch,
+    BoardBacklog,
+    BoardDispatchAuto,
     /// Jump to the `n`th available worktree, 1..=9.
     WorktreeSelect(u8),
     ProjectPrev,
@@ -324,6 +326,26 @@ pub static DEFAULT_BINDINGS: &[Binding] = &[
             Command::BoardDispatch,
         )
     },
+    Binding {
+        group: HelpGroup::Board,
+        ..row(
+            "board.backlog",
+            "b",
+            "Backlog / reopen selected card",
+            false,
+            Command::BoardBacklog,
+        )
+    },
+    Binding {
+        group: HelpGroup::Board,
+        ..row(
+            "board.dispatchAuto",
+            "Shift+D",
+            "Dispatch selected card to a worktree the app picks",
+            false,
+            Command::BoardDispatchAuto,
+        )
+    },
     select(1, "worktree.select.1", "Cmd+1", "Select worktree 1"),
     select(2, "worktree.select.2", "Cmd+2", "Select worktree 2"),
     select(3, "worktree.select.3", "Cmd+3", "Select worktree 3"),
@@ -389,6 +411,10 @@ pub enum Effect {
     ToggleHelp,
     /// Toggle the selected card's "Dispatch to…" menu.
     OpenCardMenu,
+    /// Move the selected card to the backlog, or reopen it.
+    ToggleCardBacklog,
+    /// One-click Dispatch of the selected card.
+    AutoDispatchCard,
 }
 
 fn terminal_view(view: ShellView) -> bool {
@@ -411,7 +437,9 @@ impl Command {
             | Command::FontReset
             | Command::PerfToggle
             | Command::HelpToggle => true,
-            Command::BoardDispatch => c.view == ShellView::Board && c.has_selected_card,
+            Command::BoardDispatch | Command::BoardBacklog | Command::BoardDispatchAuto => {
+                c.view == ShellView::Board && c.has_selected_card
+            }
             Command::WorktreeSelect(n) => c.available.len() >= usize::from(n),
             Command::ProjectPrev | Command::ProjectNext => c.projects.len() > 1,
         }
@@ -438,6 +466,8 @@ impl Command {
             Command::PerfToggle => Some(Effect::TogglePerf),
             Command::HelpToggle => Some(Effect::ToggleHelp),
             Command::BoardDispatch => Some(Effect::OpenCardMenu),
+            Command::BoardBacklog => Some(Effect::ToggleCardBacklog),
+            Command::BoardDispatchAuto => Some(Effect::AutoDispatchCard),
             Command::WorktreeSelect(n) => usize::from(n)
                 .checked_sub(1)
                 .and_then(|i| c.available.get(i))
@@ -861,6 +891,8 @@ mod table_tests {
             "perf.toggle",
             "help.toggle",
             "board.dispatch",
+            "board.backlog",
+            "board.dispatchAuto",
         ];
         let selects: Vec<String> = (1..=9).map(|n| format!("worktree.select.{n}")).collect();
         want.extend(selects.iter().map(String::as_str));
@@ -882,6 +914,12 @@ mod table_tests {
             ("font.reset", "Cmd+0", "Reset font size", true),
             ("help.toggle", "?", "Show keybinding help", false),
             ("board.dispatch", "d", "Dispatch selected card", false),
+            (
+                "board.backlog",
+                "b",
+                "Backlog / reopen selected card",
+                false,
+            ),
             ("worktree.select.7", "Cmd+7", "Select worktree 7", true),
             ("project.prev", "Cmd+Left", "Previous project", true),
             ("project.next", "Cmd+Right", "Next project", true),
@@ -894,7 +932,7 @@ mod table_tests {
             );
         }
         for r in DEFAULT_BINDINGS {
-            let want = if r.id == "board.dispatch" {
+            let want = if r.id.starts_with("board.") {
                 HelpGroup::Board
             } else {
                 HelpGroup::Global
@@ -984,6 +1022,15 @@ mod table_tests {
         c.view = ShellView::Board;
         assert!(Command::BoardDispatch.when(&c));
         assert_eq!(Command::BoardDispatch.run(&c), Some(Effect::OpenCardMenu));
+        assert!(Command::BoardBacklog.when(&c) && Command::BoardDispatchAuto.when(&c));
+        assert_eq!(
+            Command::BoardBacklog.run(&c),
+            Some(Effect::ToggleCardBacklog)
+        );
+        assert_eq!(
+            Command::BoardDispatchAuto.run(&c),
+            Some(Effect::AutoDispatchCard)
+        );
     }
 
     /// The help, font and perf rows are always on.
@@ -1048,7 +1095,7 @@ mod table_tests {
     #[test]
     fn help_entries_follow_the_table() {
         let entries = help_entries();
-        assert_eq!(entries.len(), 24);
+        assert_eq!(entries.len(), 26);
         assert_eq!(entries.iter().map(|e| e.id).collect::<Vec<_>>(), ids());
         let sections = help_rows(&entries, false);
         assert_eq!(

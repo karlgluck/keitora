@@ -785,6 +785,9 @@ pub(crate) struct State {
     pub(crate) reader: Arc<dyn PaneReader>,
     /// The lanes a dispatch just typed into, held until their agent's turn is seen.
     pub(crate) dispatch_holds: crate::tasks::SendHolds,
+    /// The lanes whose front card's last send failed, so the lane pump waits for the
+    /// session to report again before it tries that card again.
+    pub(crate) send_misses: crate::tasks::SendMisses,
     /// Held from reading a lane's send gate to marking its hold, by a dispatch and by a
     /// drive send alike, so the two never type into one turn.
     pub(crate) send_gate: Mutex<()>,
@@ -893,6 +896,7 @@ impl State {
                 launcher: parts.launcher,
                 reader,
                 dispatch_holds: Default::default(),
+                send_misses: Default::default(),
                 send_gate: Mutex::new(()),
                 drive_rt: Default::default(),
                 serving: AtomicBool::new(false),

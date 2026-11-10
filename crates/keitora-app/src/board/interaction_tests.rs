@@ -1,6 +1,8 @@
 //! Headless tests for the board's drag, its "Dispatch to…" menu and the Open lane's tag
-//! filter, on the mock backend's `normal` scenario (main busy, alpha waiting, bravo
-//! idle, charlie offline; Open holds #18–#22, #21 blocked by #18).
+//! filter, on the mock backend's `normal` scenario (main busy on #12 with #15 pending,
+//! alpha waiting with #17 sent, bravo idle with #16 and #24 pending, charlie offline;
+//! Open holds #18–#22, #18 urgent, #20 low, #21 blocked by #18). Every lane is in the
+//! dispatch pool.
 //!
 //! Drags go through GPUI's real pointer path (`dispatch_event` with a press, a move past
 //! the threshold, more moves and a release), as the rail's drag tests do.
@@ -10,7 +12,7 @@ use std::collections::HashMap;
 use std::rc::Rc;
 use std::time::Duration;
 
-use crate::board::dispatch_menu::{Decision, BLOCKED_NOTE, RELEASE_ITEM};
+use crate::board::dispatch_menu::{Decision, AUTO_ITEM, BACKLOG_ITEM, BLOCKED_NOTE, RELEASE_ITEM};
 use gpui::{
     point, Modifiers, MouseButton, MouseDownEvent, MouseMoveEvent, MouseUpEvent, PlatformInput,
     Point, TestAppContext,
@@ -191,7 +193,7 @@ impl Rig {
         cx.read(|cx| self.board.read(cx).store().open_lane().unwrap().count)
     }
 
-    /// Let the rows' drivers and the ready pulse finish, then two plain frames.
+    /// Let the rows' drivers finish, then two plain frames.
     fn settle(&self, cx: &mut TestAppContext) {
         cx.executor().advance_clock(Duration::from_secs(1));
         cx.run_until_parked();
@@ -205,21 +207,23 @@ impl Rig {
 #[gpui::test]
 fn a_drag_shows_every_lanes_decision_and_lifts_a_copy(cx: &mut TestAppContext) {
     let r = open(cx, View::Board);
-    r.lift(cx, 20);
+    r.lift(cx, 18);
     assert!(r.has_active_drag(cx) && r.dragging(cx));
     assert!(r.exists(cx, ids::CARD_DRAG_PREVIEW));
-    assert!(r.texts(cx).contains(&"#20 Tidy the build logs".to_string()));
+    assert!(r.texts(cx).contains(&"#18 Crash on level load".to_string()));
     // The original stays in place, faded.
     assert!(
-        cx.read(|cx| r.board.read(cx).store().open_lane().unwrap().cards[2]
+        cx.read(|cx| r.board.read(cx).store().open_lane().unwrap().cards[0]
             .flags
             .dragging)
     );
+    // Urgent #18 would be bravo's front card on a free lane: sent now. Elsewhere it
+    // waits as pending, offline charlie included.
     for (lane, want) in [
         ("bravo", "Dispatch ↵"),
-        ("main", "Queue"),
-        ("alpha", "Queue"),
-        ("charlie", "—"),
+        ("main", "Pending"),
+        ("alpha", "Pending"),
+        ("charlie", "Pending"),
         ("open", "—"),
     ] {
         assert!(r.exists(cx, ids::decision_chip(lane)), "{lane}");
@@ -238,22 +242,25 @@ fn a_drag_shows_every_lanes_decision_and_lifts_a_copy(cx: &mut TestAppContext) {
 }
 
 #[gpui::test]
-fn a_drop_on_an_idle_row_dispatches_and_flies_in(cx: &mut TestAppContext) {
+fn a_drop_on_a_free_row_sends_and_flies_in(cx: &mut TestAppContext) {
     let r = open(cx, View::Board);
     r.mock.clear_log();
-    r.drag_drop(cx, 20, "bravo");
+    r.drag_drop(cx, 18, "bravo");
     assert_eq!(
         r.actions(),
         [Action::DispatchApply {
             worktree: "bravo".into(),
-            task_id: 20
+            task_id: 18
         }]
     );
     assert!(!r.dragging(cx) && !r.has_active_drag(cx));
-    assert!(r.row_ids(cx, "bravo").contains(&20));
-    assert!(r.exists(cx, ids::card_badge(20, "sent")));
-    assert!(r.texts(cx).contains(&"dispatched → @bravo".to_string()));
-    assert!(cx.read(|cx| toast::shown(cx, Region::Notices)).is_none());
+    assert!(r.row_ids(cx, "bravo").contains(&18));
+    assert!(r.exists(cx, ids::card_badge(18, "sent")));
+    assert!(r.texts(cx).contains(&"sent → @bravo".to_string()));
+    let shown = cx
+        .read(|cx| toast::shown(cx, Region::Notices))
+        .expect("a toast");
+    assert_eq!(shown.body, "Sent #18 to @bravo");
     assert_eq!(
         cx.read(|cx| r.board.read(cx).store().selected()),
         None,
@@ -262,7 +269,7 @@ fn a_drop_on_an_idle_row_dispatches_and_flies_in(cx: &mut TestAppContext) {
 }
 
 #[gpui::test]
-fn a_drop_on_a_busy_row_queues_with_a_toast_and_no_fly_in(cx: &mut TestAppContext) {
+fn a_drop_on_a_busy_row_assigns_it_pending_with_a_toast_and_no_fly_in(cx: &mut TestAppContext) {
     let r = open(cx, View::Board);
     r.mock.clear_log();
     r.drag_drop(cx, 20, "main");
@@ -276,11 +283,44 @@ fn a_drop_on_a_busy_row_queues_with_a_toast_and_no_fly_in(cx: &mut TestAppContex
     let shown = cx
         .read(|cx| toast::shown(cx, Region::Notices))
         .expect("a toast");
-    assert_eq!(shown.body, "Queued #20 — @main busy");
+    assert!(
+        shown.body.starts_with("Assigned #20 to @main (pending"),
+        "{}",
+        shown.body
+    );
     assert_eq!(shown.kind, ToastKind::Info);
-    assert!(r.texts(cx).contains(&"Queued #20 — @main busy".to_string()));
-    assert!(r.exists(cx, ids::card_badge(20, "queued")));
+    assert!(r.row_ids(cx, "main").contains(&20));
+    assert!(r.exists(cx, ids::card_badge(20, "pending")));
+    assert!(r.exists(cx, ids::card_badge(20, "note")), "it says why");
     assert!(cx.read(|cx| r.board.read(cx).store().fly_in().is_none()));
+}
+
+/// A pending card moves to another lane, and one dropped back on its own lane retries.
+#[gpui::test]
+fn a_pending_card_moves_lanes_and_retries_on_its_own(cx: &mut TestAppContext) {
+    let r = open(cx, View::Board);
+    r.mock.clear_log();
+    r.drag_drop(cx, 15, "charlie");
+    assert_eq!(
+        r.actions(),
+        [Action::DispatchApply {
+            worktree: "charlie".into(),
+            task_id: 15
+        }]
+    );
+    assert!(r.row_ids(cx, "charlie").contains(&15));
+    assert!(!r.row_ids(cx, "main").contains(&15));
+    // #16 is bravo's front card on a free lane: dropped back there, it is sent.
+    r.mock.clear_log();
+    r.drag_drop(cx, 16, "bravo");
+    assert_eq!(
+        r.actions(),
+        [Action::DispatchApply {
+            worktree: "bravo".into(),
+            task_id: 16
+        }]
+    );
+    assert!(r.exists(cx, ids::card_badge(16, "sent")));
 }
 
 #[gpui::test]
@@ -294,27 +334,63 @@ fn a_drop_on_open_releases_an_assigned_card(cx: &mut TestAppContext) {
 }
 
 #[gpui::test]
-fn refused_drops_call_nothing_and_snap_back(cx: &mut TestAppContext) {
+fn refused_drops_call_nothing_snap_back_and_say_why(cx: &mut TestAppContext) {
     let r = open(cx, View::Board);
     r.mock.clear_log();
-    // Blocked; active; reserved on main dropped on bravo; on its own assignee; an
-    // unassigned card on Open; anything on an offline row.
-    for (id, lane) in [
-        (21, "bravo"),
-        (12, "bravo"),
-        (15, "bravo"),
-        (16, "bravo"),
-        (20, "open"),
-        (20, "charlie"),
-    ] {
+    // An unassigned card on Open (back where it was: no toast); blocked; active; sent.
+    for (id, lane) in [(20, "open"), (21, "bravo"), (12, "bravo"), (17, "bravo")] {
         r.drag_drop(cx, id, lane);
         assert!(r.actions().is_empty(), "#{id} on {lane}: {:?}", r.actions());
         assert!(!r.dragging(cx));
+        let shown = cx.read(|cx| toast::shown(cx, Region::Notices));
+        if lane == "open" {
+            assert!(shown.is_none(), "a drop back where it was says nothing");
+        } else {
+            let body = shown.expect("a refusal says why").body;
+            assert!(
+                body.starts_with(&format!("Can't drop #{id} on @{lane}: ")),
+                "{body}"
+            );
+        }
     }
+    let last = cx.read(|cx| toast::shown(cx, Region::Notices)).unwrap();
+    assert_eq!(
+        last.body,
+        "Can't drop #17 on @bravo: #17 was already sent to @alpha; release it first"
+    );
     assert_eq!(r.row_ids(cx, "main"), [12, 15]);
     assert_eq!(r.row_ids(cx, "bravo"), [16, 24]);
     assert_eq!(r.open_ids(cx), [18, 19, 20, 21, 22]);
     assert!(!r.exists(cx, ids::BOARD_ERROR));
+}
+
+/// A lane outside the dispatch pool takes no drop, says so, and is no menu target.
+#[gpui::test]
+fn a_lane_outside_the_pool_refuses_drops_and_leaves_the_menu(cx: &mut TestAppContext) {
+    let r = open(cx, View::Board);
+    let out = r
+        .mock
+        .keitora()
+        .projects
+        .set_worktree_dispatch("my-game", "bravo", false);
+    futures::executor::block_on(out).unwrap();
+    r.board.update(cx, |b, cx| b.reload(cx));
+    cx.run_until_parked();
+    assert!(r.texts(cx).contains(&"no dispatch".to_string()));
+    r.mock.clear_log();
+    r.drag_drop(cx, 18, "bravo");
+    assert!(r.actions().is_empty(), "{:?}", r.actions());
+    let shown = cx
+        .read(|cx| toast::shown(cx, Region::Notices))
+        .expect("a toast");
+    assert_eq!(
+        shown.body,
+        "Can't drop #18 on @bravo: @bravo is not in the dispatch pool, so it takes no tasks"
+    );
+    r.board.update(cx, |b, cx| b.select(18, cx));
+    r.press(cx, "d");
+    let t = targets(&r.texts(cx));
+    assert!(t.iter().all(|t| !t.starts_with("@bravo")), "{t:?}");
 }
 
 #[gpui::test]
@@ -388,11 +464,16 @@ fn a_failed_drop_leaves_the_card_and_shows_and_toasts_the_error(cx: &mut TestApp
     r.mock.fail_next(ActionKind::DispatchApply);
     r.drag_drop(cx, 20, "bravo");
     assert!(r.exists(cx, ids::BOARD_ERROR));
-    // It toasts too (`useDispatchActions`).
+    // It toasts too (`useDispatchActions`), as a refusal.
     let shown = cx
         .read(|cx| toast::shown(cx, Region::Notices))
         .expect("a toast");
     assert_eq!(shown.kind, ToastKind::Error);
+    assert!(
+        shown.body.starts_with("Dispatch refused: "),
+        "{}",
+        shown.body
+    );
     assert!(shown.body.contains("injected failure"), "{}", shown.body);
     assert!(r.open_ids(cx).contains(&20));
     assert!(!r.row_ids(cx, "bravo").contains(&20));
@@ -491,7 +572,7 @@ fn holding_a_drag_near_the_rows_bottom_scrolls_them(cx: &mut TestAppContext) {
 fn targets(texts: &[String]) -> Vec<String> {
     texts
         .iter()
-        .filter(|t| t.starts_with('@'))
+        .filter(|t| t.starts_with('@') && t.contains(" → "))
         .cloned()
         .collect()
 }
@@ -500,9 +581,9 @@ fn targets(texts: &[String]) -> Vec<String> {
 fn the_caret_opens_the_menu_in_tiers_and_a_pick_dispatches(cx: &mut TestAppContext) {
     let r = open(cx, View::Board);
     r.mock.clear_log();
-    r.hover(cx, ids::card(20));
-    r.click(cx, ids::card_caret(20));
-    assert_eq!(r.menu_open(cx), Some(20));
+    r.hover(cx, ids::card(18));
+    r.click(cx, ids::card_caret(18));
+    assert_eq!(r.menu_open(cx), Some(18));
     assert_eq!(
         cx.read(|cx| r.board.read(cx).store().selected()),
         None,
@@ -510,30 +591,47 @@ fn the_caret_opens_the_menu_in_tiers_and_a_pick_dispatches(cx: &mut TestAppConte
     );
     let texts = r.texts(cx);
     assert!(texts.contains(&"DISPATCH TO…".to_string()));
+    assert!(texts.contains(&"Dispatch auto-pick".to_string()), "first");
     assert_eq!(
         targets(&texts),
         [
-            "@bravo → dispatch",
-            "@main → queue",
-            "@alpha → queue",
-            "@charlie offline"
+            "@bravo → send now",
+            "@main → pending (busy)",
+            "@alpha → pending (waiting)",
+            "@charlie → pending (offline)"
         ]
     );
     assert!(!texts.contains(&RELEASE_ITEM.to_string()), "unassigned");
-    // Offline is disabled: a click does nothing.
-    r.click(cx, menu_item_id("@charlie"));
-    assert!(r.actions().is_empty());
+    assert!(texts.contains(&BACKLOG_ITEM.to_string()));
     r.click(cx, menu_item_id("@bravo"));
     assert_eq!(
         r.actions(),
         [Action::DispatchApply {
             worktree: "bravo".into(),
-            task_id: 20
+            task_id: 18
         }]
     );
     assert_eq!(r.menu_open(cx), None, "a pick closes it");
-    assert!(r.row_ids(cx, "bravo").contains(&20));
-    assert!(r.texts(cx).contains(&"dispatched → @bravo".to_string()));
+    assert!(r.row_ids(cx, "bravo").contains(&18));
+    assert!(r.texts(cx).contains(&"sent → @bravo".to_string()));
+}
+
+/// The menu's first entry is the one-click Dispatch: the backend picks the lane.
+#[gpui::test]
+fn the_menus_dispatch_entry_lets_the_backend_pick(cx: &mut TestAppContext) {
+    let r = open(cx, View::Board);
+    r.mock.clear_log();
+    r.board.update(cx, |b, cx| b.select(20, cx));
+    r.press(cx, "d");
+    r.click(cx, menu_item_id(AUTO_ITEM));
+    assert_eq!(
+        r.actions(),
+        [Action::DispatchApply {
+            worktree: String::new(),
+            task_id: 20
+        }]
+    );
+    assert!(!r.open_ids(cx).contains(&20), "it went to a lane");
 }
 
 /// The "Dispatch to…" menu's rows reach assistive technology named: the heading a
@@ -568,25 +666,29 @@ fn the_dispatch_menu_rows_are_named(cx: &mut TestAppContext) {
             (label.as_str(), *disabled == Some(true))
         })
         .collect();
+    // Low #20 is no lane's front card: every lane takes it as pending.
     assert_eq!(
         items,
         [
-            ("@bravo → dispatch", false),
-            ("@main → queue", false),
-            ("@alpha → queue", false),
-            ("@charlie offline", true)
+            ("Dispatch auto-pick", false),
+            ("@bravo → pending (idle)", false),
+            ("@main → pending (busy)", false),
+            ("@alpha → pending (waiting)", false),
+            ("@charlie → pending (offline)", false),
+            ("Move to backlog", false)
         ]
     );
 }
 
 #[gpui::test]
-fn a_blocked_card_says_so_and_an_assigned_card_offers_release(cx: &mut TestAppContext) {
+fn a_blocked_card_says_so_and_a_pending_card_offers_a_retry_and_release(cx: &mut TestAppContext) {
     let r = open(cx, View::Board);
     r.hover(cx, ids::card(21));
     r.click(cx, ids::card_caret(21));
     let texts = r.texts(cx);
     assert!(texts.contains(&BLOCKED_NOTE.to_string()));
     assert!(targets(&texts).is_empty());
+    assert!(!texts.contains(&"Dispatch auto-pick".to_string()));
     // The caret again closes it.
     r.click(cx, ids::card_caret(21));
     assert_eq!(r.menu_open(cx), None);
@@ -596,15 +698,18 @@ fn a_blocked_card_says_so_and_an_assigned_card_offers_release(cx: &mut TestAppCo
     r.click(cx, ids::card_caret(15));
     assert_eq!(r.menu_open(cx), Some(15));
     let texts = r.texts(cx);
-    // Its own row is left out; the others refuse an assigned card.
+    // Its own row stays in as a retry; the others take it as a move.
     assert_eq!(
         targets(&texts),
-        ["@bravo → dispatch", "@alpha → queue", "@charlie offline"]
+        [
+            "@bravo → pending (idle)",
+            "@main → retry",
+            "@alpha → pending (waiting)",
+            "@charlie → pending (offline)"
+        ]
     );
     let model = cx.read(|cx| r.board.read(cx).store().menu_model(15).unwrap());
-    assert!(model.targets.iter().all(|t| !t.enabled));
-    r.click(cx, menu_item_id("@bravo"));
-    assert!(r.actions().is_empty());
+    assert!(model.auto && model.release);
     r.click(cx, menu_item_id(RELEASE_ITEM));
     assert_eq!(r.actions(), [Action::TaskRelease { id: 15 }]);
     assert!(r.open_ids(cx).contains(&15));
@@ -669,6 +774,7 @@ fn the_board_takes_the_keyboard_back_when_its_menus_card_goes(cx: &mut TestAppCo
             project: s.inputs().project.clone().unwrap(),
             tasks: s.tasks().iter().filter(|t| t.id != 20).cloned().collect(),
             reservations: Vec::new(),
+            ..Default::default()
         }
     });
     r.board.update(cx, |b, cx| {
@@ -682,9 +788,9 @@ fn the_board_takes_the_keyboard_back_when_its_menus_card_goes(cx: &mut TestAppCo
 #[gpui::test]
 fn an_open_menu_follows_its_targets_and_a_stale_pick_does_nothing(cx: &mut TestAppContext) {
     let r = open(cx, View::Board);
-    r.board.update(cx, |b, cx| b.select(20, cx));
+    r.board.update(cx, |b, cx| b.select(18, cx));
     r.press(cx, "d");
-    assert!(targets(&r.texts(cx)).contains(&"@bravo → dispatch".to_string()));
+    assert!(targets(&r.texts(cx)).contains(&"@bravo → send now".to_string()));
     // bravo goes offline while the menu is open.
     let mut sessions = cx.read(|cx| r.rail.read(cx).store().snap.sessions.clone());
     for s in &mut sessions {
@@ -697,15 +803,18 @@ fn an_open_menu_follows_its_targets_and_a_stale_pick_does_nothing(cx: &mut TestA
     });
     cx.run_until_parked();
     r.draw(cx);
-    assert_eq!(r.menu_open(cx), Some(20), "the menu stays open");
+    assert_eq!(r.menu_open(cx), Some(18), "the menu stays open");
     let t = targets(&r.texts(cx));
-    assert!(t.contains(&"@bravo offline".to_string()), "{t:?}");
+    assert!(
+        t.contains(&"@bravo → pending (offline)".to_string()),
+        "{t:?}"
+    );
     // The rebuilt menu kept the keyboard: Escape closes it.
     r.press(cx, "escape");
     assert_eq!(r.menu_open(cx), None);
-    // A pick from a menu drawn before the change does nothing.
+    // A pick for a card no lane takes now (active) does nothing.
     r.mock.clear_log();
-    r.board.update(cx, |b, cx| b.menu_dispatch("bravo", 20, cx));
+    r.board.update(cx, |b, cx| b.menu_dispatch("bravo", 12, cx));
     cx.run_until_parked();
     assert!(r.actions().is_empty());
     r.board.update(cx, |b, cx| b.menu_release(20, cx));
@@ -826,7 +935,11 @@ fn the_search_narrows_the_list_and_resets_on_close(cx: &mut TestAppContext) {
     let shown: Vec<String> = r
         .texts(cx)
         .into_iter()
-        .filter(|t| (t.ends_with(": on") || t.ends_with(": off")) && !t.starts_with("show done"))
+        .filter(|t| {
+            (t.ends_with(": on") || t.ends_with(": off"))
+                && !t.starts_with("show done")
+                && !t.starts_with("backlog")
+        })
         .collect();
     // "build" holds "ui" too; "crash" stays listed because it is selected.
     assert_eq!(shown, ["build: off", "crash: on", "ui: off"]);
@@ -867,9 +980,11 @@ fn a_selected_tag_that_leaves_the_lane_is_pruned(cx: &mut TestAppContext) {
     r.click(cx, ids::TAG_FILTER_BUTTON);
     r.click(cx, ids::tag_option("crash"));
     assert_eq!(r.open_ids(cx), [18]);
-    // A click outside closes the filter; claiming #18 takes "crash" off the lane.
-    r.click(cx, ids::card_claim(18));
+    // Escape closes the filter; claiming #18 takes "crash" off the lane.
+    r.press(cx, "escape");
     assert!(!r.filter_open(cx));
+    r.board.update(cx, |b, cx| b.claim(18, cx));
+    cx.run_until_parked();
     assert!(r.row_ids(cx, "main").contains(&18));
     assert!(cx.read(|cx| r.board.read(cx).store().filter().is_empty()));
     assert_eq!(r.open_ids(cx), [19, 20, 21, 22]);
@@ -987,7 +1102,13 @@ fn the_arrows_move_nothing_unless_the_region_itself_has_the_keyboard(cx: &mut Te
         r.cards_focused(cx),
         "a click on a card gives the region the keyboard"
     );
-    // Inside the region the tag filter comes first, then the toggle.
+    // Inside the region the backlog toggle comes first, then the tag filter, then the
+    // Done lane's toggle.
+    r.press(cx, "tab");
+    assert_eq!(
+        r.snapshot(cx, ids::BOARD_BACKLOG_TOGGLE).focused(),
+        Some(true)
+    );
     r.press(cx, "tab");
     assert_eq!(r.snapshot(cx, ids::TAG_FILTER_BUTTON).focused(), Some(true));
     r.press(cx, "tab");
@@ -998,30 +1119,23 @@ fn the_arrows_move_nothing_unless_the_region_itself_has_the_keyboard(cx: &mut Te
 }
 
 #[gpui::test]
-fn enter_dispatches_a_ready_card_and_claims_a_claimable_one(cx: &mut TestAppContext) {
+fn enter_dispatches_an_open_card_with_one_click(cx: &mut TestAppContext) {
     let r = open(cx, View::Board);
-    // 16 is its row's ready card (`Dispatch ↵`).
-    r.click(cx, ids::card(16));
-    r.mock.clear_log();
-    r.press(cx, "enter");
-    assert!(
-        r.actions()
-            .iter()
-            .any(|a| matches!(a, Action::DispatchApply { task_id: 16, .. })),
-        "{:?}",
-        r.actions()
-    );
-    // 20 shows Claim.
     r.click(cx, ids::card(20));
     r.mock.clear_log();
     r.press(cx, "enter");
-    assert!(
-        r.actions()
-            .iter()
-            .any(|a| matches!(a, Action::TaskClaim { id: 20, .. })),
-        "{:?}",
-        r.actions()
+    assert_eq!(
+        r.actions(),
+        [Action::DispatchApply {
+            worktree: String::new(),
+            task_id: 20
+        }]
     );
+    // A pending card offers nothing on Enter (Release stays in the menu).
+    r.click(cx, ids::card(24));
+    r.mock.clear_log();
+    r.press(cx, "enter");
+    assert!(r.actions().is_empty(), "{:?}", r.actions());
 }
 
 #[gpui::test]

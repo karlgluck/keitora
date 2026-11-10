@@ -103,6 +103,7 @@ mod tests {
             cli: keitora_surfaces::CliKind::Claude,
             status: WorktreeStatus::Available,
             terminated: false,
+            dispatch: true,
             session_state: None,
             attn: None,
             task: None,

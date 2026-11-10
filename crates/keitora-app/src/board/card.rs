@@ -2,15 +2,17 @@
 //! changes, and its two variants: full for the Open and Done lanes, compact (stretched to
 //! the row's height) for the worktree rows.
 //!
-//! The states: terminal (faded, `✓`), reserved (open and assigned to its row: a dashed
-//! rail and border, the priority as a dot), ready (the row's front reserved card on an
-//! idle worktree, not yet sent: `Dispatch ↵`), sent (`sent ✓`), queued, emphasized
-//! (ready or sent: the brighter accent), selected (the accent ring) and blocked (a
-//! "blocked by #a, #b" pill). Claim shows on an open, unblocked, unreserved card once
-//! there is an actor; a reserved card offers Release on hover instead. Buttons stop the
-//! press, so they never select the card or start a drag.
+//! Every card shows one state (`keitora_surfaces::card_state`): open, backlog, pending
+//! (with why it waits, or why its last send failed), sent, active, blocked or done, as a
+//! chip in its head and, for a pending card, a note under its title. A card pending or
+//! sent on its row is reserved (a dashed rail and border, the priority as a dot); a sent
+//! one gets the brighter accent, a failed one the urgent border. Its actions are what its
+//! state allows: Dispatch (one click, the backend picks a pool worktree) and Claim on an
+//! open card, Retry on a failed one, Release on a reserved one (on hover unless it
+//! failed), Reopen on a backlog card. Buttons stop the press, so they never select the
+//! card or start a drag.
 //!
-//! A card that isn't terminal is a drag source (GPUI's `on_drag`, lifting a
+//! A card that isn't terminal (nor in the backlog) is a drag source (GPUI's `on_drag`, lifting a
 //! [`CardPreview`]) and has a caret that opens its "Dispatch to…" menu. While dragged it
 //! stays in place at 40%. The open menu is drawn by the card that owns it, anchored
 //! under its caret, from the board's [`MenuSlot`].
@@ -28,8 +30,9 @@ use std::cell::{Cell, RefCell};
 use std::ops::Deref;
 use std::rc::Rc;
 
-use crate::board::dispatch_menu::{decision_style, Decision, DecisionBorder, DecisionFill};
-use crate::board::lanes::CardDecorators;
+use crate::board::dispatch_menu::{
+    bare_reason, decision_style, Decision, DecisionBorder, DecisionFill,
+};
 use gpui_kit::component::menu::PopupMenu;
 use gpui_kit::prelude::*;
 use gpui_kit::{
@@ -39,6 +42,7 @@ use gpui_kit::{
     Role, ShapedLine, SharedString, Stateful, Style, StyleRefinement, TestSupportExt, TextAlign,
     TextRun, Window,
 };
+use keitora_surfaces::card_state::CardState as Shown;
 use keitora_surfaces::tasks::{Priority, TaskStatus, TaskWithDeps};
 
 use super::store::FlyIn;
@@ -63,47 +67,153 @@ pub struct CardContext<'a> {
     pub fly_in: Option<&'a FlyIn>,
     /// There is an actor to claim as.
     pub actor: bool,
+    /// The dispatch pool has a worktree: one-click Dispatch can pick one.
+    pub can_dispatch: bool,
 }
 
-/// A card's states, from its task and its lane (`TaskCard`'s derivations).
+/// Which of the states a card shows (its [`Shown`] state without its text).
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash)]
+pub enum Phase {
+    #[default]
+    Open,
+    Backlog,
+    Pending,
+    /// Pending, and its last send failed.
+    Failed,
+    Sent,
+    Active,
+    Blocked,
+    Done,
+}
+
+impl Phase {
+    pub fn of(shown: &Shown) -> Phase {
+        match shown {
+            Shown::Open => Phase::Open,
+            Shown::Backlog => Phase::Backlog,
+            Shown::Pending {
+                failure: Some(_), ..
+            } => Phase::Failed,
+            Shown::Pending { .. } => Phase::Pending,
+            Shown::Sent { .. } => Phase::Sent,
+            Shown::Active { .. } => Phase::Active,
+            Shown::Blocked { .. } => Phase::Blocked,
+            Shown::Done => Phase::Done,
+        }
+    }
+}
+
+/// A card's states, from its task, its lane and what it shows (`TaskCard`'s derivations).
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub struct CardState {
+    pub phase: Phase,
     pub open: bool,
     pub terminal: bool,
-    /// Open and assigned to the row it is in.
+    /// Pending or sent on the row it is in.
     pub reserved: bool,
-    /// The row's front reserved card on an idle worktree, not yet sent.
-    pub ready: bool,
-    /// Already injected and still reserved here.
-    pub sent: bool,
-    /// Reserved, neither ready nor sent.
-    pub queued: bool,
-    /// Ready or sent: the brighter accent.
+    /// Sent: the brighter accent.
     pub emphasized: bool,
+    /// The one-click Dispatch button.
+    pub dispatch: bool,
+    /// Retry: a failed send, on its row.
+    pub retry: bool,
+    /// Reopen: a backlog card.
+    pub reopen: bool,
     pub claim: bool,
     pub release: bool,
-    /// Not terminal: it can be dragged and has the menu caret.
+    /// Not terminal: it has the menu caret.
     pub caret: bool,
+    /// Neither terminal nor in the backlog: it can be dragged.
+    pub drag: bool,
 }
 
-/// A card's states in its lane.
-pub fn card_state(t: &TaskWithDeps, c: &CardContext, deco: CardDecorators) -> CardState {
+impl CardState {
+    pub fn failed(&self) -> bool {
+        self.phase == Phase::Failed
+    }
+
+    pub fn backlog(&self) -> bool {
+        self.phase == Phase::Backlog
+    }
+}
+
+/// A card's states in its lane, showing `shown`.
+pub fn card_state(t: &TaskWithDeps, c: &CardContext, shown: &Shown) -> CardState {
+    let phase = Phase::of(shown);
     let open = t.status == TaskStatus::Open;
     let terminal = t.status.is_terminal();
-    let reserved = c.worktree_lane && open && t.assigned_to.as_deref() == Some(c.lane_key);
-    let ready = reserved && deco.is_front_reserved && !deco.already_dispatched;
-    let sent = reserved && deco.already_dispatched;
+    let on_lane = match shown {
+        Shown::Pending { worktree, .. } | Shown::Sent { worktree } => {
+            c.worktree_lane && worktree == c.lane_key
+        }
+        _ => false,
+    };
+    let backlog = phase == Phase::Backlog;
+    let free = !on_lane && !backlog && open && !t.is_blocked();
     CardState {
+        phase,
         open,
         terminal,
-        reserved,
-        ready,
-        sent,
-        queued: reserved && !ready && !sent,
-        emphasized: ready || sent,
-        claim: !reserved && open && !t.is_blocked() && c.actor,
-        release: reserved,
+        reserved: on_lane,
+        emphasized: on_lane && phase == Phase::Sent,
+        dispatch: free && phase == Phase::Open && c.can_dispatch,
+        retry: on_lane && phase == Phase::Failed,
+        reopen: backlog,
+        claim: free && c.actor,
+        release: on_lane,
         caret: !terminal,
+        drag: !terminal && !backlog,
+    }
+}
+
+/// The state chip's text and its tooltip (`stateChip`): none for an open, blocked or done
+/// card (a blocked one has its own pill, a done one its check).
+pub fn state_chip(shown: &Shown) -> Option<(&'static str, String)> {
+    match shown {
+        Shown::Pending {
+            reason, failure, ..
+        } => Some(match failure {
+            Some(f) => ("send failed", f.clone()),
+            None => ("pending", bare_reason(reason).to_string()),
+        }),
+        Shown::Sent { worktree } => Some((
+            "sent ✓",
+            format!("typed into @{worktree}; waiting for its claim"),
+        )),
+        Shown::Active { worktree } => Some((
+            "active",
+            match worktree {
+                Some(w) => format!("claimed by @{w}"),
+                None => "claimed".to_string(),
+            },
+        )),
+        Shown::Backlog => Some((
+            "backlog",
+            "hidden from dispatch; reopen it to work on it".to_string(),
+        )),
+        _ => None,
+    }
+}
+
+/// Why a pending card waits, or why its last send failed.
+pub fn pending_note(shown: &Shown) -> Option<&str> {
+    match shown {
+        Shown::Pending {
+            reason, failure, ..
+        } => Some(failure.as_deref().unwrap_or_else(|| bare_reason(reason))),
+        _ => None,
+    }
+}
+
+/// The badge id kind of a state chip.
+fn chip_kind(phase: Phase) -> &'static str {
+    match phase {
+        Phase::Pending => "pending",
+        Phase::Failed => "failed",
+        Phase::Sent => "sent",
+        Phase::Active => "active",
+        Phase::Backlog => "backlog",
+        Phase::Open | Phase::Blocked | Phase::Done => "state",
     }
 }
 
@@ -120,9 +230,12 @@ pub struct CardIds {
     pub card: SharedString,
     pub caret: SharedString,
     pub dispatch: SharedString,
+    pub retry: SharedString,
+    pub reopen: SharedString,
     pub claim: SharedString,
     pub release: SharedString,
     pub badge: SharedString,
+    pub note: SharedString,
     pub blocked: SharedString,
     pub fly: SharedString,
 }
@@ -134,6 +247,8 @@ pub struct CardContent {
     pub id: i64,
     pub priority: Priority,
     pub state: CardState,
+    /// The state it shows, as the board worked it out.
+    pub shown: Shown,
     /// `#id`.
     pub id_label: SharedString,
     pub title: SharedString,
@@ -145,8 +260,12 @@ pub struct CardContent {
     /// The blockers, and their pill ("blocked by #a, #b").
     pub blocked_by: Box<[i64]>,
     pub blocked: Option<SharedString>,
-    /// The worktree this card was just injected into, and its line ("dispatched →
-    /// @wt", while the card is still open).
+    /// The state chip and its tooltip.
+    pub chip: Option<(SharedString, SharedString)>,
+    /// A pending card's note: why it waits, or why its send failed.
+    pub note: Option<SharedString>,
+    /// The worktree this card was just injected into, and its line ("sent → @wt", while
+    /// the card is still open).
     pub fly_in: Option<SharedString>,
     pub fly: Option<SharedString>,
     pub ids: CardIds,
@@ -155,7 +274,7 @@ pub struct CardContent {
 }
 
 impl CardContent {
-    pub fn new(t: &TaskWithDeps, state: CardState, fly_in: Option<&str>) -> Self {
+    pub fn new(t: &TaskWithDeps, state: CardState, shown: &Shown, fly_in: Option<&str>) -> Self {
         let id = t.id;
         let blocked = t.is_blocked().then(|| {
             let ids: Vec<String> = t.blocked_by.iter().map(|b| format!("#{b}")).collect();
@@ -165,12 +284,14 @@ impl CardContent {
         let more_tags = t.tags.len().saturating_sub(MAX_VISIBLE_TAGS);
         let fly = fly_in
             .filter(|_| state.open)
-            .map(|w| SharedString::from(format!("dispatched → @{w}")));
-        // The one badge a card can carry besides `Dispatch ↵` and the blocked pill.
-        let badge = if state.sent {
-            ids::card_badge(id, "sent")
-        } else if state.queued {
-            ids::card_badge(id, "queued")
+            .map(|w| SharedString::from(format!("sent → @{w}")));
+        let chip: Option<(SharedString, SharedString)> =
+            state_chip(shown).map(|(text, title)| (text.into(), title.into()));
+        let note = pending_note(shown).map(|n| SharedString::from(n.to_string()));
+        // The one badge a card carries besides the blocked pill: its state chip, or the
+        // done check.
+        let badge = if chip.is_some() {
+            ids::card_badge(id, chip_kind(state.phase))
         } else if state.terminal {
             ids::card_badge(id, "done")
         } else {
@@ -178,10 +299,18 @@ impl CardContent {
         };
         let when =
             |on: bool, f: fn(i64) -> SharedString| if on { f(id) } else { SharedString::default() };
+        let badge_when = |on: bool, kind: &str| {
+            if on {
+                ids::card_badge(id, kind)
+            } else {
+                SharedString::default()
+            }
+        };
         CardContent {
             id,
             priority: t.priority,
             state,
+            shown: shown.clone(),
             id_label: format!("#{id}").into(),
             title: t.title.clone().into(),
             tags: t
@@ -194,25 +323,22 @@ impl CardContent {
             more: (more_tags > 0).then(|| format!("+{more_tags} more").into()),
             blocked_by: t.blocked_by.clone().into(),
             blocked,
-            fly_in: fly_in.map(|w| SharedString::from(w.to_string())),
             ids: CardIds {
                 card: ids::card(id),
                 caret: when(state.caret, ids::card_caret),
-                dispatch: when(state.ready, ids::card_dispatch),
+                dispatch: when(state.dispatch, ids::card_dispatch),
+                retry: when(state.retry, ids::card_retry),
+                reopen: when(state.reopen, ids::card_reopen),
                 claim: when(state.claim, ids::card_claim),
                 release: when(state.release, ids::card_release),
                 badge,
-                blocked: if has_blocked {
-                    ids::card_badge(id, "blocked")
-                } else {
-                    SharedString::default()
-                },
-                fly: if fly.is_some() {
-                    ids::card_badge(id, "fly")
-                } else {
-                    SharedString::default()
-                },
+                note: badge_when(note.is_some(), "note"),
+                blocked: badge_when(has_blocked, "blocked"),
+                fly: badge_when(fly.is_some(), "fly"),
             },
+            chip,
+            note,
+            fly_in: fly_in.map(|w| SharedString::from(w.to_string())),
             fly,
             widths: Default::default(),
         }
@@ -220,9 +346,16 @@ impl CardContent {
 
     /// This content still shows `t` in `state` (compared without allocating): the
     /// recompute reuses it.
-    pub fn matches(&self, t: &TaskWithDeps, state: CardState, fly_in: Option<&str>) -> bool {
+    pub fn matches(
+        &self,
+        t: &TaskWithDeps,
+        state: CardState,
+        shown: &Shown,
+        fly_in: Option<&str>,
+    ) -> bool {
         self.id == t.id
             && self.state == state
+            && self.shown == *shown
             && self.priority == t.priority
             && *self.title == *t.title
             && self.more_tags == t.tags.len().saturating_sub(MAX_VISIBLE_TAGS)
@@ -244,6 +377,29 @@ impl CardContent {
         let w = card_width(self, compact, m);
         cell.set(Some(w));
         w
+    }
+
+    /// The labels of the card's action buttons, in order: what its action row shows
+    /// (Release included while it waits for a hover).
+    pub fn buttons(&self) -> Vec<&'static str> {
+        let s = self.state;
+        let mut out = Vec::new();
+        if s.release {
+            if s.retry {
+                out.push("Retry");
+            }
+            out.push("Release");
+        } else if s.reopen {
+            out.push("Reopen");
+        } else {
+            if s.dispatch {
+                out.push("Dispatch");
+            }
+            if s.claim {
+                out.push("Claim");
+            }
+        }
+        out
     }
 }
 
@@ -369,10 +525,13 @@ fn sizes(compact: bool) -> Sizes {
     }
 }
 
+/// The gap between two card buttons.
+const BUTTON_GAP: f32 = 6.0;
+
 /// The natural width of a card (`w-fit`): its widest line (the id and badges, the title
 /// (a full card's stops at 200 px), the fly-in line, the single-line tag row, the
-/// button), inset 8 px, plus the card's padding and border. A compact card stays within
-/// 188–260 px.
+/// buttons), inset 8 px, plus the card's padding and border. A pending card's note is
+/// truncated to the card, so it never widens it. A compact card stays within 188–260 px.
 pub fn card_width(c: &CardContent, compact: bool, m: &dyn Measure) -> f32 {
     const GAP: f32 = 8.0;
     let z = sizes(compact);
@@ -385,14 +544,8 @@ pub fn card_width(c: &CardContent, compact: bool, m: &dyn Measure) -> f32 {
         head += GAP + CARET;
     }
     let mut badges: Vec<f32> = Vec::new();
-    if s.ready {
-        badges.push(pill_width(m, "Dispatch ↵", z.badge, true));
-    }
-    if s.sent {
-        badges.push(pill_width(m, "sent ✓", z.badge, true));
-    }
-    if s.queued {
-        badges.push(pill_width(m, "queued", z.badge, true));
+    if let Some((chip, _)) = &c.chip {
+        badges.push(pill_width(m, chip, z.badge, true));
     }
     if s.terminal {
         badges.push(m.width("✓", 13.0, false));
@@ -408,13 +561,13 @@ pub fn card_width(c: &CardContent, compact: bool, m: &dyn Measure) -> f32 {
     let fly = c.fly.as_ref().map_or(0.0, |l| m.width(l, 10.5, false));
     let chips = Chips::widths(c, z.badge, m);
     let tags = chips.iter().sum::<f32>() + CHIP_GAP * chips.len().saturating_sub(1) as f32;
-    let button = if s.release {
-        m.width("Release", 11.0, false) + 22.0
-    } else if s.claim {
-        m.width("Claim", 11.0, false) + 22.0
-    } else {
-        0.0
-    };
+    // The action row: each button's label and 22 px of padding and border, 6 px apart.
+    let buttons = c.buttons();
+    let button = buttons
+        .iter()
+        .map(|l| m.width(l, 11.0, false) + 22.0)
+        .sum::<f32>()
+        + BUTTON_GAP * buttons.len().saturating_sub(1) as f32;
     let content = [head, title, fly, tags, button]
         .into_iter()
         .fold(0.0f32, f32::max);
@@ -458,8 +611,12 @@ pub struct CardHooks {
     pub select: CardHook,
     pub claim: CardHook,
     pub release: CardHook,
-    /// Dispatch to the card's own row (the ready card's `Dispatch ↵`).
+    /// One-click Dispatch: the backend picks a pool worktree.
     pub dispatch: CardHook,
+    /// Retry a failed send: dispatch to the card's own row again.
+    pub retry: CardHook,
+    /// Bring a backlog card back to Open.
+    pub reopen: CardHook,
     /// The caret: open (or close) the card's menu.
     pub menu: CardWindowHook,
     pub drag: DragHook,
@@ -487,7 +644,7 @@ pub struct CardLook {
     pub compact: bool,
     /// Stretch to the parent's height (a worktree row's cards).
     pub fill: bool,
-    /// The card's opacity from its animations (the ready pulse, the fly-in fade).
+    /// The card's opacity from its animations (the fly-in fade).
     pub anim_opacity: f32,
     /// The pointer is over it: the caret and Release show.
     pub hovered: bool,
@@ -497,18 +654,24 @@ pub struct CardLook {
     pub set: (usize, usize),
 }
 
-/// A card's visible primary action, what Enter does on it: Dispatch on a ready card (its
-/// `Dispatch ↵`), else Claim where Claim shows.
+/// A card's visible primary action, what Enter does on it: Dispatch on an open card (one
+/// click), Retry on a failed one, Reopen on a backlog one, else Claim where Claim shows.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Primary {
     Dispatch,
+    Retry,
+    Reopen,
     Claim,
 }
 
 impl CardState {
     pub fn primary(&self) -> Option<Primary> {
-        if self.ready {
+        if self.dispatch {
             Some(Primary::Dispatch)
+        } else if self.retry {
+            Some(Primary::Retry)
+        } else if self.reopen {
+            Some(Primary::Reopen)
         } else if self.claim {
             Some(Primary::Claim)
         } else {
@@ -520,11 +683,16 @@ impl CardState {
 /// What Enter does on a card for assistive technology (its state when Enter does nothing).
 pub fn enter_hint(s: &CardState) -> Option<&'static str> {
     match s.primary() {
-        Some(Primary::Dispatch) => Some("ready, Enter dispatches"),
+        Some(Primary::Dispatch) => Some("Enter dispatches"),
+        Some(Primary::Retry) => Some("send failed, Enter retries"),
+        Some(Primary::Reopen) => Some("in the backlog, Enter reopens"),
         Some(Primary::Claim) => Some("Enter claims"),
-        None if s.sent => Some("sent"),
-        None if s.queued => Some("queued"),
-        None => None,
+        None => match s.phase {
+            Phase::Pending => Some("pending"),
+            Phase::Sent => Some("sent"),
+            Phase::Active => Some("active"),
+            _ => None,
+        },
     }
 }
 
@@ -604,9 +772,11 @@ pub fn task_card(
     let compact = look.compact;
     let z = sizes(compact);
     let pc = priority_color(c.priority, b);
-    // The border: emphasized, reserved (dashed), selected (a ring), or plain. A selected
-    // reserved card still shows it is selected (the ring sits outside).
-    let border = if s.emphasized {
+    // The border: a failed send, emphasized, reserved (dashed), selected (a ring), or
+    // plain. A selected reserved card still shows it is selected (the ring sits outside).
+    let border = if s.failed() {
+        b.urgent.opacity(0.6)
+    } else if s.emphasized {
         b.card_emph
     } else if s.reserved {
         b.card_reserved
@@ -651,50 +821,21 @@ pub fn task_card(
     // The first badge takes the free space before it (`ml-auto` on their group).
     let mut first = true;
     let mut at_right = move || std::mem::take(&mut first);
-    if s.ready {
-        let dispatch = hooks.dispatch.clone();
+    if let Some((text, title)) = &c.chip {
+        let (fg, bg, border) = if s.failed() {
+            (b.urgent, b.blocked_bg, b.urgent.opacity(0.4))
+        } else if s.backlog() {
+            (b.tx3, b.bg3, b.line)
+        } else {
+            (b.accent_text, b.accent_dim, b.accent_pill_border)
+        };
         head = head.child(test_text(
-            div()
-                .id(c.ids.dispatch.clone())
-                .role(Role::Button)
-                .aria_label("Dispatch ↵")
+            pill(text.clone(), z.badge, fg, bg, Some(border))
                 .when(at_right(), |d| d.ml_auto())
-                .flex_none()
-                .rounded(px(RADIUS))
-                .border_1()
-                .border_color(b.accent)
-                .bg(b.accent)
-                .px(px(8.))
-                .font_family(UI_FONT)
-                .text_size(px(z.badge))
-                .line_height(px(z.badge * 1.4))
-                .font_weight(FontWeight::SEMIBOLD)
-                .text_color(b.on_accent)
-                .cursor_pointer()
-                .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
-                .on_click(move |_, _, cx| {
-                    cx.stop_propagation();
-                    dispatch(id, cx);
-                })
-                .child("Dispatch ↵")
+                .id(c.ids.badge.clone())
+                .aria_description(title.clone())
                 .test_support(),
-            || "Dispatch ↵".into(),
-        ));
-    }
-    if s.sent || s.queued {
-        let label = if s.sent { "sent ✓" } else { "queued" };
-        head = head.child(test_text(
-            pill(
-                label.into(),
-                z.badge,
-                b.accent_text,
-                b.accent_dim,
-                Some(b.accent_pill_border),
-            )
-            .when(at_right(), |d| d.ml_auto())
-            .id(c.ids.badge.clone())
-            .test_support(),
-            || label.into(),
+            || text.clone(),
         ));
     }
     if s.terminal {
@@ -726,10 +867,33 @@ pub fn task_card(
         .mt(px(if compact { 4. } else { 6. }))
         .text_size(px(z.title))
         .line_height(px(if compact { 15. } else { 17. }))
-        .text_color(if s.reserved { b.tx2 } else { b.tx1 })
+        .text_color(if s.reserved || s.backlog() {
+            b.tx2
+        } else {
+            b.tx1
+        })
         .when(compact, |d| d.line_clamp(2))
         .when(!compact, |d| d.max_w(px(200.)))
         .child(c.title.clone());
+
+    // Why a pending card waits, or why its send failed: one truncated line.
+    let note = c.note.as_ref().map(|line| {
+        test_text(
+            div()
+                .id(c.ids.note.clone())
+                .pl(px(8.))
+                .mt(px(if compact { 4. } else { 6. }))
+                .overflow_hidden()
+                .text_ellipsis()
+                .whitespace_nowrap()
+                .text_size(px(10.))
+                .line_height(px(13.))
+                .text_color(if s.failed() { b.urgent } else { b.tx3 })
+                .child(line.clone())
+                .test_support(),
+            || line.clone(),
+        )
+    });
 
     let fly = c.fly.as_ref().map(|line| {
         test_text(
@@ -758,44 +922,44 @@ pub fn task_card(
     });
 
     let action_mt = px(if compact { 6. } else { 10. });
-    let actions = if s.release {
-        // Release on a reserved card shows on hover; hidden, its space is kept.
-        if look.hovered {
-            let release = hooks.release.clone();
-            Some(
-                test_text(
-                    card_button(c.ids.release.clone(), "Release", false, b, move |cx| {
-                        release(id, cx)
-                    })
-                    .ml(px(8.))
-                    .mt(action_mt)
-                    .test_support(),
-                    || "Release".into(),
-                )
-                .into_any_element(),
-            )
-        } else {
-            Some(
-                div()
-                    .flex_none()
-                    .h(px(BUTTON_HEIGHT))
-                    .mt(action_mt)
-                    .into_any_element(),
-            )
-        }
-    } else if s.claim {
-        let claim = hooks.claim.clone();
-        Some(
+    // The action row. A reserved card's Release shows on hover (always beside Retry on a
+    // failed one); hidden, its space is kept.
+    let shown_buttons: Vec<&'static str> = c
+        .buttons()
+        .into_iter()
+        .filter(|l| *l != "Release" || look.hovered || s.retry)
+        .collect();
+    let actions = if !shown_buttons.is_empty() {
+        let buttons = shown_buttons.into_iter().map(|label| {
+            let (bid, accent, hook) = match label {
+                "Dispatch" => (c.ids.dispatch.clone(), true, hooks.dispatch.clone()),
+                "Retry" => (c.ids.retry.clone(), true, hooks.retry.clone()),
+                "Reopen" => (c.ids.reopen.clone(), false, hooks.reopen.clone()),
+                "Claim" => (c.ids.claim.clone(), false, hooks.claim.clone()),
+                _ => (c.ids.release.clone(), false, hooks.release.clone()),
+            };
             test_text(
-                card_button(c.ids.claim.clone(), "Claim", true, b, move |cx| {
-                    claim(id, cx)
-                })
-                .ml(px(8.))
-                .mt(action_mt)
-                .test_support(),
-                || "Claim".into(),
+                card_button(bid, label, accent, b, move |cx| hook(id, cx)).test_support(),
+                move || label.into(),
             )
-            .into_any_element(),
+        });
+        Some(
+            div()
+                .flex()
+                .flex_none()
+                .gap(px(BUTTON_GAP))
+                .pl(px(8.))
+                .mt(action_mt)
+                .children(buttons)
+                .into_any_element(),
+        )
+    } else if s.release {
+        Some(
+            div()
+                .flex_none()
+                .h(px(BUTTON_HEIGHT))
+                .mt(action_mt)
+                .into_any_element(),
         )
     } else {
         None
@@ -803,8 +967,9 @@ pub fn task_card(
 
     let select = hooks.select.clone();
     let hover = hover.clone();
-    let opacity =
-        look.anim_opacity * if s.terminal { 0.6 } else { 1.0 } * if f.dragging { 0.4 } else { 1.0 };
+    let opacity = look.anim_opacity
+        * if s.terminal || s.backlog() { 0.6 } else { 1.0 }
+        * if f.dragging { 0.4 } else { 1.0 };
     // An option of its lane's list named by its title (a press selects it); React's card
     // is a clickable div, but GPUI has no plain-text fallback, so the card needs a node to
     // be read at all. The selected card is the cards region's active descendant while the
@@ -849,7 +1014,7 @@ pub fn task_card(
         })
         .on_click(move |_, _, cx| select(id, cx))
         .on_hover(move |on, _, cx| hover(id, *on, cx))
-        .when(s.caret, |d| {
+        .when(s.drag, |d| {
             // Past GPUI's drag threshold the press becomes a drag, and the click (the
             // selection) never fires.
             let drag = hooks.drag.clone();
@@ -861,6 +1026,7 @@ pub fn task_card(
         .child(rail)
         .child(head)
         .child(title)
+        .children(note)
         .children(fly)
         .children(tags)
         .children(actions)
@@ -1221,83 +1387,195 @@ mod tests {
             worktree_lane: worktree,
             fly_in: None,
             actor: true,
+            can_dispatch: true,
         }
     }
 
-    fn content(t: &TaskWithDeps, c: &CardContext, deco: CardDecorators) -> CardContent {
-        CardContent::new(t, card_state(t, c, deco), fly_for(t, c))
+    fn content(t: &TaskWithDeps, c: &CardContext, shown: &Shown) -> CardContent {
+        CardContent::new(t, card_state(t, c, shown), shown, fly_for(t, c))
     }
 
-    const FRONT: CardDecorators = CardDecorators {
-        is_front_reserved: true,
-        already_dispatched: false,
-    };
-    const SENT: CardDecorators = CardDecorators {
-        is_front_reserved: true,
-        already_dispatched: true,
-    };
-    const NONE: CardDecorators = CardDecorators {
-        is_front_reserved: false,
-        already_dispatched: false,
-    };
+    fn pending(wt: &str, failure: Option<&str>) -> Shown {
+        Shown::Pending {
+            worktree: wt.into(),
+            reason: format!("pending: @{wt} is busy"),
+            failure: failure.map(String::from),
+        }
+    }
+
+    fn sent(wt: &str) -> Shown {
+        Shown::Sent {
+            worktree: wt.into(),
+        }
+    }
 
     #[test]
     fn a_terminal_card_has_no_caret_and_no_drag() {
-        let done = card_state(&task(3, TaskStatus::Done, None), &ctx("done", false), NONE);
-        assert!(!done.caret && done.terminal);
-        let open = card_state(&task(1, TaskStatus::Open, None), &ctx("open", false), NONE);
-        assert!(open.caret);
+        let done = card_state(
+            &task(3, TaskStatus::Done, None),
+            &ctx("done", false),
+            &Shown::Done,
+        );
+        assert!(!done.caret && !done.drag && done.terminal);
+        let open = card_state(
+            &task(1, TaskStatus::Open, None),
+            &ctx("open", false),
+            &Shown::Open,
+        );
+        assert!(open.caret && open.drag);
     }
 
     #[test]
-    fn a_reserved_card_is_ready_sent_or_queued() {
+    fn a_reserved_card_is_pending_failed_or_sent() {
         let t = task(1, TaskStatus::Open, Some("alpha"));
-        let ready = card_state(&t, &ctx("alpha", true), FRONT);
-        assert!(ready.reserved && ready.ready && ready.emphasized && !ready.queued);
+        let p = card_state(&t, &ctx("alpha", true), &pending("alpha", None));
+        assert!(p.reserved && !p.emphasized && !p.retry && p.phase == Phase::Pending);
         assert!(
-            ready.release && !ready.claim,
+            p.release && !p.claim && !p.dispatch,
             "reserved cards offer Release only"
         );
-        let sent = card_state(&t, &ctx("alpha", true), SENT);
-        assert!(sent.sent && sent.emphasized && !sent.ready && !sent.queued);
-        let queued = card_state(&t, &ctx("alpha", true), NONE);
-        assert!(queued.queued && !queued.emphasized);
+        let f = card_state(
+            &t,
+            &ctx("alpha", true),
+            &pending("alpha", Some("herdr down")),
+        );
+        assert!(f.failed() && f.retry && f.release);
+        let s = card_state(&t, &ctx("alpha", true), &sent("alpha"));
+        assert!(s.emphasized && s.reserved && !s.retry);
     }
 
     #[test]
-    fn only_a_worktree_lane_reserves_its_own_cards() {
+    fn only_its_own_worktree_lane_reserves_a_card() {
         let t = task(1, TaskStatus::Open, Some("alpha"));
-        assert!(!card_state(&t, &ctx("bravo", true), FRONT).reserved);
-        assert!(!card_state(&t, &ctx("open", false), FRONT).reserved);
+        let shown = pending("alpha", None);
+        assert!(!card_state(&t, &ctx("bravo", true), &shown).reserved);
+        assert!(!card_state(&t, &ctx("open", false), &shown).reserved);
         let active = task(2, TaskStatus::Active, Some("alpha"));
-        let m = card_state(&active, &ctx("alpha", true), NONE);
-        assert!(!m.reserved && !m.release && !m.claim);
+        let m = card_state(
+            &active,
+            &ctx("alpha", true),
+            &Shown::Active {
+                worktree: Some("alpha".into()),
+            },
+        );
+        assert!(!m.reserved && !m.release && !m.claim && !m.dispatch);
+    }
+
+    #[test]
+    fn an_open_card_offers_dispatch_and_claim() {
+        let t = task(1, TaskStatus::Open, None);
+        let s = card_state(&t, &ctx("open", false), &Shown::Open);
+        assert!(s.dispatch && s.claim);
+        assert_eq!(s.primary(), Some(Primary::Dispatch));
+        let c = content(&t, &ctx("open", false), &Shown::Open);
+        assert_eq!(c.buttons(), ["Dispatch", "Claim"]);
+        // No pool: no Dispatch, and Enter claims.
+        let mut no_pool = ctx("open", false);
+        no_pool.can_dispatch = false;
+        let s = card_state(&t, &no_pool, &Shown::Open);
+        assert!(!s.dispatch && s.claim);
+        assert_eq!(s.primary(), Some(Primary::Claim));
     }
 
     #[test]
     fn claim_needs_an_open_unblocked_card_and_an_actor() {
         let t = task(1, TaskStatus::Open, None);
-        assert!(card_state(&t, &ctx("open", false), NONE).claim);
         let mut no_actor = ctx("open", false);
         no_actor.actor = false;
-        assert!(!card_state(&t, &no_actor, NONE).claim);
+        assert!(!card_state(&t, &no_actor, &Shown::Open).claim);
         let mut blocked = t.clone();
         blocked.blocked_by = vec![18, 4];
-        let c = content(&blocked, &ctx("open", false), NONE);
-        assert!(!c.state.claim);
+        let shown = Shown::Blocked { by: vec![18, 4] };
+        let c = content(&blocked, &ctx("open", false), &shown);
+        assert!(!c.state.claim && !c.state.dispatch);
         assert_eq!(c.blocked.as_deref(), Some("blocked by #18, #4"));
+        assert!(c.chip.is_none(), "the blocked pill is its state");
+    }
+
+    #[test]
+    fn a_backlog_card_reopens_and_is_not_dragged() {
+        let t = task(1, TaskStatus::Backlog, None);
+        let s = card_state(&t, &ctx("open", false), &Shown::Backlog);
+        assert!(s.reopen && s.caret && !s.drag && !s.claim && !s.dispatch);
+        assert_eq!(s.primary(), Some(Primary::Reopen));
+        let c = content(&t, &ctx("open", false), &Shown::Backlog);
+        assert_eq!(c.buttons(), ["Reopen"]);
+        assert_eq!(&*c.ids.badge, "card-backlog:1");
+        assert_eq!(&*c.ids.reopen, "card-reopen:1");
+    }
+
+    // stateChip
+    #[test]
+    fn labels_pending_failed_sent_active_and_backlog_cards() {
+        assert_eq!(
+            state_chip(&pending("a", None)),
+            Some(("pending", "@a is busy".to_string()))
+        );
+        assert_eq!(
+            state_chip(&pending("a", Some("herdr down"))),
+            Some(("send failed", "herdr down".to_string()))
+        );
+        assert_eq!(state_chip(&sent("a")).unwrap().0, "sent ✓");
+        assert_eq!(
+            state_chip(&Shown::Active {
+                worktree: Some("a".into())
+            }),
+            Some(("active", "claimed by @a".to_string()))
+        );
+        assert_eq!(state_chip(&Shown::Backlog).unwrap().0, "backlog");
+        assert_eq!(state_chip(&Shown::Open), None);
+        assert_eq!(state_chip(&Shown::Done), None);
+    }
+
+    #[test]
+    fn a_pending_card_notes_why_it_waits_or_why_its_send_failed() {
+        let t = task(4, TaskStatus::Open, Some("alpha"));
+        let c = content(&t, &ctx("alpha", true), &pending("alpha", None));
+        assert_eq!(c.note.as_deref(), Some("@alpha is busy"));
+        assert_eq!(&*c.ids.note, "card-note:4");
+        assert_eq!(&*c.ids.badge, "card-pending:4");
+        let f = content(
+            &t,
+            &ctx("alpha", true),
+            &pending("alpha", Some("herdr down")),
+        );
+        assert_eq!(f.note.as_deref(), Some("herdr down"));
+        assert_eq!(&*f.ids.badge, "card-failed:4");
+        assert_eq!(f.buttons(), ["Retry", "Release"]);
+        assert_eq!(&*f.ids.retry, "card-retry:4");
+        assert_eq!(f.state.primary(), Some(Primary::Retry));
+        let s = content(&t, &ctx("alpha", true), &sent("alpha"));
+        assert_eq!(s.note, None);
+    }
+
+    #[test]
+    fn enter_hints_follow_the_state() {
+        let t = task(1, TaskStatus::Open, Some("alpha"));
+        let hint = |shown: &Shown| enter_hint(&card_state(&t, &ctx("alpha", true), shown));
+        assert_eq!(hint(&pending("alpha", None)), Some("pending"));
+        assert_eq!(
+            hint(&pending("alpha", Some("x"))),
+            Some("send failed, Enter retries")
+        );
+        assert_eq!(hint(&sent("alpha")), Some("sent"));
+        let open = task(2, TaskStatus::Open, None);
+        assert_eq!(
+            enter_hint(&card_state(&open, &ctx("open", false), &Shown::Open)),
+            Some("Enter dispatches")
+        );
     }
 
     #[test]
     fn terminal_cards_and_the_tag_overflow() {
         let mut t = task(9, TaskStatus::Cancelled, None);
         t.task.tags = ["a", "b", "c", "d", "e"].map(String::from).to_vec();
-        let c = content(&t, &ctx("done", false), NONE);
+        let c = content(&t, &ctx("done", false), &Shown::Done);
         assert!(c.state.terminal && !c.state.claim);
+        assert_eq!(&*c.ids.badge, "card-done:9");
         assert_eq!(&*c.tags, ["a", "b", "c"].map(SharedString::from));
         assert_eq!(c.more.as_deref(), Some("+2 more"));
         t.task.tags.truncate(3);
-        assert_eq!(content(&t, &ctx("done", false), NONE).more, None);
+        assert_eq!(content(&t, &ctx("done", false), &Shown::Done).more, None);
     }
 
     #[test]
@@ -1309,25 +1587,30 @@ mod tests {
         let mut c = ctx("alpha", true);
         c.fly_in = Some(&fly);
         let t = task(1, TaskStatus::Open, Some("alpha"));
-        let m = content(&t, &c, SENT);
-        assert_eq!(m.fly.as_deref(), Some("dispatched → @alpha"));
+        let m = content(&t, &c, &sent("alpha"));
+        assert_eq!(m.fly.as_deref(), Some("sent → @alpha"));
         assert_eq!(&*m.ids.fly, "card-fly:1");
         let other = task(2, TaskStatus::Open, Some("alpha"));
-        assert_eq!(content(&other, &c, NONE).fly_in, None);
+        assert_eq!(content(&other, &c, &pending("alpha", None)).fly_in, None);
         let active = task(1, TaskStatus::Active, Some("alpha"));
-        assert_eq!(content(&active, &c, NONE).fly, None);
+        let shown = Shown::Active {
+            worktree: Some("alpha".into()),
+        };
+        assert_eq!(content(&active, &c, &shown).fly, None);
     }
 
     #[test]
     fn only_the_ids_a_card_uses_are_made() {
         let t = task(4, TaskStatus::Open, Some("alpha"));
-        let c = content(&t, &ctx("alpha", true), FRONT);
+        let c = content(&t, &ctx("alpha", true), &sent("alpha"));
         assert_eq!(&*c.ids.card, "card:4");
-        assert_eq!(&*c.ids.dispatch, "card-dispatch:4");
         assert_eq!(&*c.ids.release, "card-release:4");
-        assert!(c.ids.claim.is_empty() && c.ids.badge.is_empty());
-        let q = content(&t, &ctx("alpha", true), NONE);
-        assert_eq!(&*q.ids.badge, "card-queued:4");
+        assert_eq!(&*c.ids.badge, "card-sent:4");
+        assert!(c.ids.claim.is_empty() && c.ids.dispatch.is_empty() && c.ids.retry.is_empty());
+        let open = task(5, TaskStatus::Open, None);
+        let o = content(&open, &ctx("open", false), &Shown::Open);
+        assert_eq!(&*o.ids.dispatch, "card-dispatch:5");
+        assert!(o.ids.badge.is_empty());
     }
 
     #[test]
@@ -1335,33 +1618,38 @@ mod tests {
         let mut t = task(5, TaskStatus::Open, None);
         t.task.tags = vec!["ui".into()];
         let c = ctx("open", false);
-        let state = card_state(&t, &c, NONE);
-        let made = CardContent::new(&t, state, None);
-        assert!(made.matches(&t, state, None));
+        let shown = Shown::Open;
+        let state = card_state(&t, &c, &shown);
+        let made = CardContent::new(&t, state, &shown, None);
+        assert!(made.matches(&t, state, &shown, None));
         // A field the card doesn't show changes nothing.
         let mut quiet = t.clone();
         quiet.task.description = "more words".into();
-        assert!(made.matches(&quiet, state, None));
+        assert!(made.matches(&quiet, state, &shown, None));
         let mut renamed = t.clone();
         renamed.task.title = "other".into();
-        assert!(!made.matches(&renamed, state, None));
+        assert!(!made.matches(&renamed, state, &shown, None));
         let mut tagged = t.clone();
         tagged.task.tags.push("bug".into());
-        assert!(!made.matches(&tagged, state, None));
+        assert!(!made.matches(&tagged, state, &shown, None));
         let mut blocked = t.clone();
         blocked.blocked_by = vec![1];
-        assert!(!made.matches(&blocked, state, None));
+        assert!(!made.matches(&blocked, state, &shown, None));
         let mut urgent = t.clone();
         urgent.task.priority = Priority::Urgent;
-        assert!(!made.matches(&urgent, state, None));
-        assert!(!made.matches(&t, CardState::default(), None));
-        assert!(!made.matches(&t, state, Some("alpha")));
+        assert!(!made.matches(&urgent, state, &shown, None));
+        assert!(!made.matches(&t, CardState::default(), &shown, None));
+        assert!(!made.matches(&t, state, &shown, Some("alpha")));
+        // A pending card's reason is part of what it shows.
+        let p = pending("alpha", None);
+        let made = CardContent::new(&t, state, &p, None);
+        assert!(!made.matches(&t, state, &pending("bravo", None), None));
     }
 
     #[test]
     fn card_views_compare_by_content_and_flags() {
         let t = task(1, TaskStatus::Open, None);
-        let c = Rc::new(content(&t, &ctx("open", false), NONE));
+        let c = Rc::new(content(&t, &ctx("open", false), &Shown::Open));
         let a = CardView {
             content: c.clone(),
             flags: CardFlags::default(),
@@ -1371,7 +1659,7 @@ mod tests {
         b.flags.selected = true;
         assert_ne!(a, b);
         let other = CardView {
-            content: Rc::new(content(&t, &ctx("open", false), NONE)),
+            content: Rc::new(content(&t, &ctx("open", false), &Shown::Open)),
             flags: CardFlags::default(),
         };
         assert_ne!(a, other, "an equal content built again is another content");
@@ -1404,9 +1692,14 @@ mod tests {
     fn a_cards_width_is_its_widest_line() {
         let mut t = task(19, TaskStatus::Open, None);
         t.task.title = "x".repeat(5);
-        let c = |t: &TaskWithDeps| content(t, &ctx("open", false), NONE);
+        let mut no_pool = ctx("open", false);
+        no_pool.can_dispatch = false;
+        let c = |t: &TaskWithDeps| content(t, &no_pool, &Shown::Open);
         // The Claim button (5 × 6 + 22 = 52) is the widest line.
         assert_eq!(card_width(&c(&t), false, &Fixed), 52.0 + 30.0);
+        // With Dispatch beside it: 8 × 6 + 22 + 6 + 52.
+        let both = content(&t, &ctx("open", false), &Shown::Open);
+        assert_eq!(card_width(&both, false, &Fixed), 70.0 + 6.0 + 52.0 + 30.0);
         // A long title stops at its 200 px cap.
         t.task.title = "x".repeat(100);
         assert_eq!(card_width(&c(&t), false, &Fixed), 200.0 + 30.0);
@@ -1425,10 +1718,11 @@ mod tests {
     fn a_compact_cards_width_stays_in_its_range_and_is_measured_once() {
         let mut t = task(19, TaskStatus::Open, Some("alpha"));
         t.task.title = "x".repeat(5);
-        let c = content(&t, &ctx("alpha", true), NONE);
+        let shown = pending("alpha", None);
+        let c = content(&t, &ctx("alpha", true), &shown);
         assert_eq!(card_width(&c, true, &Fixed), COMPACT_MIN);
         t.task.title = "x".repeat(100);
-        let c = content(&t, &ctx("alpha", true), NONE);
+        let c = content(&t, &ctx("alpha", true), &shown);
         assert_eq!(card_width(&c, true, &Fixed), COMPACT_MAX, "the title wraps");
         let m = Counting(Cell::new(0));
         let w = c.natural_width(true, &m);

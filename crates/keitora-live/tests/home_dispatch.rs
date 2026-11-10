@@ -50,6 +50,11 @@ fn a_board_dispatch_and_a_cli_request_type_into_the_fake_agent_on_a_real_server(
     let k = b.keitora(std::sync::Arc::new(keitora_surfaces::UpdatesOff::new(
         "0.0.0",
     )));
+    // The main checkout starts outside the dispatch pool; the world's card sent to it and
+    // never claimed, and the other lane's active task, would hold those lanes.
+    block_on(k.projects.set_worktree_dispatch(KEY, MAIN, true)).unwrap();
+    block_on(k.tasks.task_release(6)).unwrap();
+    block_on(k.tasks.task_done(3, OTHER)).unwrap();
     block_on(k.sessions.session_launch(PROJECT, MAIN, false)).expect("the session launches");
     let pane = b
         .session_map()

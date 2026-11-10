@@ -65,8 +65,13 @@ pub fn worktree_item_label(item: WorktreeMenuItem) -> String {
         WorktreeMenuItem::Drive(D::PauseDriver) => "Pause driver".into(),
         WorktreeMenuItem::Drive(D::ResumeDriver) => "Resume driver".into(),
         WorktreeMenuItem::Drive(D::Release) => "Release".into(),
+        WorktreeMenuItem::DispatchPool(true) => format!("✓ {DISPATCH_POOL_LABEL}"),
+        WorktreeMenuItem::DispatchPool(false) => DISPATCH_POOL_LABEL.into(),
     }
 }
+
+/// The dispatch pool toggle's label (checked with a leading `✓`).
+pub const DISPATCH_POOL_LABEL: &str = "Accept dispatched tasks";
 
 /// What the worktree menu is opened on.
 #[derive(Clone, Copy, Debug)]
@@ -83,6 +88,9 @@ pub struct WorktreeMenuInput<'a> {
     pub available: &'a ByCli<bool>,
     /// A transfer or switch is already in flight for this worktree.
     pub transfer_busy: bool,
+    /// Whether the worktree is in the dispatch pool, for the toggle; `None` (an inactive
+    /// project's lane) shows none.
+    pub dispatch: Option<bool>,
 }
 
 /// Why a worktree menu entry is disabled, or `None`.
@@ -108,7 +116,8 @@ pub fn worktree_item_disabled_reason(
 
 /// The worktree menu's rows: a heading naming the lane on an inactive project's lane, then
 /// the entries of `worktree_menu_items`, with a separator after "Focus" and before the
-/// drive entries.
+/// drive entries, and last, after a separator, the dispatch pool toggle (an active
+/// project's lane only).
 pub fn worktree_menu_rows(i: &WorktreeMenuInput<'_>) -> Vec<MenuRow<WorktreeMenuItem>> {
     let mut rows = Vec::new();
     if i.inactive {
@@ -138,6 +147,16 @@ pub fn worktree_menu_rows(i: &WorktreeMenuInput<'_>) -> Vec<MenuRow<WorktreeMenu
         if item == WorktreeMenuItem::Focus {
             rows.push(MenuRow::Separator);
         }
+    }
+    if let Some(on) = i.dispatch.filter(|_| !i.inactive) {
+        let item = WorktreeMenuItem::DispatchPool(on);
+        rows.push(MenuRow::Separator);
+        rows.push(MenuRow::Entry {
+            item,
+            label: worktree_item_label(item),
+            disabled: None,
+            emphasis: Emphasis::Normal,
+        });
     }
     rows
 }
@@ -221,6 +240,7 @@ mod tests {
             drive: None,
             available,
             transfer_busy: false,
+            dispatch: None,
         }
     }
 
@@ -372,6 +392,49 @@ mod tests {
             worktree_item_disabled_reason(M::Terminate, None, &a, true).as_deref(),
             Some("A transfer or switch is in progress")
         );
+    }
+
+    #[test]
+    fn an_active_lane_ends_with_the_dispatch_pool_toggle() {
+        let a = avail(true, true);
+        let on = WorktreeMenuInput {
+            dispatch: Some(true),
+            ..input(Claude, &a)
+        };
+        let f = flat(&worktree_menu_rows(&on));
+        assert_eq!(
+            f[f.len() - 2..],
+            s(&[("---", false), ("✓ Accept dispatched tasks", true)])[..]
+        );
+        let off = WorktreeMenuInput {
+            dispatch: Some(false),
+            ..input(Claude, &a)
+        };
+        let rows = worktree_menu_rows(&off);
+        assert_eq!(
+            rows.last().and_then(MenuRow::item),
+            Some(M::DispatchPool(false))
+        );
+        assert_eq!(
+            flat(&rows).last().unwrap().0,
+            "Accept dispatched tasks",
+            "unchecked"
+        );
+        // An inactive project's lane has none.
+        let inactive = WorktreeMenuInput {
+            inactive: true,
+            ..on
+        };
+        assert!(worktree_menu_rows(&inactive)
+            .iter()
+            .all(|r| !matches!(r.item(), Some(M::DispatchPool(_)))));
+        assert_eq!(lane_menu_action_of(M::DispatchPool(true)), None);
+    }
+
+    fn lane_menu_action_of(
+        item: WorktreeMenuItem,
+    ) -> Option<crate::board::lane_state::PendingAction> {
+        crate::board::lane_state::lane_menu_action(item)
     }
 
     #[test]

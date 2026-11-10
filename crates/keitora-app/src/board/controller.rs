@@ -16,8 +16,12 @@ pub enum BoardIntent {
     Claim { id: i64, actor: String },
     /// Release a task back to Open.
     Release { id: i64 },
-    /// Dispatch a task to a worktree.
+    /// Dispatch a task to a worktree (`""`: one-click, the backend picks a pool lane).
     Dispatch { worktree: String, id: i64 },
+    /// Move a task to the backlog.
+    Backlog { id: i64 },
+    /// Bring a backlog task back to Open.
+    Reopen { id: i64 },
 }
 
 /// The typed result of a board intent's call.
@@ -28,6 +32,8 @@ pub enum BoardDone {
     Claimed(Result<Box<ClaimResult>, BackendError>),
     Released(Result<(), BackendError>),
     Dispatched(Result<DispatchOutcome, BackendError>),
+    Backlogged(Result<(), BackendError>),
+    Reopened(Result<(), BackendError>),
 }
 
 #[derive(Clone)]
@@ -62,6 +68,8 @@ impl BoardController {
                 .dispatch_apply(worktree, *id)
                 .map(BoardDone::Dispatched)
                 .boxed(),
+            BoardIntent::Backlog { id } => b.task_backlog(*id).map(BoardDone::Backlogged).boxed(),
+            BoardIntent::Reopen { id } => b.task_reopen(*id).map(BoardDone::Reopened).boxed(),
         };
         async move { (intent, done.await) }.boxed()
     }

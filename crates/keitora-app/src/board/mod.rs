@@ -15,17 +15,23 @@
 //! re-renders the row and this view's thin root, and the lanes and other rows are reused.
 //!
 //! Actions follow React's `act`: clear the error, call the backend, then read the board
-//! again; a failure lands in the inline error. A dispatch that injects flies the card in
-//! on its row (cleared after 4 s, or as soon as the agent claims it); one that queues
-//! says so in a toast. A failed dispatch or release toasts as well as landing in the
-//! inline error (`useDispatchActions`).
+//! again; a failure lands in the inline error. Every dispatch outcome is toasted
+//! (`useDispatchActions`): one that sends flies the card in on its row (cleared after
+//! 4 s, or as soon as the agent claims it); one that leaves it pending says why; a failed
+//! send or a refusal also lands in the inline error. A failed send the backend's lane
+//! pump hits later is toasted when the board reads it.
+//!
+//! **One-click Dispatch** (a card's Dispatch button, the menu's first entry, Shift+D on
+//! the selected card) lets the backend pick a pool worktree. **The backlog** shows in
+//! the Open lane while its toggle is on; `b` (or the card menu) moves the selected card
+//! there or reopens it.
 //!
 //! **Drag** (`DndContext` in `Board.tsx`): a card's `on_drag` picks it up in the store,
 //! which gives every lane its `decide_lane` decision (each row and lane is notified
 //! once). One `on_drag_move` on the board's root finds the lane under the pointer from
 //! the bounds recorded at prepaint, and only the lane it left and the one it entered
-//! change. A drop dispatches, queues or releases through the backend, or does nothing
-//! (the card was never moved, so it is already back). GPUI has no drag-cancel callback:
+//! change. A drop assigns (and maybe sends) or releases through the backend; a refused
+//! one says why in a toast (the card was never moved, so it is already back). GPUI has no drag-cancel callback:
 //! as in the rail, `on_drop` sits on the root, a render that finds our drag without
 //! GPUI's cancels it, and Escape cancels. Held near an edge of the rows area, the rows
 //! scroll.
@@ -66,7 +72,8 @@ use std::time::Duration;
 
 use crate::board::card_nav::{LaneKind, Move, NavBoard, NavCard, NavLane};
 use crate::board::dispatch_menu::{
-    Decision, DispatchMenuModel, BLOCKED_NOTE, DISPATCH_MENU_LABEL, RELEASE_ITEM,
+    BacklogItem, Decision, DispatchMenuModel, AUTO_HINT, AUTO_ITEM, BLOCKED_NOTE,
+    DISPATCH_MENU_LABEL, EMPTY_POOL_NOTE, RELEASE_ITEM,
 };
 use crate::board::lanes::{DONE_LANE, OPEN_LANE};
 use crate::rail::drop::VSpan;
@@ -119,6 +126,11 @@ gpui_kit::actions!(
     [
         /// Toggle the selected card's "Dispatch to…" menu (`d`, bound by `crate::keymap`).
         DispatchSelected,
+        /// One-click Dispatch of the selected card: the backend picks a pool worktree
+        /// (Shift+D).
+        DispatchAutoSelected,
+        /// Move the selected card to the backlog, or reopen it from there (`b`).
+        BacklogSelected,
     ]
 );
 
@@ -129,8 +141,10 @@ pub fn bind_keys(cx: &mut App) {
 
 /// The board's key context.
 pub const CONTEXT: &str = "Board";
-/// The key of the queued-dispatch toast: a newer queue updates it in place.
-pub const QUEUED_TOAST: &str = "board-queued";
+/// The key of a dispatch's toast: a newer dispatch updates it in place.
+pub const DISPATCH_TOAST: &str = "board-dispatch";
+/// The key of a refused drop's toast.
+pub const DROP_TOAST: &str = "board-drop";
 /// How long a fly-in lasts when the agent never claims the card.
 pub const FLY_IN_TIME: Duration = Duration::from_secs(4);
 
@@ -196,6 +210,7 @@ impl BoardView {
         cx: &mut Context<Self>,
     ) -> Self {
         let mut store = BoardStore::new(state.load_show_done());
+        store.set_show_backlog(state.load_show_backlog());
         let tasks = Arc::clone(&keitora.tasks);
         let inspector = {
             let (tasks, state) = (Arc::clone(&tasks), state.clone());
@@ -480,19 +495,75 @@ impl BoardView {
         self.act(BoardIntent::Release { id }, cx);
     }
 
-    /// Dispatch a task to a worktree: a fresh inject flies it in; a queue says so in a
-    /// toast. A second dispatch of the same task while one is in flight is ignored.
+    /// Dispatch a task to a worktree: assigned there at once, sent if the lane is free (a
+    /// fresh send flies it in), else pending; either way a toast says so. A second
+    /// dispatch of the same task while one is in flight is ignored.
     pub fn dispatch(&mut self, worktree: &str, id: i64, cx: &mut Context<Self>) {
         let worktree = worktree.to_string();
         self.act(BoardIntent::Dispatch { worktree, id }, cx);
     }
 
-    /// The ready card's `Dispatch ↵`: to the row it sits in.
+    /// One-click Dispatch: the backend picks a pool worktree (an idle one first, least
+    /// recently dispatched; else the shortest queue).
+    pub fn dispatch_auto(&mut self, id: i64, cx: &mut Context<Self>) {
+        self.dispatch("", id, cx);
+    }
+
+    /// Retry a failed send: dispatch to the row the card sits in again.
     fn dispatch_in_place(&mut self, id: i64, cx: &mut Context<Self>) {
         let Some(wt) = self.store.task(id).and_then(|t| t.assigned_to.clone()) else {
             return;
         };
         self.dispatch(&wt, id, cx);
+    }
+
+    /// Move a task to the backlog (off its lane; never dispatched until reopened).
+    pub fn backlog(&mut self, id: i64, cx: &mut Context<Self>) {
+        self.act(BoardIntent::Backlog { id }, cx);
+    }
+
+    /// Bring a backlog task back to Open.
+    pub fn reopen(&mut self, id: i64, cx: &mut Context<Self>) {
+        self.act(BoardIntent::Reopen { id }, cx);
+    }
+
+    /// `b`: move the selected card to the backlog, or reopen it (nothing for a done card).
+    pub fn backlog_selected(&mut self, cx: &mut Context<Self>) {
+        let Some(t) = self.store.selected().and_then(|id| self.store.task(id)) else {
+            return;
+        };
+        let (id, status) = (t.id, t.status);
+        if status.is_terminal() {
+            return;
+        }
+        if status == keitora_surfaces::tasks::TaskStatus::Backlog {
+            self.reopen(id, cx);
+        } else {
+            self.backlog(id, cx);
+        }
+    }
+
+    /// Shift+D: one-click Dispatch of the selected card, when it shows Dispatch.
+    pub fn dispatch_auto_selected(&mut self, cx: &mut Context<Self>) {
+        let Some(id) = self.store.selected() else {
+            return;
+        };
+        if self
+            .shown_card(id)
+            .is_some_and(|c| c.content.state.dispatch)
+        {
+            self.dispatch_auto(id, cx);
+        }
+    }
+
+    /// The Open lane's backlog toggle: show the backlog cards there, or hide them.
+    pub fn toggle_show_backlog(&mut self, cx: &mut Context<Self>) {
+        let on = !self.store.show_backlog();
+        let ch = self.store.set_show_backlog(on);
+        if let Err(e) = self.state.save_show_backlog(on) {
+            eprintln!("keitora-app: could not save the board state: {e}");
+        }
+        self.sync(ch, cx);
     }
 
     fn fly_in(&mut self, id: i64, worktree: String, cx: &mut Context<Self>) {
@@ -709,6 +780,14 @@ impl BoardView {
         }
     }
 
+    /// "Move to backlog" or "Reopen from backlog".
+    pub fn menu_backlog(&mut self, id: i64, item: BacklogItem, cx: &mut Context<Self>) {
+        match item {
+            BacklogItem::Move => self.backlog(id, cx),
+            BacklogItem::Reopen => self.reopen(id, cx),
+        }
+    }
+
     /// A key on the board: Escape cancels a drag.
     fn key_down(&mut self, e: &KeyDownEvent, window: &mut Window, cx: &mut Context<Self>) {
         if e.keystroke.key == "escape" && self.store.drag().is_some() {
@@ -843,15 +922,17 @@ impl BoardView {
         }
     }
 
-    /// Enter on the selected card: what its visible primary action does (Dispatch on a
-    /// ready card, its `Dispatch ↵`; Claim where Claim shows), else nothing. Release is
-    /// never on Enter (it stays in the menu).
+    /// Enter on the selected card: what its visible primary action does (one-click
+    /// Dispatch on an open card, Retry on a failed one, Reopen on a backlog one, Claim
+    /// where Claim shows), else nothing. Release is never on Enter (it stays in the menu).
     fn enter_selected(&mut self, cx: &mut Context<Self>) {
         let Some(id) = self.store.selected() else {
             return;
         };
         match self.shown_card(id).and_then(|c| c.content.state.primary()) {
-            Some(Primary::Dispatch) => self.dispatch_in_place(id, cx),
+            Some(Primary::Dispatch) => self.dispatch_auto(id, cx),
+            Some(Primary::Retry) => self.dispatch_in_place(id, cx),
+            Some(Primary::Reopen) => self.reopen(id, cx),
             Some(Primary::Claim) => self.claim(id, cx),
             None => {}
         }
@@ -975,8 +1056,9 @@ impl BoardView {
         self.autoscroll.stop();
     }
 
-    /// The drag was dropped at `at`: dispatch, queue or release on the lane under it, or
-    /// do nothing (an invalid lane, or none: the card never moved, so it is back).
+    /// The drag was dropped at `at`: assign (and maybe send) or release on the lane under
+    /// it. A refused drop says why in a toast; one back where it was, or on no lane, does
+    /// nothing (the card never moved, so it is back).
     fn drop_drag(&mut self, at: Point<Pixels>, cx: &mut Context<Self>) {
         self.stop_autoscroll();
         self.pointer = Some((f32::from(at.x), f32::from(at.y)));
@@ -986,6 +1068,18 @@ impl BoardView {
         match target {
             Some((key, d, id)) if d.applies_dispatch() => self.dispatch(&key, id, cx),
             Some((_, Decision::Release, id)) => self.release(id, cx),
+            Some((key, Decision::Invalid, id)) => {
+                let reason = self.store.judge(id, &key).and_then(|j| j.reason);
+                if let Some(reason) = reason {
+                    let lane = if key == OPEN_LANE || key == DONE_LANE {
+                        key
+                    } else {
+                        format!("@{key}")
+                    };
+                    let line = format!("Can't drop #{id} on {lane}: {reason}");
+                    crate::toast::show(cx, crate::toast::Toast::info(line).key(DROP_TOAST));
+                }
+            }
             _ => {}
         }
     }
@@ -1135,11 +1229,12 @@ pub fn menu_item_id(label: &str) -> SharedString {
     crate::menu::item_id(label)
 }
 
-/// The "Dispatch to…" menu (`DispatchMenu.tsx`): its label, then the targets in tiers
-/// (idle, busy or waiting, offline) with separators between them, offline ones and any
-/// `decide_lane` refuses disabled; a blocked card says so instead. "Release to Open"
-/// follows an assigned card's targets. Every entry is an element item, for the board's
-/// type scale and for tests (its label and text).
+/// The "Dispatch to…" menu (`DispatchMenu.tsx`): its label, then "Dispatch" (one click,
+/// the backend picks a pool worktree) so `d` then Enter dispatches, then the pool
+/// worktrees a drop isn't refused on in tiers (idle, busy or waiting, offline) with
+/// separators between them; a blocked card or an empty pool says so instead. "Release to
+/// Open" and "Move to backlog" / "Reopen from backlog" follow. Every entry is an element
+/// item, for the board's type scale and for tests (its label and text).
 fn dispatch_menu(
     menu: PopupMenu,
     model: &DispatchMenuModel,
@@ -1148,7 +1243,7 @@ fn dispatch_menu(
     cx: &mut App,
 ) -> PopupMenu {
     let t = RailTheme::of(cx);
-    let mut menu = menu.min_w(px(180.)).item(
+    let mut menu = menu.min_w(px(200.)).item(
         PopupMenuItem::element(move |_, _| {
             let label = DISPATCH_MENU_LABEL.to_uppercase();
             div()
@@ -1176,14 +1271,72 @@ fn dispatch_menu(
             .disabled(true),
         );
     }
+    if model.empty_pool {
+        menu = menu.item(
+            PopupMenuItem::element(move |_, _| {
+                div()
+                    .id(menu_item_id(EMPTY_POOL_NOTE))
+                    .text_size(px(11.))
+                    .text_color(hsla(t.tx3))
+                    .child(EMPTY_POOL_NOTE)
+                    .test_support()
+                    .test_text(EMPTY_POOL_NOTE)
+            })
+            .accessibility_label(EMPTY_POOL_NOTE)
+            .disabled(true),
+        );
+    }
+    if model.auto {
+        let board = board.clone();
+        let text = format!("{AUTO_ITEM} {AUTO_HINT}");
+        let name: SharedString = text.clone().into();
+        menu = menu.item(
+            PopupMenuItem::element(move |_, _| {
+                div()
+                    .id(menu_item_id(AUTO_ITEM))
+                    .w_full()
+                    .flex()
+                    .items_center()
+                    .gap(px(8.))
+                    .text_size(px(11.5))
+                    .font_weight(FontWeight::SEMIBOLD)
+                    .text_color(hsla(t.accent_text))
+                    .child(
+                        div()
+                            .flex_none()
+                            .size(px(6.))
+                            .rounded_full()
+                            .bg(hsla(t.accent)),
+                    )
+                    .child(AUTO_ITEM)
+                    .child(
+                        div()
+                            .ml_auto()
+                            .text_size(px(10.))
+                            .font_weight(FontWeight::NORMAL)
+                            .text_color(hsla(t.tx3))
+                            .child(AUTO_HINT),
+                    )
+                    .test_support()
+                    .test_text(text.clone())
+            })
+            .accessibility_label(name)
+            .on_click(move |_, _, cx| {
+                let _ = board.update(cx, |b, cx| b.dispatch_auto(id, cx));
+            }),
+        );
+    }
     for target in &model.targets {
         if target.separator_before {
             menu = menu.separator();
         }
         let label = format!("@{}", target.worktree);
         let text = format!("{label} {}", target.verb);
-        let (verb, state, accent, enabled) =
-            (target.verb, target.state, target.accent, target.enabled);
+        let (verb, state, accent) = (
+            SharedString::from(target.verb.clone()),
+            target.state,
+            target.accent,
+        );
         let wt = target.worktree.clone();
         let board = board.clone();
         let name: SharedString = text.clone().into();
@@ -1197,7 +1350,6 @@ fn dispatch_menu(
                     .gap(px(8.))
                     .text_size(px(11.5))
                     .text_color(hsla(if accent { t.accent_text } else { t.tx2 }))
-                    .when(!enabled, |d| d.opacity(0.45))
                     .child(
                         div()
                             .flex_none()
@@ -1211,21 +1363,23 @@ fn dispatch_menu(
                             .ml_auto()
                             .text_size(px(10.))
                             .text_color(hsla(t.tx3))
-                            .child(verb),
+                            .child(verb.clone()),
                     )
                     .test_support()
                     .test_text(text.clone())
             })
             .accessibility_label(name)
-            .disabled(!enabled)
             .on_click(move |_, _, cx| {
                 let _ = board.update(cx, |b, cx| b.menu_dispatch(&wt, id, cx));
             }),
         );
     }
+    if model.tail_separator() {
+        menu = menu.separator();
+    }
     if model.release {
         let board = board.clone();
-        menu = menu.separator().item(
+        menu = menu.item(
             PopupMenuItem::element(move |_, _| {
                 div()
                     .id(menu_item_id(RELEASE_ITEM))
@@ -1249,6 +1403,43 @@ fn dispatch_menu(
             .accessibility_label(RELEASE_ITEM)
             .on_click(move |_, _, cx| {
                 let _ = board.update(cx, |b, cx| b.menu_release(id, cx));
+            }),
+        );
+    }
+    if let Some(item) = model.backlog {
+        let board = board.clone();
+        let label = item.label();
+        menu = menu.item(
+            PopupMenuItem::element(move |_, _| {
+                div()
+                    .id(menu_item_id(label))
+                    .w_full()
+                    .flex()
+                    .items_center()
+                    .gap(px(8.))
+                    .text_size(px(11.5))
+                    .text_color(hsla(t.tx2))
+                    .child(
+                        div()
+                            .flex_none()
+                            .size(px(6.))
+                            .rounded_full()
+                            .bg(hsla(t.tx3)),
+                    )
+                    .child(label)
+                    .child(
+                        div()
+                            .ml_auto()
+                            .text_size(px(10.))
+                            .text_color(hsla(t.tx3))
+                            .child("b"),
+                    )
+                    .test_support()
+                    .test_text(label)
+            })
+            .accessibility_label(label)
+            .on_click(move |_, _, cx| {
+                let _ = board.update(cx, |b, cx| b.menu_backlog(id, item, cx));
             }),
         );
     }
@@ -1296,7 +1487,9 @@ fn card_hooks(
         select: run(BoardView::select),
         claim: run(BoardView::claim),
         release: run(BoardView::release),
-        dispatch: run(BoardView::dispatch_in_place),
+        dispatch: run(BoardView::dispatch_auto),
+        retry: run(BoardView::dispatch_in_place),
+        reopen: run(BoardView::reopen),
         menu,
         drag,
         menu_slot,

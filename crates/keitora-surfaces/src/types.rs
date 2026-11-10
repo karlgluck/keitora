@@ -55,6 +55,14 @@ pub struct WorktreeInfo {
     /// The user terminated this worktree's session: it stays down until launched again.
     #[serde(default)]
     pub terminated: bool,
+    /// In the project's dispatch pool: may receive board and CLI dispatches and be
+    /// auto-picked. Missing reads as in.
+    #[serde(default = "in_pool")]
+    pub dispatch: bool,
+}
+
+fn in_pool() -> bool {
+    true
 }
 
 // ── Sessions ─────────────────────────────────────────────────────────────────

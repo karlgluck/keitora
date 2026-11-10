@@ -1,14 +1,13 @@
 //! One worktree row (`board/WorktreeRow.tsx`): a 128 px band with the name column
-//! (`WORKTREE` eyebrow, the name, flashing while a card flies in) and the row's compact
-//! cards wrapping beside it, or a "no task" chip. An empty offline row is dimmed.
+//! (`WORKTREE` eyebrow, the name, flashing while a card flies in, and its status line, or
+//! "no dispatch" outside the dispatch pool) and the row's compact cards wrapping beside
+//! it, or a "no task" chip. An empty offline row is dimmed.
 //!
 //! Each row is its own entity, drawn by the board as a cached view, so a task change
-//! re-renders only the rows whose props changed. The ready pulse (600 ms, once, when a
-//! card becomes ready) and the fly-in fade (0.22 s) run on one animation driver per row,
-//! as the rail's groups do, and read their progress from the executor's clock; under
-//! reduced motion neither runs and the cards draw at rest.
+//! re-renders only the rows whose props changed. The fly-in fade (0.22 s) runs on one
+//! animation driver per row, as the rail's groups do, and reads its progress from the
+//! executor's clock; under reduced motion it doesn't run and the cards draw at rest.
 
-use std::collections::HashMap;
 use std::rc::Rc;
 use std::time::{Duration, Instant};
 
@@ -25,31 +24,24 @@ use super::card::{
 use super::store::RowProps;
 use super::test_text;
 use crate::ids;
-use crate::motion::{self, lerp, pulse_level};
+use crate::motion;
 use crate::theme::RailTheme;
 
 /// A worktree row's height.
 pub const ROW_HEIGHT: f32 = 128.0;
 /// The name column's width.
 pub const NAME_WIDTH: f32 = 118.0;
-/// The ready pulse: opacity 1 → 0.35 → 1, once.
-pub const READY_PULSE: Duration = Duration::from_millis(600);
+/// Why a row outside the dispatch pool takes no tasks, and how to change that.
+pub const NO_DISPATCH_HINT: &str =
+    "Not in the dispatch pool: it takes no tasks (worktree menu → Accept dispatched tasks)";
 /// The fly-in fade: opacity 0 → 1.
 pub const FLY_FADE: Duration = Duration::from_millis(220);
 
-/// A card's opacity `elapsed` into its ready pulse; `None` once the pulse is over.
-pub fn ready_pulse_opacity(elapsed: Duration) -> Option<f32> {
-    (elapsed < READY_PULSE).then(|| {
-        let t = elapsed.as_secs_f32() / READY_PULSE.as_secs_f32();
-        lerp(1.0, 0.35, pulse_level(t))
-    })
-}
-
-/// A row's animation driver while a card pulses or fades in: loops on the shared clock
+/// A row's animation driver while a card fades in: loops on the shared clock
 /// and re-renders the row at most `PULSE_FPS` times a second. Its own value is unused;
-/// the cards read their progress from the executor's clock (`RowMotion`). Moving these
-/// one-shot pulses and fades into the scene, as the rail's pulses are, so the row stops
-/// re-rendering for them is follow-up work.
+/// the cards read their progress from the executor's clock (`RowMotion`). Moving the
+/// one-shot fade into the scene, as the rail's pulses are, so the row stops re-rendering
+/// for it is follow-up work.
 fn driver() -> Animation {
     Animation::new(motion::BLOCK_PULSE)
         .repeat_synced()
@@ -67,23 +59,16 @@ pub fn fade_opacity(elapsed: Duration) -> Option<f32> {
     (elapsed < FLY_FADE).then(|| elapsed.as_secs_f32() / FLY_FADE.as_secs_f32())
 }
 
-/// When each card's animations started, kept across props updates.
+/// When the row's fly-in started, kept across props updates.
 #[derive(Default, Debug)]
 pub struct RowMotion {
-    /// Cards that are ready, and since when.
-    ready_since: HashMap<i64, Instant>,
     /// The flying-in card, and since when.
     fly_since: Option<(i64, Instant)>,
 }
 
 impl RowMotion {
-    /// Note the cards that just became ready or just flew in, at `now`.
+    /// Note the card that just flew in, at `now`.
     pub fn track(&mut self, props: &RowProps, now: Instant) {
-        self.ready_since
-            .retain(|id, _| props.cards.iter().any(|c| c.id == *id && c.state.ready));
-        for c in props.cards.iter().filter(|c| c.state.ready) {
-            self.ready_since.entry(c.id).or_insert(now);
-        }
         let fly = props
             .cards
             .iter()
@@ -98,17 +83,11 @@ impl RowMotion {
 
     /// A card's animated opacity at `now` (1 at rest), and whether anything still runs.
     pub fn opacity(&self, id: i64, now: Instant) -> (f32, bool) {
-        let since = |at: Instant| now.saturating_duration_since(at);
-        let pulse = self
-            .ready_since
-            .get(&id)
-            .and_then(|at| ready_pulse_opacity(since(*at)));
         let fade = self
             .fly_since
             .filter(|(f, _)| *f == id)
-            .and_then(|(_, at)| fade_opacity(since(at)));
-        let running = pulse.is_some() || fade.is_some();
-        (pulse.unwrap_or(1.0) * fade.unwrap_or(1.0), running)
+            .and_then(|(_, at)| fade_opacity(now.saturating_duration_since(at)));
+        (fade.unwrap_or(1.0), fade.is_some())
     }
 }
 
@@ -130,6 +109,7 @@ pub struct RowView {
 /// The row's element ids, made once.
 struct RowIds {
     row: SharedString,
+    status: SharedString,
     pulse: SharedString,
     cards: SharedString,
     chip: SharedString,
@@ -168,6 +148,7 @@ impl RowView {
             scroll: ScrollHandle::new(),
             ids: RowIds {
                 cards: format!("{row}-cards").into(),
+                status: format!("{row}-status").into(),
                 row,
                 pulse: ids::row_pulse(&props.key),
                 chip: ids::decision_chip(&props.key),
@@ -298,6 +279,23 @@ impl Render for RowView {
                     .text_color(b.tx1)
                     .child(p.label.clone()),
             )
+            .child({
+                let status = p.status.clone();
+                test_text(
+                    div()
+                        .id(self.ids.status.clone())
+                        .overflow_hidden()
+                        .text_ellipsis()
+                        .whitespace_nowrap()
+                        .text_size(px(9.5))
+                        .line_height(px(13.))
+                        .text_color(b.tx3)
+                        .when(!p.in_pool, |d| d.aria_description(NO_DISPATCH_HINT))
+                        .child(p.status.clone())
+                        .test_support(),
+                    move || status,
+                )
+            })
             .when_some(p.decision, |d, dec| {
                 d.child(
                     div()
@@ -367,6 +365,7 @@ impl Render for RowView {
 mod tests {
     use super::*;
     use crate::board::card::{CardContent, CardFlags, CardState, CardView};
+    use keitora_surfaces::card_state::CardState as Shown;
     use keitora_surfaces::tasks::{Task, TaskStatus, TaskWithDeps};
     use keitora_surfaces::SessionState;
 
@@ -378,22 +377,22 @@ mod tests {
         assert!(idle().oneshot);
     }
 
-    fn card(id: i64, ready: bool, fly: bool) -> CardView {
+    fn card(id: i64, fly: bool) -> CardView {
         let mut t = Task::new(id, "t", TaskStatus::Open);
         t.assigned_to = Some("alpha".into());
         let t = TaskWithDeps::new(t);
+        let shown = Shown::Sent {
+            worktree: "alpha".into(),
+        };
         let state = CardState {
             open: true,
             reserved: true,
-            ready,
-            queued: !ready,
-            emphasized: ready,
             release: true,
             caret: true,
             ..CardState::default()
         };
         CardView {
-            content: Rc::new(CardContent::new(&t, state, fly.then_some("alpha"))),
+            content: Rc::new(CardContent::new(&t, state, &shown, fly.then_some("alpha"))),
             flags: CardFlags::default(),
         }
     }
@@ -403,6 +402,8 @@ mod tests {
             key: "alpha".into(),
             label: "alpha".into(),
             state: SessionState::Idle,
+            status: "idle · ready".into(),
+            in_pool: true,
             empty_offline: false,
             cards: cards.into(),
             flash: false,
@@ -424,13 +425,6 @@ mod tests {
     }
 
     #[test]
-    fn the_ready_pulse_dips_once_and_ends() {
-        assert_eq!(ready_pulse_opacity(MS(0)), Some(1.0));
-        assert!((ready_pulse_opacity(MS(300)).unwrap() - 0.35).abs() < 1e-3);
-        assert_eq!(ready_pulse_opacity(MS(600)), None);
-    }
-
-    #[test]
     fn the_fade_runs_for_its_duration() {
         assert_eq!(fade_opacity(MS(0)), Some(0.0));
         assert!((fade_opacity(MS(110)).unwrap() - 0.5).abs() < 1e-3);
@@ -438,32 +432,15 @@ mod tests {
     }
 
     #[test]
-    fn a_card_pulses_once_when_it_becomes_ready() {
-        let t0 = Instant::now();
-        let mut m = RowMotion::default();
-        m.track(&props(vec![card(1, false, false)]), t0);
-        assert_eq!(m.opacity(1, t0), (1.0, false));
-        m.track(&props(vec![card(1, true, false)]), t0 + MS(100));
-        assert!(m.opacity(1, t0 + MS(400)).1, "pulsing 300 ms in");
-        // Another update while still ready keeps the start: no second pulse.
-        m.track(&props(vec![card(1, true, false)]), t0 + MS(500));
-        assert_eq!(m.opacity(1, t0 + MS(800)), (1.0, false));
-        // Leaving ready and coming back pulses again.
-        m.track(&props(vec![card(1, false, false)]), t0 + MS(900));
-        m.track(&props(vec![card(1, true, false)]), t0 + MS(1000));
-        assert!(m.opacity(1, t0 + MS(1100)).1);
-    }
-
-    #[test]
     fn a_flying_card_fades_in_from_when_it_arrived() {
         let t0 = Instant::now();
         let mut m = RowMotion::default();
-        m.track(&props(vec![card(2, false, true)]), t0);
+        m.track(&props(vec![card(2, true)]), t0);
         let (o, live) = m.opacity(2, t0 + MS(110));
         assert!(live && (o - 0.5).abs() < 1e-3);
         assert_eq!(m.opacity(3, t0 + MS(110)), (1.0, false));
         assert_eq!(m.opacity(2, t0 + MS(300)), (1.0, false));
-        m.track(&props(vec![card(2, false, false)]), t0 + MS(400));
+        m.track(&props(vec![card(2, false)]), t0 + MS(400));
         assert_eq!(m.opacity(2, t0 + MS(410)), (1.0, false));
     }
 }

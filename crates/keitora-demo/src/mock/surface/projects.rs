@@ -132,4 +132,21 @@ impl Projects for Demo {
             move |st| st.create(&key, &name),
         )
     }
+
+    fn set_worktree_dispatch(
+        &self,
+        key: &str,
+        worktree: &str,
+        dispatch: bool,
+    ) -> BackendFuture<()> {
+        let (key, worktree) = (key.to_string(), worktree.to_string());
+        self.act(
+            Action::SetWorktreeDispatch {
+                key: key.clone(),
+                worktree: worktree.clone(),
+                dispatch,
+            },
+            move |st| st.set_worktree_dispatch(&key, &worktree, dispatch),
+        )
+    }
 }

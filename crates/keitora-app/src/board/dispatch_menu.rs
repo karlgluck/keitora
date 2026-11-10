@@ -1,59 +1,95 @@
 //! What dropping or dispatching a card does: `classifyDispatch`
-//! (`src/lib/useDispatchActions.ts`), `decideLane` (`src/lib/useDispatchTargets.ts`), the
+//! (`src/lib/useDispatchActions.ts`), `judgeLane` (`src/lib/useDispatchTargets.ts`), the
 //! lane styling for a decision (`decisionClasses` in `board/cardHelpers.ts`), and the
-//! "Dispatch to…" menu's targets (`src/components/DispatchMenu.tsx`).
+//! "Dispatch to…" menu (`src/components/DispatchMenu.tsx`).
 //!
-//! `decide_lane` is stricter than the TS: a worktree lane refuses any card that is not
-//! `open` (an active card) or that is already assigned (to that lane or another), since
-//! the backend's assign would refuse both.
+//! A worktree lane is that worktree's queue. A drop on a pool lane assigns the card at
+//! once; it is sent now only when the lane is free and the card would be its front
+//! (`would_send_now`), else it waits there as pending. A refused drop carries the reason
+//! the board toasts, so nothing snaps back silently.
 
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 
-use crate::board::lanes::{session_state, OPEN_LANE};
+use crate::board::lanes::OPEN_LANE;
+use keitora_surfaces::card_state::{would_send_now, CardState as Shown};
 use keitora_surfaces::tasks::{DispatchOutcome, TaskStatus, TaskWithDeps, ALREADY_DISPATCHED};
-use keitora_surfaces::{SessionState, WorktreeSession};
+use keitora_surfaces::SessionState;
 
 // ── classifyDispatch ─────────────────────────────────────────────────────────
 
-/// What a `dispatch_apply` outcome means for the board.
+/// The prefix of a failed send's reason (`failed_send_reason`).
+pub const FAILED_SEND_PREFIX: &str = "could not send";
+
+/// What a `dispatch_apply` outcome means for the board; each says so in a toast.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum DispatchEffect {
-    /// A fresh inject: the board may fly the card in.
-    Injected,
-    /// The target was busy: queued, and the user is told so.
-    Queued { toast: String },
-    /// An idempotent re-apply: nothing was injected.
-    Noop,
+    /// A fresh send: the board may fly the card in on `worktree`.
+    Injected { worktree: String, toast: String },
+    /// Assigned, waiting on its lane.
+    Pending { toast: String },
+    /// Assigned, but the send failed: it stays pending.
+    Failed { toast: String },
+    /// Already sent there: nothing was typed.
+    Noop { toast: String },
 }
 
+/// The reason without its `pending: ` lead.
+pub fn bare_reason(reason: &str) -> &str {
+    reason.strip_prefix("pending: ").unwrap_or(reason)
+}
+
+/// What `outcome` means for task `task_id` asked of `requested` (`""`: an auto-pick,
+/// whose lane the outcome names).
 pub fn classify_dispatch(
     outcome: &DispatchOutcome,
     task_id: i64,
-    worktree: &str,
+    requested: &str,
 ) -> DispatchEffect {
-    if outcome.dispatched && outcome.reason.as_deref() != Some(ALREADY_DISPATCHED) {
-        return DispatchEffect::Injected;
-    }
-    if !outcome.dispatched {
-        return DispatchEffect::Queued {
-            toast: format!("Queued #{task_id} — @{worktree} busy"),
+    let wt = outcome
+        .worktree
+        .clone()
+        .unwrap_or_else(|| requested.to_string());
+    let reason = outcome.reason.as_deref();
+    if outcome.dispatched {
+        return if reason == Some(ALREADY_DISPATCHED) {
+            DispatchEffect::Noop {
+                toast: format!("#{task_id} was already sent to @{wt}"),
+            }
+        } else {
+            DispatchEffect::Injected {
+                toast: format!("Sent #{task_id} to @{wt}"),
+                worktree: wt,
+            }
         };
     }
-    DispatchEffect::Noop
+    match reason {
+        Some(r) if r.starts_with(FAILED_SEND_PREFIX) => DispatchEffect::Failed {
+            toast: format!("Send failed: #{task_id} → @{wt} — {r}"),
+        },
+        Some(r) => DispatchEffect::Pending {
+            toast: format!(
+                "Assigned #{task_id} to @{wt} (pending — {})",
+                bare_reason(r)
+            ),
+        },
+        None => DispatchEffect::Pending {
+            toast: format!("Assigned #{task_id} to @{wt} (pending)"),
+        },
+    }
 }
 
-// ── decideLane ───────────────────────────────────────────────────────────────
+// ── judgeLane ────────────────────────────────────────────────────────────────
 
 /// What landing a card on a lane does.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 pub enum Decision {
-    /// An idle worktree: inject now.
+    /// A free lane with the card at its front: sent now.
     Dispatch,
-    /// A busy or waiting worktree: reserve it there.
+    /// Any other pool lane: assigned there, pending.
     Queue,
     /// The Open lane, for an assigned card.
     Release,
-    /// Nothing happens; the card snaps back.
+    /// Refused; the card snaps back.
     Invalid,
 }
 
@@ -62,7 +98,7 @@ impl Decision {
     pub fn chip_label(self) -> &'static str {
         match self {
             Decision::Dispatch => "Dispatch ↵",
-            Decision::Queue => "Queue",
+            Decision::Queue => "Pending",
             Decision::Release => "Release",
             Decision::Invalid => "—",
         }
@@ -74,39 +110,111 @@ impl Decision {
     }
 }
 
-/// The decision for dropping `card` on the lane `lane_key` (`is_worktree` for a
-/// worktree row; otherwise only the Open lane is a target).
-pub fn decide_lane(
+/// What the lane rules read besides the card: the sessions' states (a lane missing is
+/// offline), every board task, and the ids of cards sent and not yet claimed.
+#[derive(Clone, Copy, Debug)]
+pub struct LaneCtx<'a> {
+    pub states: &'a HashMap<String, SessionState>,
+    pub tasks: &'a [TaskWithDeps],
+    pub sent: &'a HashSet<i64>,
+}
+
+/// A drop's decision, and for a refused one why (`None`: a drop back where it was).
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Judgement {
+    pub decision: Decision,
+    pub reason: Option<String>,
+}
+
+impl Judgement {
+    fn invalid(reason: Option<String>) -> Self {
+        Judgement {
+            decision: Decision::Invalid,
+            reason,
+        }
+    }
+}
+
+/// Judge a drop of `card` on lane `lane_key` (`is_worktree` for a worktree row, in the
+/// dispatch pool or not; otherwise only the Open lane is a target).
+pub fn judge_lane(
     card: &TaskWithDeps,
     lane_key: &str,
     is_worktree: bool,
-    sessions: &HashMap<String, WorktreeSession>,
-) -> Decision {
+    in_pool: bool,
+    ctx: &LaneCtx,
+) -> Judgement {
+    let id = card.id;
     if card.status.is_terminal() {
-        return Decision::Invalid;
+        return Judgement::invalid(Some(format!("#{id} is {}", card.status.as_str())));
     }
     if !is_worktree {
         // Done is never a target; Open releases an assigned card.
         return if lane_key == OPEN_LANE && card.assigned_to.is_some() {
-            Decision::Release
+            Judgement {
+                decision: Decision::Release,
+                reason: None,
+            }
         } else {
-            Decision::Invalid
+            Judgement::invalid(None)
         };
     }
-    // A blocked card: the backend's assign would refuse it.
+    if card.status == TaskStatus::Backlog {
+        return Judgement::invalid(Some(format!("#{id} is in the backlog; reopen it first")));
+    }
+    if !in_pool {
+        return Judgement::invalid(Some(format!(
+            "@{lane_key} is not in the dispatch pool, so it takes no tasks"
+        )));
+    }
     if card.is_blocked() {
-        return Decision::Invalid;
+        let by: Vec<String> = card.blocked_by.iter().map(|b| format!("#{b}")).collect();
+        return Judgement::invalid(Some(format!("#{id} is blocked by {}", by.join(", "))));
     }
-    // Only an open, unassigned card moves onto a worktree. An active card, and one
-    // reserved to any worktree (this one included), would be refused by the backend.
-    if card.status != TaskStatus::Open || card.assigned_to.is_some() {
-        return Decision::Invalid;
+    let here = card.assigned_to.as_deref() == Some(lane_key);
+    if card.status == TaskStatus::Active {
+        return Judgement::invalid(Some(if here {
+            format!("#{id} is already active on @{lane_key}")
+        } else {
+            format!(
+                "#{id} is active on @{}; release it first",
+                card.assigned_to.as_deref().unwrap_or("someone")
+            )
+        }));
     }
-    match session_state(sessions, lane_key) {
-        SessionState::Idle => Decision::Dispatch,
-        SessionState::Busy | SessionState::Waiting => Decision::Queue,
-        SessionState::Offline => Decision::Invalid,
+    if let Some(on) = card
+        .assigned_to
+        .as_deref()
+        .filter(|_| ctx.sent.contains(&id))
+    {
+        return Judgement::invalid(Some(if here {
+            format!("#{id} was already sent to @{lane_key}; waiting for its claim")
+        } else {
+            format!("#{id} was already sent to @{on}; release it first")
+        }));
     }
+    // Open or pending (here: a retry; elsewhere: a move). Sent now only if the lane is
+    // free and the card would be its front; otherwise it waits there as pending.
+    let now = would_send_now(card, lane_key, ctx.tasks, ctx.states, ctx.sent);
+    Judgement {
+        decision: if now {
+            Decision::Dispatch
+        } else {
+            Decision::Queue
+        },
+        reason: None,
+    }
+}
+
+/// The decision alone.
+pub fn decide_lane(
+    card: &TaskWithDeps,
+    lane_key: &str,
+    is_worktree: bool,
+    in_pool: bool,
+    ctx: &LaneCtx,
+) -> Decision {
+    judge_lane(card, lane_key, is_worktree, in_pool, ctx).decision
 }
 
 // ── decisionClasses ──────────────────────────────────────────────────────────
@@ -223,80 +331,144 @@ fn state_order(state: SessionState) -> u8 {
     }
 }
 
-/// One worktree in the "Dispatch to…" menu.
+/// One pool worktree in the "Dispatch to…" menu.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct MenuTarget {
     pub worktree: String,
     pub state: SessionState,
     pub tier: MenuTier,
-    /// `→ dispatch`, `→ queue` or `offline`.
-    pub verb: &'static str,
-    /// Idle targets are drawn in the accent.
+    /// `→ retry` (its own lane), `→ send now`, or `→ pending (busy)`.
+    pub verb: String,
+    /// A target that sends now is drawn in the accent.
     pub accent: bool,
-    /// Whether choosing it does anything: offline targets never do, and none do for a
-    /// card `decide_lane` refuses on every worktree (active, or already assigned).
-    pub enabled: bool,
-    /// A separator goes above this target (it starts a new tier).
+    /// A separator goes above this target (after the Dispatch entry, or a new tier).
     pub separator_before: bool,
+}
+
+/// The backlog entry a card's menu offers.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum BacklogItem {
+    /// "Move to backlog" (an open or pending card).
+    Move,
+    /// "Reopen from backlog".
+    Reopen,
+}
+
+impl BacklogItem {
+    pub fn label(self) -> &'static str {
+        match self {
+            BacklogItem::Move => BACKLOG_ITEM,
+            BacklogItem::Reopen => REOPEN_ITEM,
+        }
+    }
 }
 
 /// The "Dispatch to…" menu for one card.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct DispatchMenuModel {
-    /// The card is blocked: the menu says "Blocked — resolve deps first" and lists no
-    /// targets.
+    /// The card is blocked: the menu says "Blocked — resolve deps first".
     pub blocked: bool,
-    /// Every worktree but the card's own, idle first, then busy, waiting and offline;
-    /// the sort is stable, so ties keep the worktree order.
+    /// The card could be dispatched but no worktree is in the pool: the menu says so.
+    pub empty_pool: bool,
+    /// "Dispatch" (auto-pick) leads the entries, so `d` then Enter dispatches.
+    pub auto: bool,
+    /// The pool worktrees a drop of the card is not refused on (its own lane included: a
+    /// retry), idle first, then busy, waiting and offline; the sort is stable, so ties
+    /// keep the worktree order.
     pub targets: Vec<MenuTarget>,
-    /// "Release to Open" is offered (after a separator).
+    /// "Release to Open" is offered.
     pub release: bool,
+    /// "Move to backlog" or "Reopen from backlog".
+    pub backlog: Option<BacklogItem>,
+}
+
+impl DispatchMenuModel {
+    /// A separator goes above Release and the backlog entry.
+    pub fn tail_separator(&self) -> bool {
+        self.release || self.backlog.is_some()
+    }
 }
 
 /// The menu's label line.
 pub const DISPATCH_MENU_LABEL: &str = "Dispatch to…";
 /// What a blocked card's menu says instead of targets.
 pub const BLOCKED_NOTE: &str = "Blocked — resolve deps first";
+/// What a dispatchable card's menu says with an empty pool.
+pub const EMPTY_POOL_NOTE: &str = "No worktree is in the dispatch pool";
+/// The one-click entry, and its hint.
+pub const AUTO_ITEM: &str = "Dispatch";
+pub const AUTO_HINT: &str = "auto-pick";
 /// The release item.
 pub const RELEASE_ITEM: &str = "Release to Open";
+/// The backlog items.
+pub const BACKLOG_ITEM: &str = "Move to backlog";
+pub const REOPEN_ITEM: &str = "Reopen from backlog";
 
+/// The menu for `card` showing `shown`, over the board's `worktree_names`, the dispatch
+/// `pool` (`None`: every worktree) and the lane rules' context.
 pub fn dispatch_menu_targets(
     card: &TaskWithDeps,
+    shown: &Shown,
     worktree_names: &[String],
-    sessions: &HashMap<String, WorktreeSession>,
+    pool: Option<&[String]>,
+    ctx: &LaneCtx,
 ) -> DispatchMenuModel {
+    let backlog = matches!(shown, Shown::Backlog) || card.status == TaskStatus::Backlog;
     let blocked = card.is_blocked();
+    let dispatchable = !backlog && !blocked && matches!(shown, Shown::Open | Shown::Pending { .. });
+    let in_pool = |w: &str| pool.is_none_or(|p| p.iter().any(|x| x == w));
+    let pool_lanes: Vec<&String> = worktree_names.iter().filter(|w| in_pool(w)).collect();
     let mut targets = Vec::new();
-    if !blocked {
-        let mut wts: Vec<(&String, SessionState)> = worktree_names
+    if dispatchable {
+        let mut wts: Vec<(&String, SessionState, Decision)> = pool_lanes
             .iter()
-            .filter(|w| card.assigned_to.as_deref() != Some(w.as_str()))
-            .map(|w| (w, session_state(sessions, w)))
+            .map(|w| {
+                let state = ctx
+                    .states
+                    .get(w.as_str())
+                    .copied()
+                    .unwrap_or(SessionState::Offline);
+                (*w, state, decide_lane(card, w, true, true, ctx))
+            })
+            .filter(|(_, _, d)| *d != Decision::Invalid)
             .collect();
-        wts.sort_by_key(|(_, st)| state_order(*st));
+        wts.sort_by_key(|(_, st, _)| state_order(*st));
         let mut prev: Option<MenuTier> = None;
-        for (w, state) in wts {
+        for (w, state, d) in wts {
             let tier = MenuTier::of(state);
+            let now = d == Decision::Dispatch;
+            let here = card.assigned_to.as_deref() == Some(w.as_str());
             targets.push(MenuTarget {
                 worktree: w.clone(),
                 state,
                 tier,
-                verb: match tier {
-                    MenuTier::Idle => "→ dispatch",
-                    MenuTier::Engaged => "→ queue",
-                    MenuTier::Offline => "offline",
+                verb: if here {
+                    "→ retry".to_string()
+                } else if now {
+                    "→ send now".to_string()
+                } else {
+                    format!("→ pending ({})", state.as_str())
                 },
-                accent: tier == MenuTier::Idle,
-                enabled: decide_lane(card, w, true, sessions).applies_dispatch(),
-                separator_before: prev.is_some_and(|p| p != tier),
+                accent: now,
+                separator_before: prev.is_none_or(|p| p != tier),
             });
             prev = Some(tier);
         }
     }
+    let terminal = card.status.is_terminal();
     DispatchMenuModel {
         blocked,
+        empty_pool: dispatchable && pool_lanes.is_empty(),
+        auto: dispatchable && !pool_lanes.is_empty(),
         targets,
-        release: decide_lane(card, OPEN_LANE, false, sessions) == Decision::Release,
+        release: !terminal && card.assigned_to.is_some(),
+        backlog: if backlog {
+            Some(BacklogItem::Reopen)
+        } else if !terminal && card.status != TaskStatus::Active {
+            Some(BacklogItem::Move)
+        } else {
+            None
+        },
     }
 }
 
@@ -318,157 +490,249 @@ mod tests {
         t
     }
 
-    fn sessions(rows: &[(&str, SessionState)]) -> HashMap<String, WorktreeSession> {
-        rows.iter()
-            .map(|(w, st)| (w.to_string(), WorktreeSession::new("p", w, *st)))
-            .collect()
+    fn states(rows: &[(&str, SessionState)]) -> HashMap<String, SessionState> {
+        rows.iter().map(|(w, st)| (w.to_string(), *st)).collect()
     }
 
     fn names(n: &[&str]) -> Vec<String> {
         n.iter().map(|s| s.to_string()).collect()
     }
 
+    /// The rules' context over `states`, `tasks` and the `sent` ids.
+    struct Ctx {
+        states: HashMap<String, SessionState>,
+        tasks: Vec<TaskWithDeps>,
+        sent: HashSet<i64>,
+    }
+
+    impl Ctx {
+        fn new(rows: &[(&str, SessionState)], tasks: &[TaskWithDeps], sent: &[i64]) -> Self {
+            Ctx {
+                states: states(rows),
+                tasks: tasks.to_vec(),
+                sent: sent.iter().copied().collect(),
+            }
+        }
+
+        fn get(&self) -> LaneCtx<'_> {
+            LaneCtx {
+                states: &self.states,
+                tasks: &self.tasks,
+                sent: &self.sent,
+            }
+        }
+    }
+
+    fn judge(c: &TaskWithDeps, lane: &str, in_pool: bool, ctx: &Ctx) -> Judgement {
+        judge_lane(c, lane, true, in_pool, &ctx.get())
+    }
+
+    fn decide(c: &TaskWithDeps, lane: &str, ctx: &Ctx) -> Decision {
+        judge(c, lane, true, ctx).decision
+    }
+
     // ── classifyDispatch ─────────────────────────────────────────────────────
 
-    fn outcome(dispatched: bool, reason: Option<&str>) -> DispatchOutcome {
+    fn outcome(dispatched: bool, reason: Option<&str>, wt: Option<&str>) -> DispatchOutcome {
         DispatchOutcome {
             dispatched,
             reason: reason.map(String::from),
+            worktree: wt.map(String::from),
         }
     }
 
     #[test]
-    fn a_fresh_inject_is_injected() {
+    fn a_fresh_send_is_injected_and_says_where() {
         assert_eq!(
-            classify_dispatch(&outcome(true, None), 5, "wt-a"),
-            DispatchEffect::Injected
-        );
-    }
-
-    #[test]
-    fn an_inject_with_another_reason_is_injected() {
-        assert_eq!(
-            classify_dispatch(&outcome(true, Some("claimed+injected")), 5, "wt-a"),
-            DispatchEffect::Injected
-        );
-    }
-
-    #[test]
-    fn an_idempotent_re_apply_is_a_noop() {
-        assert_eq!(
-            classify_dispatch(&outcome(true, Some("already dispatched")), 5, "wt-a"),
-            DispatchEffect::Noop
-        );
-    }
-
-    #[test]
-    fn a_non_dispatched_outcome_is_queued_with_a_toast() {
-        assert_eq!(
-            classify_dispatch(&outcome(false, Some("busy")), 42, "wt-b"),
-            DispatchEffect::Queued {
-                toast: "Queued #42 — @wt-b busy".into()
+            classify_dispatch(&outcome(true, None, Some("wt-a")), 5, "wt-a"),
+            DispatchEffect::Injected {
+                worktree: "wt-a".into(),
+                toast: "Sent #5 to @wt-a".into()
             }
         );
     }
 
     #[test]
-    fn a_non_dispatched_outcome_without_a_reason_still_queues() {
+    fn an_auto_pick_names_the_picked_lane() {
         assert_eq!(
-            classify_dispatch(&outcome(false, None), 7, "wt-c"),
-            DispatchEffect::Queued {
-                toast: "Queued #7 — @wt-c busy".into()
+            classify_dispatch(&outcome(true, None, Some("wt-b")), 5, ""),
+            DispatchEffect::Injected {
+                worktree: "wt-b".into(),
+                toast: "Sent #5 to @wt-b".into()
             }
         );
     }
 
-    // ── decideLane ───────────────────────────────────────────────────────────
-
     #[test]
-    fn an_open_card_follows_the_worktrees_state() {
-        let s = sessions(&[("a", Idle), ("b", Busy), ("c", Waiting), ("d", Offline)]);
-        let c = card(1, TaskStatus::Open, None);
-        assert_eq!(decide_lane(&c, "a", true, &s), Decision::Dispatch);
-        assert_eq!(decide_lane(&c, "b", true, &s), Decision::Queue);
-        assert_eq!(decide_lane(&c, "c", true, &s), Decision::Queue);
-        assert_eq!(decide_lane(&c, "d", true, &s), Decision::Invalid);
-        // No session at all reads as offline.
-        assert_eq!(decide_lane(&c, "e", true, &s), Decision::Invalid);
-    }
-
-    #[test]
-    fn terminal_cards_are_invalid_everywhere() {
-        let s = sessions(&[("a", Idle)]);
-        for st in [TaskStatus::Done, TaskStatus::Cancelled] {
-            let c = card(1, st, Some("a"));
-            assert_eq!(decide_lane(&c, "a", true, &s), Decision::Invalid);
-            assert_eq!(decide_lane(&c, OPEN_LANE, false, &s), Decision::Invalid);
-        }
-    }
-
-    #[test]
-    fn the_open_lane_releases_only_an_assigned_card() {
-        let s = sessions(&[]);
+    fn an_already_sent_card_is_a_noop_and_says_so() {
         assert_eq!(
-            decide_lane(&card(1, TaskStatus::Open, Some("a")), OPEN_LANE, false, &s),
+            classify_dispatch(&outcome(true, Some(ALREADY_DISPATCHED), None), 5, "wt-a"),
+            DispatchEffect::Noop {
+                toast: "#5 was already sent to @wt-a".into()
+            }
+        );
+    }
+
+    #[test]
+    fn a_pending_card_reports_its_reason_and_the_picked_worktree() {
+        assert_eq!(
+            classify_dispatch(
+                &outcome(
+                    false,
+                    Some("pending: @wt-b is busy, behind 1 card"),
+                    Some("wt-b")
+                ),
+                42,
+                ""
+            ),
+            DispatchEffect::Pending {
+                toast: "Assigned #42 to @wt-b (pending — @wt-b is busy, behind 1 card)".into()
+            }
+        );
+        assert_eq!(
+            classify_dispatch(&outcome(false, None, None), 7, "wt-a"),
+            DispatchEffect::Pending {
+                toast: "Assigned #7 to @wt-a (pending)".into()
+            }
+        );
+    }
+
+    #[test]
+    fn a_failed_send_is_a_failure_with_its_reason() {
+        assert_eq!(
+            classify_dispatch(
+                &outcome(
+                    false,
+                    Some("could not send to @wt-a (herdr unreachable); it stays pending"),
+                    Some("wt-a")
+                ),
+                3,
+                "wt-a"
+            ),
+            DispatchEffect::Failed {
+                toast: "Send failed: #3 → @wt-a — could not send to @wt-a (herdr unreachable); \
+                        it stays pending"
+                    .into()
+            }
+        );
+    }
+
+    // ── judgeLane ────────────────────────────────────────────────────────────
+
+    #[test]
+    fn sends_on_a_free_lane_and_assigns_as_pending_on_any_other_pool_lane() {
+        let c = card(5, TaskStatus::Open, None);
+        let ctx = Ctx::new(
+            &[("idle", Idle), ("busy", Busy), ("waiting", Waiting)],
+            std::slice::from_ref(&c),
+            &[],
+        );
+        assert_eq!(decide(&c, "idle", &ctx), Decision::Dispatch);
+        assert_eq!(decide(&c, "busy", &ctx), Decision::Queue);
+        assert_eq!(decide(&c, "waiting", &ctx), Decision::Queue);
+        // Offline lanes take the card as pending too (no more silent snap-back).
+        assert_eq!(decide(&c, "offline", &ctx), Decision::Queue);
+    }
+
+    #[test]
+    fn retries_a_pending_card_dropped_on_its_own_lane() {
+        let c = card(5, TaskStatus::Open, Some("idle"));
+        let free = Ctx::new(&[("idle", Idle)], std::slice::from_ref(&c), &[]);
+        assert_eq!(decide(&c, "idle", &free), Decision::Dispatch);
+        let busy = Ctx::new(&[("idle", Busy)], std::slice::from_ref(&c), &[]);
+        assert_eq!(decide(&c, "idle", &busy), Decision::Queue);
+    }
+
+    #[test]
+    fn moves_a_pending_card_to_another_lane() {
+        let c = card(5, TaskStatus::Open, Some("a"));
+        let ctx = Ctx::new(&[("a", Busy), ("b", Idle)], std::slice::from_ref(&c), &[]);
+        assert_eq!(decide(&c, "b", &ctx), Decision::Dispatch);
+    }
+
+    #[test]
+    fn a_card_behind_another_on_a_free_lane_waits() {
+        let front = card(1, TaskStatus::Open, Some("a"));
+        let c = card(5, TaskStatus::Open, None);
+        let ctx = Ctx::new(&[("a", Idle)], &[front, c.clone()], &[]);
+        assert_eq!(decide(&c, "a", &ctx), Decision::Queue);
+    }
+
+    #[test]
+    fn releases_an_assigned_card_dropped_on_open() {
+        let ctx = Ctx::new(&[], &[], &[]);
+        let j = |c: &TaskWithDeps| judge_lane(c, OPEN_LANE, false, true, &ctx.get());
+        assert_eq!(
+            j(&card(5, TaskStatus::Open, Some("a"))).decision,
             Decision::Release
         );
         // An active card can be released too.
         assert_eq!(
-            decide_lane(
-                &card(1, TaskStatus::Active, Some("a")),
-                OPEN_LANE,
-                false,
-                &s
-            ),
+            j(&card(5, TaskStatus::Active, Some("a"))).decision,
             Decision::Release
         );
         assert_eq!(
-            decide_lane(&card(1, TaskStatus::Open, None), OPEN_LANE, false, &s),
-            Decision::Invalid
+            j(&card(5, TaskStatus::Open, None)),
+            Judgement {
+                decision: Decision::Invalid,
+                reason: None
+            },
+            "already there: a plain snap-back"
         );
-    }
-
-    #[test]
-    fn done_is_never_a_target() {
-        let c = card(1, TaskStatus::Open, Some("a"));
+        let done = card(5, TaskStatus::Open, Some("a"));
         assert_eq!(
-            decide_lane(&c, DONE_LANE, false, &sessions(&[])),
-            Decision::Invalid
+            judge_lane(&done, DONE_LANE, false, true, &ctx.get()).decision,
+            Decision::Invalid,
+            "Done is never a target"
         );
     }
 
     #[test]
-    fn a_blocked_card_is_invalid_on_every_worktree() {
-        let s = sessions(&[("a", Idle), ("b", Busy)]);
-        let c = blocked(card(1, TaskStatus::Open, None));
-        assert_eq!(decide_lane(&c, "a", true, &s), Decision::Invalid);
-        assert_eq!(decide_lane(&c, "b", true, &s), Decision::Invalid);
+    fn refuses_a_worktree_outside_the_dispatch_pool() {
+        let c = card(5, TaskStatus::Open, None);
+        let ctx = Ctx::new(&[("other", Idle)], std::slice::from_ref(&c), &[]);
+        assert_eq!(
+            judge(&c, "other", false, &ctx),
+            Judgement {
+                decision: Decision::Invalid,
+                reason: Some("@other is not in the dispatch pool, so it takes no tasks".into())
+            }
+        );
     }
 
     #[test]
-    fn dropping_on_its_own_lane_is_invalid() {
-        let s = sessions(&[("a", Idle)]);
-        let c = card(1, TaskStatus::Open, Some("a"));
-        assert_eq!(decide_lane(&c, "a", true, &s), Decision::Invalid);
-    }
-
-    #[test]
-    fn a_card_reserved_on_one_worktree_is_refused_on_another() {
-        let s = sessions(&[("a", Busy), ("b", Idle), ("c", Waiting)]);
-        let c = card(1, TaskStatus::Open, Some("a"));
-        assert_eq!(decide_lane(&c, "b", true, &s), Decision::Invalid);
-        assert_eq!(decide_lane(&c, "c", true, &s), Decision::Invalid);
-    }
-
-    #[test]
-    fn an_active_card_is_refused_on_every_worktree() {
-        let s = sessions(&[("a", Busy), ("b", Idle)]);
-        let mine = card(1, TaskStatus::Active, Some("a"));
-        assert_eq!(decide_lane(&mine, "a", true, &s), Decision::Invalid);
-        assert_eq!(decide_lane(&mine, "b", true, &s), Decision::Invalid);
-        // Even an active card nobody holds.
-        let loose = card(2, TaskStatus::Active, None);
-        assert_eq!(decide_lane(&loose, "b", true, &s), Decision::Invalid);
+    fn refuses_blocked_backlog_terminal_active_and_sent_cards_with_a_reason() {
+        let reason = |c: TaskWithDeps, lane: &str, sent: &[i64]| {
+            let ctx = Ctx::new(&[("a", Idle), ("b", Idle)], std::slice::from_ref(&c), sent);
+            judge(&c, lane, true, &ctx).reason.unwrap()
+        };
+        let mut b = card(5, TaskStatus::Open, None);
+        b.blocked_by = vec![2];
+        assert_eq!(reason(b, "a", &[]), "#5 is blocked by #2");
+        assert_eq!(
+            reason(card(5, TaskStatus::Backlog, None), "a", &[]),
+            "#5 is in the backlog; reopen it first"
+        );
+        assert_eq!(
+            reason(card(5, TaskStatus::Done, None), "a", &[]),
+            "#5 is done"
+        );
+        assert_eq!(
+            reason(card(5, TaskStatus::Active, Some("a")), "a", &[]),
+            "#5 is already active on @a"
+        );
+        assert_eq!(
+            reason(card(5, TaskStatus::Active, Some("b")), "a", &[]),
+            "#5 is active on @b; release it first"
+        );
+        assert_eq!(
+            reason(card(5, TaskStatus::Open, Some("a")), "a", &[5]),
+            "#5 was already sent to @a; waiting for its claim"
+        );
+        assert_eq!(
+            reason(card(5, TaskStatus::Open, Some("a")), "b", &[5]),
+            "#5 was already sent to @a; release it first"
+        );
     }
 
     #[test]
@@ -480,7 +744,7 @@ mod tests {
             Decision::Invalid,
         ];
         let labels: Vec<_> = all.iter().map(|d| d.chip_label()).collect();
-        assert_eq!(labels, ["Dispatch ↵", "Queue", "Release", "—"]);
+        assert_eq!(labels, ["Dispatch ↵", "Pending", "Release", "—"]);
         let applies: Vec<_> = all.iter().map(|d| d.applies_dispatch()).collect();
         assert_eq!(applies, [true, true, false, false]);
     }
@@ -534,110 +798,133 @@ mod tests {
         m.targets.iter().map(|t| t.worktree.as_str()).collect()
     }
 
+    fn menu(
+        c: &TaskWithDeps,
+        shown: &Shown,
+        n: &[&str],
+        pool: Option<&[&str]>,
+        ctx: &Ctx,
+    ) -> DispatchMenuModel {
+        let pool: Option<Vec<String>> = pool.map(names);
+        dispatch_menu_targets(c, shown, &names(n), pool.as_deref(), &ctx.get())
+    }
+
     #[test]
-    fn targets_sort_idle_then_busy_waiting_then_offline_with_separators() {
-        let s = sessions(&[
-            ("main", Waiting),
-            ("alpha", Offline),
-            ("bravo", Idle),
-            ("charlie", Busy),
-            ("delta", Idle),
-        ]);
-        let m = dispatch_menu_targets(
-            &card(1, TaskStatus::Open, None),
-            &names(&["main", "alpha", "bravo", "charlie", "delta", "echo"]),
-            &s,
+    fn auto_dispatch_leads_then_the_pool_lanes_in_tiers() {
+        let c = card(1, TaskStatus::Open, None);
+        let ctx = Ctx::new(
+            &[
+                ("main", Waiting),
+                ("alpha", Offline),
+                ("bravo", Idle),
+                ("charlie", Busy),
+                ("delta", Idle),
+            ],
+            std::slice::from_ref(&c),
+            &[],
         );
-        assert!(!m.blocked && !m.release);
+        let all = ["main", "alpha", "bravo", "charlie", "delta", "echo"];
+        let m = menu(&c, &Shown::Open, &all, None, &ctx);
+        assert!(m.auto && !m.blocked && !m.empty_pool && !m.release);
+        assert_eq!(m.backlog, Some(BacklogItem::Move));
         // Stable within a state: bravo before delta; alpha before echo (no session).
         assert_eq!(
             wts(&m),
             ["bravo", "delta", "charlie", "main", "alpha", "echo"]
         );
         let seps: Vec<bool> = m.targets.iter().map(|t| t.separator_before).collect();
-        assert_eq!(seps, [false, false, true, false, true, false]);
-        let verbs: Vec<&str> = m.targets.iter().map(|t| t.verb).collect();
+        assert_eq!(seps, [true, false, true, false, true, false]);
+        let verbs: Vec<&str> = m.targets.iter().map(|t| t.verb.as_str()).collect();
         assert_eq!(
             verbs,
             [
-                "→ dispatch",
-                "→ dispatch",
-                "→ queue",
-                "→ queue",
-                "offline",
-                "offline"
+                "→ send now",
+                "→ send now",
+                "→ pending (busy)",
+                "→ pending (waiting)",
+                "→ pending (offline)",
+                "→ pending (offline)"
             ]
         );
-        let enabled: Vec<bool> = m.targets.iter().map(|t| t.enabled).collect();
-        assert_eq!(enabled, [true, true, true, true, false, false]);
         let accent: Vec<bool> = m.targets.iter().map(|t| t.accent).collect();
         assert_eq!(accent, [true, true, false, false, false, false]);
     }
 
     #[test]
-    fn busy_and_waiting_share_a_tier() {
-        let s = sessions(&[("a", Waiting), ("b", Busy)]);
-        let m = dispatch_menu_targets(&card(1, TaskStatus::Open, None), &names(&["a", "b"]), &s);
+    fn worktrees_outside_the_pool_never_appear() {
+        let c = card(1, TaskStatus::Open, None);
+        let ctx = Ctx::new(
+            &[("main", Idle), ("alpha", Idle)],
+            std::slice::from_ref(&c),
+            &[],
+        );
+        let m = menu(&c, &Shown::Open, &["main", "alpha"], Some(&["alpha"]), &ctx);
+        assert_eq!(wts(&m), ["alpha"]);
+        let none = menu(&c, &Shown::Open, &["main", "alpha"], Some(&[]), &ctx);
+        assert!(none.empty_pool && !none.auto && none.targets.is_empty());
+    }
+
+    #[test]
+    fn a_pending_card_keeps_its_own_lane_as_a_retry_and_offers_release() {
+        let c = card(1, TaskStatus::Open, Some("a"));
+        let ctx = Ctx::new(&[("a", Busy), ("b", Idle)], std::slice::from_ref(&c), &[]);
+        let shown = Shown::Pending {
+            worktree: "a".into(),
+            reason: "pending: @a is busy".into(),
+            failure: None,
+        };
+        let m = menu(&c, &shown, &["a", "b"], None, &ctx);
         assert_eq!(wts(&m), ["b", "a"]);
-        assert!(m.targets.iter().all(|t| t.tier == MenuTier::Engaged));
-        assert!(!m.targets[1].separator_before);
+        assert_eq!(m.targets[1].verb, "→ retry");
+        assert!(m.auto && m.release && m.tail_separator());
     }
 
     #[test]
     fn a_blocked_card_lists_no_targets() {
-        let s = sessions(&[("a", Idle)]);
-        let m = dispatch_menu_targets(
-            &blocked(card(1, TaskStatus::Open, None)),
-            &names(&["a"]),
-            &s,
-        );
-        assert!(m.blocked);
+        let c = blocked(card(1, TaskStatus::Open, None));
+        let ctx = Ctx::new(&[("a", Idle)], std::slice::from_ref(&c), &[]);
+        let m = menu(&c, &Shown::Blocked { by: vec![1, 2] }, &["a"], None, &ctx);
+        assert!(m.blocked && !m.auto);
         assert!(m.targets.is_empty());
         assert!(!m.release);
     }
 
     #[test]
-    fn an_assigned_card_skips_its_own_worktree_and_offers_release() {
-        let s = sessions(&[("a", Busy), ("b", Idle)]);
-        let m = dispatch_menu_targets(
-            &card(1, TaskStatus::Open, Some("a")),
-            &names(&["a", "b"]),
-            &s,
+    fn a_sent_or_active_card_offers_release_but_no_target() {
+        let c = card(1, TaskStatus::Open, Some("a"));
+        let ctx = Ctx::new(&[("a", Busy), ("b", Idle)], std::slice::from_ref(&c), &[1]);
+        let m = menu(
+            &c,
+            &Shown::Sent {
+                worktree: "a".into(),
+            },
+            &["a", "b"],
+            None,
+            &ctx,
         );
-        assert_eq!(wts(&m), ["b"]);
-        assert!(m.release);
-        // Reserved elsewhere: the backend would refuse the move.
-        assert!(!m.targets[0].enabled);
+        assert!(m.targets.is_empty() && !m.auto && m.release);
+        let a = card(2, TaskStatus::Active, Some("a"));
+        let m = menu(
+            &a,
+            &Shown::Active {
+                worktree: Some("a".into()),
+            },
+            &["a", "b"],
+            None,
+            &ctx,
+        );
+        assert!(m.targets.is_empty() && m.release);
+        assert_eq!(m.backlog, None, "an active card can't go to the backlog");
     }
 
     #[test]
-    fn a_blocked_assigned_card_still_offers_release() {
-        let m = dispatch_menu_targets(
-            &blocked(card(1, TaskStatus::Open, Some("a"))),
-            &names(&["a"]),
-            &sessions(&[]),
-        );
-        assert!(m.blocked && m.release);
-    }
-
-    #[test]
-    fn an_active_card_offers_release_but_no_live_target() {
-        let s = sessions(&[("a", Busy), ("b", Idle), ("c", Busy)]);
-        let m = dispatch_menu_targets(
-            &card(1, TaskStatus::Active, Some("a")),
-            &names(&["a", "b", "c"]),
-            &s,
-        );
-        assert_eq!(wts(&m), ["b", "c"]);
-        assert!(m.targets.iter().all(|t| !t.enabled));
-        assert!(m.release);
-    }
-
-    #[test]
-    fn a_done_card_offers_nothing_live() {
-        let s = sessions(&[("a", Idle)]);
-        let m = dispatch_menu_targets(&card(1, TaskStatus::Done, Some("b")), &names(&["a"]), &s);
-        assert!(!m.release);
-        assert!(m.targets.iter().all(|t| !t.enabled));
+    fn a_backlog_card_offers_reopen_only() {
+        let c = card(1, TaskStatus::Backlog, None);
+        let ctx = Ctx::new(&[("a", Idle)], &[], &[]);
+        let m = menu(&c, &Shown::Backlog, &["a"], None, &ctx);
+        assert!(m.targets.is_empty() && !m.auto && !m.release);
+        assert_eq!(m.backlog, Some(BacklogItem::Reopen));
+        assert_eq!(BacklogItem::Reopen.label(), "Reopen from backlog");
+        assert_eq!(BacklogItem::Move.label(), "Move to backlog");
     }
 }

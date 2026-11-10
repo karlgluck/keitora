@@ -1263,6 +1263,7 @@ impl RailStore {
             available: &self.snap.providers,
             // No transfer runs in the rail yet (`transferBusyKeys` is a stub).
             transfer_busy: false,
+            dispatch: g.is_active.then_some(lane.dispatch),
         }))
     }
 
@@ -3136,7 +3137,10 @@ mod tests {
                 _ => None,
             })
             .collect();
-        assert_eq!(labels, ["Launch", "Launch fresh"]);
+        assert_eq!(
+            labels,
+            ["Launch", "Launch fresh", "✓ Accept dispatched tasks"]
+        );
         assert!(store.worktree_menu("my-game", "nope").is_none());
         assert!(store.worktree_menu("nope", "main").is_none());
         // A missing worktree has no menu.

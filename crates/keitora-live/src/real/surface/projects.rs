@@ -172,4 +172,14 @@ impl keitora_surfaces::Projects for Exec {
         let (key, name) = (key.to_string(), name.to_string());
         self.job(move |s| setup::create_worktree(s, &key, &name))
     }
+
+    fn set_worktree_dispatch(
+        &self,
+        key: &str,
+        worktree: &str,
+        dispatch: bool,
+    ) -> BackendFuture<()> {
+        let (key, worktree) = (key.to_string(), worktree.to_string());
+        self.job(move |s| setup::set_worktree_dispatch(s, &key, &worktree, dispatch))
+    }
 }

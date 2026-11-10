@@ -1,9 +1,10 @@
-//! `BoardStore`: plain data, no GPUI. It holds the active project's board (tasks and
-//! the dispatched reservations), the board's own UI state (the inline error, the
-//! selected card, show done, the Done lane's collapse, the tag filter and the
-//! fly-in), and what it reads from the rail (`BoardInputs`: the active project, its
+//! `BoardStore`: plain data, no GPUI. It holds the active project's board (tasks, the
+//! sent reservations, the backlog, the standing failed sends and the dispatch pool), the
+//! board's own UI state (the inline error, the selected card, show done, show backlog,
+//! the Done lane's collapse, the tag filter and the fly-in), and what it reads from the rail (`BoardInputs`: the active project, its
 //! worktree names and sessions, and the actor). From those it derives the lanes
-//! (`build_lanes`) and, per worktree row, a `RowProps`: everything that row renders. A
+//! (`build_lanes`), every card's one state (`card_states`) and, per worktree row, a
+//! `RowProps`: everything that row renders. A
 //! row is "changed" exactly when its props differ, so a task change re-renders only the
 //! rows it touches.
 //!
@@ -11,7 +12,7 @@
 //! project is dropped. A project switch seeds the board from a per-project cache, so a
 //! switch back shows the last board at once while the fresh read is in flight.
 //!
-//! A card drag lives here too: the dragged card, each lane's `decide_lane` decision for
+//! A card drag lives here too: the dragged card, each lane's `judge_lane` decision for
 //! it, and the lane under the pointer. Starting or ending a drag changes every row's
 //! props once (their decision chips); moving between lanes changes only the old and the
 //! new lane's `over` flag, patched in place without a rebuild.
@@ -32,15 +33,17 @@ use std::rc::Rc;
 use gpui_kit::SharedString;
 
 use crate::board::dispatch_menu::{
-    decide_lane, dispatch_menu_targets, Decision, DispatchMenuModel,
+    dispatch_menu_targets, judge_lane, Decision, DispatchMenuModel, Judgement, LaneCtx,
 };
 use crate::board::lanes::{
-    build_lanes, card_decorators, dispatched_set, front_reserved_by_worktree, lane_status_text,
-    Lane, LaneKind, DONE_LANE, OPEN_LANE,
+    build_lanes, lane_status_text, row_status_text, Lane, LaneKind, DONE_LANE, OPEN_LANE,
 };
 use crate::board::store::task_cache::{tasks_for_project, TaskCache};
 use crate::board::tag_filter::{active_selection, available_tags, filter_tasks_by_tags};
-use keitora_surfaces::tasks::{BoardSnapshot, Reservation, TaskStatus, TaskWithDeps};
+use keitora_surfaces::card_state::{card_states, sent_ids, CardState as Shown};
+use keitora_surfaces::tasks::{
+    BoardSnapshot, DispatchFailure, Reservation, TaskStatus, TaskWithDeps,
+};
 use keitora_surfaces::{SessionState, WorktreeSession};
 
 use super::card::{
@@ -95,6 +98,8 @@ pub struct SideLane {
     pub tags: Rc<[String]>,
     /// Open only: the selected tags still present on the lane.
     pub selected_tags: Rc<[String]>,
+    /// Open only: the backlog toggle, on or off, and how many backlog cards there are.
+    pub backlog: Option<(bool, usize)>,
 }
 
 impl Default for SideLane {
@@ -109,6 +114,7 @@ impl Default for SideLane {
             over: false,
             tags: Rc::new([]),
             selected_tags: Rc::new([]),
+            backlog: None,
         }
     }
 }
@@ -124,6 +130,7 @@ impl PartialEq for SideLane {
             && same_cards(&self.cards, &o.cards)
             && self.tags == o.tags
             && self.selected_tags == o.selected_tags
+            && self.backlog == o.backlog
     }
 }
 
@@ -140,6 +147,10 @@ pub struct RowProps {
     pub key: SharedString,
     pub label: SharedString,
     pub state: SessionState,
+    /// The row's status line (`laneStatusText`, or "no dispatch" outside the pool).
+    pub status: SharedString,
+    /// In the dispatch pool: it may receive tasks.
+    pub in_pool: bool,
     /// No tasks, and its session is absent or offline: the row is dimmed.
     pub empty_offline: bool,
     pub cards: Cards,
@@ -158,6 +169,8 @@ impl PartialEq for RowProps {
         self.key == o.key
             && self.label == o.label
             && self.state == o.state
+            && self.status == o.status
+            && self.in_pool == o.in_pool
             && self.empty_offline == o.empty_offline
             && self.flash == o.flash
             && self.last == o.last
@@ -214,14 +227,28 @@ pub struct BoardStore {
     inputs: BoardInputs,
     tasks: Vec<TaskWithDeps>,
     reservations: Vec<Reservation>,
+    /// The backlog (kept out of `tasks`): shown in the Open lane while `show_backlog`.
+    backlog: Vec<TaskWithDeps>,
+    /// Pending cards whose latest send failed.
+    failures: Vec<DispatchFailure>,
+    /// The dispatch pool; `None`: every worktree.
+    pool: Option<Vec<String>>,
     /// The last board seen per project, to seed a switch back.
     cache: TaskCache,
     reservation_cache: HashMap<String, Vec<Reservation>>,
+    extras_cache: HashMap<String, Extras>,
+    /// The failed sends already seen, and their project: each new one is toasted once.
+    seen_failures: Option<(String, HashSet<FailureKey>)>,
+    /// Failed sends the last read found new, for the next settle to toast.
+    fresh_failures: Vec<DispatchFailure>,
+    /// Every card's one state, by task id (the last recompute's).
+    shown: HashMap<i64, Shown>,
     /// The project whose snapshot has landed.
     loaded_for: Option<String>,
     error: Option<String>,
     selected: Option<i64>,
     show_done: bool,
+    show_backlog: bool,
     done_collapsed: bool,
     /// The Open lane's selected tags (as chosen; pruned to the tags present).
     filter: Vec<String>,
@@ -230,7 +257,8 @@ pub struct BoardStore {
     drag: Option<CardDragState>,
     /// The card whose "Dispatch to…" menu is open.
     menu: Option<i64>,
-    /// Tasks with a claim, release or dispatch in flight: a second one is ignored.
+    /// Tasks with a claim, release, dispatch or backlog move in flight: a second one is
+    /// ignored.
     inflight: HashSet<i64>,
     // Derived.
     open: Option<SideLane>,
@@ -257,8 +285,33 @@ impl BoardStore {
         &self.tasks
     }
 
+    /// A task on the board or in the backlog.
     pub fn task(&self, id: i64) -> Option<&TaskWithDeps> {
-        self.tasks.iter().find(|t| t.id == id)
+        self.tasks
+            .iter()
+            .chain(self.backlog.iter())
+            .find(|t| t.id == id)
+    }
+
+    /// The state card `id` shows (open for one the board hasn't judged).
+    pub fn shown(&self, id: i64) -> Shown {
+        self.shown.get(&id).cloned().unwrap_or(Shown::Open)
+    }
+
+    /// Whether worktree `key` is in the dispatch pool.
+    pub fn in_pool(&self, key: &str) -> bool {
+        self.pool
+            .as_ref()
+            .is_none_or(|p| p.iter().any(|w| w == key))
+    }
+
+    /// The dispatch pool has one of the board's worktrees: one-click Dispatch can pick.
+    pub fn can_dispatch(&self) -> bool {
+        self.inputs.worktree_names.iter().any(|w| self.in_pool(w))
+    }
+
+    pub fn show_backlog(&self) -> bool {
+        self.show_backlog
     }
 
     /// The active project's snapshot has landed.
@@ -338,6 +391,9 @@ impl BoardStore {
             let p = self.inputs.project.clone().unwrap_or_default();
             self.tasks = self.cache.get(&p).map(<[_]>::to_vec).unwrap_or_default();
             self.reservations = self.reservation_cache.get(&p).cloned().unwrap_or_default();
+            let extras = self.extras_cache.get(&p).cloned().unwrap_or_default();
+            (self.backlog, self.failures, self.pool) =
+                (extras.backlog, extras.failures, extras.pool);
             self.selected = None;
             self.error = None;
             self.fly_in = None;
@@ -361,8 +417,17 @@ impl BoardStore {
         self.cache.set(&snap.project, &tasks);
         self.reservation_cache
             .insert(snap.project.clone(), snap.reservations.clone());
+        let extras = Extras {
+            backlog: snap.backlog,
+            failures: snap.failures,
+            pool: snap.pool,
+        };
+        self.extras_cache
+            .insert(snap.project.clone(), extras.clone());
+        self.note_failures(&snap.project, &extras.failures);
         self.tasks = tasks;
         self.reservations = snap.reservations;
+        (self.backlog, self.failures, self.pool) = (extras.backlog, extras.failures, extras.pool);
         self.loaded_for = Some(snap.project);
         self.revision += 1;
         if self.selected.is_some_and(|id| self.task(id).is_none()) {
@@ -374,6 +439,25 @@ impl BoardStore {
         let mut ch = self.recompute();
         ch.board |= first | self.error.take().is_some();
         Some(ch)
+    }
+
+    /// Note the failed sends a read of `project` found: the first read of a project only
+    /// learns them (they show on their cards), a later one keeps the new ones to toast.
+    fn note_failures(&mut self, project: &str, failures: &[DispatchFailure]) {
+        let keys = failures.iter().map(failure_key);
+        match self.seen_failures.as_mut() {
+            Some((p, seen)) if p == project => {
+                let fresh = new_failures(seen, failures);
+                self.fresh_failures.extend(fresh.into_iter().cloned());
+                seen.extend(keys);
+            }
+            _ => self.seen_failures = Some((project.to_string(), keys.collect())),
+        }
+    }
+
+    /// The failed sends found since the last call, to toast once each.
+    pub fn take_fresh_failures(&mut self) -> Vec<DispatchFailure> {
+        std::mem::take(&mut self.fresh_failures)
     }
 
     /// How many board reads have applied.
@@ -401,6 +485,15 @@ impl BoardStore {
             board: true,
             ..BoardChanges::default()
         }
+    }
+
+    /// Show the backlog in the Open lane, or hide it.
+    pub fn set_show_backlog(&mut self, on: bool) -> BoardChanges {
+        if self.show_backlog == on {
+            return BoardChanges::default();
+        }
+        self.show_backlog = on;
+        self.recompute()
     }
 
     pub fn toggle_done_collapsed(&mut self) -> BoardChanges {
@@ -447,25 +540,54 @@ impl BoardStore {
         self.drag.as_ref()
     }
 
+    /// The sessions' states by worktree, and the ids of the cards sent and unclaimed.
+    fn lane_parts(&self) -> (HashMap<String, SessionState>, HashSet<i64>) {
+        let states = self
+            .inputs
+            .sessions
+            .iter()
+            .map(|(w, s)| (w.clone(), s.state))
+            .collect();
+        (states, sent_ids(&self.reservations))
+    }
+
+    /// Judge dropping task `t` on lane `key` with the rules' parts.
+    fn judge_with(
+        &self,
+        t: &TaskWithDeps,
+        key: &str,
+        parts: &(HashMap<String, SessionState>, HashSet<i64>),
+    ) -> Judgement {
+        let ctx = LaneCtx {
+            states: &parts.0,
+            tasks: &self.tasks,
+            sent: &parts.1,
+        };
+        let worktree = key != OPEN_LANE && key != DONE_LANE;
+        judge_lane(t, key, worktree, self.in_pool(key), &ctx)
+    }
+
     /// Each lane's decision for dropping `id` (`None` for a task not on the board).
     fn decisions_for(&self, id: i64) -> Option<HashMap<String, Decision>> {
         let t = self.task(id)?;
-        let s = &self.inputs.sessions;
-        let mut out: HashMap<String, Decision> = self
+        let parts = self.lane_parts();
+        let keys = self
             .inputs
             .worktree_names
             .iter()
-            .map(|w| (w.clone(), decide_lane(t, w, true, s)))
-            .collect();
-        out.insert(OPEN_LANE.into(), decide_lane(t, OPEN_LANE, false, s));
-        out.insert(DONE_LANE.into(), decide_lane(t, DONE_LANE, false, s));
-        Some(out)
+            .map(String::as_str)
+            .chain([OPEN_LANE, DONE_LANE]);
+        Some(
+            keys.map(|k| (k.to_string(), self.judge_with(t, k, &parts).decision))
+                .collect(),
+        )
     }
 
-    /// Pick up a card: every lane shows its decision. `None` for a terminal card or one
-    /// not on the board (neither can be dragged).
+    /// Pick up a card: every lane shows its decision. `None` for a terminal or backlog
+    /// card, or one not on the board (none can be dragged).
     pub fn begin_drag(&mut self, id: i64) -> Option<BoardChanges> {
-        if self.task(id)?.status.is_terminal() {
+        let t = self.task(id)?;
+        if t.status.is_terminal() || t.status == TaskStatus::Backlog {
             return None;
         }
         let decisions = self.decisions_for(id)?;
@@ -590,9 +712,13 @@ impl BoardStore {
     /// What dropping (or picking) `id` on lane `key` would do now, from the board and
     /// the sessions as they are: a menu built earlier may have gone stale.
     pub fn decision(&self, id: i64, key: &str) -> Option<Decision> {
+        self.judge(id, key).map(|j| j.decision)
+    }
+
+    /// [`Self::decision`] with the reason for a refusal.
+    pub fn judge(&self, id: i64, key: &str) -> Option<Judgement> {
         let t = self.task(id)?;
-        let worktree = key != OPEN_LANE && key != DONE_LANE;
-        Some(decide_lane(t, key, worktree, &self.inputs.sessions))
+        Some(self.judge_with(t, key, &self.lane_parts()))
     }
 
     // ── Dispatch menu ────────────────────────────────────────────────────────
@@ -611,13 +737,22 @@ impl BoardStore {
         self.patch_flags(&[old, id])
     }
 
-    /// The menu's targets for a card, from the rail's worktrees and sessions.
+    /// The menu for a card, from its state, the rail's worktrees and sessions, and the
+    /// dispatch pool.
     pub fn menu_model(&self, id: i64) -> Option<DispatchMenuModel> {
         let t = self.task(id)?;
+        let parts = self.lane_parts();
+        let ctx = LaneCtx {
+            states: &parts.0,
+            tasks: &self.tasks,
+            sent: &parts.1,
+        };
         Some(dispatch_menu_targets(
             t,
+            &self.shown(id),
             &self.inputs.worktree_names,
-            &self.inputs.sessions,
+            self.pool.as_deref(),
+            &ctx,
         ))
     }
 
@@ -660,13 +795,33 @@ impl BoardStore {
                 self.fly_in = None;
             }
         }
-        let lanes = build_lanes(
+        let (states, _) = self.lane_parts();
+        self.shown = card_states(
             &self.tasks,
+            &self.backlog,
             &self.inputs.worktree_names,
-            &self.inputs.sessions,
+            &states,
+            &self.reservations,
+            &self.failures,
+            self.pool.as_deref(),
         );
-        let front = front_reserved_by_worktree(&lanes);
-        let dispatched = dispatched_set(&self.reservations);
+        let lanes = if self.show_backlog && !self.backlog.is_empty() {
+            let all: Vec<TaskWithDeps> = self.tasks.iter().chain(&self.backlog).cloned().collect();
+            build_lanes(
+                &all,
+                &self.inputs.worktree_names,
+                &self.inputs.sessions,
+                true,
+            )
+        } else {
+            build_lanes(
+                &self.tasks,
+                &self.inputs.worktree_names,
+                &self.inputs.sessions,
+                false,
+            )
+        };
+        let can_dispatch = self.can_dispatch();
         // A drag in flight follows the board: its decisions are worked out again from
         // the card as it is now (gone: no lane takes it).
         if let Some(id) = self.drag.as_ref().map(|d| d.id) {
@@ -691,16 +846,18 @@ impl BoardStore {
                 worktree_lane: lane.kind == LaneKind::Worktree,
                 fly_in: self.fly_in.as_ref(),
                 actor: self.inputs.actor.is_some(),
+                can_dispatch,
             };
             let built: Vec<CardView> = tasks
                 .iter()
                 .map(|t| {
-                    let deco = card_decorators(t, lane, &front, &self.inputs.sessions, &dispatched);
-                    let state = card_state(t, &c, deco);
+                    let open = Shown::Open;
+                    let shown = self.shown.get(&t.id).unwrap_or(&open);
+                    let state = card_state(t, &c, shown);
                     let fly = fly_for(t, &c);
                     let content = match old.get(&t.id) {
-                        Some(o) if o.matches(t, state, fly) => Rc::clone(o),
-                        _ => Rc::new(CardContent::new(t, state, fly)),
+                        Some(o) if o.matches(t, state, shown, fly) => Rc::clone(o),
+                        _ => Rc::new(CardContent::new(t, state, shown, fly)),
                     };
                     CardView {
                         content,
@@ -748,6 +905,7 @@ impl BoardStore {
                         over: over(&lane.key),
                         tags: list(last.map(|l| &l.tags), tags),
                         selected_tags: list(last.map(|l| &l.selected_tags), active),
+                        backlog: Some((self.show_backlog, self.backlog.len())),
                     });
                 }
                 LaneKind::Done => {
@@ -766,6 +924,11 @@ impl BoardStore {
                     key: text(self.row(&lane.key).map(|r| &r.key), &lane.key),
                     label: text(self.row(&lane.key).map(|r| &r.label), &lane.label),
                     state: lane.state(),
+                    status: text(
+                        self.row(&lane.key).map(|r| &r.status),
+                        &row_status_text(lane, self.in_pool(&lane.key)),
+                    ),
+                    in_pool: self.in_pool(&lane.key),
                     empty_offline: lane.is_empty_offline,
                     cards: cards(lane, &lane.tasks, self.row(&lane.key).map(|r| &r.cards)),
                     flash: self.fly_in.as_ref().is_some_and(|f| f.worktree == lane.key),
@@ -800,6 +963,32 @@ impl BoardStore {
         self.rows = rows;
         ch
     }
+}
+
+/// A project's board besides its tasks and reservations, cached for a switch back.
+#[derive(Clone, Debug, Default)]
+struct Extras {
+    backlog: Vec<TaskWithDeps>,
+    failures: Vec<DispatchFailure>,
+    pool: Option<Vec<String>>,
+}
+
+/// A failed send's identity: its task, lane and time.
+pub type FailureKey = (i64, String, String);
+
+fn failure_key(f: &DispatchFailure) -> FailureKey {
+    (f.task_id, f.worktree.clone(), f.at.clone())
+}
+
+/// The failures in `now` not in `seen` (`newFailures`), so each failed send is toasted
+/// once, the auto-send's included.
+pub fn new_failures<'a>(
+    seen: &HashSet<FailureKey>,
+    now: &'a [DispatchFailure],
+) -> Vec<&'a DispatchFailure> {
+    now.iter()
+        .filter(|f| !seen.contains(&failure_key(f)))
+        .collect()
 }
 
 /// A card's flags from the selected card, the dragged card and the menu's card.
@@ -843,6 +1032,7 @@ pub fn board_inputs(
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::board::card::Phase;
     use keitora_surfaces::tasks::{Priority, Task};
 
     fn session(project: &str, wt: &str, state: SessionState) -> WorktreeSession {
@@ -877,6 +1067,7 @@ mod tests {
             project: project.into(),
             tasks,
             reservations: Vec::new(),
+            ..Default::default()
         }
     }
 
@@ -1011,7 +1202,8 @@ mod tests {
         let mut i = inputs("proj", Some("main"));
         i.sessions.get_mut("alpha").unwrap().state = SessionState::Offline;
         s.set_inputs(i);
-        assert_eq!(s.decision(1, "alpha"), Some(Decision::Invalid));
+        // An offline lane takes the card as pending.
+        assert_eq!(s.decision(1, "alpha"), Some(Decision::Queue));
     }
 
     #[test]
@@ -1152,7 +1344,7 @@ mod tests {
             vec![
                 task(1, TaskStatus::Open, None),
                 task(2, TaskStatus::Open, Some("main")),
-                task(3, TaskStatus::Active, Some("alpha")),
+                task(3, TaskStatus::Active, Some("bravo")),
                 blocked,
                 task(5, TaskStatus::Done, None),
             ],
@@ -1167,10 +1359,10 @@ mod tests {
         assert_eq!(ch.rows.len(), 3);
         assert!(ch.open && ch.done);
         let d = |s: &BoardStore, k: &str| s.row(k).unwrap().decision;
-        // main is busy, alpha idle, bravo another project's (offline here).
+        // main is busy, alpha idle, bravo another project's (offline here: pending).
         assert_eq!(d(&s, "main"), Some(Decision::Queue));
         assert_eq!(d(&s, "alpha"), Some(Decision::Dispatch));
-        assert_eq!(d(&s, "bravo"), Some(Decision::Invalid));
+        assert_eq!(d(&s, "bravo"), Some(Decision::Queue));
         assert_eq!(
             s.open_lane().unwrap().decision,
             Some(Decision::Invalid),
@@ -1189,12 +1381,12 @@ mod tests {
     #[test]
     fn refused_cards_are_invalid_everywhere_but_open() {
         let mut s = drag_board();
-        // Reserved on main: every worktree refuses it (main included); Open releases.
+        // Pending on main: a retry there, a move to alpha (free) or bravo; Open releases.
         s.begin_drag(2).unwrap();
-        assert!(s
-            .rows()
-            .iter()
-            .all(|r| r.decision == Some(Decision::Invalid)));
+        let d = |s: &BoardStore, k: &str| s.row(k).unwrap().decision;
+        assert_eq!(d(&s, "main"), Some(Decision::Queue));
+        assert_eq!(d(&s, "alpha"), Some(Decision::Dispatch));
+        assert_eq!(d(&s, "bravo"), Some(Decision::Queue));
         assert_eq!(s.open_lane().unwrap().decision, Some(Decision::Release));
         // Active, and blocked.
         for id in [3, 4] {
@@ -1440,15 +1632,15 @@ mod tests {
     }
 
     #[test]
-    fn the_four_card_cases_of_a_row() {
-        let mut queued = task(1, TaskStatus::Open, Some("main"));
-        queued.task.priority = Priority::Low;
+    fn every_card_shows_one_state_on_its_row() {
+        let mut low = task(1, TaskStatus::Open, Some("main"));
+        low.task.priority = Priority::Low;
         let mut s = BoardStore::new(false);
         s.set_inputs(inputs("proj", Some("main")));
         s.apply_snapshot(BoardSnapshot {
             project: "proj".into(),
             tasks: vec![
-                queued,
+                low,
                 task(2, TaskStatus::Open, Some("alpha")),
                 task(3, TaskStatus::Open, Some("alpha")),
                 task(4, TaskStatus::Active, Some("main")),
@@ -1457,6 +1649,13 @@ mod tests {
                 task_id: 3,
                 worktree: "alpha".into(),
             }],
+            failures: vec![DispatchFailure {
+                task_id: 2,
+                worktree: "alpha".into(),
+                reason: "could not send to @alpha (x); it stays pending".into(),
+                at: "t1".into(),
+            }],
+            ..Default::default()
         })
         .unwrap();
         let card = |key: &str, id: i64| {
@@ -1468,15 +1667,126 @@ mod tests {
                 .unwrap()
                 .clone()
         };
-        // Queued on a busy row.
-        assert!(card("main", 1).state.queued && !card("main", 1).state.ready);
-        // Front reserved on an idle row: ready (it outranks the sent one by id).
-        assert!(card("alpha", 2).state.ready);
+        // Pending on a busy row, behind main's active task.
+        let p = card("main", 1);
+        assert_eq!(p.state.phase, Phase::Pending);
+        assert_eq!(p.note.as_deref(), Some("@main is working on #4"));
+        // A failed send on alpha: Retry, its reason as the note.
+        let f = card("alpha", 2);
+        assert!(f.state.failed() && f.state.retry);
+        assert_eq!(
+            f.note.as_deref(),
+            Some("could not send to @alpha (x); it stays pending")
+        );
         // Sent.
-        assert!(card("alpha", 3).state.sent && !card("alpha", 3).state.queued);
-        // Active: neither reserved nor badged.
-        let active = card("main", 4);
-        let a = active.state;
-        assert!(!a.reserved && !a.queued && !a.claim && !a.release);
+        let sent = card("alpha", 3);
+        assert!(sent.state.emphasized && sent.state.phase == Phase::Sent);
+        // Active: neither reserved nor offering a button.
+        let a = card("main", 4).state;
+        assert_eq!(a.phase, Phase::Active);
+        assert!(!a.reserved && !a.claim && !a.release && !a.dispatch);
+    }
+
+    #[test]
+    fn the_backlog_shows_in_open_only_while_its_toggle_is_on() {
+        let mut s = loaded("proj", vec![task(1, TaskStatus::Open, None)]);
+        s.apply_snapshot(BoardSnapshot {
+            project: "proj".into(),
+            tasks: vec![task(1, TaskStatus::Open, None)],
+            backlog: vec![task(7, TaskStatus::Backlog, None)],
+            ..Default::default()
+        })
+        .unwrap();
+        let ids = |s: &BoardStore| -> Vec<i64> {
+            s.open_lane().unwrap().cards.iter().map(|c| c.id).collect()
+        };
+        assert_eq!(ids(&s), [1]);
+        assert_eq!(s.open_lane().unwrap().backlog, Some((false, 1)));
+        assert!(s.task(7).is_some(), "a backlog task is still known");
+        assert_eq!(s.shown(7), Shown::Backlog);
+        let ch = s.set_show_backlog(true);
+        assert!(ch.open);
+        assert_eq!(ids(&s), [1, 7], "after the open cards");
+        let b = s.open_lane().unwrap().cards[1].clone();
+        assert!(b.state.reopen && !b.state.drag);
+        assert!(s.begin_drag(7).is_none(), "a backlog card isn't dragged");
+        assert_eq!(s.open_lane().unwrap().backlog, Some((true, 1)));
+    }
+
+    #[test]
+    fn a_lane_outside_the_pool_refuses_a_drop_and_says_no_dispatch() {
+        let mut s = loaded("proj", vec![]);
+        s.apply_snapshot(BoardSnapshot {
+            project: "proj".into(),
+            tasks: vec![task(1, TaskStatus::Open, None)],
+            pool: Some(vec!["alpha".into()]),
+            ..Default::default()
+        })
+        .unwrap();
+        assert!(!s.in_pool("main") && s.in_pool("alpha") && s.can_dispatch());
+        assert_eq!(&*s.row("main").unwrap().status, "no dispatch");
+        assert!(!s.row("main").unwrap().in_pool);
+        assert_eq!(&*s.row("alpha").unwrap().status, "idle · ready");
+        let j = s.judge(1, "main").unwrap();
+        assert_eq!(j.decision, Decision::Invalid);
+        assert_eq!(
+            j.reason.as_deref(),
+            Some("@main is not in the dispatch pool, so it takes no tasks")
+        );
+        assert_eq!(s.decision(1, "alpha"), Some(Decision::Dispatch));
+        let m = s.menu_model(1).unwrap();
+        let wts: Vec<&str> = m.targets.iter().map(|t| t.worktree.as_str()).collect();
+        assert_eq!(wts, ["alpha"]);
+        assert!(m.auto);
+        // An empty pool: no one-click Dispatch.
+        s.apply_snapshot(BoardSnapshot {
+            project: "proj".into(),
+            tasks: vec![task(1, TaskStatus::Open, None)],
+            pool: Some(vec![]),
+            ..Default::default()
+        })
+        .unwrap();
+        assert!(!s.can_dispatch());
+        assert!(!s.open_lane().unwrap().cards[0].state.dispatch);
+        assert!(s.menu_model(1).unwrap().empty_pool);
+    }
+
+    fn failure(id: i64, at: &str) -> DispatchFailure {
+        DispatchFailure {
+            task_id: id,
+            worktree: "alpha".into(),
+            reason: "x".into(),
+            at: at.into(),
+        }
+    }
+
+    #[test]
+    fn new_failures_are_those_not_seen_by_task_lane_and_time() {
+        let seen: HashSet<FailureKey> = [(1, "alpha".to_string(), "t1".to_string())].into();
+        let now = [failure(1, "t1"), failure(1, "t2"), failure(2, "t1")];
+        let fresh: Vec<_> = new_failures(&seen, &now).into_iter().cloned().collect();
+        assert_eq!(fresh, [failure(1, "t2"), failure(2, "t1")]);
+    }
+
+    #[test]
+    fn a_failed_send_is_toasted_once_but_not_those_standing_at_the_first_read() {
+        let with = |f: Vec<DispatchFailure>| BoardSnapshot {
+            project: "proj".into(),
+            tasks: vec![task(1, TaskStatus::Open, Some("alpha"))],
+            failures: f,
+            ..Default::default()
+        };
+        let mut s = BoardStore::new(false);
+        s.set_inputs(inputs("proj", Some("main")));
+        s.apply_snapshot(with(vec![failure(1, "t1")])).unwrap();
+        assert!(
+            s.take_fresh_failures().is_empty(),
+            "standing: shown on its card"
+        );
+        s.apply_snapshot(with(vec![failure(1, "t1")])).unwrap();
+        assert!(s.take_fresh_failures().is_empty(), "seen");
+        s.apply_snapshot(with(vec![failure(1, "t2")])).unwrap();
+        assert_eq!(s.take_fresh_failures(), [failure(1, "t2")]);
+        assert!(s.take_fresh_failures().is_empty(), "taken once");
     }
 }

@@ -135,6 +135,37 @@ pub(crate) fn set_worktrees(
     Ok(())
 }
 
+/// Put `worktree` of project `key` in or out of the dispatch pool (`dispatch = true | false`
+/// on its registry entry), then tell the rail and the board.
+pub(crate) fn set_worktree_dispatch(
+    s: &State,
+    key: &str,
+    worktree: &str,
+    dispatch: bool,
+) -> Result<(), BackendError> {
+    let pc = project(s, key)?;
+    if !pc.worktrees().iter().any(|w| w == worktree) {
+        return Err(BackendError::NotFound(format!("worktree {worktree}")));
+    }
+    let entries = pc.worktree_entries();
+    let registry = s.registry_for_write()?;
+    #[allow(clippy::disallowed_methods)] // through registry_for_write, the registry alone
+    let saved = keitora_tasks::UserConfig::update_at(registry, |user| {
+        user.set_worktree_dispatch_by_root(&pc.root, worktree, dispatch, &entries)
+            .then_some(())
+    })
+    .map_err(|e| failed(e.to_string()))?;
+    if saved.is_none() {
+        return Err(BackendError::NotFound(format!(
+            "no registry entry for {}",
+            pc.root.display()
+        )));
+    }
+    registry::emit_worktrees_changed(s);
+    s.send(Event::TasksChanged);
+    Ok(())
+}
+
 /// Create (or adopt) worktree `name` in project `key` and track it; gives its name.
 pub(crate) fn create_worktree(s: &State, key: &str, name: &str) -> Result<String, BackendError> {
     let pc = project(s, key)?;

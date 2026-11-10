@@ -53,6 +53,15 @@ pub enum LaunchEffect {
     },
 }
 
+/// What putting worktree `name` in (`on`) or out of the dispatch pool says.
+pub fn dispatch_pool_toast(name: &str, on: bool) -> String {
+    if on {
+        format!("@{name} now accepts dispatched tasks")
+    } else {
+        format!("@{name} no longer accepts dispatched tasks")
+    }
+}
+
 impl RailStore {
     /// Start `intent`: set what is pending while it runs, or refuse it.
     pub fn begin(&mut self, intent: &RailIntent) -> Begun {
@@ -191,6 +200,14 @@ impl RailStore {
                         "Removed {key} from the registry."
                     ))));
                 }
+                Some(e) => f.notices.push(Notice::failure(None, e)),
+            },
+            RailIntent::SetDispatch { name, dispatch, .. } => match done.error() {
+                None => f
+                    .notices
+                    .push(Notice::Toast(Toast::success(dispatch_pool_toast(
+                        &name, dispatch,
+                    )))),
                 Some(e) => f.notices.push(Notice::failure(None, e)),
             },
             RailIntent::TransferPreview { .. }

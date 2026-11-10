@@ -32,6 +32,8 @@ pub struct LaneModel {
     pub status: WorktreeStatus,
     /// The user terminated the session (only ever set on an available worktree).
     pub terminated: bool,
+    /// In the project's dispatch pool: it may receive dispatched tasks.
+    pub dispatch: bool,
     pub session_state: Option<SessionState>,
     /// Active group: from attention. Other groups: `Waiting` iff the session is waiting.
     pub attn: Option<AttentionKind>,
@@ -143,6 +145,7 @@ pub fn build_lane(
         cli: w.cli,
         status: w.status,
         terminated,
+        dispatch: w.dispatch,
         session_state: session.map(|s| s.state),
         attn,
         task,
@@ -438,6 +441,7 @@ mod tests {
             status: WorktreeStatus::Available,
             cli: CliKind::Claude,
             terminated: false,
+            dispatch: true,
         }
     }
 

@@ -135,6 +135,7 @@ impl ProjectFixture {
                 status: keitora_surfaces::WorktreeStatus::Available,
                 cli: keitora_surfaces::CliKind::Claude,
                 terminated: false,
+                dispatch: true,
             }],
             sessions: Vec::new(),
             active_tasks: Vec::new(),
@@ -152,6 +153,15 @@ impl ProjectFixture {
 
     pub fn resolved(&self) -> &str {
         self.resolved_name.as_deref().unwrap_or(&self.key)
+    }
+
+    /// The worktrees in the dispatch pool, in config order.
+    pub fn pool(&self) -> Vec<String> {
+        self.worktrees
+            .iter()
+            .filter(|w| w.dispatch)
+            .map(|w| w.name.clone())
+            .collect()
     }
 
     /// Derive the rail's view of the task store: `active_tasks` is each worktree's
@@ -409,6 +419,7 @@ fn generated(counts: &[usize], board: bool) -> Scenario {
                     status,
                     cli: [CliKind::Claude, CliKind::Codex, CliKind::Antigravity][i % 3],
                     terminated,
+                    dispatch: true,
                 });
                 if status != WorktreeStatus::Available {
                     continue;
@@ -789,7 +800,7 @@ mod tests {
         let rendered = format!("{:#?}", Scenario::large());
         assert_eq!(
             fnv1a(rendered.as_bytes()),
-            0x46d0_852f_7dc1_aeba,
+            0x0d78_bc7a_b454_8a2a,
             "len {}",
             rendered.len()
         );

@@ -29,6 +29,8 @@ pub const FONT_SIZE_KEY: &str = "termFontSize";
 pub const THEME_KEY: &str = "theme";
 /// The board's "show done" toggle (the earlier TypeScript app's `keitora.board.showDone`).
 pub const SHOW_DONE_KEY: &str = "boardShowDone";
+/// The board's Open-lane backlog toggle.
+pub const SHOW_BACKLOG_KEY: &str = "boardShowBacklog";
 /// The task inspector collapsed (React's `keitora:inspectorCollapsed`).
 pub const INSPECTOR_COLLAPSED_KEY: &str = "inspectorCollapsed";
 /// The window's saved state (`crate::shell::window_state::rules::SavedWindow`).
@@ -167,6 +169,16 @@ impl StateFile {
     /// Store the board's "show done".
     pub fn save_show_done(&self, on: bool) -> std::io::Result<()> {
         self.save_key(SHOW_DONE_KEY, serde_json::json!(on))
+    }
+
+    /// The Open lane's stored backlog toggle; off when nothing valid is stored.
+    pub fn load_show_backlog(&self) -> bool {
+        self.load_bool(SHOW_BACKLOG_KEY, false)
+    }
+
+    /// Store the Open lane's backlog toggle.
+    pub fn save_show_backlog(&self, on: bool) -> std::io::Result<()> {
+        self.save_key(SHOW_BACKLOG_KEY, serde_json::json!(on))
     }
 
     /// Whether the task inspector is collapsed when no task is selected.
@@ -362,6 +374,9 @@ pub mod tests {
         assert!(!f.load_show_done(), "a non-boolean reads as off");
         StateFile::memory().save_show_done(true).unwrap();
         assert!(!StateFile::memory().load_show_done());
+        assert!(!f.load_show_backlog(), "the backlog toggle is its own key");
+        f.save_show_backlog(true).unwrap();
+        assert!(f.load_show_backlog());
     }
 
     // The history window is read from its own key, clamped, and defaults to 500

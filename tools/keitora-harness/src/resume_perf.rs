@@ -602,6 +602,7 @@ mod tests {
                     status: *s,
                     cli: CliKind::Claude,
                     terminated: false,
+                    dispatch: true,
                 })
                 .collect(),
             sessions: Vec::new(),

@@ -73,6 +73,7 @@ use crate::folders;
 use crate::mock_diff::{ChangeSet, DiffRead, DiffWorld};
 use crate::mock_settings::SettingsWorld;
 use crate::scenario::{ProjectFixture, Scenario};
+use keitora_surfaces::card_state;
 use keitora_surfaces::clock::Clock;
 use keitora_surfaces::drive::DriveAction;
 use keitora_surfaces::format::format_utc;
@@ -168,6 +169,9 @@ pub enum ActionKind {
     DispatchApply,
     TaskClaim,
     TaskRelease,
+    TaskBacklog,
+    TaskReopen,
+    SetWorktreeDispatch,
     SetDiffBase,
     TaskDone,
     TaskUnclaim,
@@ -284,6 +288,17 @@ pub enum Action {
     },
     TaskRelease {
         id: i64,
+    },
+    TaskBacklog {
+        id: i64,
+    },
+    TaskReopen {
+        id: i64,
+    },
+    SetWorktreeDispatch {
+        key: String,
+        worktree: String,
+        dispatch: bool,
     },
     SetDiffBase {
         key: String,
@@ -421,6 +436,9 @@ impl Action {
             Action::DispatchApply { .. } => ActionKind::DispatchApply,
             Action::TaskClaim { .. } => ActionKind::TaskClaim,
             Action::TaskRelease { .. } => ActionKind::TaskRelease,
+            Action::TaskBacklog { .. } => ActionKind::TaskBacklog,
+            Action::TaskReopen { .. } => ActionKind::TaskReopen,
+            Action::SetWorktreeDispatch { .. } => ActionKind::SetWorktreeDispatch,
             Action::SetDiffBase { .. } => ActionKind::SetDiffBase,
             Action::TaskDone { .. } => ActionKind::TaskDone,
             Action::TaskUnclaim { .. } => ActionKind::TaskUnclaim,
@@ -1209,6 +1227,7 @@ impl State {
                     status: WorktreeStatus::Available,
                     cli: CliKind::Claude,
                     terminated: false,
+                    dispatch: true,
                 },
             })
             .collect();
@@ -1243,6 +1262,7 @@ impl State {
             status: WorktreeStatus::Available,
             cli: CliKind::Claude,
             terminated: false,
+            dispatch: true,
         });
         self.events.push(Event::WorktreesChanged);
         Ok(name)
@@ -1847,20 +1867,25 @@ impl State {
                 project: String::new(),
                 tasks: Vec::new(),
                 reservations: Vec::new(),
+                backlog: Vec::new(),
+                failures: Vec::new(),
+                pool: None,
             });
         }
         let p = &self.projects[self.board_idx()?];
-        let tasks: Vec<TaskWithDeps> = p
+        let (backlog, tasks): (Vec<TaskWithDeps>, Vec<TaskWithDeps>) = p
             .tasks
             .iter()
             .flatten()
-            .filter(|t| t.status != TaskStatus::Backlog)
             .cloned()
-            .collect();
+            .partition(|t| t.status == TaskStatus::Backlog);
         Ok(BoardSnapshot {
             project: p.resolved().to_string(),
             tasks,
             reservations: p.reservations.clone(),
+            backlog,
+            failures: Vec::new(),
+            pool: Some(p.pool()),
         })
     }
 
@@ -1913,8 +1938,57 @@ impl State {
         .map(BackendError::Invalid)
     }
 
+    /// The lane a one-click Dispatch of task `id` of project `i` goes to, as the live
+    /// backend picks it (`keitora_tasks::dispatch::auto_pick`), with the Demo's lanes in
+    /// config order and no dispatch history.
+    fn auto_pick(&self, i: usize, id: i64) -> BackendResult<String> {
+        use keitora_tasks::dispatch::{pick_worktree, PoolLane, EMPTY_POOL_REFUSAL};
+        let p = &self.projects[i];
+        let pool = p.pool();
+        let empty = || BackendError::Invalid(EMPTY_POOL_REFUSAL.to_string());
+        if pool.is_empty() {
+            return Err(empty());
+        }
+        let t = self.task(i, id)?;
+        if let Some(here) = t
+            .assigned_to
+            .as_deref()
+            .filter(|a| t.status == TaskStatus::Open && pool.iter().any(|w| w == a))
+        {
+            return Ok(here.to_string());
+        }
+        let tasks: Vec<TaskWithDeps> = p.tasks.iter().flatten().cloned().collect();
+        let sent = card_state::sent_ids(&p.reservations);
+        let lanes: Vec<PoolLane> = pool
+            .iter()
+            .map(|w| {
+                let state = p
+                    .sessions
+                    .iter()
+                    .find(|s| s.worktree == *w)
+                    .map(|s| s.state);
+                PoolLane {
+                    worktree: w.clone(),
+                    free: self.connected()
+                        && card_state::lane_hold(&tasks, w, state, &sent).is_none(),
+                    queue_len: card_state::lane_queue(&tasks, w, &sent).len(),
+                    last_dispatched: None,
+                }
+            })
+            .collect();
+        pick_worktree(&lanes)
+            .map(|l| l.worktree.clone())
+            .ok_or_else(empty)
+    }
+
     fn dispatch(&mut self, worktree: &str, id: i64) -> BackendResult<DispatchOutcome> {
         let i = self.board_idx()?;
+        let picked = if worktree.is_empty() {
+            Some(self.auto_pick(i, id)?)
+        } else {
+            None
+        };
+        let worktree = picked.as_deref().unwrap_or(worktree);
         let resolved = self.projects[i].resolved().to_string();
         let worktrees = &self.projects[i].worktrees;
         // A name outside the configured worktrees is unknown; with none configured, any
@@ -1922,6 +1996,11 @@ impl State {
         let names: Vec<String> = worktrees.iter().map(|w| w.name.clone()).collect();
         if let Some(why) = rules::unknown_worktree_refusal(worktree, &names) {
             return Err(BackendError::Invalid(why));
+        }
+        if worktrees.iter().any(|w| w.name == worktree && !w.dispatch) {
+            return Err(BackendError::Invalid(
+                keitora_tasks::dispatch::pool_refusal(worktree),
+            ));
         }
         let (terminated, available) = worktrees
             .iter()
@@ -1939,9 +2018,22 @@ impl State {
             return Ok(DispatchOutcome {
                 dispatched: true,
                 reason: Some(ALREADY_DISPATCHED.to_string()),
+                worktree: Some(worktree.to_string()),
             });
         }
-        if let Some(e) = Self::reserve_refusal(t, worktree) {
+        // A card pending (assigned, not yet sent) on another lane moves here.
+        let sent_any = self.projects[i]
+            .reservations
+            .iter()
+            .any(|r| r.task_id == id);
+        let moving = t.status == TaskStatus::Open
+            && !sent_any
+            && t.assigned_to.as_deref().is_some_and(|a| a != worktree);
+        let mut probe = t.clone();
+        if moving {
+            probe.task.assigned_to = None;
+        }
+        if let Some(e) = Self::reserve_refusal(&probe, worktree) {
             return Err(e);
         }
         let title = t.title.clone();
@@ -1959,6 +2051,7 @@ impl State {
             return Ok(DispatchOutcome {
                 dispatched: false,
                 reason: Some(rules::queued_reason(worktree, terminated)),
+                worktree: Some(worktree.to_string()),
             });
         }
         // Inject: the prompt is typed, the agent starts a turn, and it claims the task a
@@ -1988,6 +2081,7 @@ impl State {
         Ok(DispatchOutcome {
             dispatched: true,
             reason: None,
+            worktree: Some(worktree.to_string()),
         })
     }
 
@@ -2032,6 +2126,55 @@ impl State {
         self.forget_dispatch(i, id);
         self.log(i, id, WRITER, "released", "");
         self.tasks_changed(i);
+        Ok(())
+    }
+
+    /// Move task `id` to the backlog: off its lane, never dispatched.
+    fn backlog(&mut self, id: i64) -> BackendResult<()> {
+        let i = self.board_idx()?;
+        self.found(i, id)?;
+        self.edit_task(i, id, |t| {
+            t.task.assigned_to = None;
+            t.task.status = TaskStatus::Backlog;
+        });
+        self.forget_dispatch(i, id);
+        self.log(i, id, WRITER, "status_changed", "backlog");
+        self.tasks_changed(i);
+        Ok(())
+    }
+
+    /// Bring backlog task `id` back to open.
+    fn reopen(&mut self, id: i64) -> BackendResult<()> {
+        let i = self.board_idx()?;
+        let t = self.task(i, id)?;
+        if t.status != TaskStatus::Backlog {
+            return Err(BackendError::Invalid(format!(
+                "task #{id} is {}, not in the backlog",
+                t.status.as_str()
+            )));
+        }
+        self.edit_task(i, id, |t| t.task.status = TaskStatus::Open);
+        self.log(i, id, WRITER, "status_changed", "open");
+        self.tasks_changed(i);
+        Ok(())
+    }
+
+    /// Put `worktree` of project `key` in or out of the dispatch pool.
+    fn set_worktree_dispatch(
+        &mut self,
+        key: &str,
+        worktree: &str,
+        dispatch: bool,
+    ) -> BackendResult<()> {
+        let i = self.idx_by_key(key)?;
+        let wt = self.projects[i]
+            .worktrees
+            .iter_mut()
+            .find(|w| w.name == worktree)
+            .ok_or_else(|| BackendError::NotFound(format!("worktree {worktree}")))?;
+        wt.dispatch = dispatch;
+        self.events.push(Event::WorktreesChanged);
+        self.events.push(Event::TasksChanged);
         Ok(())
     }
 

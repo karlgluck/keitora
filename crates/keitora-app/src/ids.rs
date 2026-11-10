@@ -193,9 +193,19 @@ pub fn card(id: i64) -> SharedString {
     format!("card:{id}").into()
 }
 
-/// A ready card's `Dispatch ↵` button.
+/// A card's one-click Dispatch button.
 pub fn card_dispatch(id: i64) -> SharedString {
     format!("card-dispatch:{id}").into()
+}
+
+/// A failed card's Retry button.
+pub fn card_retry(id: i64) -> SharedString {
+    format!("card-retry:{id}").into()
+}
+
+/// A backlog card's Reopen button.
+pub fn card_reopen(id: i64) -> SharedString {
+    format!("card-reopen:{id}").into()
 }
 
 /// A card's Claim button.
@@ -213,7 +223,8 @@ pub fn card_caret(id: i64) -> SharedString {
     format!("card-caret:{id}").into()
 }
 
-/// One of a card's badges (`sent`, `queued`, `done`, `blocked`, `more`, `fly`).
+/// One of a card's badges: its state chip (`pending`, `failed`, `sent`, `active`,
+/// `backlog`), `done`, `blocked`, `note` (a pending card's reason) or `fly`.
 pub fn card_badge(id: i64, kind: &str) -> SharedString {
     format!("card-{kind}:{id}").into()
 }
@@ -233,6 +244,8 @@ pub const BOARD_SHOW_DONE: &str = "board-show-done";
 pub const BOARD_NEW: &str = "board-new";
 /// The Done lane's collapse toggle.
 pub const BOARD_DONE_TOGGLE: &str = "board-done-toggle";
+/// The Open lane's backlog toggle.
+pub const BOARD_BACKLOG_TOGGLE: &str = "board-backlog-toggle";
 /// The lifted copy of a dragged card.
 pub const CARD_DRAG_PREVIEW: &str = "card-drag-preview";
 /// The Open lane's tag filter: its trigger (the popover's id), the search field's

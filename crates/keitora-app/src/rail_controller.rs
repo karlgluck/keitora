@@ -68,6 +68,12 @@ pub enum RailIntent {
     },
     /// Restart the daemon, or restart herdr onto its new binary (`finish`).
     RestartDaemon { finish: bool },
+    /// Put a worktree of project `key` in (`dispatch`) or out of the dispatch pool.
+    SetDispatch {
+        key: String,
+        name: String,
+        dispatch: bool,
+    },
 }
 
 /// The typed result of an intent's call.
@@ -219,6 +225,11 @@ impl RailController {
                 .map(|r| Done::Deps(r.map(Box::new)))
                 .boxed(),
             RailIntent::RestartDaemon { finish: false } => unit(k.sessions.daemon_restart()),
+            RailIntent::SetDispatch {
+                key,
+                name,
+                dispatch,
+            } => unit(k.projects.set_worktree_dispatch(key, name, *dispatch)),
         };
         async move {
             Settled {

@@ -1418,6 +1418,7 @@ mod tests {
             status,
             cli: CliKind::Claude,
             terminated: false,
+            dispatch: true,
         }
     }
 

@@ -141,16 +141,23 @@ keitora task done <id>             # finish it, and see what it unblocked
 With the app running, a script can also dispatch and monitor work without the board:
 
 ```sh
-keitora task dispatch <id> --worktree alpha --wait 30  # send it to alpha's idle session now
+keitora task dispatch <id> --worktree alpha --wait 30  # put it on alpha's lane; sent once alpha is free
+keitora task dispatch <id> --wait 30                   # let the app pick a lane from the dispatch pool
+keitora task reopen <id>                               # bring a backlog task back (alias: unbacklog)
 keitora task watch --json                              # stream session and dispatch changes
 ```
 
-`task dispatch` asks the app to send the task to that worktree's session right away, the same way a
-drag onto an idle lane does. It only works on an idle session: a busy, waiting or offline one is
-refused and nothing is reserved (the board is the queue, and dispatch never starts an agent). The
-app picks up requests for any project in its registry, active or not (see
-[When a request isn't picked up](#when-a-request-isnt-picked-up)). Add `--until-claimed` to keep
-waiting, within `--wait`, until the agent in that worktree has claimed the task.
+`task dispatch` asks the app to dispatch the task the same way a drop on the board does: the task
+is assigned to the worktree's lane at once, and sent to its session when the lane is free (the
+agent is idle, has no active task, and nothing sent to it is still unclaimed) and the task is at the
+front of the lane. Until then it is pending there, and the app sends it by itself later (dispatch
+never starts an agent). Without `--worktree` the app picks a lane from the dispatch pool: an idle
+one first (the least recently dispatched), else the one with the shortest queue. A worktree's
+menu in the app takes it in or out of the pool; the project's main checkout starts out of it. A
+backlog task is never dispatched. The app picks up requests for any project in its registry,
+active or not (see [When a request isn't picked up](#when-a-request-isnt-picked-up)). Add
+`--until-claimed` to keep waiting, within `--wait`, until the agent in that worktree has claimed
+the task.
 
 If `keitora` isn't on your `PATH`, the app offers to install it for you.
 

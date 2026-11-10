@@ -40,8 +40,17 @@ pub trait Tasks: Send + Sync {
     /// Force-release a task, whoever holds it: unassigned and `open` again. Refused for
     /// done, cancelled and backlog tasks.
     fn task_release(&self, id: i64) -> BackendFuture<()>;
-    /// Reserve a task to `worktree`, and inject it when the worktree is idle (otherwise it
-    /// stays queued there). Refused when the task is assigned elsewhere, blocked or not
-    /// open.
+    /// Assign a task to `worktree`'s lane at once, then send the lane's front pending card
+    /// when the lane is free (otherwise the task waits there, pending; the backend sends it
+    /// once the lane frees up). An empty `worktree` is a one-click Dispatch: the backend
+    /// picks a lane from the dispatch pool (an idle one first, least recently dispatched;
+    /// else the shortest queue) and says which in the outcome's `worktree`. Refused when
+    /// the lane is outside the dispatch pool, or the task is blocked, not open, or already
+    /// sent elsewhere; a card pending on another lane moves.
     fn dispatch_apply(&self, worktree: &str, task_id: i64) -> BackendFuture<DispatchOutcome>;
+    /// Move a task to the backlog: off its lane, hidden from the board unless the backlog
+    /// is shown, never dispatched or auto-picked.
+    fn task_backlog(&self, id: i64) -> BackendFuture<()>;
+    /// Bring a backlog task back to `open`. Refused for a task not in the backlog.
+    fn task_reopen(&self, id: i64) -> BackendFuture<()>;
 }

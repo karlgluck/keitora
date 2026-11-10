@@ -39,4 +39,9 @@ pub trait Projects: Send + Sync {
     /// Create a git worktree named `name` in project `key` and track it. Returns its name.
     /// Refused for an empty or invalid name or one already configured.
     fn create_worktree(&self, key: &str, name: &str) -> BackendFuture<String>;
+    /// Put `worktree` of project `key` in or out of the dispatch pool (`dispatch = true |
+    /// false` on its registry entry). Outside it, a lane takes no dispatches and is never
+    /// auto-picked.
+    fn set_worktree_dispatch(&self, key: &str, worktree: &str, dispatch: bool)
+        -> BackendFuture<()>;
 }
