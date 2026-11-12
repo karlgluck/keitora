@@ -767,8 +767,13 @@ impl FocusShell {
         if let Some(board) = &self.board {
             return board.clone();
         }
-        let (rail, keitora, state) = (self.rail.clone(), self.keitora.clone(), self.state.clone());
-        let board = cx.new(|cx| BoardView::new(rail, keitora, state, cx));
+        let (rail, keitora, state, links) = (
+            self.rail.clone(),
+            self.keitora.clone(),
+            self.state.clone(),
+            self.links.clone(),
+        );
+        let board = cx.new(|cx| BoardView::new(rail, keitora, state, links, cx));
         self.board = Some(board.clone());
         board
     }

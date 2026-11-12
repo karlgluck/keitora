@@ -6,7 +6,8 @@
 //! A worktree lane is the queue: its front *pending* card (open, assigned there, not yet
 //! sent, not blocked; highest priority first, then lowest id) is typed into the lane's
 //! session only when the lane is free (live and idle, nothing active, no sent card waiting
-//! for its claim). Every card shows one [`CardState`] ([`card_states`]).
+//! for its claim). A card in review stays on its lane but doesn't hold it: its agent is
+//! done. Every card shows one [`CardState`] ([`card_states`]).
 
 use std::collections::{HashMap, HashSet};
 
@@ -59,6 +60,9 @@ pub enum CardState {
     Sent { worktree: String },
     /// Claimed: an agent works on it.
     Active { worktree: Option<String> },
+    /// Its agent finished: it waits on a human to review it and mark it done. It keeps its
+    /// lane without holding it.
+    Review { worktree: Option<String> },
     /// Waits on unfinished tasks.
     Blocked { by: Vec<i64> },
     /// Done or cancelled.
@@ -170,6 +174,9 @@ pub fn card_states(
             TaskStatus::Done | TaskStatus::Cancelled => CardState::Done,
             TaskStatus::Backlog => CardState::Backlog,
             TaskStatus::Active => CardState::Active {
+                worktree: t.task.assigned_to.clone(),
+            },
+            TaskStatus::Review => CardState::Review {
                 worktree: t.task.assigned_to.clone(),
             },
             TaskStatus::Open if t.is_blocked() => CardState::Blocked {
@@ -392,6 +399,45 @@ mod tests {
         assert_eq!(states.len(), 8);
     }
 
+    /// A card in review shows as review on its worktree and sits on the lane without
+    /// holding it: the next card there is up next, not held behind it.
+    #[test]
+    fn a_card_in_review_keeps_its_lane_without_holding_it() {
+        let tasks = vec![
+            task(6, TaskStatus::Review, Some("a"), Priority::Normal, vec![]),
+            open(7, Some("a")),
+        ];
+        let none = HashSet::new();
+        assert_eq!(
+            lane_hold(&tasks, "a", Some(SessionState::Idle), &none),
+            None
+        );
+        assert_eq!(lane_queue(&tasks, "a", &none), vec![7]);
+        let states = card_states(
+            &tasks,
+            &[],
+            &["a".to_string()],
+            &sessions(&[("a", SessionState::Idle)]),
+            &[],
+            &[],
+            None,
+        );
+        assert_eq!(
+            states[&6],
+            CardState::Review {
+                worktree: Some("a".into())
+            }
+        );
+        assert_eq!(
+            states[&7],
+            CardState::Pending {
+                worktree: "a".into(),
+                reason: "pending: next on @a".into(),
+                failure: None,
+            }
+        );
+    }
+
     #[test]
     fn a_card_on_a_lane_outside_the_pool_says_it_is_never_sent() {
         let pool = ["a".to_string()];
@@ -486,6 +532,7 @@ mod tests {
             task(4, TaskStatus::Open, Some("a"), Priority::Low, vec![]),
             task(6, TaskStatus::Active, Some("b"), Priority::Urgent, vec![]),
             open(8, Some("c")),
+            task(10, TaskStatus::Review, Some("c"), Priority::Urgent, vec![]),
         ];
         let store_rows: Vec<keitora_tasks::TaskWithDeps> = rows
             .iter()

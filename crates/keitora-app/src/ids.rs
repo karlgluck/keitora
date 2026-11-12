@@ -208,6 +208,16 @@ pub fn card_reopen(id: i64) -> SharedString {
     format!("card-reopen:{id}").into()
 }
 
+/// A card in review's Mark done button.
+pub fn card_mark_done(id: i64) -> SharedString {
+    format!("card-mark-done:{id}").into()
+}
+
+/// A card in review's PR link.
+pub fn card_pr(id: i64) -> SharedString {
+    format!("card-pr:{id}").into()
+}
+
 /// A card's Claim button.
 pub fn card_claim(id: i64) -> SharedString {
     format!("card-claim:{id}").into()
@@ -391,6 +401,7 @@ pub const INSPECTOR_ACTIVITY: &str = "inspector-activity";
 pub const INSPECTOR_ERROR: &str = "inspector-error";
 pub const INSPECTOR_CLAIM: &str = "inspector-claim";
 pub const INSPECTOR_DONE: &str = "inspector-done";
+pub const INSPECTOR_MARK_DONE: &str = "inspector-mark-done";
 pub const INSPECTOR_UNCLAIM: &str = "inspector-unclaim";
 pub const INSPECTOR_EDIT: &str = "inspector-edit";
 pub const INSPECTOR_DELETE: &str = "inspector-delete";

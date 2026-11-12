@@ -346,6 +346,9 @@ fn a_launch_runs_the_cli_in_the_worktree_with_the_home_s_pane_env() {
     assert!(env
         .iter()
         .all(|(k, _)| k != "PATH" && !k.starts_with("HERDR_")));
+    // An agent's pane carries the marker the `keitora` CLI reads (a shell's doesn't: see
+    // `real_projects_open_a_shell_in_any_worktree_and_run_nothing_else`).
+    assert_eq!(get(keitora_tasks::AGENT_ENV), OsString::from("1"));
     // Bound for the pane source, live in the store, idle and confirmed on the rail.
     let binding = b.session_map().unwrap().get("proj", W).unwrap();
     assert_eq!((binding.pane_id.as_str(), binding.gen), ("p1", 1));

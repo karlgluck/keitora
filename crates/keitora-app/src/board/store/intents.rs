@@ -57,14 +57,17 @@ impl BoardStore {
                     ..BoardBegun::default()
                 };
             }
-            BoardIntent::Claim { .. } if self.inputs.actor.is_none() => {
+            BoardIntent::Claim { .. } | BoardIntent::MarkDone { .. }
+                if self.inputs.actor.is_none() =>
+            {
                 return BoardBegun::default();
             }
             BoardIntent::Claim { id, .. }
             | BoardIntent::Release { id }
             | BoardIntent::Dispatch { id, .. }
             | BoardIntent::Backlog { id }
-            | BoardIntent::Reopen { id } => *id,
+            | BoardIntent::Reopen { id }
+            | BoardIntent::MarkDone { id, .. } => *id,
         };
         // A second call for a task while one is in flight is ignored.
         if !self.inflight.insert(id) {
@@ -141,13 +144,18 @@ impl BoardStore {
                 self.inflight.remove(&id);
                 self.moved(r, format!("Reopened #{id}"), &mut f);
             }
+            (BoardIntent::MarkDone { id, .. }, BoardDone::MarkedDone(r)) => {
+                self.inflight.remove(&id);
+                self.moved(r, format!("Marked #{id} done"), &mut f);
+            }
             // A result never meets another intent's kind (the controller pairs them).
             _ => {}
         }
         f
     }
 
-    /// A backlog move settled: a toast and a read on success, the error otherwise.
+    /// A backlog move or a mark done settled: a toast and a read on success, the error
+    /// otherwise.
     fn moved(
         &mut self,
         r: Result<(), keitora_surfaces::BackendError>,

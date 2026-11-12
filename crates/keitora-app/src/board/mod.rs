@@ -93,10 +93,12 @@ use keitora_surfaces::{Event, Keitora, Tasks};
 use crate::assets::{icon, MONO_FONT, UI_FONT};
 use crate::dialog::{self, task_form};
 use crate::drag::{autoscroll_step, cancel_orphan_drag, scrolled_offset, AutoScroll};
+use crate::focus::links::{LinkOpeners, PaneLinkOpener, Request};
 use crate::ids;
 use crate::rail::{RailEvent, RailView};
 use crate::state_file::StateFile;
 use crate::theme::{hsla, BoardColors, RailTheme};
+use keitora_terminal::opener::Opener;
 
 use card::{CardDrag, CardHooks, CardPreview, CardView, MenuSlot, Primary, WindowMeasure};
 use controller::{BoardController, BoardDone, BoardIntent};
@@ -196,6 +198,8 @@ pub struct BoardView {
     refocus: Option<(FocusHandle, FocusHandle)>,
     /// The task inspector beside the board.
     inspector: Entity<InspectorView>,
+    /// The run's link opener: a card in review opens its PR through it.
+    links: LinkOpeners,
     _inspector_sub: Subscription,
     _rail_sub: Subscription,
     _events: Task<()>,
@@ -206,6 +210,7 @@ impl BoardView {
         rail: Entity<RailView>,
         keitora: Keitora,
         state: StateFile,
+        links: LinkOpeners,
         cx: &mut Context<Self>,
     ) -> Self {
         let mut store = BoardStore::new(state.load_show_done());
@@ -286,6 +291,7 @@ impl BoardView {
             menu_stale: false,
             refocus: None,
             inspector,
+            links,
             _inspector_sub: inspector_sub,
             _rail_sub: rail_sub,
             _events: pump,
@@ -524,6 +530,32 @@ impl BoardView {
     /// Bring a backlog task back to Open.
     pub fn reopen(&mut self, id: i64, cx: &mut Context<Self>) {
         self.act(BoardIntent::Reopen { id }, cx);
+    }
+
+    /// Open the PR of a card in review through the run's opener; a failure toasts.
+    pub fn open_pr(&mut self, id: i64, cx: &mut Context<Self>) {
+        let Some(url) = self.store.task(id).and_then(|t| t.pr_url.clone()) else {
+            return;
+        };
+        let opener = PaneLinkOpener::new(&self.links, None);
+        match opener.open_url(&url) {
+            Ok(()) => {
+                for req in opener.take() {
+                    if let Request::Url(u) = req {
+                        cx.open_url(&u);
+                    }
+                }
+            }
+            Err(e) => {
+                crate::toast::error(cx, format!("Could not open the PR of #{id}: {e}"));
+            }
+        }
+    }
+
+    /// Mark a task in review done: the human's step once the agent's work is reviewed.
+    pub fn mark_done(&mut self, id: i64, cx: &mut Context<Self>) {
+        let actor = self.store.inputs().actor.clone().unwrap_or_default();
+        self.act(BoardIntent::MarkDone { id, actor }, cx);
     }
 
     /// `b`: move the selected card to the backlog, or reopen it (nothing for a done card).
@@ -922,8 +954,8 @@ impl BoardView {
     }
 
     /// Enter on the selected card: what its visible primary action does (one-click
-    /// Dispatch on an open card, Retry on a failed one, Reopen on a backlog one, Claim
-    /// where Claim shows), else nothing. Release is never on Enter (it stays in the menu).
+    /// Dispatch on an open card, Retry on a failed one, Reopen on a backlog one, Mark done
+    /// on one in review, Claim where Claim shows), else nothing. Release is never on Enter (it stays in the menu).
     fn enter_selected(&mut self, cx: &mut Context<Self>) {
         let Some(id) = self.store.selected() else {
             return;
@@ -932,6 +964,7 @@ impl BoardView {
             Some(Primary::Dispatch) => self.dispatch_auto(id, cx),
             Some(Primary::Retry) => self.dispatch_in_place(id, cx),
             Some(Primary::Reopen) => self.reopen(id, cx),
+            Some(Primary::MarkDone) => self.mark_done(id, cx),
             Some(Primary::Claim) => self.claim(id, cx),
             None => {}
         }
@@ -1489,6 +1522,8 @@ fn card_hooks(
         dispatch: run(BoardView::dispatch_auto),
         retry: run(BoardView::dispatch_in_place),
         reopen: run(BoardView::reopen),
+        mark_done: run(BoardView::mark_done),
+        open_pr: run(BoardView::open_pr),
         menu,
         drag,
         menu_slot,

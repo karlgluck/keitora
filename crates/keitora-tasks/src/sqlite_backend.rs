@@ -121,19 +121,15 @@ fn add_column(conn: &Connection, table: &str, column: &str, decl: &str) -> rusql
     }
 }
 
-/// Create the full schema if absent. Shared by both [`SqliteBackend::open`] and
-/// `LocalStore::open` so each handle sees every table when pointed at the same DB
-/// file (WAL-safe concurrent opens). The DDL is `CREATE … IF NOT EXISTS`, so
-/// running it from both opens is idempotent.
-pub(crate) fn init_schema(conn: &Connection) -> rusqlite::Result<()> {
-    conn.execute_batch(
-        r#"
-        CREATE TABLE IF NOT EXISTS tasks (
+/// The `tasks` table's DDL under a given name, so [`init_schema`]'s CHECK upgrade builds
+/// its replacement from the same text.
+const TASKS_DDL: &str = "
+        CREATE TABLE IF NOT EXISTS {name} (
           id INTEGER PRIMARY KEY AUTOINCREMENT,
           title TEXT NOT NULL,
           description TEXT NOT NULL DEFAULT '',
           status TEXT NOT NULL DEFAULT 'open'
-            CHECK(status IN ('open', 'active', 'backlog', 'done', 'cancelled')),
+            CHECK(status IN ('open', 'active', 'review', 'backlog', 'done', 'cancelled')),
           priority TEXT NOT NULL DEFAULT 'normal'
             CHECK(priority IN ('low', 'normal', 'high', 'urgent')),
           assigned_to TEXT DEFAULT NULL,
@@ -144,6 +140,27 @@ pub(crate) fn init_schema(conn: &Connection) -> rusqlite::Result<()> {
           created_at TEXT NOT NULL DEFAULT (datetime('now')),
           updated_at TEXT NOT NULL DEFAULT (datetime('now'))
         );
+";
+
+fn tasks_ddl(name: &str) -> String {
+    TASKS_DDL.replace("{name}", name)
+}
+
+/// Every `tasks` column, copied by name when its CHECK is upgraded.
+const TASKS_COLUMN_NAMES: &str = "id, title, description, status, priority, assigned_to, \
+     created_by, tags, branch, pr_url, created_at, updated_at";
+
+/// Create the full schema if absent. Shared by both [`SqliteBackend::open`] and
+/// `LocalStore::open` so each handle sees every table when pointed at the same DB
+/// file (WAL-safe concurrent opens). The DDL is `CREATE … IF NOT EXISTS`, so
+/// running it from both opens is idempotent.
+pub(crate) fn init_schema(conn: &Connection) -> rusqlite::Result<()> {
+    conn.execute_batch(&tasks_ddl("tasks"))?;
+    // One created before the `review` status rejects it; rebuild it with the new CHECK.
+    // Before the index and trigger DDL below, which recreate what the drop removed.
+    rebuild_tasks_for_check(conn)?;
+    conn.execute_batch(
+        r#"
         CREATE INDEX IF NOT EXISTS idx_tasks_status ON tasks(status);
         CREATE INDEX IF NOT EXISTS idx_tasks_assigned ON tasks(assigned_to);
         CREATE INDEX IF NOT EXISTS idx_tasks_status_assigned ON tasks(status, assigned_to);
@@ -270,9 +287,13 @@ const DRIVE_REQUESTS_MARKER: &str = "'wake'";
 /// Text `resume_sessions`' current CREATE statement holds: its `cli` CHECK allows Antigravity.
 const RESUME_SESSIONS_MARKER: &str = "'antigravity'";
 
+/// Text `tasks`' current CREATE statement holds: its `status` CHECK allows `review`.
+const TASKS_MARKER: &str = "'review'";
+
 /// The tables whose CHECK constraint [`init_schema`] rebuilds, with the text their current
 /// CREATE statement holds: part of a DB's schema version (`crate::existing`).
-pub(crate) const CHECK_MARKERS: [(&str, &str); 2] = [
+pub(crate) const CHECK_MARKERS: [(&str, &str); 3] = [
+    ("tasks", TASKS_MARKER),
     ("drive_requests", DRIVE_REQUESTS_MARKER),
     ("resume_sessions", RESUME_SESSIONS_MARKER),
 ];
@@ -356,6 +377,30 @@ fn rebuild_for_check(conn: &Connection, t: &TableRebuild<'_>) -> rusqlite::Resul
             Err(e)
         }
     }
+}
+
+/// [`rebuild_for_check`] for `tasks`, which `task_deps` and `task_log` reference with
+/// `ON DELETE CASCADE`: foreign keys are off for the swap so dropping the old table
+/// doesn't empty them (the pragma is a no-op inside a transaction, so it wraps the
+/// rebuild), then restored to what they were.
+fn rebuild_tasks_for_check(conn: &Connection) -> rusqlite::Result<()> {
+    let t = TableRebuild {
+        table: "tasks",
+        marker: TASKS_MARKER,
+        ddl: tasks_ddl,
+        columns: TASKS_COLUMN_NAMES,
+        after: "",
+    };
+    if !needs_rebuild(conn, &t)? {
+        return Ok(());
+    }
+    let fk: bool = conn.query_row("PRAGMA foreign_keys", [], |r| r.get(0))?;
+    conn.execute_batch("PRAGMA foreign_keys = OFF")?;
+    let result = rebuild_for_check(conn, &t);
+    if fk {
+        conn.execute_batch("PRAGMA foreign_keys = ON")?;
+    }
+    result
 }
 
 /// True when `t.table` exists and its CREATE statement lacks `t.marker`.
@@ -778,7 +823,7 @@ impl SqliteBackend {
         let conn = self.lock()?;
         let changed = conn
             .execute(
-                "UPDATE tasks SET status = 'done' WHERE id = ?1 AND assigned_to = ?2",
+                "UPDATE tasks SET status = 'done' WHERE id = ?1 AND (assigned_to = ?2 OR status = 'review')",
                 params![id, actor],
             )
             .map_err(map_sqlite)?;
@@ -792,7 +837,7 @@ impl SqliteBackend {
                     unblocked: vec![],
                 });
             }
-            let why = rules::done_refusal(id, task.assigned_to.as_deref(), actor);
+            let why = rules::done_refusal(id, &task.status, task.assigned_to.as_deref(), actor);
             return Err(BackendError::Conflict(
                 why.unwrap_or_else(|| format!("could not mark task #{id} done")),
             ));
@@ -803,6 +848,29 @@ impl SqliteBackend {
 
         let task = Self::require_locked(&conn, id)?;
         Ok(DoneOutcome { task, unblocked })
+    }
+
+    pub(crate) fn set_review_blocking(&self, id: i64, actor: &str) -> BackendResult<Task> {
+        let conn = self.lock()?;
+        let changed = conn
+            .execute(
+                "UPDATE tasks SET status = 'review' WHERE id = ?1 AND assigned_to = ?2 AND status = 'active'",
+                params![id, actor],
+            )
+            .map_err(map_sqlite)?;
+        if changed == 0 {
+            let task = Self::require_locked(&conn, id)?;
+            // Idempotency: already in review with its assignee → success.
+            if task.status == "review" && task.assigned_to.as_deref() == Some(actor) {
+                return Ok(task);
+            }
+            let why = rules::review_refusal(id, &task.status, task.assigned_to.as_deref(), actor);
+            return Err(BackendError::Conflict(why.unwrap_or_else(|| {
+                format!("could not hand task #{id} over for review")
+            })));
+        }
+        Self::log_locked(&conn, id, actor, "status_changed", "review")?;
+        Self::require_locked(&conn, id)
     }
 
     /// IDs of tasks newly unblocked by `id` becoming done: dependents that are still
@@ -1288,6 +1356,10 @@ impl TaskBackend for SqliteBackend {
 
     async fn set_done(&self, id: i64, actor: &str) -> BackendResult<DoneOutcome> {
         self.set_done_blocking(id, actor)
+    }
+
+    async fn set_review(&self, id: i64, actor: &str) -> BackendResult<Task> {
+        self.set_review_blocking(id, actor)
     }
 
     // Override the default (read-derived) impl with the targeted indexed query.
@@ -1782,6 +1854,138 @@ mod tests {
         let outcome = b.set_done(task.id, "alice").await.unwrap();
         assert_eq!(outcome.task.status, "done");
         assert!(outcome.unblocked.is_empty());
+    }
+
+    #[tokio::test]
+    async fn review_keeps_the_assignee_and_only_then_lets_anyone_finish() {
+        let db = TempDb::new();
+        let b = db.open();
+        let task = b
+            .create("alice", "work", "", "normal", &[], None)
+            .await
+            .unwrap();
+        // Only an active task can go to review.
+        assert!(matches!(
+            b.set_review(task.id, "alpha").await,
+            Err(BackendError::Conflict(_))
+        ));
+        b.claim(task.id, "alpha").await.unwrap();
+        // Not the assignee: refused, and so is finishing it from elsewhere while active.
+        assert!(matches!(
+            b.set_review(task.id, "bravo").await,
+            Err(BackendError::Conflict(_))
+        ));
+        assert!(matches!(
+            b.set_done(task.id, "main").await,
+            Err(BackendError::Conflict(_))
+        ));
+
+        let reviewed = b.set_review(task.id, "alpha").await.unwrap();
+        assert_eq!(reviewed.status, "review");
+        assert_eq!(reviewed.assigned_to.as_deref(), Some("alpha"));
+        // Idempotent.
+        assert_eq!(
+            b.set_review(task.id, "alpha").await.unwrap().status,
+            "review"
+        );
+        let logs = b.logs(task.id, 10).await.unwrap();
+        assert!(logs
+            .iter()
+            .any(|l| l.action == "status_changed" && l.detail == "review"));
+
+        // In review, a human anywhere can mark it done.
+        let done = b.set_done(task.id, "main").await.unwrap();
+        assert_eq!(done.task.status, "done");
+        assert_eq!(done.task.assigned_to.as_deref(), Some("alpha"));
+    }
+
+    #[tokio::test]
+    async fn reclaiming_a_task_in_review_makes_it_active_again() {
+        let db = TempDb::new();
+        let b = db.open();
+        let task = b
+            .create("alice", "work", "", "normal", &[], None)
+            .await
+            .unwrap();
+        b.claim(task.id, "alpha").await.unwrap();
+        b.set_review(task.id, "alpha").await.unwrap();
+        assert!(matches!(
+            b.claim(task.id, "bravo").await,
+            Err(BackendError::Conflict(_))
+        ));
+        let again = b.claim(task.id, "alpha").await.unwrap().task();
+        assert_eq!(again.status, "active");
+    }
+
+    /// A DB created before `review` existed is rebuilt on open: rows, ids, deps, logs
+    /// and the id counter survive, and `review` is then accepted.
+    #[tokio::test]
+    async fn opening_an_old_db_upgrades_its_status_check() {
+        let db = TempDb::new();
+        {
+            let conn = Connection::open(&db.path).unwrap();
+            conn.execute_batch(
+                "CREATE TABLE tasks (
+                   id INTEGER PRIMARY KEY AUTOINCREMENT,
+                   title TEXT NOT NULL,
+                   description TEXT NOT NULL DEFAULT '',
+                   status TEXT NOT NULL DEFAULT 'open'
+                     CHECK(status IN ('open', 'active', 'backlog', 'done', 'cancelled')),
+                   priority TEXT NOT NULL DEFAULT 'normal'
+                     CHECK(priority IN ('low', 'normal', 'high', 'urgent')),
+                   assigned_to TEXT DEFAULT NULL,
+                   created_by TEXT DEFAULT NULL,
+                   tags TEXT NOT NULL DEFAULT '[]',
+                   branch TEXT DEFAULT NULL,
+                   pr_url TEXT DEFAULT NULL,
+                   created_at TEXT NOT NULL DEFAULT (datetime('now')),
+                   updated_at TEXT NOT NULL DEFAULT (datetime('now'))
+                 );
+                 CREATE TABLE task_deps (
+                   task_id INTEGER NOT NULL REFERENCES tasks(id) ON DELETE CASCADE,
+                   depends_on INTEGER NOT NULL REFERENCES tasks(id) ON DELETE CASCADE,
+                   PRIMARY KEY (task_id, depends_on)
+                 );
+                 CREATE TABLE task_log (
+                   id INTEGER PRIMARY KEY AUTOINCREMENT,
+                   task_id INTEGER NOT NULL REFERENCES tasks(id) ON DELETE CASCADE,
+                   worktree TEXT NOT NULL,
+                   action TEXT NOT NULL,
+                   detail TEXT NOT NULL DEFAULT '',
+                   created_at TEXT NOT NULL DEFAULT (datetime('now'))
+                 );
+                 INSERT INTO tasks (title, status, assigned_to, branch) VALUES
+                   ('a', 'active', 'alpha', 'feat/a'), ('b', 'open', NULL, NULL),
+                   ('gone', 'open', NULL, NULL);
+                 DELETE FROM tasks WHERE id = 3;
+                 INSERT INTO task_deps (task_id, depends_on) VALUES (2, 1);
+                 INSERT INTO task_log (task_id, worktree, action) VALUES (1, 'alpha', 'claimed');",
+            )
+            .unwrap();
+        }
+        let b = db.open();
+        let a = b.require(1).await.unwrap();
+        assert_eq!(
+            (
+                a.status.as_str(),
+                a.assigned_to.as_deref(),
+                a.branch.as_deref()
+            ),
+            ("active", Some("alpha"), Some("feat/a"))
+        );
+        assert_eq!(b.blocked_by(2).await.unwrap(), vec![1]);
+        assert_eq!(b.logs(1, 10).await.unwrap().len(), 1);
+        assert_eq!(b.set_review(1, "alpha").await.unwrap().status, "review");
+        // The deleted id 3 is not handed out again.
+        let next = b
+            .create("alice", "c", "", "normal", &[], None)
+            .await
+            .unwrap();
+        assert_eq!(next.id, 4);
+        // The rebuilt table's trigger still stamps updates, and reopening is a no-op.
+        drop(b);
+        let b = db.open();
+        assert_eq!(b.require(1).await.unwrap().status, "review");
     }
 
     #[tokio::test]

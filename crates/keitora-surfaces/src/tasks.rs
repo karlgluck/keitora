@@ -14,6 +14,9 @@ use serde::{Deserialize, Serialize};
 pub enum TaskStatus {
     Open,
     Active,
+    /// The assignee finished and the work awaits a human, who marks it done. The task
+    /// keeps its assignee, and so its board lane, meanwhile.
+    Review,
     Backlog,
     Done,
     Cancelled,
@@ -25,6 +28,7 @@ impl TaskStatus {
         match self {
             TaskStatus::Open => "open",
             TaskStatus::Active => "active",
+            TaskStatus::Review => "review",
             TaskStatus::Backlog => "backlog",
             TaskStatus::Done => "done",
             TaskStatus::Cancelled => "cancelled",

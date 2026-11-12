@@ -310,8 +310,9 @@ mod launched {
 
     /// The built-in line a dispatch of task 1 ("Write the parser", no description) types.
     const LINE_1: &str = "Please pick up Keitora task #1. Run `./keitora task claim 1` to claim \
-                          it, then implement it: Write the parser. . When finished, run \
-                          `./keitora task done 1`.";
+                          it, then implement it: Write the parser. . When your work is ready \
+                          for review, run `./keitora task review 1` and stop. Don't run \
+                          `task done`; a human does that after review.";
 
     struct Rig {
         b: Live,

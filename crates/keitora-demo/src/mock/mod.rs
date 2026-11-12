@@ -2292,7 +2292,9 @@ impl State {
                 unblocked: Vec::new(),
             });
         }
-        if let Some(why) = rules::done_refusal(id, t.assigned_to.as_deref(), actor) {
+        if let Some(why) =
+            rules::done_refusal(id, t.status.as_str(), t.assigned_to.as_deref(), actor)
+        {
             return Err(BackendError::Invalid(why));
         }
         self.edit_task(i, id, |t| t.task.status = TaskStatus::Done);

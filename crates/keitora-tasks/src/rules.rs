@@ -64,13 +64,37 @@ pub fn release_refusal(id: i64, status: &str) -> Option<String> {
         .then(|| format!("task #{id} cannot be released (it is {status})"))
 }
 
-/// Why `actor` may not mark task `id` done: only its owner may. (An already-done task is
-/// no refusal; the caller answers it before asking.)
-pub fn done_refusal(id: i64, assigned_to: Option<&str>, actor: &str) -> Option<String> {
-    (assigned_to != Some(actor)).then(|| {
+/// Why `actor` may not mark task `id` (in `status`) done: only its owner may, unless it is
+/// in review, which anyone may finish (the human who reviewed it is usually elsewhere).
+/// (An already-done task is no refusal; the caller answers it before asking.)
+pub fn done_refusal(
+    id: i64,
+    status: &str,
+    assigned_to: Option<&str>,
+    actor: &str,
+) -> Option<String> {
+    (status != "review" && assigned_to != Some(actor)).then(|| {
         let owner = assigned_to.unwrap_or("nobody");
         format!("task #{id} is not assigned to @{actor} (assigned to @{owner})")
     })
+}
+
+/// Why `actor` may not hand task `id` (in `status`) over for review: only its owner may,
+/// and only while it is active. (An already-in-review task is no refusal; the caller
+/// answers it before asking.)
+pub fn review_refusal(
+    id: i64,
+    status: &str,
+    assigned_to: Option<&str>,
+    actor: &str,
+) -> Option<String> {
+    if assigned_to != Some(actor) {
+        let owner = assigned_to.unwrap_or("nobody");
+        return Some(format!(
+            "task #{id} is not assigned to @{actor} (assigned to @{owner})"
+        ));
+    }
+    (status != "active").then(|| format!("task #{id} is {status}, not active"))
 }
 
 /// Why `actor` may not unclaim task `id`: only its owner may.
@@ -220,14 +244,36 @@ mod tests {
     #[test]
     fn a_done_by_a_non_owner_names_the_owner() {
         assert_eq!(
-            done_refusal(5, Some("alpha"), "bravo").as_deref(),
+            done_refusal(5, "active", Some("alpha"), "bravo").as_deref(),
             Some("task #5 is not assigned to @bravo (assigned to @alpha)")
         );
         assert_eq!(
-            done_refusal(5, None, "bravo").as_deref(),
+            done_refusal(5, "open", None, "bravo").as_deref(),
             Some("task #5 is not assigned to @bravo (assigned to @nobody)")
         );
-        assert_eq!(done_refusal(5, Some("bravo"), "bravo"), None);
+        assert_eq!(done_refusal(5, "active", Some("bravo"), "bravo"), None);
+    }
+
+    #[test]
+    fn anyone_may_finish_a_task_in_review() {
+        assert_eq!(done_refusal(5, "review", Some("alpha"), "main"), None);
+    }
+
+    #[test]
+    fn only_the_owner_hands_an_active_task_over_for_review() {
+        assert_eq!(review_refusal(5, "active", Some("alpha"), "alpha"), None);
+        assert_eq!(
+            review_refusal(5, "active", Some("alpha"), "bravo").as_deref(),
+            Some("task #5 is not assigned to @bravo (assigned to @alpha)")
+        );
+        assert_eq!(
+            review_refusal(5, "open", None, "alpha").as_deref(),
+            Some("task #5 is not assigned to @alpha (assigned to @nobody)")
+        );
+        assert_eq!(
+            review_refusal(5, "done", Some("alpha"), "alpha").as_deref(),
+            Some("task #5 is done, not active")
+        );
     }
 
     #[test]

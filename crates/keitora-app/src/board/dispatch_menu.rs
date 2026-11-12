@@ -172,6 +172,12 @@ pub fn judge_lane(
         return Judgement::invalid(Some(format!("#{id} is blocked by {}", by.join(", "))));
     }
     let here = card.assigned_to.as_deref() == Some(lane_key);
+    if card.status == TaskStatus::Review {
+        return Judgement::invalid(Some(format!(
+            "#{id} is in review on @{}; mark it done once reviewed",
+            card.assigned_to.as_deref().unwrap_or("someone")
+        )));
+    }
     if card.status == TaskStatus::Active {
         return Judgement::invalid(Some(if here {
             format!("#{id} is already active on @{lane_key}")
@@ -457,6 +463,8 @@ pub fn dispatch_menu_targets(
         }
     }
     let terminal = card.status.is_terminal();
+    // Active and review cards belong to their worktree's lane: neither goes to the backlog.
+    let in_lane = matches!(card.status, TaskStatus::Active | TaskStatus::Review);
     DispatchMenuModel {
         blocked,
         empty_pool: dispatchable && pool_lanes.is_empty(),
@@ -465,7 +473,7 @@ pub fn dispatch_menu_targets(
         release: !terminal && card.assigned_to.is_some(),
         backlog: if backlog {
             Some(BacklogItem::Reopen)
-        } else if !terminal && card.status != TaskStatus::Active {
+        } else if !terminal && !in_lane {
             Some(BacklogItem::Move)
         } else {
             None
@@ -727,6 +735,10 @@ mod tests {
             "#5 is active on @b; release it first"
         );
         assert_eq!(
+            reason(card(5, TaskStatus::Review, Some("a")), "b", &[]),
+            "#5 is in review on @a; mark it done once reviewed"
+        );
+        assert_eq!(
             reason(card(5, TaskStatus::Open, Some("a")), "a", &[5]),
             "#5 was already sent to @a; waiting for its claim"
         );
@@ -916,6 +928,18 @@ mod tests {
         );
         assert!(m.targets.is_empty() && m.release);
         assert_eq!(m.backlog, None, "an active card can't go to the backlog");
+        let r = card(3, TaskStatus::Review, Some("a"));
+        let m = menu(
+            &r,
+            &Shown::Review {
+                worktree: Some("a".into()),
+            },
+            &["a", "b"],
+            None,
+            &ctx,
+        );
+        assert!(m.targets.is_empty() && !m.auto && m.release);
+        assert_eq!(m.backlog, None, "a card in review keeps its lane");
     }
 
     #[test]

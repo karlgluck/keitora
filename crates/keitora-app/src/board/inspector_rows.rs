@@ -14,6 +14,8 @@ pub struct Actions {
     pub claim: bool,
     /// Active and the actor's own: Done and Unclaim.
     pub mine: bool,
+    /// In review, and someone to act as: Mark done (anyone may, once it is reviewed).
+    pub mark_done: bool,
 }
 
 /// The footer's actions for `task`, acting as `actor` (the rail's selected worktree).
@@ -24,6 +26,7 @@ pub fn actions(task: &TaskWithDeps, actor: Option<&str>) -> Actions {
     Actions {
         claim: task.status == TaskStatus::Open && task.blocked_by.is_empty(),
         mine: task.status == TaskStatus::Active && task.assigned_to.as_deref() == Some(actor),
+        mark_done: task.status == TaskStatus::Review,
     }
 }
 
@@ -142,6 +145,16 @@ mod tests {
         assert!(!actions(&mine, Some("bravo")).mine);
         assert!(!actions(&mine, None).mine);
         assert!(!actions(&task(TaskStatus::Open, Some("alpha"), &[]), Some("alpha")).mine);
+    }
+
+    #[test]
+    fn anyone_marks_a_task_in_review_done() {
+        let review = task(TaskStatus::Review, Some("alpha"), &[]);
+        let on = actions(&review, Some("bravo"));
+        assert!(on.mark_done && !on.mine && !on.claim);
+        assert!(actions(&review, Some("alpha")).mark_done);
+        assert!(!actions(&review, None).mark_done);
+        assert!(!actions(&task(TaskStatus::Active, Some("alpha"), &[]), Some("alpha")).mark_done);
     }
 
     #[test]

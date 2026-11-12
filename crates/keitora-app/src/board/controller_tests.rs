@@ -340,3 +340,28 @@ fn a_reload_applies_its_snapshot_and_a_failed_one_shows_its_error() {
     r.store.settle(r.reload(), done);
     assert_eq!(r.store.error(), Some("x"));
 }
+
+/// Mark done (a card in review's button) finishes the task as the actor, toasts and reads
+/// the board again; without an actor it never runs.
+#[test]
+fn mark_done_finishes_the_task_as_the_actor() {
+    let mut r = rig();
+    r.settle(claim(20));
+    r.settle(r.reload());
+    r.mock.clear_log();
+    let f = r.settle(BoardIntent::MarkDone {
+        id: 20,
+        actor: "main".into(),
+    });
+    assert!(f.reload);
+    assert_eq!(
+        r.actions(),
+        [Action::TaskDone {
+            id: 20,
+            actor: "main".into()
+        }]
+    );
+    r.settle(r.reload());
+    assert_eq!(r.status(20), TaskStatus::Done);
+    assert!(!r.store.in_flight(20));
+}

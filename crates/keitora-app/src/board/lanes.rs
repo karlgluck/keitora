@@ -52,8 +52,9 @@ impl Lane {
 /// - backlog → left out, unless `include_backlog` (the Open lane's backlog toggle): then
 ///   in the Open lane, after the open cards;
 /// - done or cancelled → Done;
-/// - assigned to a known worktree → that worktree's lane, active tasks first (the sort
-///   is stable, so the rest keep their order);
+/// - assigned to a known worktree → that worktree's lane (a card in review included: it
+///   keeps its lane until a human marks it done), active tasks first, then review (the
+///   sort is stable, so the rest keep their order);
 /// - anything else → Open.
 pub fn build_lanes(
     tasks: &[TaskWithDeps],
@@ -77,7 +78,7 @@ pub fn build_lanes(
                     backlog.push(t.clone());
                 }
             }
-            TaskStatus::Open | TaskStatus::Active => {
+            TaskStatus::Open | TaskStatus::Active | TaskStatus::Review => {
                 match t.assigned_to.as_deref().and_then(|a| by_wt.get_mut(a)) {
                     Some(lane) => lane.push(t.clone()),
                     None => unassigned.push(t.clone()),
@@ -100,7 +101,7 @@ pub fn build_lanes(
     });
     for n in worktree_names {
         let mut wt_tasks = by_wt.remove(n.as_str()).unwrap_or_default();
-        wt_tasks.sort_by_key(|t| t.status != TaskStatus::Active);
+        wt_tasks.sort_by_key(|t| lane_rank(t.status));
         let session = sessions.get(n).cloned();
         let offline = session
             .as_ref()
@@ -126,6 +127,15 @@ pub fn build_lanes(
         is_empty_offline: false,
     });
     lanes
+}
+
+/// A worktree lane's card order: the active card, then cards in review, then the rest.
+fn lane_rank(status: TaskStatus) -> u8 {
+    match status {
+        TaskStatus::Active => 0,
+        TaskStatus::Review => 1,
+        _ => 2,
+    }
 }
 
 /// A worktree lane's queue depth: its assigned, not-yet-claimed (pending or sent) cards.
@@ -211,7 +221,7 @@ mod tests {
     }
 
     use SessionState::{Busy, Idle, Offline, Waiting};
-    use TaskStatus::{Active, Backlog, Cancelled, Done, Open};
+    use TaskStatus::{Active, Backlog, Cancelled, Done, Open, Review};
 
     // ── buildLanes ───────────────────────────────────────────────────────────
 
@@ -404,6 +414,27 @@ mod tests {
         let wt = lane(&lanes, "wt-a");
         assert_eq!(wt.tasks[0].id, 2);
         assert_eq!(wt.tasks[0].status, Active);
+    }
+
+    #[test]
+    fn a_task_in_review_keeps_its_worktree_lane_after_the_active_one() {
+        let lanes = build_lanes(
+            &[
+                task(3, Open, Some("wt-a")),
+                task(2, Review, Some("wt-a")),
+                task(1, Active, Some("wt-a")),
+            ],
+            &names(&["wt-a"]),
+            &no_sessions(),
+            false,
+        );
+        assert_eq!(ids(lane(&lanes, "wt-a")), [1, 2, 3]);
+        assert!(lane(&lanes, DONE_LANE).tasks.is_empty());
+        // Not queued: the lane header counts only its open cards.
+        assert_eq!(
+            lane_status_text(lane(&lanes, "wt-a")),
+            "offline · 1 pending"
+        );
     }
 
     #[test]

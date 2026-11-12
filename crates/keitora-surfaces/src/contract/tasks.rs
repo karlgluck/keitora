@@ -347,7 +347,7 @@ pub fn a_refused_release_is_invalid(make: Make) {
 pub fn a_refused_done_is_invalid(make: Make) {
     let s = make(&tasks_world());
     let err = block_on(s.keitora.tasks.task_done(3, "proj")).unwrap_err();
-    let want = keitora_tasks::rules::done_refusal(3, Some("alpha"), "proj");
+    let want = keitora_tasks::rules::done_refusal(3, "active", Some("alpha"), "proj");
     assert_eq!(err, BackendError::Invalid(want.unwrap()));
 }
 

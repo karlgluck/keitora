@@ -267,8 +267,8 @@ impl InspectorView {
         .detach();
     }
 
-    /// The footer: Claim, Done and Unclaim by React's rules, Edit, then Delete (two
-    /// clicks).
+    /// The footer: Claim, Mark done (a task in review), Done and Unclaim by React's rules,
+    /// Edit, then Delete (two clicks).
     fn footer(&self, d: &TaskDetail, t: &RailTheme, cx: &mut Context<Self>) -> impl IntoElement {
         type Handler = fn(&mut InspectorView, &mut Window, &mut Context<InspectorView>);
         let on = actions(&d.task, self.props.actor.as_deref());
@@ -277,6 +277,14 @@ impl InspectorView {
             shown.push((ids::INSPECTOR_CLAIM, "Claim", Tone::Primary, |v, _, cx| {
                 v.as_actor(|b, id, a| b.task_claim(id, a), cx)
             }));
+        }
+        if on.mark_done {
+            shown.push((
+                ids::INSPECTOR_MARK_DONE,
+                "Mark done",
+                Tone::Primary,
+                |v, _, cx| v.as_actor(|b, id, a| b.task_done(id, a), cx),
+            ));
         }
         if on.mine {
             shown.push((ids::INSPECTOR_DONE, "Done", Tone::Primary, |v, _, cx| {
@@ -400,6 +408,7 @@ fn status_color(s: TaskStatus, t: &RailTheme) -> Hsla {
     hsla(match s {
         TaskStatus::Open => t.tx3,
         TaskStatus::Active => t.accent,
+        TaskStatus::Review => t.waiting,
         TaskStatus::Backlog | TaskStatus::Cancelled => t.offline,
         TaskStatus::Done => t.idle,
     })

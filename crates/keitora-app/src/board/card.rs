@@ -3,16 +3,18 @@
 //! the row's height) for the worktree rows.
 //!
 //! Every card shows one state (`keitora_surfaces::card_state`): open, backlog, pending
-//! (with why it waits, or why its last send failed), sent, active, blocked or done, as a
-//! chip in its head and, for a pending card, a note under its title. A card pending or
+//! (with why it waits, or why its last send failed), sent, active, review, blocked or
+//! done, as a chip in its head and, for a pending card, a note under its title (a card in
+//! review shows its branch there instead). A card pending or
 //! sent on its row is reserved (a dashed rail and border, the priority as a dot); a sent
 //! one gets the brighter accent, a failed one the urgent border. Its actions are what its
 //! state allows: Dispatch (one click, the backend picks a pool worktree) and Claim on an
 //! open card, Retry on a failed one, Release on a reserved one (on hover unless it
-//! failed), Reopen on a backlog card. Buttons stop the press, so they never select the
-//! card or start a drag.
+//! failed), Reopen on a backlog card, Mark done (and its PR, when it has one) on a card in
+//! review: the human's step once its agent's work is reviewed. Buttons stop the press, so
+//! they never select the card or start a drag.
 //!
-//! A card that isn't terminal (nor in the backlog) is a drag source (GPUI's `on_drag`, lifting a
+//! A card that isn't terminal (nor in the backlog or in review) is a drag source (GPUI's `on_drag`, lifting a
 //! [`CardPreview`]) and has a caret that opens its "Dispatch to…" menu. While dragged it
 //! stays in place at 40%. The open menu is drawn by the card that owns it, anchored
 //! under its caret, from the board's [`MenuSlot`].
@@ -82,6 +84,8 @@ pub enum Phase {
     Failed,
     Sent,
     Active,
+    /// Its agent finished; a human reviews it and marks it done.
+    Review,
     Blocked,
     Done,
 }
@@ -97,6 +101,7 @@ impl Phase {
             Shown::Pending { .. } => Phase::Pending,
             Shown::Sent { .. } => Phase::Sent,
             Shown::Active { .. } => Phase::Active,
+            Shown::Review { .. } => Phase::Review,
             Shown::Blocked { .. } => Phase::Blocked,
             Shown::Done => Phase::Done,
         }
@@ -119,11 +124,13 @@ pub struct CardState {
     pub retry: bool,
     /// Reopen: a backlog card.
     pub reopen: bool,
+    /// Mark done: a card in review, and someone to act as.
+    pub mark_done: bool,
     pub claim: bool,
     pub release: bool,
     /// Not terminal: it has the menu caret.
     pub caret: bool,
-    /// Neither terminal nor in the backlog: it can be dragged.
+    /// Neither terminal, in the backlog nor in review: it can be dragged.
     pub drag: bool,
 }
 
@@ -149,6 +156,8 @@ pub fn card_state(t: &TaskWithDeps, c: &CardContext, shown: &Shown) -> CardState
         _ => false,
     };
     let backlog = phase == Phase::Backlog;
+    // A card in review keeps its lane until a human marks it done: it stays put.
+    let review = phase == Phase::Review;
     let free = !on_lane && !backlog && open && !t.is_blocked();
     CardState {
         phase,
@@ -159,10 +168,11 @@ pub fn card_state(t: &TaskWithDeps, c: &CardContext, shown: &Shown) -> CardState
         dispatch: free && phase == Phase::Open && c.can_dispatch,
         retry: on_lane && phase == Phase::Failed,
         reopen: backlog,
+        mark_done: review && c.actor,
         claim: free && c.actor,
         release: on_lane,
         caret: !terminal,
-        drag: !terminal && !backlog,
+        drag: !terminal && !backlog && !review,
     }
 }
 
@@ -187,6 +197,13 @@ pub fn state_chip(shown: &Shown) -> Option<(&'static str, String)> {
                 None => "claimed".to_string(),
             },
         )),
+        Shown::Review { worktree } => Some((
+            "review",
+            match worktree {
+                Some(w) => format!("@{w} finished; mark it done once reviewed"),
+                None => "The agent finished; mark it done once reviewed".to_string(),
+            },
+        )),
         Shown::Backlog => Some((
             "backlog",
             "hidden from dispatch; reopen it to work on it".to_string(),
@@ -205,6 +222,23 @@ pub fn pending_note(shown: &Shown) -> Option<&str> {
     }
 }
 
+/// The line under a card's title: a pending card's [`pending_note`], or the branch of a
+/// card in review (what the reviewer looks at).
+pub fn card_note<'a>(t: &'a TaskWithDeps, shown: &'a Shown) -> Option<&'a str> {
+    match shown {
+        Shown::Review { .. } => t.branch.as_deref(),
+        _ => pending_note(shown),
+    }
+}
+
+/// The PR a card in review links to.
+fn review_pr<'a>(t: &'a TaskWithDeps, shown: &Shown) -> Option<&'a str> {
+    match shown {
+        Shown::Review { .. } => t.pr_url.as_deref(),
+        _ => None,
+    }
+}
+
 /// The badge id kind of a state chip.
 fn chip_kind(phase: Phase) -> &'static str {
     match phase {
@@ -212,6 +246,7 @@ fn chip_kind(phase: Phase) -> &'static str {
         Phase::Failed => "failed",
         Phase::Sent => "sent",
         Phase::Active => "active",
+        Phase::Review => "review",
         Phase::Backlog => "backlog",
         Phase::Open | Phase::Blocked | Phase::Done => "state",
     }
@@ -232,6 +267,8 @@ pub struct CardIds {
     pub dispatch: SharedString,
     pub retry: SharedString,
     pub reopen: SharedString,
+    pub mark_done: SharedString,
+    pub pr: SharedString,
     pub claim: SharedString,
     pub release: SharedString,
     pub badge: SharedString,
@@ -262,8 +299,11 @@ pub struct CardContent {
     pub blocked: Option<SharedString>,
     /// The state chip and its tooltip.
     pub chip: Option<(SharedString, SharedString)>,
-    /// A pending card's note: why it waits, or why its send failed.
+    /// A pending card's note: why it waits, or why its send failed; a card in review's
+    /// branch.
     pub note: Option<SharedString>,
+    /// A card in review's PR, opened by its PR button.
+    pub pr_url: Option<SharedString>,
     /// The worktree this card was just injected into, and its line ("sent → @wt", while
     /// the card is still open).
     pub fly_in: Option<SharedString>,
@@ -287,7 +327,8 @@ impl CardContent {
             .map(|w| SharedString::from(format!("sent → @{w}")));
         let chip: Option<(SharedString, SharedString)> =
             state_chip(shown).map(|(text, title)| (text.into(), title.into()));
-        let note = pending_note(shown).map(|n| SharedString::from(n.to_string()));
+        let note = card_note(t, shown).map(|n| SharedString::from(n.to_string()));
+        let pr_url = review_pr(t, shown).map(|u| SharedString::from(u.to_string()));
         // The one badge a card carries besides the blocked pill: its state chip, or the
         // done check.
         let badge = if chip.is_some() {
@@ -329,6 +370,8 @@ impl CardContent {
                 dispatch: when(state.dispatch, ids::card_dispatch),
                 retry: when(state.retry, ids::card_retry),
                 reopen: when(state.reopen, ids::card_reopen),
+                mark_done: when(state.mark_done, ids::card_mark_done),
+                pr: when(pr_url.is_some(), ids::card_pr),
                 claim: when(state.claim, ids::card_claim),
                 release: when(state.release, ids::card_release),
                 badge,
@@ -338,6 +381,7 @@ impl CardContent {
             },
             chip,
             note,
+            pr_url,
             fly_in: fly_in.map(|w| SharedString::from(w.to_string())),
             fly,
             widths: Default::default(),
@@ -365,6 +409,8 @@ impl CardContent {
                 .take(MAX_VISIBLE_TAGS)
                 .map(String::as_str))
             && *self.blocked_by == *t.blocked_by
+            && self.note.as_deref() == card_note(t, shown)
+            && self.pr_url.as_deref() == review_pr(t, shown)
             && self.fly_in.as_deref() == fly_in
     }
 
@@ -391,6 +437,13 @@ impl CardContent {
             out.push("Release");
         } else if s.reopen {
             out.push("Reopen");
+        } else if s.phase == Phase::Review {
+            if s.mark_done {
+                out.push(MARK_DONE);
+            }
+            if self.pr_url.is_some() {
+                out.push(PR);
+            }
         } else {
             if s.dispatch {
                 out.push("Dispatch");
@@ -402,6 +455,11 @@ impl CardContent {
         out
     }
 }
+
+/// A card in review's button: the human's step.
+pub const MARK_DONE: &str = "Mark done";
+/// A card in review's PR link.
+pub const PR: &str = "PR ↗";
 
 /// What changes as the user interacts: patched in place, never rebuilt.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
@@ -617,6 +675,10 @@ pub struct CardHooks {
     pub retry: CardHook,
     /// Bring a backlog card back to Open.
     pub reopen: CardHook,
+    /// Mark a card in review done.
+    pub mark_done: CardHook,
+    /// Open a card in review's PR.
+    pub open_pr: CardHook,
     /// The caret: open (or close) the card's menu.
     pub menu: CardWindowHook,
     pub drag: DragHook,
@@ -655,12 +717,14 @@ pub struct CardLook {
 }
 
 /// A card's visible primary action, what Enter does on it: Dispatch on an open card (one
-/// click), Retry on a failed one, Reopen on a backlog one, else Claim where Claim shows.
+/// click), Retry on a failed one, Reopen on a backlog one, Mark done on one in review,
+/// else Claim where Claim shows.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Primary {
     Dispatch,
     Retry,
     Reopen,
+    MarkDone,
     Claim,
 }
 
@@ -672,6 +736,8 @@ impl CardState {
             Some(Primary::Retry)
         } else if self.reopen {
             Some(Primary::Reopen)
+        } else if self.mark_done {
+            Some(Primary::MarkDone)
         } else if self.claim {
             Some(Primary::Claim)
         } else {
@@ -686,11 +752,13 @@ pub fn enter_hint(s: &CardState) -> Option<&'static str> {
         Some(Primary::Dispatch) => Some("Enter dispatches"),
         Some(Primary::Retry) => Some("send failed, Enter retries"),
         Some(Primary::Reopen) => Some("in the backlog, Enter reopens"),
+        Some(Primary::MarkDone) => Some("in review, Enter marks it done"),
         Some(Primary::Claim) => Some("Enter claims"),
         None => match s.phase {
             Phase::Pending => Some("pending"),
             Phase::Sent => Some("sent"),
             Phase::Active => Some("active"),
+            Phase::Review => Some("in review"),
             _ => None,
         },
     }
@@ -935,6 +1003,8 @@ pub fn task_card(
                 "Dispatch" => (c.ids.dispatch.clone(), true, hooks.dispatch.clone()),
                 "Retry" => (c.ids.retry.clone(), true, hooks.retry.clone()),
                 "Reopen" => (c.ids.reopen.clone(), false, hooks.reopen.clone()),
+                MARK_DONE => (c.ids.mark_done.clone(), true, hooks.mark_done.clone()),
+                PR => (c.ids.pr.clone(), false, hooks.open_pr.clone()),
                 "Claim" => (c.ids.claim.clone(), false, hooks.claim.clone()),
                 _ => (c.ids.release.clone(), false, hooks.release.clone()),
             };
@@ -1502,6 +1572,48 @@ mod tests {
         assert_eq!(c.buttons(), ["Reopen"]);
         assert_eq!(&*c.ids.badge, "card-backlog:1");
         assert_eq!(&*c.ids.reopen, "card-reopen:1");
+    }
+
+    /// A card in review stays on its lane: no drag, no dispatch or claim; it offers Mark
+    /// done (Enter's action) and its PR, and shows its branch under its title.
+    #[test]
+    fn a_card_in_review_offers_mark_done_and_its_pr_and_stays_put() {
+        let mut t = task(4, TaskStatus::Review, Some("alpha"));
+        t.task.branch = Some("feat/x".into());
+        t.task.pr_url = Some("https://example.com/pr/4".into());
+        let shown = Shown::Review {
+            worktree: Some("alpha".into()),
+        };
+        let s = card_state(&t, &ctx("alpha", true), &shown);
+        assert_eq!(s.phase, Phase::Review);
+        assert!(s.mark_done && s.caret && !s.drag && !s.claim && !s.dispatch && !s.release);
+        assert_eq!(s.primary(), Some(Primary::MarkDone));
+        assert_eq!(enter_hint(&s), Some("in review, Enter marks it done"));
+        let c = content(&t, &ctx("alpha", true), &shown);
+        assert_eq!(c.buttons(), [MARK_DONE, PR]);
+        assert_eq!(c.note.as_deref(), Some("feat/x"));
+        assert_eq!(&*c.ids.badge, "card-review:4");
+        assert_eq!(&*c.ids.mark_done, "card-mark-done:4");
+        assert_eq!(&*c.ids.pr, "card-pr:4");
+        assert_eq!(
+            state_chip(&shown),
+            Some((
+                "review",
+                "@alpha finished; mark it done once reviewed".into()
+            ))
+        );
+        assert!(c.matches(&t, s, &shown, None));
+        // A new branch rebuilds it.
+        let mut moved = t.clone();
+        moved.task.branch = Some("feat/y".into());
+        assert!(!c.matches(&moved, s, &shown, None));
+        // Without an actor: nothing to press, nor a PR without one.
+        let mut no_actor = ctx("alpha", true);
+        no_actor.actor = false;
+        t.task.pr_url = None;
+        let c = content(&t, &no_actor, &shown);
+        assert!(c.buttons().is_empty());
+        assert_eq!(c.state.primary(), None);
     }
 
     // stateChip

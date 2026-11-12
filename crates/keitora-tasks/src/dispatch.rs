@@ -145,11 +145,13 @@ pub fn collapse(s: &str) -> String {
 }
 
 /// Pure: Keitora's built-in dispatch prompt, used when no custom `[dispatch].steps`
-/// are configured. The submit byte is appended separately at injection time.
+/// are configured. The agent ends in `review`, not `done`: the task keeps its lane
+/// until a human has reviewed the work and marks it done. The submit byte is appended
+/// separately at injection time.
 pub fn default_line(ctx: &DispatchContext) -> String {
     let id = ctx.task.id;
     format!(
-        "Please pick up Keitora task #{id}. Run `./keitora task claim {id}` to claim it, then implement it: {title}. {desc}. When finished, run `./keitora task done {id}`.",
+        "Please pick up Keitora task #{id}. Run `./keitora task claim {id}` to claim it, then implement it: {title}. {desc}. When your work is ready for review, run `./keitora task review {id}` and stop. Don't run `task done`; a human does that after review.",
         title = ctx.task.title,
         desc = ctx.task.description,
     )
@@ -346,7 +348,7 @@ pub fn already_dispatched(
 /// Pure: why `task` can't be dispatched onto `worktree`, judged from the task alone,
 /// or `None` when it can. The task-side half of the board's lane rule (`decideLane`):
 /// terminal and blocked cards are refused, and so is anything `assign` would reject
-/// (backlog, active, reserved to another worktree), worded so a CLI caller knows what
+/// (backlog, active, in review, reserved to another worktree), worded so a CLI caller knows what
 /// to do. A task already reserved to `worktree` passes: re-dispatching it there sends
 /// a card queued on that lane once the session is idle, and an already-sent one no-ops.
 pub fn task_refusal(task: &TaskWithDeps, worktree: &str) -> Option<String> {
@@ -362,6 +364,12 @@ pub fn task_refusal(task: &TaskWithDeps, worktree: &str) -> Option<String> {
         "active" => {
             let who = t.assigned_to.as_deref().unwrap_or("someone");
             return Some(format!("task #{id} is already active on @{who}"));
+        }
+        "review" => {
+            let who = t.assigned_to.as_deref().unwrap_or("someone");
+            return Some(format!(
+                "task #{id} is in review on @{who}; mark it done once reviewed"
+            ));
         }
         _ => {}
     }
@@ -788,6 +796,10 @@ mod tests {
             "task #19 is already active on @bravo"
         );
         assert_eq!(
+            refuse(card("review", Some("alpha"), vec![])),
+            "task #19 is in review on @alpha; mark it done once reviewed"
+        );
+        assert_eq!(
             refuse(card("open", None, vec![3, 4])),
             "task #19 is blocked by #3, #4"
         );
@@ -835,9 +847,10 @@ mod tests {
             line.contains("It crashes on empty input"),
             "desc not collapsed: {line}"
         );
-        // Built-in claim/done guidance preserved.
+        // Built-in claim/review guidance: the agent stops at review, never done.
         assert!(line.contains("./keitora task claim 42"));
-        assert!(line.contains("./keitora task done 42"));
+        assert!(line.contains("./keitora task review 42"));
+        assert!(!line.contains("./keitora task done"));
         // The submit byte is NOT carried in-band — it is written separately.
         assert!(
             !line.chars().any(|c| c.is_control()),
@@ -856,7 +869,9 @@ mod tests {
             render_steps(&[], &ctx),
             vec![
                 "Please pick up Keitora task #7. Run `./keitora task claim 7` to claim it, then \
-                 implement it: Fix it. It broke. When finished, run `./keitora task done 7`."
+                 implement it: Fix it. It broke. When your work is ready for review, run \
+                 `./keitora task review 7` and stop. Don't run `task done`; a human does \
+                 that after review."
                     .to_string()
             ]
         );
@@ -1181,6 +1196,12 @@ mod tests {
         // Another lane's active task doesn't hold this one.
         let other = vec![lane_card(6, "active", Some("bravo"), "normal")];
         assert_eq!(lane_hold(&other, "alpha", "idle", &none), None);
+        // A card in review stays on the lane but doesn't hold it: the agent is done.
+        let reviewing = vec![
+            lane_card(3, "open", Some("alpha"), "normal"),
+            lane_card(6, "review", Some("alpha"), "normal"),
+        ];
+        assert_eq!(lane_hold(&reviewing, "alpha", "idle", &none), None);
     }
 
     #[test]
