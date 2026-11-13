@@ -189,7 +189,6 @@ pub enum Command {
     HelpToggle,
     BoardDispatch,
     BoardBacklog,
-    BoardDispatchAuto,
     /// Jump to the `n`th available worktree, 1..=9.
     WorktreeSelect(u8),
     ProjectPrev,
@@ -321,7 +320,7 @@ pub static DEFAULT_BINDINGS: &[Binding] = &[
         ..row(
             "board.dispatch",
             "d",
-            "Dispatch selected card",
+            "Dispatch selected card (menu; d again auto-picks)",
             false,
             Command::BoardDispatch,
         )
@@ -334,16 +333,6 @@ pub static DEFAULT_BINDINGS: &[Binding] = &[
             "Backlog / reopen selected card",
             false,
             Command::BoardBacklog,
-        )
-    },
-    Binding {
-        group: HelpGroup::Board,
-        ..row(
-            "board.dispatchAuto",
-            "Shift+D",
-            "Dispatch selected card to a worktree the app picks",
-            false,
-            Command::BoardDispatchAuto,
         )
     },
     select(1, "worktree.select.1", "Cmd+1", "Select worktree 1"),
@@ -415,8 +404,6 @@ pub enum Effect {
     OpenCardMenu,
     /// Move the selected card to the backlog, or reopen it.
     ToggleCardBacklog,
-    /// One-click Dispatch of the selected card.
-    AutoDispatchCard,
 }
 
 fn terminal_view(view: ShellView) -> bool {
@@ -439,7 +426,7 @@ impl Command {
             | Command::FontReset
             | Command::PerfToggle
             | Command::HelpToggle => true,
-            Command::BoardDispatch | Command::BoardBacklog | Command::BoardDispatchAuto => {
+            Command::BoardDispatch | Command::BoardBacklog => {
                 c.view == ShellView::Board && c.has_selected_card
             }
             Command::WorktreeSelect(n) => c.available.len() >= usize::from(n),
@@ -469,7 +456,6 @@ impl Command {
             Command::HelpToggle => Some(Effect::ToggleHelp),
             Command::BoardDispatch => Some(Effect::OpenCardMenu),
             Command::BoardBacklog => Some(Effect::ToggleCardBacklog),
-            Command::BoardDispatchAuto => Some(Effect::AutoDispatchCard),
             Command::WorktreeSelect(n) => usize::from(n)
                 .checked_sub(1)
                 .and_then(|i| c.available.get(i))
@@ -894,7 +880,6 @@ mod table_tests {
             "help.toggle",
             "board.dispatch",
             "board.backlog",
-            "board.dispatchAuto",
         ];
         let selects: Vec<String> = (1..=9).map(|n| format!("worktree.select.{n}")).collect();
         want.extend(selects.iter().map(String::as_str));
@@ -915,7 +900,12 @@ mod table_tests {
             ("font.decrease", "Cmd+Minus", "Decrease font size", true),
             ("font.reset", "Cmd+0", "Reset font size", true),
             ("help.toggle", "?", "Show keybinding help", false),
-            ("board.dispatch", "d", "Dispatch selected card", false),
+            (
+                "board.dispatch",
+                "d",
+                "Dispatch selected card (menu; d again auto-picks)",
+                false,
+            ),
             (
                 "board.backlog",
                 "b",
@@ -1024,14 +1014,10 @@ mod table_tests {
         c.view = ShellView::Board;
         assert!(Command::BoardDispatch.when(&c));
         assert_eq!(Command::BoardDispatch.run(&c), Some(Effect::OpenCardMenu));
-        assert!(Command::BoardBacklog.when(&c) && Command::BoardDispatchAuto.when(&c));
+        assert!(Command::BoardBacklog.when(&c));
         assert_eq!(
             Command::BoardBacklog.run(&c),
             Some(Effect::ToggleCardBacklog)
-        );
-        assert_eq!(
-            Command::BoardDispatchAuto.run(&c),
-            Some(Effect::AutoDispatchCard)
         );
     }
 
@@ -1097,7 +1083,7 @@ mod table_tests {
     #[test]
     fn help_entries_follow_the_table() {
         let entries = help_entries();
-        assert_eq!(entries.len(), 26);
+        assert_eq!(entries.len(), 25);
         assert_eq!(entries.iter().map(|e| e.id).collect::<Vec<_>>(), ids());
         let sections = help_rows(&entries, false);
         assert_eq!(

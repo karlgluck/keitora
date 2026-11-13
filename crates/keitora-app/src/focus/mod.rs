@@ -2218,12 +2218,7 @@ impl FocusShell {
             }
             Effect::ToggleCardBacklog => {
                 if let Some(board) = self.board.clone() {
-                    board.update(cx, |b, cx| b.backlog_selected(cx));
-                }
-            }
-            Effect::AutoDispatchCard => {
-                if let Some(board) = self.board.clone() {
-                    board.update(cx, |b, cx| b.dispatch_auto_selected(cx));
+                    board.update(cx, |b, cx| b.backlog_selected(window, cx));
                 }
             }
         }
@@ -2477,7 +2472,6 @@ impl Render for FocusShell {
             OpenDiffView => Command::DiffOpen,
             crate::board::DispatchSelected => Command::BoardDispatch,
             crate::board::BacklogSelected => Command::BoardBacklog,
-            crate::board::DispatchAutoSelected => Command::BoardDispatchAuto,
             SelectLane1 => Command::WorktreeSelect(1),
             SelectLane2 => Command::WorktreeSelect(2),
             SelectLane3 => Command::WorktreeSelect(3),

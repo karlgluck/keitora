@@ -21,10 +21,10 @@
 //! send or a refusal also lands in the inline error. A failed send the backend's lane
 //! pump hits later is toasted when the board reads it.
 //!
-//! **One-click Dispatch** (a card's Dispatch button, the menu's first entry, Shift+D on
+//! **One-click Dispatch** (a card's Dispatch button, the menu's first entry, `d, d` on
 //! the selected card) lets the backend pick a pool worktree. **The backlog** shows in
-//! the Open lane while its toggle is on; `b` (or the card menu) moves the selected card
-//! there or reopens it.
+//! the Open lane while its toggle is on; `b` (or the card menu, or `d, b`) moves the
+//! selected card there or reopens it.
 //!
 //! **Drag** (`DndContext` in `Board.tsx`): a card's `on_drag` picks it up in the store,
 //! which gives every lane its `decide_lane` decision (each row and lane is notified
@@ -38,7 +38,8 @@
 //!
 //! **The "Dispatch to…" menu** is a `PopupMenu` the board owns and the card draws under
 //! its caret; it opens from the caret or with `d` on the selected card (not while a text
-//! field has the keyboard).
+//! field has the keyboard). While it is open, `d` picks its auto-pick Dispatch and `b` its
+//! backlog entry ([`DispatchMenuModel::shortcut`]).
 
 pub mod card;
 pub mod card_nav;
@@ -72,7 +73,7 @@ use std::time::Duration;
 
 use crate::board::card_nav::{LaneKind, Move, NavBoard, NavCard, NavLane};
 use crate::board::dispatch_menu::{
-    BacklogItem, Decision, DispatchMenuModel, AUTO_HINT, AUTO_ITEM, BLOCKED_NOTE,
+    BacklogItem, Decision, DispatchMenuModel, MenuShortcut, AUTO_HINT, AUTO_ITEM, BLOCKED_NOTE,
     DISPATCH_MENU_LABEL, EMPTY_POOL_NOTE, RELEASE_ITEM,
 };
 use crate::board::lanes::{DONE_LANE, OPEN_LANE};
@@ -125,11 +126,9 @@ pub fn test_text<E: IntoElement>(e: E, _: impl FnOnce() -> SharedString) -> impl
 gpui_kit::actions!(
     board,
     [
-        /// Toggle the selected card's "Dispatch to…" menu (`d`, bound by `crate::keymap`).
+        /// Toggle the selected card's "Dispatch to…" menu, or, with it open, pick its
+        /// auto-pick Dispatch (`d`, bound by `crate::keymap`).
         DispatchSelected,
-        /// One-click Dispatch of the selected card: the backend picks a pool worktree
-        /// (Shift+D).
-        DispatchAutoSelected,
         /// Move the selected card to the backlog, or reopen it from there (`b`).
         BacklogSelected,
     ]
@@ -557,7 +556,12 @@ impl BoardView {
     }
 
     /// `b`: move the selected card to the backlog, or reopen it (nothing for a done card).
-    pub fn backlog_selected(&mut self, cx: &mut Context<Self>) {
+    /// With a card's menu open it is the menu's backlog entry (`d, b`), or nothing.
+    pub fn backlog_selected(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if self.store.menu().is_some() {
+            self.menu_shortcut("b", window, cx);
+            return;
+        }
         let Some(t) = self.store.selected().and_then(|id| self.store.task(id)) else {
             return;
         };
@@ -569,19 +573,6 @@ impl BoardView {
             self.reopen(id, cx);
         } else {
             self.backlog(id, cx);
-        }
-    }
-
-    /// Shift+D: one-click Dispatch of the selected card, when it shows Dispatch.
-    pub fn dispatch_auto_selected(&mut self, cx: &mut Context<Self>) {
-        let Some(id) = self.store.selected() else {
-            return;
-        };
-        if self
-            .shown_card(id)
-            .is_some_and(|c| c.content.state.dispatch)
-        {
-            self.dispatch_auto(id, cx);
         }
     }
 
@@ -658,18 +649,7 @@ impl BoardView {
     /// outside) gives the keyboard back to the board.
     pub fn toggle_menu(&mut self, id: i64, window: &mut Window, cx: &mut Context<Self>) {
         if self.store.menu() == Some(id) {
-            // Closed from inside (`d` with the menu focused): the board takes the keyboard
-            // back, as when Escape dismisses it.
-            let had_keys = self
-                .menu_slot
-                .borrow()
-                .as_ref()
-                .is_some_and(|(_, m)| m.focus_handle(cx).contains_focused(window, cx));
-            let back = self.return_focus();
-            self.close_menu(cx);
-            if had_keys {
-                window.focus(&back, cx);
-            }
+            self.close_menu_from_key(window, cx);
             return;
         }
         let Some(model) = self.store.menu_model(id) else {
@@ -781,6 +761,39 @@ impl BoardView {
             .update(cx, |l, cx| l.close_filter_if_open(window, cx));
     }
 
+    /// Close the menu from a key in it: the board takes the keyboard back, as when Escape
+    /// dismisses it.
+    fn close_menu_from_key(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let had_keys = self
+            .menu_slot
+            .borrow()
+            .as_ref()
+            .is_some_and(|(_, m)| m.focus_handle(cx).contains_focused(window, cx));
+        let back = self.return_focus();
+        self.close_menu(cx);
+        if had_keys {
+            window.focus(&back, cx);
+        }
+    }
+
+    /// `d` or `b` with a card's menu open: close it and do the entry the key picks (the
+    /// auto-pick Dispatch, the backlog entry). False when no menu is open or it offers
+    /// nothing for the key.
+    fn menu_shortcut(&mut self, key: &str, window: &mut Window, cx: &mut Context<Self>) -> bool {
+        let Some(id) = self.store.menu() else {
+            return false;
+        };
+        let Some(pick) = self.menu_model.as_ref().and_then(|m| m.shortcut(key)) else {
+            return false;
+        };
+        self.close_menu_from_key(window, cx);
+        match pick {
+            MenuShortcut::AutoDispatch => self.dispatch_auto(id, cx),
+            MenuShortcut::Backlog(item) => self.menu_backlog(id, item, cx),
+        }
+        true
+    }
+
     fn close_menu(&mut self, cx: &mut Context<Self>) {
         *self.menu_slot.borrow_mut() = None;
         self.menu_sub = None;
@@ -830,8 +843,12 @@ impl BoardView {
         self.store.selected().is_some()
     }
 
-    /// `d`: toggle the selected card's menu (nothing with no card selected).
+    /// `d`: toggle the selected card's menu (nothing with no card selected); with a menu
+    /// open that offers the auto-pick Dispatch, pick it (`d, d`).
     pub fn dispatch_selected(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if self.menu_shortcut("d", window, cx) {
+            return;
+        }
         // Only a shown card with a caret draws its menu: one opened for another (a Done
         // card, a filtered one) would take the keyboard into nothing.
         if let Some(id) = self.store.selected().filter(|&id| self.can_toggle_menu(id)) {
@@ -1259,7 +1276,7 @@ pub fn menu_item_id(label: &str) -> SharedString {
 }
 
 /// The "Dispatch to…" menu (`DispatchMenu.tsx`): its label, then "Dispatch" (one click,
-/// the backend picks a pool worktree) so `d` then Enter dispatches, then the pool
+/// the backend picks a pool worktree; `d` in the open menu), then the pool
 /// worktrees a drop isn't refused on in tiers (idle, busy or waiting, offline) with
 /// separators between them; a blocked card or an empty pool says so instead. "Release to
 /// Open" and "Move to backlog" / "Reopen from backlog" follow. Every entry is an element

@@ -554,11 +554,12 @@ fn a_cards_dispatch_button_lets_the_backend_pick_a_lane(cx: &mut TestAppContext)
 }
 
 #[gpui::test]
-fn shift_d_dispatches_the_selected_card_with_one_click(cx: &mut TestAppContext) {
+fn d_d_dispatches_the_selected_card_with_one_click(cx: &mut TestAppContext) {
     let r = open(cx, View::Board);
     r.click(cx, ids::card(20));
     r.mock.clear_log();
-    r.win(cx, |w, cx| w.press("shift-d", cx));
+    r.win(cx, |w, cx| w.press("d", cx));
+    r.win(cx, |w, cx| w.press("d", cx));
     cx.run_until_parked();
     let log: Vec<Action> = r.mock.action_log().into_iter().map(|a| a.action).collect();
     assert_eq!(

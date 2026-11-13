@@ -597,11 +597,9 @@ fn printable_keys_resolve_by_context(cx: &mut TestAppContext) {
     );
     assert_eq!(resolve(cx, TAG_FIELD, &d), None);
     assert_eq!(resolve(cx, RAIL, &d), None);
-    // Shift+D is not `d`: it is the one-click Dispatch; `b` moves the card to the backlog.
-    assert_eq!(
-        resolve(cx, BOARD, &typed("shift-d", Some("D"))),
-        Some(name(Box::new(DispatchAutoSelected)))
-    );
+    // Shift+D is not `d`, and binds nothing on the board (auto-dispatch is `d, d`); `b`
+    // moves the card to the backlog.
+    assert_eq!(resolve(cx, BOARD, &typed("shift-d", Some("D"))), None);
     assert_eq!(
         resolve(cx, BOARD, &typed("b", Some("b"))),
         Some(name(Box::new(BacklogSelected)))

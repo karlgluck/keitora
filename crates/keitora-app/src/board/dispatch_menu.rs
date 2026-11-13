@@ -387,7 +387,8 @@ pub struct DispatchMenuModel {
     pub blocked: bool,
     /// The card could be dispatched but no worktree is in the pool: the menu says so.
     pub empty_pool: bool,
-    /// "Dispatch" (auto-pick) leads the entries, so `d` then Enter dispatches.
+    /// "Dispatch" (auto-pick) leads the entries; `d` in the open menu picks it, so `d, d`
+    /// dispatches.
     pub auto: bool,
     /// The pool worktrees a drop of the card is not refused on (its own lane included: a
     /// retry), idle first, then busy, waiting and offline; the sort is stable, so ties
@@ -407,6 +408,30 @@ impl DispatchMenuModel {
     pub fn tail_separator(&self) -> bool {
         !self.finished && (self.release || self.backlog.is_some())
     }
+
+    /// The entry a bare letter picks while the menu is open (`menuShortcut`): `d` the
+    /// auto-pick Dispatch, `b` Move to backlog / Reopen from backlog, so `d, d` and `d, b`
+    /// work as two-key chords. None when the key is no shortcut or its entry is not on
+    /// offer (a finished card's Reopen has no key).
+    pub fn shortcut(&self, key: &str) -> Option<MenuShortcut> {
+        match key {
+            "d" if self.auto => Some(MenuShortcut::AutoDispatch),
+            "b" => self
+                .backlog
+                .filter(|item| item.key_hint().is_some())
+                .map(MenuShortcut::Backlog),
+            _ => None,
+        }
+    }
+}
+
+/// What a letter picks in the open "Dispatch to…" menu.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum MenuShortcut {
+    /// The auto-pick Dispatch (`d`).
+    AutoDispatch,
+    /// The backlog entry (`b`).
+    Backlog(BacklogItem),
 }
 
 /// The menu's label line.
@@ -417,8 +442,8 @@ pub const BLOCKED_NOTE: &str = "Blocked — resolve deps first";
 pub const EMPTY_POOL_NOTE: &str = "No worktree is in the dispatch pool";
 /// The one-click entry, and its hint.
 pub const AUTO_ITEM: &str = "Dispatch";
-/// Shift+D runs the same auto-pick from the board without opening the menu.
-pub const AUTO_HINT: &str = "auto-pick · Shift+D";
+/// `d` again, with the menu open, picks it: `d, d` from the board.
+pub const AUTO_HINT: &str = "auto-pick · d";
 /// The release item.
 pub const RELEASE_ITEM: &str = "Release to Open";
 /// The backlog items.
@@ -977,6 +1002,49 @@ mod tests {
         }
         assert_eq!(BacklogItem::ReopenFinished.label(), "Reopen");
         assert_eq!(BacklogItem::ReopenFinished.key_hint(), None);
+    }
+
+    #[test]
+    fn d_and_b_pick_the_auto_dispatch_and_backlog_entries_when_offered() {
+        let model = DispatchMenuModel {
+            blocked: false,
+            empty_pool: false,
+            auto: true,
+            targets: Vec::new(),
+            release: false,
+            backlog: Some(BacklogItem::Move),
+            finished: false,
+        };
+        assert_eq!(model.shortcut("d"), Some(MenuShortcut::AutoDispatch));
+        assert_eq!(
+            model.shortcut("b"),
+            Some(MenuShortcut::Backlog(BacklogItem::Move))
+        );
+        assert_eq!(model.shortcut("x"), None);
+        assert_eq!(model.shortcut("D"), None);
+        let reopen = DispatchMenuModel {
+            auto: false,
+            backlog: Some(BacklogItem::Reopen),
+            ..model.clone()
+        };
+        assert_eq!(reopen.shortcut("d"), None, "no auto-pick on offer");
+        assert_eq!(
+            reopen.shortcut("b"),
+            Some(MenuShortcut::Backlog(BacklogItem::Reopen))
+        );
+        // A finished card's Reopen has no key; a card with no backlog entry takes no `b`.
+        let finished = DispatchMenuModel {
+            auto: false,
+            backlog: Some(BacklogItem::ReopenFinished),
+            finished: true,
+            ..model.clone()
+        };
+        assert_eq!(finished.shortcut("b"), None);
+        let none = DispatchMenuModel {
+            backlog: None,
+            ..model
+        };
+        assert_eq!(none.shortcut("b"), None);
         assert_eq!(BacklogItem::Move.key_hint(), Some("b"));
     }
 

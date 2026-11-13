@@ -615,7 +615,7 @@ fn the_caret_opens_the_menu_in_tiers_and_a_pick_dispatches(cx: &mut TestAppConte
     let texts = r.texts(cx);
     assert!(texts.contains(&"DISPATCH TO…".to_string()));
     assert!(
-        texts.contains(&"Dispatch auto-pick · Shift+D".to_string()),
+        texts.contains(&"Dispatch auto-pick · d".to_string()),
         "first"
     );
     assert_eq!(
@@ -719,7 +719,7 @@ fn the_dispatch_menu_rows_are_named(cx: &mut TestAppContext) {
     assert_eq!(
         items,
         [
-            ("Dispatch auto-pick · Shift+D", false),
+            ("Dispatch auto-pick · d", false),
             ("@bravo → pending (idle)", false),
             ("@main → pending (busy)", false),
             ("@alpha → pending (waiting)", false),
@@ -737,7 +737,7 @@ fn a_blocked_card_says_so_and_a_pending_card_offers_a_retry_and_release(cx: &mut
     let texts = r.texts(cx);
     assert!(texts.contains(&BLOCKED_NOTE.to_string()));
     assert!(targets(&texts).is_empty());
-    assert!(!texts.contains(&"Dispatch auto-pick · Shift+D".to_string()));
+    assert!(!texts.contains(&"Dispatch auto-pick · d".to_string()));
     // The caret again closes it.
     r.click(cx, ids::card_caret(21));
     assert_eq!(r.menu_open(cx), None);
@@ -874,18 +874,71 @@ fn an_open_menu_follows_its_targets_and_a_stale_pick_does_nothing(cx: &mut TestA
     );
 }
 
-/// `d` again while the menu has the keyboard closes it (React toggles), and `d` with no
-/// card selected opens nothing.
+/// `d, d`: `d` again while the menu has the keyboard picks its auto-pick Dispatch, closes
+/// it and gives the board the keyboard back.
 #[gpui::test]
-fn d_with_the_menu_focused_closes_it(cx: &mut TestAppContext) {
+fn d_d_auto_dispatches_the_selected_card(cx: &mut TestAppContext) {
     let r = open(cx, View::Board);
     r.board.update(cx, |b, cx| b.select(20, cx));
     r.press(cx, "d");
     assert_eq!(r.menu_open(cx), Some(20));
     assert!(!r.board_focused(cx), "the menu has the keyboard");
+    r.mock.clear_log();
     r.press(cx, "d");
+    cx.run_until_parked();
     assert_eq!(r.menu_open(cx), None);
     assert!(r.board_focused(cx));
+    assert_eq!(
+        r.actions(),
+        [Action::DispatchApply {
+            worktree: String::new(),
+            task_id: 20
+        }]
+    );
+}
+
+/// A menu with no auto-pick Dispatch (a blocked card's) closes on `d` again, as before.
+#[gpui::test]
+fn d_again_closes_a_menu_without_auto_dispatch(cx: &mut TestAppContext) {
+    let r = open(cx, View::Board);
+    r.board.update(cx, |b, cx| b.select(21, cx));
+    r.press(cx, "d");
+    assert_eq!(r.menu_open(cx), Some(21));
+    let model = cx.read(|cx| r.board.read(cx).store().menu_model(21).unwrap());
+    assert!(model.blocked && !model.auto);
+    r.mock.clear_log();
+    r.press(cx, "d");
+    cx.run_until_parked();
+    assert_eq!(r.menu_open(cx), None);
+    assert!(r.board_focused(cx));
+    assert_eq!(r.actions(), []);
+}
+
+/// `d, b`: `b` in the open menu is its backlog entry; it closes the menu.
+#[gpui::test]
+fn d_b_moves_the_selected_card_to_the_backlog(cx: &mut TestAppContext) {
+    let r = open(cx, View::Board);
+    r.board.update(cx, |b, cx| b.select(20, cx));
+    r.press(cx, "d");
+    assert_eq!(r.menu_open(cx), Some(20));
+    r.mock.clear_log();
+    r.press(cx, "b");
+    cx.run_until_parked();
+    assert_eq!(r.menu_open(cx), None);
+    assert!(r.board_focused(cx));
+    assert_eq!(r.actions(), [Action::TaskBacklog { id: 20 }]);
+}
+
+/// Shift+D binds nothing on the board: one-click Dispatch from the keyboard is `d, d`.
+#[gpui::test]
+fn shift_d_does_nothing_on_the_board(cx: &mut TestAppContext) {
+    let r = open(cx, View::Board);
+    r.board.update(cx, |b, cx| b.select(20, cx));
+    r.mock.clear_log();
+    r.press(cx, "shift-d");
+    cx.run_until_parked();
+    assert_eq!(r.menu_open(cx), None);
+    assert_eq!(r.actions(), []);
 }
 
 #[gpui::test]
