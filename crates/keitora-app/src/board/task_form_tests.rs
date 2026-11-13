@@ -40,6 +40,7 @@ fn the_new_form_reads_as_react_s(cx: &mut TestAppContext) {
         "Title",
         "Priority",
         "Tags",
+        "URL",
         "Description",
         "Cancel",
         "Create",
@@ -365,4 +366,73 @@ fn edit_shows_a_refused_cycle_and_stays_open(cx: &mut TestAppContext) {
             ActionKind::TaskAddDep
         ]
     );
+}
+
+#[gpui::test]
+fn a_new_task_with_a_url_is_created_then_given_it(cx: &mut TestAppContext) {
+    let r = open(cx, View::Board);
+    r.new_form(cx);
+    r.mock.clear_log();
+    r.type_text(cx, "Review the patch");
+    r.click(cx, ids::TASK_FORM_URL_INPUT);
+    r.type_text(cx, " https://example.com/pr/7 ");
+    r.click(cx, ids::TASK_FORM_SUBMIT);
+    let acts = r.actions();
+    match acts.as_slice() {
+        [Action::TaskNew { title, .. }, Action::TaskUpdate { id: 25, patch }] => {
+            assert_eq!(title, "Review the patch");
+            assert_eq!(
+                *patch,
+                TaskUpdatePatch {
+                    pr_url: Some("https://example.com/pr/7".into()),
+                    ..Default::default()
+                }
+            );
+        }
+        a => panic!("{a:?}"),
+    }
+    assert!(!r.form_open(cx));
+}
+
+#[gpui::test]
+fn a_new_task_without_a_url_is_only_created(cx: &mut TestAppContext) {
+    let r = open(cx, View::Board);
+    r.new_form(cx);
+    r.mock.clear_log();
+    r.type_text(cx, "No link");
+    r.click(cx, ids::TASK_FORM_SUBMIT);
+    let kinds: Vec<_> = r.actions().iter().map(Action::kind).collect();
+    assert_eq!(kinds, [ActionKind::TaskNew]);
+}
+
+#[gpui::test]
+fn edit_sets_then_clears_the_task_s_url(cx: &mut TestAppContext) {
+    let r = open(cx, View::Board);
+    r.edit_form(cx, 21);
+    // None yet: saving untouched leaves it alone.
+    r.mock.clear_log();
+    r.click(cx, ids::TASK_FORM_SUBMIT);
+    match r.actions().as_slice() {
+        [Action::TaskUpdate { id: 21, patch }] => assert_eq!(patch.pr_url, None),
+        a => panic!("{a:?}"),
+    }
+    r.edit_form(cx, 21);
+    r.retype(cx, ids::TASK_FORM_URL_INPUT, "https://example.com/pr/9");
+    r.mock.clear_log();
+    r.click(cx, ids::TASK_FORM_SUBMIT);
+    match r.actions().as_slice() {
+        [Action::TaskUpdate { id: 21, patch }] => {
+            assert_eq!(patch.pr_url.as_deref(), Some("https://example.com/pr/9"))
+        }
+        a => panic!("{a:?}"),
+    }
+    // The form opens on it; emptying the field clears it.
+    r.edit_form(cx, 21);
+    r.retype(cx, ids::TASK_FORM_URL_INPUT, "");
+    r.mock.clear_log();
+    r.click(cx, ids::TASK_FORM_SUBMIT);
+    match r.actions().as_slice() {
+        [Action::TaskUpdate { id: 21, patch }] => assert_eq!(patch.pr_url.as_deref(), Some("")),
+        a => panic!("{a:?}"),
+    }
 }

@@ -229,10 +229,10 @@ pub fn card_note<'a>(t: &'a TaskWithDeps, shown: &'a Shown) -> Option<&'a str> {
     }
 }
 
-/// The PR a card in review links to.
+/// The PR a card in review links to (a cleared one, `""`, is none).
 fn review_pr<'a>(t: &'a TaskWithDeps, shown: &Shown) -> Option<&'a str> {
     match shown {
-        Shown::Review { .. } => t.pr_url.as_deref(),
+        Shown::Review { .. } => t.pr_url.as_deref().filter(|u| !u.is_empty()),
         _ => None,
     }
 }
@@ -1590,8 +1590,11 @@ mod tests {
         let mut moved = t.clone();
         moved.task.branch = Some("feat/y".into());
         assert!(!c.matches(&moved, s, &shown, None));
-        // No PR, no button at all.
+        // No PR, no button at all; nor for one cleared to "".
         t.task.pr_url = None;
+        let c = content(&t, &ctx("alpha", true), &shown);
+        assert!(c.buttons().is_empty());
+        t.task.pr_url = Some(String::new());
         let c = content(&t, &ctx("alpha", true), &shown);
         assert!(c.buttons().is_empty());
     }

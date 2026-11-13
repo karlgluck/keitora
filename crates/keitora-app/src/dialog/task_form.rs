@@ -1,9 +1,11 @@
 //! The task form (`TaskFormDialog.tsx`): New task from the board, Edit task from the
 //! inspector. Title (with the focus), Priority (a select), Tags (a comma-separated field
-//! with the project's tags offered under it, `TagInput.tsx`), Blocked by (edit only: the
-//! ids of the tasks this one depends on) and Description (several lines).
+//! with the project's tags offered under it, `TagInput.tsx`), URL (by default the task's
+//! pull request), Blocked by (edit only: the ids of the tasks this one depends on) and
+//! Description (several lines).
 //!
-//! An edit saves the fields, the tags only when they changed, then the dependency edges
+//! A new task with a URL is created, then given its URL. An edit saves the fields, the tags
+//! and the URL only when they changed, then the dependency edges
 //! as a diff: removals first, so swapping one blocker for another never trips the cycle
 //! check on an edge that is about to go. A refusal part-way leaves what applied (the board
 //! follows the change events) and shows the error.
@@ -24,7 +26,7 @@ use std::sync::Arc;
 
 use crate::dialog::task_form::rules::{
     apply_tag, current_token, dep_changes, format_task_ids, parse_tags, parse_task_ids, same_tags,
-    tag_suggestions, validate_title, FormMode,
+    tag_suggestions, url_patch, validate_title, FormMode,
 };
 use gpui_kit::base::TestTextExt;
 use gpui_kit::component::input::{
@@ -39,7 +41,7 @@ use gpui_kit::{
     Subscription, TestSupportExt, Window,
 };
 use keitora_surfaces::tasks::{Priority, TaskUpdatePatch};
-use keitora_surfaces::Tasks;
+use keitora_surfaces::{BackendError, Tasks};
 
 use super::frame::{
     error_line, footer, frame, on, section_label, Button, Frame, Tone, CARD_RADIUS, CHIP_RADIUS,
@@ -67,14 +69,15 @@ const PRIORITIES: [Priority; 4] = [
 pub enum Seed {
     /// A new task; the project's tags are offered in the Tags field.
     New { tag_options: Vec<String> },
-    /// An existing task's fields, tags and direct dependencies; the project's tags are
-    /// offered in the Tags field.
+    /// An existing task's fields, tags, URL and direct dependencies; the project's tags
+    /// are offered in the Tags field.
     Edit {
         id: i64,
         title: String,
         priority: Priority,
         description: String,
         tags: Vec<String>,
+        url: Option<String>,
         blocked_by: Vec<i64>,
         tag_options: Vec<String>,
     },
@@ -129,6 +132,7 @@ type PriorityState = SelectState<SearchableVec<&'static str>>;
 struct Editing {
     id: i64,
     tags: Vec<String>,
+    url: Option<String>,
     blocked_by: Vec<i64>,
     /// The "Blocked by" field.
     field: Entity<InputState>,
@@ -140,6 +144,8 @@ pub struct Form {
     title: Entity<InputState>,
     priority: Entity<PriorityState>,
     tags: Entity<InputState>,
+    /// The task's URL (by default its pull request).
+    url: Entity<InputState>,
     description: Entity<TextareaState>,
     tag_options: Vec<String>,
     /// The project's tags to offer for the field as it is now.
@@ -166,13 +172,14 @@ impl Form {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) -> Self {
-        let (edit, title, priority, description, tags, tag_options) = match seed {
+        let (edit, title, priority, description, tags, url, tag_options) = match seed {
             Seed::New { tag_options } => (
                 None,
                 String::new(),
                 Priority::Normal,
                 String::new(),
                 Vec::new(),
+                String::new(),
                 tag_options,
             ),
             Seed::Edit {
@@ -181,6 +188,7 @@ impl Form {
                 priority,
                 description,
                 tags,
+                url,
                 blocked_by,
                 tag_options,
             } => {
@@ -190,9 +198,11 @@ impl Form {
                         .placeholder("#12, #15")
                         .default_value(shown)
                 });
+                let shown_url = url.clone().unwrap_or_default();
                 let editing = Editing {
                     id,
                     tags: tags.clone(),
+                    url,
                     blocked_by,
                     field,
                 };
@@ -202,6 +212,7 @@ impl Form {
                     priority,
                     description,
                     tags,
+                    shown_url,
                     tag_options,
                 )
             }
@@ -227,6 +238,11 @@ impl Form {
                 .placeholder("ui, backend")
                 .default_value(shown_tags)
         });
+        let url = cx.new(|cx| {
+            InputState::new(window, cx)
+                .placeholder("https://github.com/owner/repo/pull/1")
+                .default_value(url)
+        });
         let subs = vec![cx.subscribe(&tags, |f, _, ev: &InputEvent, cx| f.tags_event(ev, cx))];
         let suggestions = tag_suggestions(&tag_options, &tags.read(cx).value());
         Form {
@@ -234,6 +250,7 @@ impl Form {
             title,
             priority,
             tags,
+            url,
             description,
             tag_options,
             suggestions,
@@ -351,11 +368,23 @@ impl Form {
             .unwrap_or_default();
         let description = self.description.read(cx).value().trim().to_string();
         let tags = parse_tags(&self.tags_value(cx));
+        let url = self.url.read(cx).value().to_string();
         let save = match &self.edit {
             None => {
                 let fut = self.tasks.task_new(&title, &description, priority, tags);
-                cx.background_executor()
-                    .spawn(async move { fut.await.map(|_| ()) })
+                let url = url_patch(None, &url);
+                let tasks = Arc::clone(&self.tasks);
+                cx.background_executor().spawn(async move {
+                    let task = fut.await?;
+                    if let Some(url) = url {
+                        let patch = TaskUpdatePatch {
+                            pr_url: Some(url),
+                            ..Default::default()
+                        };
+                        tasks.task_update(task.id, patch).await?;
+                    }
+                    Ok::<(), BackendError>(())
+                })
             }
             Some(e) => {
                 let (next, invalid) = parse_task_ids(&e.field.read(cx).value());
@@ -371,6 +400,7 @@ impl Form {
                     description: Some(description),
                     priority: Some(priority),
                     tags: (!same_tags(&e.tags, &tags)).then_some(tags),
+                    pr_url: url_patch(e.url.as_deref(), &url),
                     ..Default::default()
                 };
                 let tasks = Arc::clone(&self.tasks);
@@ -546,6 +576,22 @@ impl Render for Form {
                     .child(Select::new(&self.priority)),
             )
             .child(tags)
+            .child(
+                field(ids::TASK_FORM_URL)
+                    .child(section_label(
+                        "URL",
+                        Some("(the pull request, by default)"),
+                        0.,
+                        cx,
+                    ))
+                    .child(
+                        div()
+                            .id(ids::TASK_FORM_URL_INPUT)
+                            .font_family(MONO_FONT)
+                            .child(Input::new(&self.url))
+                            .test_support(),
+                    ),
+            )
             .children(blocked_by)
             .child(
                 field(ids::TASK_FORM_DESCRIPTION)

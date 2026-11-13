@@ -3,6 +3,7 @@
 use crate::board::inspector_rows::EMPTY;
 use gpui::TestAppContext;
 use keitora_surfaces::tasks::TaskUpdatePatch;
+use keitora_terminal::opener::Opened;
 
 use super::tests::{open, open_with_state, Rig};
 use crate::focus::View;
@@ -78,6 +79,24 @@ fn a_selected_task_shows_its_sections(cx: &mut TestAppContext) {
     assert!(texts.iter().any(|t| t == "✓") && texts.iter().any(|t| t == "•"));
     // No branch on #21.
     assert!(!texts.iter().any(|t| t == "Branch"));
+}
+
+#[gpui::test]
+fn a_task_s_url_shows_as_a_link_that_opens_it(cx: &mut TestAppContext) {
+    let r = open(cx, View::Board);
+    r.click(cx, ids::card(21));
+    assert!(!r.exists(cx, ids::INSPECTOR_URL), "no URL yet");
+    let url = "https://example.com/pr/21";
+    let patch = TaskUpdatePatch {
+        pr_url: Some(url.into()),
+        ..Default::default()
+    };
+    futures::executor::block_on(r.mock.keitora().tasks.task_update(21, patch)).unwrap();
+    cx.run_until_parked();
+    assert!(r.shows(cx, "URL") && r.shows(cx, url));
+    r.click(cx, ids::INSPECTOR_URL);
+    let opened = cx.read(|cx| r.shell.read(cx).link_openers().recording.calls());
+    assert_eq!(opened, [Opened::Url(url.into())]);
 }
 
 #[gpui::test]

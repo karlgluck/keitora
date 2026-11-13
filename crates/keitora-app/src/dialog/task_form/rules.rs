@@ -1,6 +1,6 @@
 //! The task form's rules (`TaskFormDialog.tsx` and `tagEntry.ts`): its copy per mode, the
-//! title check, the comma-separated tag field with its suggestions, and the edit form's
-//! "Blocked by" list of task ids with the dependency edges it adds and removes.
+//! title check, the comma-separated tag field with its suggestions, the task's URL, and the
+//! edit form's "Blocked by" list of task ids with the dependency edges it adds and removes.
 
 use keitora_surfaces::tasks::DepNode;
 
@@ -61,6 +61,13 @@ pub fn parse_tags(value: &str) -> Vec<String> {
 /// Whether two tag lists hold the same tags, ignoring order.
 pub fn same_tags(a: &[String], b: &[String]) -> bool {
     a.len() == b.len() && b.iter().all(|t| a.contains(t))
+}
+
+/// The URL to save from the form's URL field (`urlPatch`): none when it is unchanged,
+/// trimmed otherwise, and `""` to clear one the field was emptied of.
+pub fn url_patch(current: Option<&str>, value: &str) -> Option<String> {
+    let next = value.trim();
+    (next != current.unwrap_or("")).then(|| next.to_string())
 }
 
 /// A "Blocked by" field's task ids (`#3, 5`, split by commas or spaces, repeats dropped),
@@ -180,6 +187,30 @@ mod tests {
         assert!(!same_tags(&v(&["a"]), &v(&["a", "b"])));
         assert!(!same_tags(&v(&["a", "b"]), &v(&["a"])));
         assert!(!same_tags(&v(&["a", "b"]), &v(&["a", "c"])));
+    }
+
+    #[test]
+    fn url_patch_sets_a_new_url_trimmed() {
+        assert_eq!(
+            url_patch(None, " https://example.com/pr/1 "),
+            Some("https://example.com/pr/1".into())
+        );
+    }
+
+    #[test]
+    fn url_patch_clears_a_url_emptied_in_the_form() {
+        assert_eq!(
+            url_patch(Some("https://example.com/pr/1"), "  "),
+            Some(String::new())
+        );
+    }
+
+    #[test]
+    fn url_patch_is_nothing_when_the_url_did_not_change() {
+        let u = "https://example.com/pr/1";
+        assert_eq!(url_patch(Some(u), &format!(" {u}")), None);
+        assert_eq!(url_patch(None, ""), None);
+        assert_eq!(url_patch(Some(""), " "), None);
     }
 
     #[test]

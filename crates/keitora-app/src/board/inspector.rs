@@ -34,6 +34,7 @@ use crate::dialog::{self, task_form};
 use crate::ids;
 use crate::state_file::StateFile;
 use crate::theme::{hsla, RailTheme};
+use gpui_kit::component::tooltip::Tooltip;
 
 /// The panel's width, open and collapsed.
 pub const WIDTH: f32 = 312.;
@@ -62,6 +63,8 @@ pub enum InspectorEvent {
     Reload,
     /// The task was deleted: nothing is selected now.
     Deselect,
+    /// Open this task's URL (by default its pull request) in the browser.
+    OpenUrl(i64),
 }
 
 pub struct InspectorView {
@@ -224,8 +227,8 @@ impl InspectorView {
         self.act(fut, cx);
     }
 
-    /// Edit: the task form on the task's title, priority, description, tags and direct
-    /// dependencies; the board reads again once it is saved.
+    /// Edit: the task form on the task's title, priority, description, tags, URL and
+    /// direct dependencies; the board reads again once it is saved.
     fn edit(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         let Some(d) = self.shown() else {
             return;
@@ -236,6 +239,7 @@ impl InspectorView {
             priority: d.task.priority,
             description: d.task.description.clone(),
             tags: d.task.tags.clone(),
+            url: d.task.pr_url.clone(),
             blocked_by: direct_deps(&d.deps),
             tag_options: self.props.tag_options.clone(),
         };
@@ -636,6 +640,29 @@ impl Render for InspectorView {
                 cx,
             )
         });
+        // The task's URL (by default its pull request), opened in the browser on a click.
+        let url = task.pr_url.clone().filter(|u| !u.is_empty()).map(|u| {
+            let id = task.id;
+            field(
+                "URL",
+                div()
+                    .id(ids::INSPECTOR_URL)
+                    .font_family(MONO_FONT)
+                    .text_size(px(12.))
+                    .text_color(hsla(t.accent_text))
+                    .overflow_hidden()
+                    .text_ellipsis()
+                    .whitespace_nowrap()
+                    .cursor_pointer()
+                    .hover(|s| s.underline())
+                    .tooltip(|w, cx| Tooltip::new("Open in the browser").build(w, cx))
+                    .on_click(cx.listener(move |_, _, _, cx| cx.emit(InspectorEvent::OpenUrl(id))))
+                    .child(u.clone())
+                    .test_text(u)
+                    .test_support(),
+                cx,
+            )
+        });
         let description = (!task.description.is_empty()).then(|| {
             field(
                 "Description",
@@ -722,6 +749,7 @@ impl Render for InspectorView {
             .children(tags)
             .children(deps)
             .children(branch)
+            .children(url)
             .children(description)
             .children(activity)
             .children(error);
