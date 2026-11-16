@@ -223,7 +223,7 @@ impl BoardView {
             InspectorEvent::Resized => cx.notify(),
             InspectorEvent::Reload => this.reload(cx),
             InspectorEvent::Deselect => this.deselect(cx),
-            InspectorEvent::OpenUrl(id) => this.open_pr(*id, cx),
+            InspectorEvent::OpenPr(id) => this.open_pr(*id, cx),
         });
         store.set_inputs(rail.read(cx).store().board_inputs());
         let rail_sub = cx.subscribe(&rail, |this, rail, ev: &RailEvent, cx| {
@@ -533,8 +533,8 @@ impl BoardView {
         self.act(BoardIntent::Reopen { id }, cx);
     }
 
-    /// Open a task's URL (by default its PR: a review card's button, the Inspector's link)
-    /// through the run's opener; a failure toasts.
+    /// Open a task's PR (a review card's button, the Inspector's link) through the run's
+    /// opener; a failure toasts.
     pub fn open_pr(&mut self, id: i64, cx: &mut Context<Self>) {
         let url = self.store.task(id).and_then(|t| t.pr_url.clone());
         let Some(url) = url.filter(|u| !u.is_empty()) else {

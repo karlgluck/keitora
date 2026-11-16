@@ -82,10 +82,10 @@ fn a_selected_task_shows_its_sections(cx: &mut TestAppContext) {
 }
 
 #[gpui::test]
-fn a_task_s_url_shows_as_a_link_that_opens_it(cx: &mut TestAppContext) {
+fn a_task_s_pr_shows_as_a_link_that_opens_it(cx: &mut TestAppContext) {
     let r = open(cx, View::Board);
     r.click(cx, ids::card(21));
-    assert!(!r.exists(cx, ids::INSPECTOR_URL), "no URL yet");
+    assert!(!r.exists(cx, ids::INSPECTOR_PR), "no PR yet");
     let url = "https://example.com/pr/21";
     let patch = TaskUpdatePatch {
         pr_url: Some(url.into()),
@@ -93,8 +93,8 @@ fn a_task_s_url_shows_as_a_link_that_opens_it(cx: &mut TestAppContext) {
     };
     futures::executor::block_on(r.mock.keitora().tasks.task_update(21, patch)).unwrap();
     cx.run_until_parked();
-    assert!(r.shows(cx, "URL") && r.shows(cx, url));
-    r.click(cx, ids::INSPECTOR_URL);
+    assert!(r.shows(cx, "PR") && r.shows(cx, url));
+    r.click(cx, ids::INSPECTOR_PR);
     let opened = cx.read(|cx| r.shell.read(cx).link_openers().recording.calls());
     assert_eq!(opened, [Opened::Url(url.into())]);
 }

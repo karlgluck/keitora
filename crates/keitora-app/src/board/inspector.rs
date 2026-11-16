@@ -63,8 +63,8 @@ pub enum InspectorEvent {
     Reload,
     /// The task was deleted: nothing is selected now.
     Deselect,
-    /// Open this task's URL (by default its pull request) in the browser.
-    OpenUrl(i64),
+    /// Open this task's pull request in the browser.
+    OpenPr(i64),
 }
 
 pub struct InspectorView {
@@ -227,7 +227,7 @@ impl InspectorView {
         self.act(fut, cx);
     }
 
-    /// Edit: the task form on the task's title, priority, description, tags, URL and
+    /// Edit: the task form on the task's title, priority, description, tags, PR and
     /// direct dependencies; the board reads again once it is saved.
     fn edit(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         let Some(d) = self.shown() else {
@@ -239,7 +239,7 @@ impl InspectorView {
             priority: d.task.priority,
             description: d.task.description.clone(),
             tags: d.task.tags.clone(),
-            url: d.task.pr_url.clone(),
+            pr_url: d.task.pr_url.clone(),
             blocked_by: direct_deps(&d.deps),
             tag_options: self.props.tag_options.clone(),
         };
@@ -640,13 +640,13 @@ impl Render for InspectorView {
                 cx,
             )
         });
-        // The task's URL (by default its pull request), opened in the browser on a click.
-        let url = task.pr_url.clone().filter(|u| !u.is_empty()).map(|u| {
+        // The task's pull request, opened in the browser on a click.
+        let pr = task.pr_url.clone().filter(|u| !u.is_empty()).map(|u| {
             let id = task.id;
             field(
-                "URL",
+                "PR",
                 div()
-                    .id(ids::INSPECTOR_URL)
+                    .id(ids::INSPECTOR_PR)
                     .font_family(MONO_FONT)
                     .text_size(px(12.))
                     .text_color(hsla(t.accent_text))
@@ -656,7 +656,7 @@ impl Render for InspectorView {
                     .cursor_pointer()
                     .hover(|s| s.underline())
                     .tooltip(|w, cx| Tooltip::new("Open in the browser").build(w, cx))
-                    .on_click(cx.listener(move |_, _, _, cx| cx.emit(InspectorEvent::OpenUrl(id))))
+                    .on_click(cx.listener(move |_, _, _, cx| cx.emit(InspectorEvent::OpenPr(id))))
                     .child(u.clone())
                     .test_text(u)
                     .test_support(),
@@ -749,7 +749,7 @@ impl Render for InspectorView {
             .children(tags)
             .children(deps)
             .children(branch)
-            .children(url)
+            .children(pr)
             .children(description)
             .children(activity)
             .children(error);

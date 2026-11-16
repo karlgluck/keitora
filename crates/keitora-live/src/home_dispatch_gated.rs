@@ -61,8 +61,7 @@ const LINE_1: &str = "Please pick up Keitora task #1. Run `./keitora task claim 
                       then implement it: Write the parser. . When your work is ready for \
                       review, commit it on a branch, push the branch to origin and open a \
                       pull request (unless the task says otherwise), then run \
-                      `./keitora task review 1 --pr <PR URL>`, which sets the task's URL to that PR, and \
-                      stop. Don't run \
+                      `./keitora task review 1 --pr <PR URL>` and stop. Don't run \
                       `task done`; a human does that after review.";
 
 #[allow(clippy::disallowed_methods)] // a test reads its own environment
