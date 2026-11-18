@@ -1380,3 +1380,58 @@ fn a_press_on_a_card_gives_the_cards_the_keyboard_so_escape_cancels_its_drag(
         "Escape cancelled the drag"
     );
 }
+
+/// The rows marked current, by key.
+fn current_rows(r: &Rig, cx: &mut TestAppContext) -> Vec<String> {
+    cx.read(|cx| {
+        r.board
+            .read(cx)
+            .store()
+            .rows()
+            .iter()
+            .filter(|row| row.current)
+            .map(|row| row.key.to_string())
+            .collect()
+    })
+}
+
+fn rows_offset(r: &Rig, cx: &mut TestAppContext) -> f32 {
+    cx.read(|cx| r.board.read(cx).rows_scroll_offset())
+}
+
+/// Select `name` in the rail as Ctrl+Up/Down does: the view stays.
+fn rail_select(r: &Rig, cx: &mut TestAppContext, name: &str) {
+    r.rail
+        .update(cx, |rail, cx| rail.select_active_lane(name, false, cx));
+    cx.run_until_parked();
+    r.draw(cx);
+    r.draw(cx);
+}
+
+#[gpui::test]
+fn the_current_worktree_row_follows_the_rail_and_scrolls_into_view(cx: &mut TestAppContext) {
+    let r = open_sized(cx, View::Board, StateFile::memory(), 420.0);
+    r.draw(cx);
+    assert_eq!(current_rows(&r, cx), ["main"], "the rail starts on main");
+    assert_eq!(rows_offset(&r, cx), 0.0, "main's row shows");
+
+    rail_select(&r, cx, "charlie");
+    assert_eq!(current_rows(&r, cx), ["charlie"], "the marker moved");
+    assert!(rows_offset(&r, cx) < 0.0, "the rows scrolled to charlie");
+
+    rail_select(&r, cx, "main");
+    assert_eq!(current_rows(&r, cx), ["main"]);
+    // Within the rows area's 1 px border: the least scroll that shows main's row whole.
+    assert!(rows_offset(&r, cx) >= -1.0, "back up to main");
+}
+
+#[gpui::test]
+fn entering_the_board_scrolls_the_current_worktree_row_into_view(cx: &mut TestAppContext) {
+    let r = open_sized(cx, View::Focus, StateFile::memory(), 420.0);
+    rail_select(&r, cx, "charlie");
+    r.click(cx, ids::view_button("board"));
+    r.draw(cx);
+    r.draw(cx);
+    assert_eq!(current_rows(&r, cx), ["charlie"]);
+    assert!(rows_offset(&r, cx) < 0.0, "charlie's row was scrolled into view");
+}

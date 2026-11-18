@@ -1,6 +1,8 @@
 //! The board (`Board.tsx` and `board/LaneLayout.tsx`): a header (Board, the inline error,
 //! "show done" and "+ New"), then the Open lane, the scrolling worktree
-//! rows, and the Done lane while show done is on.
+//! rows, and the Done lane while show done is on. The current worktree's row (the
+//! rail's selected one) is marked, and scrolled into view when the board is entered or
+//! the rail's selection moves while it shows.
 //!
 //! `BoardView` owns the `BoardStore`, reads the rail's inputs (the active project, its
 //! worktrees and sessions, and the actor) whenever the rail reports them changed, and
@@ -180,6 +182,9 @@ pub struct BoardView {
     geom: DropGeometry,
     /// The worktree rows' scroll position (auto-scrolled while dragging).
     rows_scroll: ScrollHandle,
+    /// The current worktree's row is to be scrolled into view once the rows are laid out
+    /// (the board was entered, or the rail's selected worktree changed while it shows).
+    reveal_current: bool,
     /// The last pointer position seen during a drag.
     pointer: Option<(f32, f32)>,
     autoscroll: AutoScroll,
@@ -229,8 +234,12 @@ impl BoardView {
         let rail_sub = cx.subscribe(&rail, |this, rail, ev: &RailEvent, cx| {
             if *ev == RailEvent::Board {
                 let inputs = rail.read(cx).store().board_inputs();
+                let moved = inputs.actor != this.store.inputs().actor;
                 let ch = this.store.set_inputs(inputs);
                 this.sync(ch, cx);
+                if moved && this.shown {
+                    this.request_current_reveal(cx);
+                }
             }
         });
         let controller = BoardController::new(keitora);
@@ -283,6 +292,7 @@ impl BoardView {
             fly_task: None,
             geom: DropGeometry::default(),
             rows_scroll: ScrollHandle::new(),
+            reveal_current: false,
             pointer: None,
             autoscroll: AutoScroll::default(),
             menu_slot,
@@ -321,7 +331,37 @@ impl BoardView {
         }
         self.shown = shown;
         if shown {
+            self.request_current_reveal(cx);
             self.reload(cx);
+        }
+    }
+
+    /// Scroll the current worktree's row into view at the next layout.
+    fn request_current_reveal(&mut self, cx: &mut Context<Self>) {
+        self.reveal_current = true;
+        cx.notify();
+    }
+
+    /// The rows and the rows area are laid out: scroll the current worktree's row into
+    /// view if that was asked for (the least scroll that shows it whole), and draw again
+    /// after this frame so the new offset shows.
+    fn reveal_current_if_due(&mut self, cx: &mut Context<Self>) {
+        if !self.reveal_current || !self.rows_measured() || self.geom.rows_view.is_none() {
+            return;
+        }
+        self.reveal_current = false;
+        let Some(ix) = self.store.current_row() else {
+            return;
+        };
+        let off = self.rows_scroll.offset();
+        if let Some(y) = self.geom.reveal_row(ix, f32::from(off.y)) {
+            let max = f32::from(self.rows_scroll.max_offset().y);
+            self.rows_scroll
+                .set_offset(point(off.x, px(y.clamp(-max, 0.0))));
+            let me = cx.weak_entity();
+            cx.defer(move |cx| {
+                let _ = me.update(cx, |_, cx| cx.notify());
+            });
         }
     }
 
@@ -1764,7 +1804,10 @@ impl Render for BoardView {
                     .on_children_prepainted({
                         let board = board.clone();
                         move |bounds, _, cx| {
-                            let _ = board.update(cx, |b, _| b.record_rows(&bounds));
+                            let _ = board.update(cx, |b, cx| {
+                                b.record_rows(&bounds);
+                                b.reveal_current_if_due(cx);
+                            });
                         }
                     })
                     .children(rows),
@@ -1817,8 +1860,9 @@ impl Render for BoardView {
                             .overflow_hidden()
                             // The columns' bounds: the side lanes and the rows area.
                             .on_children_prepainted(move |bounds, _, cx| {
-                                let _ = board.update(cx, |b, _| {
-                                    b.record_columns(&bounds, has_open, has_done)
+                                let _ = board.update(cx, |b, cx| {
+                                    b.record_columns(&bounds, has_open, has_done);
+                                    b.reveal_current_if_due(cx);
                                 });
                             })
                             // The cards region: one keyboard stop, its lanes' lists inside;

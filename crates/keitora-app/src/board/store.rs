@@ -162,6 +162,9 @@ pub struct RowProps {
     pub decision: Option<Decision>,
     /// The dragged card is over this row.
     pub over: bool,
+    /// The rail's selected worktree (the one the terminal views are on): the row is
+    /// marked, and scrolled into view when the board opens.
+    pub current: bool,
 }
 
 impl PartialEq for RowProps {
@@ -176,6 +179,7 @@ impl PartialEq for RowProps {
             && self.last == o.last
             && self.decision == o.decision
             && self.over == o.over
+            && self.current == o.current
             && same_cards(&self.cards, &o.cards)
     }
 }
@@ -358,6 +362,12 @@ impl BoardStore {
 
     pub fn rows(&self) -> &[RowProps] {
         &self.rows
+    }
+
+    /// The index of the current worktree's row (the rail's selected worktree), if it
+    /// has one.
+    pub fn current_row(&self) -> Option<usize> {
+        self.rows.iter().position(|r| r.current)
     }
 
     pub fn row(&self, key: &str) -> Option<&RowProps> {
@@ -942,6 +952,7 @@ impl BoardStore {
                     last: false,
                     decision: decision(&lane.key),
                     over: over(&lane.key),
+                    current: self.inputs.actor.as_deref() == Some(lane.key.as_str()),
                 }),
             }
         }

@@ -1,7 +1,8 @@
 //! One worktree row (`board/WorktreeRow.tsx`): a 128 px band with the name column
 //! (`WORKTREE` eyebrow, the name, flashing while a card flies in, and its status line, or
 //! "no dispatch" outside the dispatch pool) and the row's compact cards wrapping beside
-//! it, or a "no task" chip. An empty offline row is dimmed.
+//! it, or a "no task" chip. An empty offline row is dimmed. The current worktree's row
+//! (the rail's selected one) carries an accent bar on its left edge.
 //!
 //! Each row is its own entity, drawn by the board as a cached view, so a task change
 //! re-renders only the rows whose props changed. The fly-in fade (0.22 s) runs on one
@@ -34,6 +35,10 @@ pub const NAME_WIDTH: f32 = 118.0;
 /// Why a row outside the dispatch pool takes no tasks, and how to change that.
 pub const NO_DISPATCH_HINT: &str =
     "Not in the dispatch pool: it takes no tasks (worktree menu → Accept dispatched tasks)";
+/// The current worktree's accent bar width.
+pub const CURRENT_BAR: f32 = 3.0;
+/// What a screen reader hears on the current worktree's cards list.
+pub const CURRENT_DESCRIPTION: &str = "current worktree";
 /// The fly-in fade: opacity 0 → 1.
 pub const FLY_FADE: Duration = Duration::from_millis(220);
 
@@ -338,6 +343,7 @@ impl Render for RowView {
                     // them).
                     .role(Role::ListBox)
                     .aria_label(label_name)
+                    .when(p.current, |d| d.aria_description(CURRENT_DESCRIPTION))
                     .aria_orientation(gpui_kit::accesskit::Orientation::Horizontal)
                     .track_scroll(&self.scroll)
                     .flex()
@@ -350,6 +356,17 @@ impl Render for RowView {
                     .children(cards)
                     .children(empty),
             )
+            .when(p.current, |d| {
+                d.relative().child(
+                    div()
+                        .absolute()
+                        .left_0()
+                        .top_0()
+                        .bottom_0()
+                        .w(px(CURRENT_BAR))
+                        .bg(b.accent),
+                )
+            })
             .test_support();
         // Always wrapped, so the cards' element ids don't change as animations start
         // and stop.
@@ -410,6 +427,7 @@ mod tests {
             last: false,
             decision: None,
             over: false,
+            current: false,
         }
     }
 
