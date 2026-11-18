@@ -1438,3 +1438,71 @@ fn entering_the_board_scrolls_the_current_worktree_row_into_view(cx: &mut TestAp
         "charlie's row was scrolled into view"
     );
 }
+
+/// Press and release the left button at `at`, without moving.
+fn click_at(r: &Rig, cx: &mut TestAppContext, at: Point<Pixels>) {
+    r.input(cx, moved(at, false));
+    r.input(
+        cx,
+        PlatformInput::MouseDown(MouseDownEvent {
+            button: MouseButton::Left,
+            position: at,
+            modifiers: Modifiers::default(),
+            click_count: 1,
+            first_mouse: false,
+        }),
+    );
+    r.release_at(cx, at);
+    r.draw(cx);
+}
+
+#[gpui::test]
+fn clicking_a_worktree_row_makes_it_current_and_the_board_stays(cx: &mut TestAppContext) {
+    let r = open(cx, View::Board);
+    r.draw(cx);
+    assert_eq!(current_rows(&r, cx), ["main"]);
+
+    let at = r.lane_point(cx, "bravo");
+    click_at(&r, cx, at);
+    assert_eq!(
+        current_rows(&r, cx),
+        ["bravo"],
+        "the clicked row is current"
+    );
+    assert_eq!(
+        cx.read(|cx| r.rail.read(cx).store().focus_target().worktree),
+        Some("bravo".to_string()),
+        "the rail followed"
+    );
+    assert_eq!(r.view(cx), View::Board, "the board stays up");
+}
+
+#[gpui::test]
+fn clicking_a_card_selects_it_and_leaves_the_current_worktree(cx: &mut TestAppContext) {
+    let r = open(cx, View::Board);
+    r.draw(cx);
+    let at = r.win(cx, |w, cx| {
+        w.render_frame(cx);
+        let b = w.find(ids::card(16)).bounds();
+        point(b.left() + px(30.), b.top() + px(36.))
+    });
+    click_at(&r, cx, at);
+    assert_eq!(cx.read(|cx| r.board.read(cx).store().selected()), Some(16));
+    assert_eq!(
+        current_rows(&r, cx),
+        ["main"],
+        "bravo's card click left main current"
+    );
+}
+
+#[gpui::test]
+fn a_card_dropped_back_on_its_own_row_leaves_the_current_worktree(cx: &mut TestAppContext) {
+    let r = open(cx, View::Board);
+    r.draw(cx);
+    r.lift(cx, 16);
+    let to = r.lane_point(cx, "bravo");
+    r.move_to(cx, to);
+    r.release_at(cx, to);
+    r.draw(cx);
+    assert_eq!(current_rows(&r, cx), ["main"]);
+}

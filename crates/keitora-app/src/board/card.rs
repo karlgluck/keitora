@@ -647,6 +647,8 @@ pub type CardHook = Rc<dyn Fn(i64, &mut App)>;
 pub type CardWindowHook = Rc<dyn Fn(i64, &mut Window, &mut App)>;
 /// Pick a card up: GPUI's drag constructor, given the grab offset.
 pub type DragHook = Rc<dyn Fn(i64, Point<Pixels>, &mut Window, &mut App) -> Entity<CardPreview>>;
+/// Something done to a worktree row, by its key (a click makes it current).
+pub type RowHook = Rc<dyn Fn(&str, &mut App)>;
 /// The pointer entered (`true`) or left a card: the lane that draws it keeps track.
 pub type HoverHook = Rc<dyn Fn(i64, bool, &mut App)>;
 
@@ -672,6 +674,8 @@ pub struct CardHooks {
     pub menu: CardWindowHook,
     pub drag: DragHook,
     pub menu_slot: MenuSlot,
+    /// A click on a worktree row outside its cards: make that worktree current.
+    pub select_worktree: RowHook,
     /// The board's cards region: the selected card is its active descendant while it has
     /// the keyboard.
     pub cards_focus: FocusHandle,
@@ -1065,7 +1069,11 @@ pub fn task_card(
         } else {
             gpui_kit::CursorStyle::PointingHand
         })
-        .on_click(move |_, _, cx| select(id, cx))
+        // The click selects the card, not the worktree row it sits in.
+        .on_click(move |_, _, cx| {
+            cx.stop_propagation();
+            select(id, cx)
+        })
         .on_hover(move |on, _, cx| hover(id, *on, cx))
         .when(s.drag, |d| {
             // Past GPUI's drag threshold the press becomes a drag, and the click (the

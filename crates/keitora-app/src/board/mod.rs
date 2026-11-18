@@ -2,7 +2,8 @@
 //! "show done" and "+ New"), then the Open lane, the scrolling worktree
 //! rows, and the Done lane while show done is on. The current worktree's row (the
 //! rail's selected one) is marked, and scrolled into view when the board is entered or
-//! the rail's selection moves while it shows.
+//! the rail's selection moves while it shows. A click on a row outside its cards makes
+//! that worktree current, as Cmd+Up/Down does; the board stays up.
 //!
 //! `BoardView` owns the `BoardStore`, reads the rail's inputs (the active project, its
 //! worktrees and sessions, and the actor) whenever the rail reports them changed, and
@@ -259,6 +260,7 @@ impl BoardView {
         let cards_focus = cx.focus_handle().tab_stop(true);
         let hooks = Rc::new(card_hooks(
             weak.clone(),
+            rail.downgrade(),
             menu_slot.clone(),
             cards_focus.clone(),
         ));
@@ -1544,9 +1546,11 @@ enum CardLane {
     Row(usize),
 }
 
-/// The card hooks, each going to the board through a weak handle.
+/// The card hooks, each going to the board through a weak handle (a worktree row's
+/// click goes to the rail, whose selection the board follows).
 fn card_hooks(
     board: WeakEntity<BoardView>,
+    rail: WeakEntity<RailView>,
     menu_slot: MenuSlot,
     cards_focus: FocusHandle,
 ) -> CardHooks {
@@ -1584,6 +1588,9 @@ fn card_hooks(
         menu,
         drag,
         menu_slot,
+        select_worktree: Rc::new(move |name: &str, cx: &mut App| {
+            let _ = rail.update(cx, |r, cx| r.select_available_lane(name, cx));
+        }),
         cards_focus,
     }
 }

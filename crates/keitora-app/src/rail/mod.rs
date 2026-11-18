@@ -1464,6 +1464,17 @@ impl RailView {
         }
     }
 
+    /// Make `name` the active project's selected worktree, as Cmd+Up/Down does (the view
+    /// stays), if those keys can reach it: a worktree whose directory is missing is not
+    /// taken. Whether it was.
+    pub fn select_available_lane(&mut self, name: &str, cx: &mut Context<Self>) -> bool {
+        if !self.store.available_lanes().iter().any(|n| n == name) {
+            return false;
+        }
+        self.select_active_lane(name, false, cx);
+        true
+    }
+
     /// Select a lane, switching to its project first when needed.
     fn route_select(&mut self, key: &str, name: &str, cx: &mut Context<Self>) {
         let route = self.store.select_lane(key, name);
