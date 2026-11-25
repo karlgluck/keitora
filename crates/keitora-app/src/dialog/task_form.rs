@@ -1,5 +1,7 @@
-//! The task form (`TaskFormDialog.tsx`): New task from the board, Edit task from the
-//! inspector. Title (with the focus), Priority (a select), Tags (a comma-separated field
+//! The task form (`TaskFormDialog.tsx`): New task from the board or a project's rail menu,
+//! Edit task from the inspector. New has a Project field (`NewTaskDialog.tsx`), so a task
+//! can go to any registered project without switching to it; another project's tags are
+//! read from its own board when it is picked. Title (with the focus), Priority (a select), Tags (a comma-separated field
 //! with the project's tags offered under it, `TagInput.tsx`), PR (the task's pull request),
 //! Blocked by (edit only: the ids of the tasks this one depends on) and Description
 //! (several lines).
@@ -25,20 +27,21 @@ use std::future::Future;
 use std::sync::Arc;
 
 use crate::dialog::task_form::rules::{
-    apply_tag, current_token, dep_changes, format_task_ids, parse_tags, parse_task_ids,
-    pr_url_patch, same_tags, tag_suggestions, validate_title, FormMode,
+    apply_tag, current_token, dep_changes, format_task_ids, new_description, parse_tags,
+    parse_task_ids, pr_url_patch, same_tags, tag_suggestions, task_project_arg, validate_title,
+    FormMode,
 };
 use gpui_kit::base::TestTextExt;
 use gpui_kit::component::input::{
     Enter, Escape, Input, InputEvent, InputState, MoveDown, MoveUp, Textarea, TextareaState,
 };
 use gpui_kit::component::searchable_list::SearchableVec;
-use gpui_kit::component::select::{Select, SelectState};
+use gpui_kit::component::select::{Select, SelectEvent, SelectState};
 use gpui_kit::component::IndexPath;
 use gpui_kit::prelude::*;
 use gpui_kit::{
     anchored, deferred, div, px, App, Context, Entity, Focusable, Render, SharedString,
-    Subscription, TestSupportExt, Window,
+    Subscription, Task as GpuiTask, TestSupportExt, Window,
 };
 use keitora_surfaces::tasks::{Priority, TaskUpdatePatch};
 use keitora_surfaces::{BackendError, Tasks};
@@ -48,6 +51,7 @@ use super::frame::{
 };
 use super::{Ctl, Host, Keys, Reply};
 use crate::assets::{MONO_FONT, UI_FONT};
+use crate::board::tag_filter::available_tags;
 use crate::ids;
 use crate::theme::{hsla, RailTheme};
 
@@ -64,11 +68,26 @@ const PRIORITIES: [Priority; 4] = [
     Priority::Urgent,
 ];
 
+/// Where a new task can go: the Project field's choices and where it starts.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Target {
+    /// Every registered project's key, in rail order.
+    pub projects: Vec<String>,
+    /// The project the form opens on.
+    pub project: String,
+    /// The active project's key: its tasks are written as the board reads them.
+    pub active: Option<String>,
+}
+
 /// What the form opens on.
 #[derive(Clone, Debug)]
 pub enum Seed {
-    /// A new task; the project's tags are offered in the Tags field.
-    New { tag_options: Vec<String> },
+    /// A new task; the active project's tags are offered in the Tags field. With a target
+    /// the form has a Project field.
+    New {
+        tag_options: Vec<String>,
+        target: Option<Target>,
+    },
     /// An existing task's fields, tags, PR and direct dependencies; the project's tags
     /// are offered in the Tags field.
     Edit {
@@ -92,13 +111,22 @@ impl Seed {
     }
 }
 
-/// Open the form; true once the task was saved.
+/// What a saved form wrote.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Saved {
+    /// The task's id.
+    pub id: i64,
+    /// The registry key of the project a new task went to, when it is not the active one.
+    pub elsewhere: Option<String>,
+}
+
+/// Open the form; `Some` once the task was saved.
 pub fn ask(
     host: &Host,
     tasks: Arc<dyn Tasks>,
     seed: Seed,
     cx: &mut App,
-) -> impl Future<Output = bool> {
+) -> impl Future<Output = Option<Saved>> {
     let (reply, rx) = Reply::new();
     host.open(
         Box::new(move |ctl, window, cx| {
@@ -109,7 +137,7 @@ pub fn ask(
             let form = cx.new(|cx| Form::new(tasks, seed, reply, ctl.clone(), k, window, cx));
             let focus = form.read(cx).title.read(cx).focus_handle(cx);
             keys.open_dialog(window, cx, move |dialog, _, cx| {
-                let f = Frame::new(mode.title(), WIDTH).description(mode.description());
+                let f = Frame::new(mode.title(), WIDTH).description(form.read(cx).description());
                 frame(
                     dialog,
                     &f,
@@ -123,10 +151,23 @@ pub fn ask(
         }),
         cx,
     );
-    async move { rx.await.unwrap_or(false) }
+    async move { rx.await.ok() }
 }
 
 type PriorityState = SelectState<SearchableVec<&'static str>>;
+type ProjectState = SelectState<SearchableVec<SharedString>>;
+
+/// The Project field of a new task's form.
+struct Picking {
+    select: Entity<ProjectState>,
+    /// The project picked.
+    project: String,
+    active: Option<String>,
+    /// The active project's tags, offered again when it is picked back.
+    active_tags: Vec<String>,
+    /// The read of another project's tags (a newer pick replaces it).
+    load: Option<GpuiTask<()>>,
+}
 
 /// What an edit started from: the save diffs against it.
 struct Editing {
@@ -141,6 +182,8 @@ struct Editing {
 pub struct Form {
     /// The task an edit saves to (none for a new task).
     edit: Option<Editing>,
+    /// A new task's Project field.
+    picking: Option<Picking>,
     title: Entity<InputState>,
     priority: Entity<PriorityState>,
     tags: Entity<InputState>,
@@ -156,7 +199,7 @@ pub struct Form {
     busy: bool,
     err: Option<SharedString>,
     tasks: Arc<dyn Tasks>,
-    reply: Reply<bool>,
+    reply: Reply<Saved>,
     ctl: Ctl,
     keys: Keys,
     _subs: Vec<Subscription>,
@@ -166,15 +209,22 @@ impl Form {
     fn new(
         tasks: Arc<dyn Tasks>,
         seed: Seed,
-        reply: Reply<bool>,
+        reply: Reply<Saved>,
         ctl: Ctl,
         keys: Keys,
         window: &mut Window,
         cx: &mut Context<Self>,
     ) -> Self {
+        let mut target = None;
         let (edit, title, priority, description, tags, pr_url, tag_options) = match seed {
-            Seed::New { tag_options } => (
-                None,
+            Seed::New {
+                tag_options,
+                target: t,
+            } => (
+                {
+                    target = t;
+                    None
+                },
                 String::new(),
                 Priority::Normal,
                 String::new(),
@@ -243,10 +293,37 @@ impl Form {
                 .placeholder("https://github.com/owner/repo/pull/1")
                 .default_value(pr_url)
         });
-        let subs = vec![cx.subscribe(&tags, |f, _, ev: &InputEvent, cx| f.tags_event(ev, cx))];
+        let mut subs = vec![cx.subscribe(&tags, |f, _, ev: &InputEvent, cx| f.tags_event(ev, cx))];
+        let picking = target.map(|t| {
+            let index = t.projects.iter().position(|p| *p == t.project);
+            let items = SearchableVec::new(
+                t.projects
+                    .iter()
+                    .map(|p| SharedString::from(p.clone()))
+                    .collect::<Vec<_>>(),
+            );
+            let select =
+                cx.new(|cx| ProjectState::new(items, index.map(IndexPath::new), window, cx));
+            subs.push(cx.subscribe(
+                &select,
+                |f, _, ev: &SelectEvent<SearchableVec<SharedString>>, cx| {
+                    if let SelectEvent::Confirm(Some(key)) = ev {
+                        f.pick_project(key.to_string(), cx);
+                    }
+                },
+            ));
+            Picking {
+                select,
+                project: t.project,
+                active: t.active,
+                active_tags: tag_options.clone(),
+                load: None,
+            }
+        });
         let suggestions = tag_suggestions(&tag_options, &tags.read(cx).value());
-        Form {
+        let mut form = Form {
             edit,
+            picking,
             title,
             priority,
             tags,
@@ -263,7 +340,68 @@ impl Form {
             ctl,
             keys,
             _subs: subs,
+        };
+        form.load_project_tags(cx);
+        form
+    }
+
+    /// The registry key a new task's writes name: `None` for the active project (or with
+    /// no Project field).
+    fn project_arg(&self) -> Option<String> {
+        let p = self.picking.as_ref()?;
+        task_project_arg(&p.project, p.active.as_deref()).map(str::to_string)
+    }
+
+    /// The dialog's description: a new task's names its project.
+    fn description(&self) -> String {
+        match (&self.edit, &self.picking) {
+            (None, Some(p)) => new_description(Some(&p.project)),
+            _ => self.mode().description().to_string(),
         }
+    }
+
+    /// The Project field picked `key`: its tags are offered from now on.
+    fn pick_project(&mut self, key: String, cx: &mut Context<Self>) {
+        let Some(p) = &mut self.picking else {
+            return;
+        };
+        if p.project == key {
+            return;
+        }
+        p.project = key;
+        self.load_project_tags(cx);
+        cx.notify();
+    }
+
+    /// Offer the picked project's tags: the active one's as the board has them, another's
+    /// read from its own board (none until that read lands, and none if it fails).
+    fn load_project_tags(&mut self, cx: &mut Context<Self>) {
+        let other = self.project_arg();
+        let Some(p) = &mut self.picking else {
+            return;
+        };
+        p.load = None;
+        let Some(key) = other else {
+            self.tag_options = p.active_tags.clone();
+            self.refresh_suggestions(cx);
+            return;
+        };
+        let read = self.tasks.board_snapshot_in(&key);
+        p.load = Some(cx.spawn(async move |this, cx| {
+            let Ok(board) = read.await else {
+                return;
+            };
+            let tags = available_tags(board.tasks.iter().chain(&board.backlog));
+            let _ = this.update(cx, |f, cx| {
+                if f.project_arg().as_deref() == Some(key.as_str()) {
+                    f.tag_options = tags;
+                    f.refresh_suggestions(cx);
+                    cx.notify();
+                }
+            });
+        }));
+        self.tag_options = Vec::new();
+        self.refresh_suggestions(cx);
     }
 
     fn mode(&self) -> FormMode {
@@ -371,7 +509,13 @@ impl Form {
         let pr_url = self.pr_url.read(cx).value().to_string();
         let save = match &self.edit {
             None => {
-                let fut = self.tasks.task_new(&title, &description, priority, tags);
+                let elsewhere = self.project_arg();
+                let fut = match &elsewhere {
+                    Some(key) => self
+                        .tasks
+                        .task_new_in(key, &title, &description, priority, tags),
+                    None => self.tasks.task_new(&title, &description, priority, tags),
+                };
                 let pr_url = pr_url_patch(None, &pr_url);
                 let tasks = Arc::clone(&self.tasks);
                 cx.background_executor().spawn(async move {
@@ -381,9 +525,15 @@ impl Form {
                             pr_url: Some(pr_url),
                             ..Default::default()
                         };
-                        tasks.task_update(task.id, patch).await?;
+                        match &elsewhere {
+                            Some(key) => tasks.task_update_in(key, task.id, patch).await?,
+                            None => tasks.task_update(task.id, patch).await?,
+                        }
                     }
-                    Ok::<(), BackendError>(())
+                    Ok::<Saved, BackendError>(Saved {
+                        id: task.id,
+                        elsewhere,
+                    })
                 })
             }
             Some(e) => {
@@ -412,7 +562,10 @@ impl Form {
                     for dep in add {
                         tasks.task_add_dep(id, dep).await?;
                     }
-                    Ok(())
+                    Ok(Saved {
+                        id,
+                        elsewhere: None,
+                    })
                 })
             }
         };
@@ -428,8 +581,8 @@ impl Form {
                     return;
                 }
                 match result {
-                    Ok(()) => {
-                        f.reply.send(true);
+                    Ok(saved) => {
+                        f.reply.send(saved);
                         f.ctl.close(cx);
                     }
                     Err(e) => {
@@ -559,12 +712,18 @@ impl Render for Form {
                             .test_support(),
                     )
             };
+        let project = self.picking.as_ref().map(|p| {
+            field(ids::TASK_FORM_PROJECT)
+                .child(section_label("Project", None, 0., cx))
+                .child(Select::new(&p.select))
+        });
         div()
             .flex()
             .flex_col()
             .gap(px(12.))
             .mt(px(8.))
             .font_family(UI_FONT)
+            .children(project)
             .child(
                 field(ids::TASK_FORM_TITLE)
                     .child(section_label("Title", None, 0., cx))

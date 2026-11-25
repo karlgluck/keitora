@@ -246,7 +246,7 @@ impl InspectorView {
         let host = dialog::Host::for_window(window, cx);
         let saved = task_form::ask(&host, Arc::clone(&self.tasks), seed, cx);
         cx.spawn(async move |this, cx| {
-            if saved.await {
+            if saved.await.is_some() {
                 let _ = this.update(cx, |_, cx| cx.emit(InspectorEvent::Reload));
             }
         })

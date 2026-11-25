@@ -257,6 +257,7 @@ pub fn view_menu_rows(view: &RailViewPrefs, choices: &[String]) -> Vec<MenuRow<V
 /// One entry of the project menu.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 pub enum ProjectMenuItem {
+    NewTask,
     NewWorktree,
     Reveal,
     CollapseOthers,
@@ -274,7 +275,7 @@ pub fn reveal_label(os: &str) -> &'static str {
 }
 
 /// The project menu's rows: the project's key as a heading (its root as the tooltip),
-/// New worktree… and reveal, then Collapse others and Expand all, then Remove project…,
+/// New task… (on that project, without switching to it), New worktree… and reveal, then Collapse others and Expand all, then Remove project…,
 /// which the active project can't do.
 pub fn project_menu_rows(
     key: &str,
@@ -293,6 +294,7 @@ pub fn project_menu_rows(
             text: key.to_string(),
             title: root.to_string(),
         },
+        entry(ProjectMenuItem::NewTask, "New task…"),
         entry(ProjectMenuItem::NewWorktree, "New worktree…"),
         entry(ProjectMenuItem::Reveal, reveal_label(os)),
         MenuRow::Separator,
@@ -636,6 +638,7 @@ mod tests {
             flat(&rows),
             s(&[
                 ("# proj", false),
+                ("New task…", true),
                 ("New worktree…", true),
                 ("Show in Explorer", true),
                 ("---", false),
@@ -664,7 +667,7 @@ mod tests {
             other => panic!("{other:?}"),
         }
         assert!(
-            matches!(&rows[2], MenuRow::Entry { label, .. } if label == "Reveal in file manager")
+            matches!(&rows[3], MenuRow::Entry { label, .. } if label == "Reveal in file manager")
         );
     }
 

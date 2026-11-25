@@ -105,6 +105,54 @@ pub fn new_task_appears_and_tells(make: Make) {
     assert!(told_tasks(&drain(&mut rx)) >= 1);
 }
 
+/// A task can go to another registered project without switching to it: it is on that
+/// project's board, not the active one's, and updates by that project's key. An unknown key
+/// is `NotFound`.
+pub fn a_task_goes_to_another_project(make: Make) {
+    let s = make(&tasks_world());
+    let b = &s.keitora;
+    let t = block_on(b.tasks.task_new_in(
+        "other-proj",
+        "Bump the shared dep",
+        "",
+        Priority::Normal,
+        vec!["deps".into()],
+    ))
+    .unwrap();
+    assert_eq!(t.status, TaskStatus::Open);
+    let other = block_on(b.tasks.board_snapshot_in("other-proj")).unwrap();
+    assert_eq!(other.project, "other-proj");
+    assert!(other.tasks.iter().any(|o| o.title == "Bump the shared dep"));
+    let active = block_on(b.tasks.board_snapshot()).unwrap();
+    assert!(!active
+        .tasks
+        .iter()
+        .any(|o| o.title == "Bump the shared dep"));
+
+    let patch = TaskUpdatePatch {
+        pr_url: Some("https://example.com/pull/1".into()),
+        ..Default::default()
+    };
+    block_on(b.tasks.task_update_in("other-proj", t.id, patch)).unwrap();
+    let other = block_on(b.tasks.board_snapshot_in("other-proj")).unwrap();
+    let got = other.tasks.iter().find(|o| o.id == t.id).unwrap();
+    assert_eq!(got.pr_url.as_deref(), Some("https://example.com/pull/1"));
+
+    let active = block_on(b.tasks.board_snapshot_in("proj")).unwrap();
+    assert_eq!(active.project, "proj-core");
+    not_found(
+        "task_new_in",
+        block_on(
+            b.tasks
+                .task_new_in("nope", "x", "", Priority::Normal, Vec::new()),
+        ),
+    );
+    not_found(
+        "board_snapshot_in",
+        block_on(b.tasks.board_snapshot_in("nope")),
+    );
+}
+
 /// An update sets the patch's fields; an empty patch is refused.
 pub fn update_patches_and_refuses_empty(make: Make) {
     let s = make(&tasks_world());
@@ -435,6 +483,10 @@ macro_rules! tasks_contract {
             #[test]
             fn new_task_appears_and_tells() {
                 c::tasks::new_task_appears_and_tells(&make);
+            }
+            #[test]
+            fn a_task_goes_to_another_project() {
+                c::tasks::a_task_goes_to_another_project(&make);
             }
             #[test]
             fn update_patches_and_refuses_empty() {

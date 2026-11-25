@@ -345,6 +345,8 @@ pub enum Action {
         actor: String,
     },
     TaskUpdate {
+        /// The registry key of the project it went to; `None` for the active one.
+        project: Option<String>,
         id: i64,
         patch: TaskUpdatePatch,
     },
@@ -352,6 +354,8 @@ pub enum Action {
         id: i64,
     },
     TaskNew {
+        /// The registry key of the project it went to; `None` for the active one.
+        project: Option<String>,
         title: String,
         description: String,
         priority: Priority,
@@ -1960,21 +1964,41 @@ impl State {
                 pool: None,
             });
         }
-        let p = &self.projects[self.board_idx()?];
+        let i = self.board_idx()?;
+        Ok(self.snapshot_of(i))
+    }
+
+    /// The board of project `i`, active or not.
+    fn snapshot_of(&self, i: usize) -> BoardSnapshot {
+        let p = &self.projects[i];
         let (backlog, tasks): (Vec<TaskWithDeps>, Vec<TaskWithDeps>) = p
             .tasks
             .iter()
             .flatten()
             .cloned()
             .partition(|t| t.status == TaskStatus::Backlog);
-        Ok(BoardSnapshot {
+        BoardSnapshot {
             project: p.resolved().to_string(),
             tasks,
             reservations: p.reservations.clone(),
             backlog,
             failures: Vec::new(),
             pool: Some(p.pool()),
-        })
+        }
+    }
+
+    /// The board of the project registered as `key`, active or not.
+    fn snapshot_in(&self, key: &str) -> BackendResult<BoardSnapshot> {
+        let i = self.idx_by_key(key)?;
+        Ok(self.snapshot_of(i))
+    }
+
+    /// The project a task write goes to: the one registered as `key`, or the board's.
+    fn write_idx(&self, key: Option<&str>) -> BackendResult<usize> {
+        match key {
+            Some(k) => self.idx_by_key(k),
+            None => self.board_idx(),
+        }
     }
 
     fn task(&self, i: usize, id: i64) -> BackendResult<&TaskWithDeps> {
@@ -2445,8 +2469,13 @@ impl State {
         Ok(())
     }
 
-    fn update(&mut self, id: i64, patch: TaskUpdatePatch) -> BackendResult<()> {
-        let i = self.board_idx()?;
+    fn update(
+        &mut self,
+        project: Option<&str>,
+        id: i64,
+        patch: TaskUpdatePatch,
+    ) -> BackendResult<()> {
+        let i = self.write_idx(project)?;
         if let Some(why) = rules::update_refusal(patch.is_empty()) {
             return Err(BackendError::Invalid(why));
         }
@@ -2548,12 +2577,13 @@ impl State {
 
     fn new_task(
         &mut self,
+        project: Option<&str>,
         title: String,
         description: String,
         priority: Priority,
         tags: Vec<String>,
     ) -> BackendResult<Task> {
-        let i = self.board_idx()?;
+        let i = self.write_idx(project)?;
         let now = self.now_utc();
         let p = &mut self.projects[i];
         let id = p.last_task_id + 1;

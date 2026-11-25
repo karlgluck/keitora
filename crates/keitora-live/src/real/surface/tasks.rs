@@ -15,6 +15,11 @@ impl keitora_surfaces::Tasks for Exec {
         self.job(|s| s.board())
     }
 
+    fn board_snapshot_in(&self, project: &str) -> BackendFuture<BoardSnapshot> {
+        let project = project.to_string();
+        self.job(move |s| s.board_in(Some(&project)))
+    }
+
     fn active_tasks(&self) -> BackendFuture<Vec<ActiveTask>> {
         self.job(|s| s.active_tasks_now())
     }
@@ -31,11 +36,34 @@ impl keitora_surfaces::Tasks for Exec {
         tags: Vec<String>,
     ) -> BackendFuture<Task> {
         let (title, description) = (title.to_string(), description.to_string());
-        self.write(move |s| tasks::task_new(s, &title, &description, priority, &tags))
+        self.write(move |s| tasks::task_new(s, None, &title, &description, priority, &tags))
+    }
+
+    fn task_new_in(
+        &self,
+        project: &str,
+        title: &str,
+        description: &str,
+        priority: Priority,
+        tags: Vec<String>,
+    ) -> BackendFuture<Task> {
+        let (project, title, description) = (
+            project.to_string(),
+            title.to_string(),
+            description.to_string(),
+        );
+        self.write(move |s| {
+            tasks::task_new(s, Some(&project), &title, &description, priority, &tags)
+        })
     }
 
     fn task_update(&self, id: i64, patch: TaskUpdatePatch) -> BackendFuture<()> {
-        self.write(move |s| tasks::task_update(s, id, patch))
+        self.write(move |s| tasks::task_update(s, None, id, patch))
+    }
+
+    fn task_update_in(&self, project: &str, id: i64, patch: TaskUpdatePatch) -> BackendFuture<()> {
+        let project = project.to_string();
+        self.write(move |s| tasks::task_update(s, Some(&project), id, patch))
     }
 
     fn task_add_dep(&self, id: i64, depends_on: i64) -> BackendFuture<()> {

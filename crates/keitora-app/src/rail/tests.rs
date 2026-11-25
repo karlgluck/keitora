@@ -1890,6 +1890,7 @@ fn the_project_menu_opens_from_the_more_button_and_returns_focus(cx: &mut TestAp
         r.menu_rows(cx),
         s(&[
             ("# shared-tools", false),
+            ("New task…", true),
             ("New worktree…", true),
             (reveal, true),
             ("Collapse others", true),
@@ -3501,6 +3502,7 @@ fn menu_items_are_named(cx: &mut TestAppContext) {
         rows,
         [
             (Role::Heading, "SHARED-TOOLS".to_string()),
+            item("New task…"),
             item("New worktree…"),
             item(reveal),
             (Role::Splitter, String::new()),

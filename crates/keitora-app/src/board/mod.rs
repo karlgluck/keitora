@@ -205,6 +205,8 @@ pub struct BoardView {
     inspector: Entity<InspectorView>,
     /// The run's link opener: a card in review opens its PR through it.
     links: LinkOpeners,
+    /// The rail: the New task form lists its projects, in its order.
+    rail: WeakEntity<RailView>,
     _inspector_sub: Subscription,
     _rail_sub: Subscription,
     _events: Task<()>,
@@ -305,6 +307,7 @@ impl BoardView {
             inspector,
             links,
             _inspector_sub: inspector_sub,
+            rail: rail.downgrade(),
             _rail_sub: rail_sub,
             _events: pump,
         };
@@ -656,18 +659,51 @@ impl BoardView {
         self.sync(ch, cx);
     }
 
-    /// "+ New": the task form, offering the project's tags (the backlog's too); the board
-    /// reads again once the task is saved.
+    /// "+ New": the task form on the active project.
     pub fn new_task(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        self.new_task_on(None, window, cx);
+    }
+
+    /// The task form on the project registered as `key` (`None`: the active one), with a
+    /// Project field listing every project in rail order, so a task can go to any of them
+    /// without switching. The active project's tags (the backlog's too) are offered. The
+    /// board reads again once a task lands in the active project; one that went elsewhere
+    /// is toasted.
+    pub fn new_task_on(&mut self, key: Option<&str>, window: &mut Window, cx: &mut Context<Self>) {
+        let (projects, active) = self
+            .rail
+            .upgrade()
+            .map(|r| {
+                let store = r.read(cx).store();
+                let keys: Vec<String> = store.keys().map(str::to_string).collect();
+                (keys, store.active_key())
+            })
+            .unwrap_or_default();
+        let target = match key.map(str::to_string).or_else(|| active.clone()) {
+            Some(project) if projects.contains(&project) => Some(task_form::Target {
+                projects,
+                project,
+                active,
+            }),
+            _ => None,
+        };
         let host = dialog::Host::for_window(window, cx);
         let seed = task_form::Seed::New {
             tag_options: self.store.project_tags(),
+            target,
         };
         let saved = task_form::ask(&host, Arc::clone(&self.tasks), seed, cx);
         cx.spawn(async move |this, cx| {
-            if saved.await {
-                let _ = this.update(cx, |b, cx| b.reload(cx));
-            }
+            let Some(saved) = saved.await else {
+                return;
+            };
+            let _ = this.update(cx, |b, cx| match saved.elsewhere {
+                None => b.reload(cx),
+                Some(project) => {
+                    let line = format!("Created #{} in {project}", saved.id);
+                    crate::toast::show(cx, crate::toast::Toast::info(line));
+                }
+            });
         })
         .detach();
     }

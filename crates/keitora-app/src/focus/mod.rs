@@ -537,6 +537,10 @@ impl FocusShell {
                 RailEvent::Drive => this.sync_pane_overlay(window, cx),
                 RailEvent::Recovery => this.push_recovery(cx),
                 RailEvent::OpenSettings(section) => this.open_settings(*section, window, cx),
+                RailEvent::NewTask { key } => {
+                    let board = this.ensure_board(cx);
+                    board.update(cx, |b, cx| b.new_task_on(Some(key), window, cx));
+                }
                 // The drawer's Health section and the deps controller follow the rail
                 // themselves.
                 RailEvent::Health

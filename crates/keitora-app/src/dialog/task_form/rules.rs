@@ -36,6 +36,21 @@ impl FormMode {
     }
 }
 
+/// The New task form's description: it names the project when the form has a Project
+/// field.
+pub fn new_description(project: Option<&str>) -> String {
+    match project {
+        Some(p) => format!("Create a task on {p}'s board."),
+        None => FormMode::New.description().to_string(),
+    }
+}
+
+/// The project a new task's writes name (`taskProjectArg`): `None` for the active project,
+/// so it goes exactly where the board reads; the registry key for any other.
+pub fn task_project_arg<'a>(key: &'a str, active: Option<&str>) -> Option<&'a str> {
+    (active != Some(key)).then_some(key)
+}
+
 /// The form's only check: a title, trimmed.
 pub fn validate_title(title: &str) -> Result<String, &'static str> {
     let t = title.trim();
@@ -157,6 +172,33 @@ pub fn apply_tag(value: &str, tag: &str) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn the_active_project_is_left_unnamed() {
+        assert_eq!(task_project_arg("proj", Some("proj")), None);
+    }
+
+    #[test]
+    fn another_project_is_named_by_its_registry_key() {
+        assert_eq!(
+            task_project_arg("other-proj", Some("proj")),
+            Some("other-proj")
+        );
+    }
+
+    #[test]
+    fn the_project_is_named_when_none_is_active() {
+        assert_eq!(task_project_arg("proj", None), Some("proj"));
+    }
+
+    #[test]
+    fn the_new_form_names_its_project() {
+        assert_eq!(
+            new_description(Some("other-proj")),
+            "Create a task on other-proj's board."
+        );
+        assert_eq!(new_description(None), "Create a task in the shared board.");
+    }
 
     fn tags() -> Vec<String> {
         ["backend", "Bug", "docs", "ui"]

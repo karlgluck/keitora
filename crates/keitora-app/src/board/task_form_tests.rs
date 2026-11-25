@@ -1,5 +1,5 @@
-//! The task form, opened from the board's "+ New" and the inspector's Edit, on the mock's
-//! `normal` board.
+//! The task form, opened from the board's "+ New", a project's rail menu and the
+//! inspector's Edit, on the mock's `normal` board.
 
 use gpui::TestAppContext;
 use keitora_demo::{Action, ActionKind};
@@ -8,6 +8,7 @@ use keitora_surfaces::tasks::{Priority, TaskUpdatePatch};
 use super::tests::{open, Rig};
 use crate::focus::View;
 use crate::ids;
+use crate::rail::menus::ProjectMenuItem;
 
 impl Rig {
     fn new_form(&self, cx: &mut TestAppContext) {
@@ -36,7 +37,8 @@ fn the_new_form_reads_as_react_s(cx: &mut TestAppContext) {
     r.new_form(cx);
     for t in [
         "New task",
-        "Create a task in the shared board.",
+        "Create a task on my-game's board.",
+        "Project",
         "Title",
         "Priority",
         "Tags",
@@ -85,6 +87,7 @@ fn a_new_task_is_created_trimmed_with_its_tags(cx: &mut TestAppContext) {
     assert_eq!(
         r.actions(),
         [Action::TaskNew {
+            project: None,
             title: "Write the patch notes".into(),
             description: String::new(),
             priority: Priority::Normal,
@@ -230,6 +233,7 @@ fn edit_saves_the_title_priority_and_description(cx: &mut TestAppContext) {
     assert_eq!(
         r.actions(),
         [Action::TaskUpdate {
+            project: None,
             id: 21,
             patch: TaskUpdatePatch {
                 title: Some("Ship the level-load hotfix now".into()),
@@ -294,7 +298,7 @@ fn edit_fills_in_the_task_s_tags_and_blockers(cx: &mut TestAppContext) {
     r.mock.clear_log();
     r.click(cx, ids::TASK_FORM_SUBMIT);
     match r.actions().as_slice() {
-        [Action::TaskUpdate { id: 21, patch }] => assert_eq!(patch.tags, None),
+        [Action::TaskUpdate { id: 21, patch, .. }] => assert_eq!(patch.tags, None),
         a => panic!("{a:?}"),
     }
 }
@@ -310,7 +314,7 @@ fn edit_saves_new_tags_and_swaps_a_blocker_removals_first(cx: &mut TestAppContex
     r.click(cx, ids::TASK_FORM_SUBMIT);
     let acts = r.actions();
     match acts.as_slice() {
-        [Action::TaskUpdate { id: 21, patch }, rest @ ..] => {
+        [Action::TaskUpdate { id: 21, patch, .. }, rest @ ..] => {
             assert_eq!(patch.tags, Some(vec!["bug".into(), "ui".into()]));
             assert_eq!(
                 rest,
@@ -379,7 +383,7 @@ fn a_new_task_with_a_pr_is_created_then_given_it(cx: &mut TestAppContext) {
     r.click(cx, ids::TASK_FORM_SUBMIT);
     let acts = r.actions();
     match acts.as_slice() {
-        [Action::TaskNew { title, .. }, Action::TaskUpdate { id: 25, patch }] => {
+        [Action::TaskNew { title, .. }, Action::TaskUpdate { id: 25, patch, .. }] => {
             assert_eq!(title, "Review the patch");
             assert_eq!(
                 *patch,
@@ -413,7 +417,7 @@ fn edit_sets_then_clears_the_task_s_pr(cx: &mut TestAppContext) {
     r.mock.clear_log();
     r.click(cx, ids::TASK_FORM_SUBMIT);
     match r.actions().as_slice() {
-        [Action::TaskUpdate { id: 21, patch }] => assert_eq!(patch.pr_url, None),
+        [Action::TaskUpdate { id: 21, patch, .. }] => assert_eq!(patch.pr_url, None),
         a => panic!("{a:?}"),
     }
     r.edit_form(cx, 21);
@@ -421,7 +425,7 @@ fn edit_sets_then_clears_the_task_s_pr(cx: &mut TestAppContext) {
     r.mock.clear_log();
     r.click(cx, ids::TASK_FORM_SUBMIT);
     match r.actions().as_slice() {
-        [Action::TaskUpdate { id: 21, patch }] => {
+        [Action::TaskUpdate { id: 21, patch, .. }] => {
             assert_eq!(patch.pr_url.as_deref(), Some("https://example.com/pr/9"))
         }
         a => panic!("{a:?}"),
@@ -432,7 +436,64 @@ fn edit_sets_then_clears_the_task_s_pr(cx: &mut TestAppContext) {
     r.mock.clear_log();
     r.click(cx, ids::TASK_FORM_SUBMIT);
     match r.actions().as_slice() {
-        [Action::TaskUpdate { id: 21, patch }] => assert_eq!(patch.pr_url.as_deref(), Some("")),
+        [Action::TaskUpdate { id: 21, patch, .. }] => assert_eq!(patch.pr_url.as_deref(), Some("")),
         a => panic!("{a:?}"),
     }
+}
+
+#[gpui::test]
+fn a_task_goes_to_the_project_picked_in_the_form(cx: &mut TestAppContext) {
+    let r = open(cx, View::Board);
+    r.new_form(cx);
+    r.type_text(cx, "Bump the shared dep");
+    // my-game → shared-tools, the next project in rail order.
+    r.click(cx, ids::TASK_FORM_PROJECT);
+    r.press(cx, "down");
+    r.press(cx, "enter");
+    assert!(r.form_open(cx), "Enter in the list never submits");
+    assert!(r.shows_text(cx, "Create a task on shared-tools's board."));
+    r.mock.clear_log();
+    r.click(cx, ids::TASK_FORM_SUBMIT);
+    match r.actions().as_slice() {
+        [Action::TaskNew { project, title, .. }] => {
+            assert_eq!(project.as_deref(), Some("shared-tools"));
+            assert_eq!(title, "Bump the shared dep");
+        }
+        a => panic!("{a:?}"),
+    }
+    assert!(!r.form_open(cx));
+}
+
+#[gpui::test]
+fn a_project_menu_s_new_task_opens_the_form_on_that_project(cx: &mut TestAppContext) {
+    let r = open(cx, View::Board);
+    cx.update(|cx| cx.set_reduce_motion(true));
+    cx.update(|cx| {
+        r.rail.update(cx, |v, cx| {
+            v.pick_project_item("other-proj", ProjectMenuItem::NewTask, cx)
+        })
+    });
+    cx.run_until_parked();
+    assert!(r.form_open(cx));
+    assert!(r.shows_text(cx, "Create a task on other-proj's board."));
+    assert_eq!(r.view(cx), View::Board, "no switch");
+    r.mock.clear_log();
+    r.type_text(cx, "Wire in the new API");
+    r.click(cx, ids::TASK_FORM_PR_INPUT);
+    r.type_text(cx, "https://example.com/pr/9");
+    r.click(cx, ids::TASK_FORM_SUBMIT);
+    match r.actions().as_slice() {
+        [Action::TaskNew { project: p1, .. }, Action::TaskUpdate { project: p2, .. }] => {
+            assert_eq!(p1.as_deref(), Some("other-proj"));
+            assert_eq!(p2.as_deref(), Some("other-proj"));
+        }
+        a => panic!("{a:?}"),
+    }
+    assert!(!r.form_open(cx));
+    assert!(
+        r.texts(cx)
+            .iter()
+            .any(|t| t.starts_with("Created #") && t.ends_with(" in other-proj")),
+        "the task that went elsewhere is toasted"
+    );
 }

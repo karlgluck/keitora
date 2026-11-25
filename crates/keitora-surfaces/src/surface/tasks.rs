@@ -12,6 +12,9 @@ pub trait Tasks: Send + Sync {
     /// The whole board (tasks with their dependency edges, and the dispatched
     /// reservations) in one read, stamped with the project's resolved name.
     fn board_snapshot(&self) -> BackendFuture<BoardSnapshot>;
+    /// [`Tasks::board_snapshot`] of the project registered as `project` (its registry key),
+    /// active or not: the New task form offers its tags. `NotFound` for an unknown key.
+    fn board_snapshot_in(&self, project: &str) -> BackendFuture<BoardSnapshot>;
     /// The claimed task per worktree.
     fn active_tasks(&self) -> BackendFuture<Vec<ActiveTask>>;
     /// A task with its dependency tree and recent activity; `None` when there is no such
@@ -25,8 +28,20 @@ pub trait Tasks: Send + Sync {
         priority: Priority,
         tags: Vec<String>,
     ) -> BackendFuture<Task>;
+    /// [`Tasks::task_new`] in the project registered as `project`, active or not, so a task
+    /// can go to another project without switching to it. `NotFound` for an unknown key.
+    fn task_new_in(
+        &self,
+        project: &str,
+        title: &str,
+        description: &str,
+        priority: Priority,
+        tags: Vec<String>,
+    ) -> BackendFuture<Task>;
     /// Set the patch's fields; an empty patch is refused.
     fn task_update(&self, id: i64, patch: TaskUpdatePatch) -> BackendFuture<()>;
+    /// [`Tasks::task_update`] on task `id` of the project registered as `project`.
+    fn task_update_in(&self, project: &str, id: i64, patch: TaskUpdatePatch) -> BackendFuture<()>;
     /// Make `id` blocked by `depends_on`. Refused for a self-dependency, a cycle or an
     /// edge that already exists.
     fn task_add_dep(&self, id: i64, depends_on: i64) -> BackendFuture<()>;

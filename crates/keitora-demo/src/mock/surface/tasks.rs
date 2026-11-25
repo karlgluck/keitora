@@ -44,6 +44,11 @@ impl Tasks for Demo {
         }
     }
 
+    fn board_snapshot_in(&self, project: &str) -> BackendFuture<BoardSnapshot> {
+        let v = self.inner.lock().snapshot_in(project);
+        future::ready(v).boxed()
+    }
+
     fn task_new(
         &self,
         title: &str,
@@ -51,26 +56,26 @@ impl Tasks for Demo {
         priority: Priority,
         tags: Vec<String>,
     ) -> BackendFuture<Task> {
-        let (title, description) = (title.to_string(), description.to_string());
-        self.act(
-            Action::TaskNew {
-                title: title.clone(),
-                description: description.clone(),
-                priority,
-                tags: tags.clone(),
-            },
-            move |st| st.new_task(title, description, priority, tags),
-        )
+        self.new_task_on(None, title, description, priority, tags)
+    }
+
+    fn task_new_in(
+        &self,
+        project: &str,
+        title: &str,
+        description: &str,
+        priority: Priority,
+        tags: Vec<String>,
+    ) -> BackendFuture<Task> {
+        self.new_task_on(Some(project), title, description, priority, tags)
     }
 
     fn task_update(&self, id: i64, patch: TaskUpdatePatch) -> BackendFuture<()> {
-        self.act(
-            Action::TaskUpdate {
-                id,
-                patch: patch.clone(),
-            },
-            move |st| st.update(id, patch),
-        )
+        self.update_on(None, id, patch)
+    }
+
+    fn task_update_in(&self, project: &str, id: i64, patch: TaskUpdatePatch) -> BackendFuture<()> {
+        self.update_on(Some(project), id, patch)
     }
 
     fn task_add_dep(&self, id: i64, depends_on: i64) -> BackendFuture<()> {
@@ -147,5 +152,48 @@ impl Tasks for Demo {
 
     fn task_mark_done(&self, id: i64) -> BackendFuture<DoneResult> {
         self.act(Action::TaskMarkDone { id }, move |st| st.mark_done(id))
+    }
+}
+
+impl Demo {
+    /// A new task in the project registered as `project` (`None`: the active one).
+    fn new_task_on(
+        &self,
+        project: Option<&str>,
+        title: &str,
+        description: &str,
+        priority: Priority,
+        tags: Vec<String>,
+    ) -> BackendFuture<Task> {
+        let project = project.map(str::to_string);
+        let (title, description) = (title.to_string(), description.to_string());
+        self.act(
+            Action::TaskNew {
+                project: project.clone(),
+                title: title.clone(),
+                description: description.clone(),
+                priority,
+                tags: tags.clone(),
+            },
+            move |st| st.new_task(project.as_deref(), title, description, priority, tags),
+        )
+    }
+
+    /// Update task `id` of the project registered as `project` (`None`: the active one).
+    fn update_on(
+        &self,
+        project: Option<&str>,
+        id: i64,
+        patch: TaskUpdatePatch,
+    ) -> BackendFuture<()> {
+        let project = project.map(str::to_string);
+        self.act(
+            Action::TaskUpdate {
+                project: project.clone(),
+                id,
+                patch: patch.clone(),
+            },
+            move |st| st.update(project.as_deref(), id, patch),
+        )
     }
 }

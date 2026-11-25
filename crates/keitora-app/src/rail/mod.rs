@@ -429,6 +429,9 @@ pub enum RailEvent {
     /// The deps line's Install, Try direct download or Upgrade: the shell's deps
     /// controller runs it. "Restart to finish" stays the rail's own restart.
     DepsAction(CardActionKind),
+    /// A project menu's "New task…": open the New task form on project `key` (registry
+    /// key), without switching to it.
+    NewTask { key: String },
 }
 
 impl gpui_kit::EventEmitter<RailEvent> for RailView {}
@@ -1829,6 +1832,9 @@ impl RailView {
         };
         let active = g.is_active;
         match item {
+            ProjectMenuItem::NewTask => cx.emit(RailEvent::NewTask {
+                key: key.to_string(),
+            }),
             ProjectMenuItem::NewWorktree => self.new_worktree(key, cx),
             ProjectMenuItem::Reveal => {
                 let key = key.to_string();

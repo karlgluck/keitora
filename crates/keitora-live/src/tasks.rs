@@ -140,7 +140,24 @@ impl State {
     /// The active project's config when its task store is one this backend serves
     /// (SQLite: a GitHub-backed store reaches the network); `None` with no active project.
     fn task_project(&self) -> Result<Option<ProjectConfig>, BackendError> {
-        let Some(config) = active_config(&self.view, &self.load()?) else {
+        self.task_project_in(None)
+    }
+
+    /// [`State::task_project`] of the project registered as `project`, or of the active
+    /// one when `None`. `NotFound` for a key the registry doesn't have.
+    fn task_project_in(
+        &self,
+        project: Option<&str>,
+    ) -> Result<Option<ProjectConfig>, BackendError> {
+        let config = match project {
+            None => active_config(&self.view, &self.load()?),
+            Some(key) => Some(
+                self.config_by_key(key)
+                    .map(|(_, c)| c)
+                    .ok_or_else(|| BackendError::NotFound(format!("unknown project: {key}")))?,
+            ),
+        };
+        let Some(config) = config else {
             return Ok(None);
         };
         if config.tasks.backend != "sqlite" {
@@ -155,7 +172,15 @@ impl State {
     /// The active project's task store opened read-only, with its config: the store is
     /// `None` before anything created the DB (no tasks).
     fn read_store(&self) -> Result<Option<(Option<SqliteBackend>, ProjectConfig)>, BackendError> {
-        let Some(config) = self.task_project()? else {
+        self.read_store_in(None)
+    }
+
+    /// [`State::read_store`] of the project registered as `project` (`None`: the active one).
+    fn read_store_in(
+        &self,
+        project: Option<&str>,
+    ) -> Result<Option<(Option<SqliteBackend>, ProjectConfig)>, BackendError> {
+        let Some(config) = self.task_project_in(project)? else {
             return Ok(None);
         };
         let db = &config.tasks.db_path;
@@ -170,8 +195,17 @@ impl State {
     /// The active project's task store opened for writing ([`State::task_store_for_write`]).
     /// `NotFound` with no active project.
     fn writable_store(&self) -> Result<(SqliteBackend, ProjectConfig), BackendError> {
+        self.writable_store_in(None)
+    }
+
+    /// [`State::writable_store`] of the project registered as `project` (`None`: the active
+    /// one).
+    fn writable_store_in(
+        &self,
+        project: Option<&str>,
+    ) -> Result<(SqliteBackend, ProjectConfig), BackendError> {
         let config = self
-            .task_project()?
+            .task_project_in(project)?
             .ok_or_else(|| BackendError::NotFound("no active project".into()))?;
         let store = self.task_store_for_write(&config.tasks.db_path)?;
         Ok((store, config))
@@ -207,7 +241,12 @@ impl State {
     }
 
     pub(crate) fn board(&self) -> Result<BoardSnapshot, BackendError> {
-        let Some((store, config)) = self.read_store()? else {
+        self.board_in(None)
+    }
+
+    /// The board of the project registered as `project` (`None`: the active one).
+    pub(crate) fn board_in(&self, project: Option<&str>) -> Result<BoardSnapshot, BackendError> {
+        let Some((store, config)) = self.read_store_in(project)? else {
             return Ok(empty_board(String::new()));
         };
         let project = config.project.name.clone();
@@ -271,20 +310,28 @@ impl State {
 
 // ── Writes, each on the writable store of the active project ─────────────────
 
+/// Create a task in the project registered as `project` (`None`: the active one).
 pub(crate) fn task_new(
     s: &State,
+    project: Option<&str>,
     title: &str,
     description: &str,
     priority: Priority,
     tags: &[String],
 ) -> Result<Task, BackendError> {
-    let (store, _) = s.writable_store()?;
+    let (store, _) = s.writable_store_in(project)?;
     let task = block_on(store.create(APP_ACTOR, title, description, priority.as_str(), tags, None))
         .map_err(err)?;
     map(&task)
 }
 
-pub(crate) fn task_update(s: &State, id: i64, patch: TaskUpdatePatch) -> Result<(), BackendError> {
+/// Update task `id` of the project registered as `project` (`None`: the active one).
+pub(crate) fn task_update(
+    s: &State,
+    project: Option<&str>,
+    id: i64,
+    patch: TaskUpdatePatch,
+) -> Result<(), BackendError> {
     let upd = TaskUpdate {
         title: patch.title,
         description: patch.description,
@@ -297,7 +344,7 @@ pub(crate) fn task_update(s: &State, id: i64, patch: TaskUpdatePatch) -> Result<
     if upd.is_empty() {
         return Err(BackendError::Invalid("nothing to update".into()));
     }
-    let (store, _) = s.writable_store()?;
+    let (store, _) = s.writable_store_in(project)?;
     block_on(store.update(id, APP_ACTOR, &upd)).map_err(err)
 }
 
