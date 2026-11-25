@@ -222,6 +222,14 @@ pub fn move_worktree(names: &[String], active: &str, over: &str) -> Option<Vec<S
     Some(out)
 }
 
+/// The board's worktree rows: `names` in the rail's `rail_order` (the active group's
+/// `order`: sort applied, filtered-out worktrees included so their cards stay on the
+/// board). Worktrees the rail has not listed yet follow in their incoming order; with no
+/// rail order, `names` as given.
+pub fn board_worktree_order(names: &[String], rail_order: Option<&[String]>) -> Vec<String> {
+    apply_order(names, rail_order, |n| n.as_str())
+}
+
 /// The dropped orders (by project key) still worth showing once the project list reports
 /// `projects`: an entry goes once its project reports that order, or is gone.
 pub fn settle_worktree_orders(
@@ -406,5 +414,29 @@ mod tests {
         );
         assert_eq!(left.len(), 1);
         assert_eq!(left["proj"], v(&["bravo", "alpha"]));
+    }
+
+    #[test]
+    fn the_board_follows_the_rail_order_with_unlisted_worktrees_after() {
+        let names = v(&["main", "alpha", "bravo", "wt"]);
+        assert_eq!(
+            board_worktree_order(&names, Some(&v(&["bravo", "main"]))),
+            v(&["bravo", "main", "alpha", "wt"])
+        );
+    }
+
+    #[test]
+    fn the_board_skips_rail_names_it_has_no_worktree_for() {
+        let names = v(&["main", "alpha"]);
+        assert_eq!(
+            board_worktree_order(&names, Some(&v(&["gone", "alpha", "main"]))),
+            v(&["alpha", "main"])
+        );
+    }
+
+    #[test]
+    fn the_board_keeps_the_incoming_order_when_the_rail_has_none_yet() {
+        let names = v(&["bravo", "alpha"]);
+        assert_eq!(board_worktree_order(&names, None), names);
     }
 }

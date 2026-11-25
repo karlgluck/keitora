@@ -41,7 +41,7 @@ use crate::rail::menus::{
 };
 use crate::rail::order::{apply_order, move_to_slot, settle_override, LatestWins};
 use crate::rail::worktree_order::{
-    move_worktree, settle_worktree_orders, RailViewPrefs, WorktreeSort,
+    board_worktree_order, move_worktree, settle_worktree_orders, RailViewPrefs, WorktreeSort,
 };
 use crate::settings::deps_copy::{card_model, CardModel};
 use crate::settings::health_rows::{glyph_view, GlyphView, HealthIndex};
@@ -1326,7 +1326,9 @@ impl RailStore {
     }
 
     /// What the board reads from the rail: the active project (once its worktrees are
-    /// loaded), its worktree names and sessions, and the actor (the selected worktree).
+    /// loaded), its worktree names in the rail's order (sort and custom order; worktrees
+    /// the emoji filter hides keep their rows, so their cards stay on the board) and its
+    /// sessions, and the actor (the selected worktree).
     pub fn board_inputs(&self) -> BoardInputs {
         let names: Vec<String> = self
             .snap
@@ -1335,6 +1337,11 @@ impl RailStore {
             .flat_map(|w| &w.worktrees)
             .map(|w| w.name.clone())
             .collect();
+        let rail_order = self
+            .active_key()
+            .and_then(|k| self.group(&k))
+            .map(|g| g.order.as_slice());
+        let names = board_worktree_order(&names, rail_order);
         board_inputs(
             self.active_resolved(),
             self.active_ready(),
@@ -2322,6 +2329,42 @@ mod tests {
         assert_eq!(store.board_inputs().actor.as_deref(), Some("alpha"));
         let empty = RailStore::new(Arc::new(FixedClock::new(0)), None);
         assert_eq!(empty.board_inputs(), BoardInputs::default());
+    }
+
+    #[test]
+    fn the_board_inputs_list_the_worktrees_in_the_rails_order_hidden_ones_kept() {
+        let m = mock("normal");
+        let (mut store, _) = loaded(&m);
+        let names = |s: &RailStore| s.board_inputs().worktree_names;
+        // A drag sets the custom order.
+        store.drop_worktree("my-game", "charlie", "main").unwrap();
+        assert_eq!(names(&store), ["charlie", "main", "alpha", "bravo"]);
+        // The sort applies.
+        let mut view = store.rail_view().clone();
+        view.worktree_sort = WorktreeSort::Alpha;
+        store.set_rail_view(view.clone());
+        assert_eq!(names(&store), ["alpha", "bravo", "charlie", "main"]);
+        // A worktree the emoji filter hides keeps its row.
+        let mut projects = store.snap.projects.clone();
+        for p in projects.iter_mut().filter(|p| p.name == "my-game") {
+            p.worktree_emoji = [("bravo".to_string(), "💤".to_string())].into();
+        }
+        store.apply(Update::Projects(projects));
+        view.emoji = true;
+        view.hidden_emoji = vec!["💤".to_string()];
+        store.set_rail_view(view);
+        let shown: Vec<_> = store
+            .group("my-game")
+            .unwrap()
+            .lanes
+            .iter()
+            .map(|l| l.name.clone())
+            .collect();
+        assert!(
+            !shown.contains(&"bravo".to_string()),
+            "the rail hides bravo"
+        );
+        assert_eq!(names(&store), ["alpha", "bravo", "charlie", "main"]);
     }
 
     #[test]
