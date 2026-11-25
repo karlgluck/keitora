@@ -111,7 +111,7 @@ fn shows_the_title_close_label_and_rows_in_order(cx: &mut TestAppContext) {
     }
     for t in [
         "Board",
-        "Dispatch selected card (menu; d again auto-picks)",
+        "Dispatch selected card (menu; d again auto-picks, b backlogs / reopens)",
         "Previous project",
         "Open diff view",
         "Next region",

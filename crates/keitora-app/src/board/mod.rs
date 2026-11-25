@@ -132,8 +132,6 @@ gpui_kit::actions!(
         /// Toggle the selected card's "Dispatch to…" menu, or, with it open, pick its
         /// auto-pick Dispatch (`d`, bound by `crate::keymap`).
         DispatchSelected,
-        /// Move the selected card to the backlog, or reopen it from there (`b`).
-        BacklogSelected,
     ]
 );
 
@@ -600,27 +598,6 @@ impl BoardView {
         }
     }
 
-    /// `b`: move the selected card to the backlog, or reopen it (nothing for a done card).
-    /// With a card's menu open it is the menu's backlog entry (`d, b`), or nothing.
-    pub fn backlog_selected(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        if self.store.menu().is_some() {
-            self.menu_shortcut("b", window, cx);
-            return;
-        }
-        let Some(t) = self.store.selected().and_then(|id| self.store.task(id)) else {
-            return;
-        };
-        let (id, status) = (t.id, t.status);
-        if status.is_terminal() {
-            return;
-        }
-        if status == keitora_surfaces::tasks::TaskStatus::Backlog {
-            self.reopen(id, cx);
-        } else {
-            self.backlog(id, cx);
-        }
-    }
-
     /// The Open lane's backlog toggle: show the backlog cards there, or hide them.
     pub fn toggle_show_backlog(&mut self, cx: &mut Context<Self>) {
         let on = !self.store.show_backlog();
@@ -908,11 +885,18 @@ impl BoardView {
         }
     }
 
-    /// A key on the board: Escape cancels a drag.
+    /// A key on the board: Escape cancels a drag; `b` with a card's menu open is the
+    /// menu's backlog entry (`d, b`). A bare `b` does nothing, so a stray keypress can't
+    /// shelve the selected card.
     fn key_down(&mut self, e: &KeyDownEvent, window: &mut Window, cx: &mut Context<Self>) {
         if e.keystroke.key == "escape" && self.store.drag().is_some() {
             cx.stop_propagation();
             self.cancel_drag(window, cx);
+            return;
+        }
+        let bare = !e.keystroke.modifiers.modified();
+        if bare && e.keystroke.key == "b" && self.menu_shortcut("b", window, cx) {
+            cx.stop_propagation();
         }
     }
 

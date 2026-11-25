@@ -26,7 +26,7 @@ use std::rc::Rc;
 use crate::keymap::bindings::{Command, DEFAULT_BINDINGS};
 use gpui_kit::{Action, App, KeyBinding, KeyBindingContextPredicate};
 
-use crate::board::{BacklogSelected, DispatchSelected};
+use crate::board::DispatchSelected;
 use crate::focus::pane::search::OpenSearch;
 use crate::focus::{
     chord, CloseHelp, NextProject, NextRegion, NextWorktree, OpenDiffView, PrevProject, PrevRegion,
@@ -150,7 +150,6 @@ pub fn gpui_binding(cmd: Command) -> GpuiBinding {
         // `?` as typed: GPUI matches a keystroke's `key_char` first, so no `shift-/`.
         Command::HelpToggle => bound(keys!["?"], HELP_CONTEXT, || Box::new(ToggleHelp)),
         Command::BoardDispatch => bound(keys!["d"], BOARD_CONTEXT, || Box::new(DispatchSelected)),
-        Command::BoardBacklog => bound(keys!["b"], BOARD_CONTEXT, || Box::new(BacklogSelected)),
         Command::WorktreeSelect(n) => {
             let i = usize::from(n.clamp(1, 9)) - 1;
             bound(SELECT_KEYS[i], SHELL, SELECT_ACTIONS[i])

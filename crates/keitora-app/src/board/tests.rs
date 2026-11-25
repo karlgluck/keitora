@@ -594,14 +594,23 @@ fn the_backlog_shows_in_open_on_its_toggle_and_b_moves_a_card_there_and_back(
     let log: Vec<Action> = r.mock.action_log().into_iter().map(|a| a.action).collect();
     assert_eq!(log, [Action::TaskReopen { id: 23 }]);
     assert_eq!(r.status(cx, 23), TaskStatus::Open);
-    // `b` on the selected card moves it to the backlog, and again reopens it.
+    // A bare `b` on the selected card does nothing; `d, b` moves it to the backlog, and
+    // again reopens it.
     r.click(cx, ids::card(20));
     r.mock.clear_log();
     r.win(cx, |w, cx| w.press("b", cx));
     cx.run_until_parked();
+    assert_eq!(r.status(cx, 20), TaskStatus::Open);
+    assert_eq!(r.mock.action_log(), []);
+    for key in ["d", "b"] {
+        r.win(cx, |w, cx| w.press(key, cx));
+        cx.run_until_parked();
+    }
     assert_eq!(r.status(cx, 20), TaskStatus::Backlog);
-    r.win(cx, |w, cx| w.press("b", cx));
-    cx.run_until_parked();
+    for key in ["d", "b"] {
+        r.win(cx, |w, cx| w.press(key, cx));
+        cx.run_until_parked();
+    }
     let log: Vec<Action> = r.mock.action_log().into_iter().map(|a| a.action).collect();
     assert_eq!(
         log,
