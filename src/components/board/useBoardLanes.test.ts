@@ -63,6 +63,14 @@ describe("buildLanes", () => {
     expect(lanes.find((l) => l.key === "done")!.tasks).toHaveLength(0);
   });
 
+  it("puts Ready tasks in the Ready lane, after Open", () => {
+    const tasks = [task(1, "ready"), task(2, "open"), task(3, "active", "wt-a")];
+    const lanes = buildLanes(tasks, ["wt-a"], noSessions);
+    expect(lanes.map((l) => l.kind)).toEqual(["unassigned", "ready", "worktree", "done"]);
+    expect(lanes[1].tasks.map((t) => t.id)).toEqual([1]);
+    expect(lanes[0].tasks.map((t) => t.id)).toEqual([2]);
+  });
+
   it("routes a task assigned to an unknown worktree to Unassigned", () => {
     const tasks = [task(1, "open", "wt-unknown")];
     const lanes = buildLanes(tasks, ["wt-a"], noSessions);
@@ -117,10 +125,10 @@ describe("buildLanes", () => {
     expect(doneLane.tasks).toHaveLength(1);
   });
 
-  it("produces lanes in order: Unassigned, worktrees (input order), Done", () => {
+  it("produces lanes in order: Unassigned, Ready, worktrees (input order), Done", () => {
     const tasks: TaskWithDeps[] = [];
     const lanes = buildLanes(tasks, ["wt-b", "wt-a"], noSessions);
-    expect(lanes.map((l) => l.key)).toEqual(["open", "wt-b", "wt-a", "done"]);
+    expect(lanes.map((l) => l.key)).toEqual(["open", "@ready", "wt-b", "wt-a", "done"]);
   });
 
   it("preserves worktree input order with tasks present", () => {

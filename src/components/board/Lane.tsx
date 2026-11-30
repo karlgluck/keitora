@@ -59,8 +59,8 @@ export function Lane({ lane, dragging, decision, headerFlash, env, backlog }: La
   const toggleTag = (tag: string) =>
     setSelectedTags((s) => (s.includes(tag) ? s.filter((x) => x !== tag) : [...s, tag]));
 
-  // Open and worktree lanes are droppable; Done is not.
-  const isDroppable = lane.key === "open" || lane.kind === "worktree";
+  // Open, Ready and worktree lanes are droppable; Done is not.
+  const isDroppable = lane.key === "open" || lane.kind === "ready" || lane.kind === "worktree";
   const { setNodeRef, isOver } = useDroppable({ id: lane.key, disabled: !isDroppable });
 
   const showAffordance = dragging && isDroppable && decision !== undefined;
@@ -83,7 +83,7 @@ export function Lane({ lane, dragging, decision, headerFlash, env, backlog }: La
     );
   }
 
-  // Lane now renders only the Open + Done side columns (worktree lanes use
+  // Lane now renders only the Open, Ready and Done side columns (worktree lanes use
   // WorktreeCell). A full-height column (fills its self-stretch wrapper, body
   // scrolls). 224px floor, but the lane fits its content so a card whose
   // single-line tag row stretches wider than the floor widens the column

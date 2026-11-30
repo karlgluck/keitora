@@ -90,6 +90,14 @@ describe("cardStates in review", () => {
   });
 });
 
+describe("cardStates in Ready", () => {
+  it("shows a Ready card with the worktree it came from and what it waits on", () => {
+    const card = { ...task(8, "ready"), last_worktree: "a", pending: "merge" };
+    const states = cardStates([card], [], ["a"], sessions({ a: "idle" }), [], []);
+    expect(states.get(8)).toEqual({ kind: "ready", from: "a", pending: "merge" });
+  });
+});
+
 describe("pendingReason", () => {
   it("matches the backend wording", () => {
     expect(pendingReason("a", { kind: "busy", state: "busy" }, 0)).toBe("pending: @a is busy");

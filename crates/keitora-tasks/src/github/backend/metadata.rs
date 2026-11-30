@@ -16,6 +16,7 @@
 //! idempotency_key = abc-123
 //! branch = feature/x
 //! pr_url = https://github.com/o/r/pull/9
+//! pending = merge
 //! blocked_by = [3, 7]
 //! log = 2026-01-01T00:00:00Z|alice|created|
 //! log = 2026-01-02T00:00:00Z|alice|claimed|
@@ -37,6 +38,8 @@ pub(crate) struct Metadata {
     pub idempotency_key: Option<String>,
     pub branch: Option<String>,
     pub pr_url: Option<String>,
+    /// What the task is waiting on (one of `PENDING`).
+    pub pending: Option<String>,
     /// Dependency edges: ids this task is blocked by.
     pub blocked_by: Vec<i64>,
     /// Oldest-first activity log.
@@ -62,6 +65,7 @@ impl Metadata {
                 "idempotency_key" => meta.idempotency_key = non_empty(value),
                 "branch" => meta.branch = non_empty(value),
                 "pr_url" => meta.pr_url = non_empty(value),
+                "pending" => meta.pending = non_empty(value),
                 "blocked_by" => meta.blocked_by = parse_id_list(value),
                 "log" => {
                     if let Some(entry) = parse_log(value) {
@@ -96,6 +100,9 @@ pub(crate) fn render_body(human: &str, meta: &Metadata) -> String {
     }
     if let Some(v) = &meta.pr_url {
         block.push_str(&format!("pr_url = {}\n", sanitize(v)));
+    }
+    if let Some(v) = &meta.pending {
+        block.push_str(&format!("pending = {}\n", sanitize(v)));
     }
     if !meta.blocked_by.is_empty() {
         let ids: Vec<String> = meta.blocked_by.iter().map(|d| d.to_string()).collect();
@@ -210,6 +217,7 @@ mod tests {
             idempotency_key: Some("k-1".into()),
             branch: Some("feat/x".into()),
             pr_url: Some("https://example/pr/1".into()),
+            pending: Some("merge".into()),
             blocked_by: vec![3, 7],
             logs: vec![LogEntry {
                 created_at: "2026-01-01T00:00:00Z".into(),
@@ -224,6 +232,7 @@ mod tests {
         assert_eq!(parsed.idempotency_key.as_deref(), Some("k-1"));
         assert_eq!(parsed.branch.as_deref(), Some("feat/x"));
         assert_eq!(parsed.pr_url.as_deref(), Some("https://example/pr/1"));
+        assert_eq!(parsed.pending.as_deref(), Some("merge"));
         assert_eq!(parsed.blocked_by, vec![3, 7]);
         assert_eq!(parsed.logs.len(), 1);
         assert_eq!(parsed.logs[0].action, "created");

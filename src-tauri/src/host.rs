@@ -3092,6 +3092,8 @@ pub fn run() {
             tasks::task_unclaim,
             tasks::task_update,
             tasks::task_backlog,
+            tasks::task_ready,
+            tasks::pr_statuses,
             tasks::task_reopen,
             tasks::task_add_dep,
             tasks::task_remove_dep,

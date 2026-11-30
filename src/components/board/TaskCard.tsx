@@ -1,15 +1,18 @@
 // TaskCard — one board card. Shows exactly one state (Open, Backlog, Pending with its
-// reason, Sent, Active, Review, Blocked, Done), any failed send with its reason, and the
-// actions that state allows: Dispatch (auto-pick) on an open card, Retry on a
-// pending card whose send failed, Release on an assigned card, Reopen on a backlog
-// card, Claim for the focused worktree, and a review card's branch and PR, so the
-// reviewer knows what to look at. The card menu adds Reopen on a done one. Mark done
-// lives in the Inspector, not on the card.
+// reason, Sent, Active, Review, Ready, Blocked, Done), any failed send with its reason,
+// and the actions that state allows: Dispatch (auto-pick) on an open or Ready card,
+// Retry on a pending card whose send failed, Release on an assigned card, Reopen on a
+// backlog card, Claim for the focused worktree, and a review card's branch and PR, so
+// the reviewer knows what to look at. A Ready card shows what it waits on (editable),
+// the worktree it came from, and — waiting on Merge or CI Playtest — its PR's live
+// state. The card menu adds Reopen on a done one. Mark done lives in the Inspector,
+// not on the card.
 
 import { useDraggable } from "@dnd-kit/core";
 import { openUrl } from "@tauri-apps/plugin-opener";
 import { motion } from "motion/react";
 import type { CardState } from "../../lib/cardState";
+import { PENDING, prStatusLine } from "../../lib/pending";
 import { PRIORITY_BAR } from "../../lib/taskStyles";
 import { claimTask, type TaskWithDeps } from "../../lib/tasks";
 import { usePrefersReducedMotion } from "../../lib/usePrefersReducedMotion";
@@ -43,6 +46,13 @@ export function stateChip(state: CardState): { text: string; title: string } | n
       };
     case "backlog":
       return { text: "backlog", title: "hidden from dispatch; reopen it to work on it" };
+    case "ready":
+      return {
+        text: "ready",
+        title: state.from
+          ? `paused; dispatching it resumes on @${state.from} when that is in the pool`
+          : "paused until its next step is done",
+      };
     default:
       return null;
   }
@@ -70,8 +80,10 @@ export function TaskCard({
   const terminal = task.status === "done" || task.status === "cancelled";
   const backlog = state.kind === "backlog";
   const inReview = state.kind === "review";
-  // Terminal, backlog and review cards stay put: none of them can be dispatched.
-  const fixed = terminal || backlog || inReview;
+  const ready = state.kind === "ready" ? state : null;
+  // Terminal and backlog cards stay put. A review card can't be dispatched, but it can
+  // be dragged to Ready.
+  const fixed = terminal || backlog;
   const reducedMotion = usePrefersReducedMotion();
   const selected = t.id === env.selectedId;
   const flyIn = env.flyIn?.id === t.id ? env.flyIn.worktree : null;
@@ -117,7 +129,11 @@ export function TaskCard({
   const pendingNote =
     state.kind === "pending" ? (state.failure ?? state.reason.replace(/^pending: /, "")) : null;
   const canDispatch =
-    state.kind === "open" && task.status === "open" && blocked_by.length === 0 && env.pool.size > 0;
+    (ready !== null || (state.kind === "open" && task.status === "open")) &&
+    blocked_by.length === 0 &&
+    env.pool.size > 0;
+  const prLine =
+    ready && task.pr_url ? prStatusLine(ready.pending, env.prStatuses.get(task.pr_url)) : null;
 
   const stop = {
     onPointerDown: (e: React.PointerEvent) => e.stopPropagation(),
@@ -170,6 +186,7 @@ export function TaskCard({
           onRelease={() => env.onRelease(t.id)}
           onBacklog={() => env.onBacklog(t.id)}
           onReopen={() => env.onReopen(t.id)}
+          onReady={() => env.onReady(t.id)}
         />
 
         {/* Right-side badge slot: one state chip. */}
@@ -238,6 +255,56 @@ export function TaskCard({
             >
               +{task.tags.length - MAX_VISIBLE_TAGS} more
             </span>
+          )}
+        </div>
+      )}
+      {/* A Ready card: what it waits on, where it came from, and its PR's state. */}
+      {ready && (
+        <div
+          className={`${compact ? "mt-1" : "mt-1.5"} flex min-w-0 flex-wrap items-center gap-x-2 gap-y-1 pl-2 text-[10px] text-tx-3`}
+        >
+          <select
+            aria-label="Waiting on"
+            title={PENDING.find((p) => p.value === ready.pending)?.hint ?? "What it waits on"}
+            value={ready.pending ?? ""}
+            onChange={(e) => env.onSetPending(t.id, e.target.value)}
+            onClick={(e) => e.stopPropagation()}
+            {...stop}
+            className="max-w-[130px] rounded-chip border border-line bg-bg-3 px-1 py-px text-[10px] text-tx-1 outline-none focus:border-accent/60"
+          >
+            <option value="">waiting on…</option>
+            {PENDING.map((p) => (
+              <option key={p.value} value={p.value}>
+                {p.label}
+              </option>
+            ))}
+          </select>
+          {ready.from && <span className="font-mono">from @{ready.from}</span>}
+          {prLine && (
+            <span
+              className={`whitespace-nowrap rounded-full border px-1.5 py-px ${
+                prLine.bad
+                  ? "border-urgent/40 bg-urgent/10 text-urgent"
+                  : "border-line bg-bg-3 text-tx-2"
+              }`}
+            >
+              {prLine.text}
+            </span>
+          )}
+          {task.pr_url && (
+            <button
+              type="button"
+              title={task.pr_url}
+              onClick={(e) => {
+                e.stopPropagation();
+                // biome-ignore lint/style/noNonNullAssertion: guarded by the pr_url check above
+                env.onAction(() => openUrl(task.pr_url!));
+              }}
+              {...stop}
+              className="flex-none text-accent-text underline-offset-2 hover:underline"
+            >
+              PR ↗
+            </button>
           )}
         </div>
       )}
@@ -314,6 +381,26 @@ export function TaskCard({
             Reopen
           </button>
         </div>
+      ) : ready ? (
+        canDispatch && (
+          <div className={`${actionMtCls} pl-2`}>
+            <button
+              title={
+                ready.from && env.pool.has(ready.from)
+                  ? `Send it back to @${ready.from}`
+                  : "Send to a worktree from the dispatch pool (an idle one first)"
+              }
+              onClick={(e) => {
+                e.stopPropagation();
+                env.onAutoDispatch(t.id);
+              }}
+              {...stop}
+              className="rounded-chip border border-accent bg-accent px-2.5 py-1 text-[11px] font-semibold text-[var(--color-on-accent)]"
+            >
+              Dispatch
+            </button>
+          </div>
+        )
       ) : (
         task.status === "open" &&
         blocked_by.length === 0 && (

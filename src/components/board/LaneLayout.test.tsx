@@ -28,6 +28,9 @@ const env: CardEnv = {
   onRelease: noop,
   onBacklog: noop,
   onReopen: noop,
+  onReady: noop,
+  onSetPending: noop,
+  prStatuses: new Map(),
 };
 
 /** Names of the worktree rows marked current, in render order. */
