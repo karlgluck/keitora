@@ -14,6 +14,7 @@
 //! the project's dispatch pool (`ProjectConfig::in_dispatch_pool`) take dispatches.
 //!
 //! The IPC-facing commands are thin; the testable core is pure functions:
+//! `dispatch_gate` (the engine's send gate, read for each lane's session),
 //! `render_steps` (the ritual lines), `injection_outcome` (the write result → audit
 //! decision), `board_refusal` / `request_refusal` (the up-front checks) and the lane
 //! rules in `keitora_tasks::dispatch` (`lane_queue`, `lane_hold`, `pick_worktree`).
@@ -30,13 +31,14 @@ use keitora_tasks::dispatch::{
 };
 use keitora_tasks::{
     CliKind, DispatchConfig, ListFilter, ProjectConfig, ReserveOutcome, TaskBackend, TaskWithDeps,
-    WorktreeSession,
 };
 
 use crate::backend::{
-    background_set, map_write_line_result, PtyBackend, PtyBackendError, SessionKey, SharedBackend,
-    WriteLineOutcome,
+    map_write_line_result, PtyBackend, PtyBackendError, SessionKey, SharedBackend, WriteLineOutcome,
 };
+use crate::drive::{DriveRuntime, SEND_SETTLE_TIMEOUT};
+use crate::engine::gate::{self, Hold, Verdict};
+use crate::engine::{ProjectViews, SessionEngine, SharedEngine};
 use crate::transfer_registry::TransferRegistry;
 
 /// Serializes every dispatch (board, CLI request, auto-send) so its checks, reserve,
@@ -73,6 +75,63 @@ pub struct DispatchOutcome {
     pub worktree: String,
     /// Why it is pending or failed, or a partial-send note.
     pub reason: Option<String>,
+}
+
+/// What dispatch may do with a worktree now: the engine's send gate (the one drive
+/// sends use), read for dispatch. Only `Go` injects; a board drag queues on anything
+/// else and a request is refused (internal; never crosses IPC).
+#[derive(Debug, Clone, PartialEq, Eq)]
+enum Gate {
+    /// A fresh, settled, input-ready idle agent with no send still settling.
+    Go,
+    /// A fresh view that is not idle (`busy`, `waiting` or `offline`).
+    NotIdle(String),
+    /// herdr's answer is stale or missing; names the link.
+    Stale(&'static str),
+    /// The agent is starting, settling, or still taking a send just typed into it.
+    NotReady(Hold),
+}
+
+/// Pure: the [`Gate`] for `worktree` from the project's engine `views`. A worktree
+/// outside a non-empty `configured` list has no session dispatch can see (offline).
+/// `settling` says whether a send just typed into the view still holds it.
+fn dispatch_gate(
+    views: &ProjectViews,
+    worktree: &str,
+    configured: &[String],
+    settling: impl FnOnce(&keitora_tasks::StatusSession) -> bool,
+) -> Gate {
+    if unknown_worktree_refusal(worktree, configured).is_some() {
+        return Gate::NotIdle("offline".to_string());
+    }
+    match gate::send_gate(views, worktree, settling) {
+        Verdict::Go => Gate::Go,
+        Verdict::Wait(hold) if hold.is_stale() => Gate::Stale(views.link.as_str()),
+        Verdict::Wait(hold) => Gate::NotReady(hold),
+        Verdict::Refuse(r) => Gate::NotIdle(r.state().to_string()),
+    }
+}
+
+/// Input reached `key`'s pane: hold the worktree until its turn is seen starting
+/// (herdr's `state_change_seq` moves off the one in `views`), exactly as a drive send
+/// does, so later drive sends and dispatches wait for it; and poll hot until the next
+/// snapshot.
+fn note_dispatch_delivery(
+    engine: &SessionEngine,
+    drive: Option<&DriveRuntime>,
+    key: &SessionKey,
+    views: &ProjectViews,
+) {
+    let baseline = views
+        .views
+        .get(&key.worktree)
+        .and_then(|v| v.state_change_seq)
+        .and_then(|s| u64::try_from(s).ok())
+        .unwrap_or(0);
+    if let Some(rt) = drive {
+        rt.mark_sent(&key.project, &key.worktree, 0, baseline);
+    }
+    engine.note_delivery(key);
 }
 
 /// Pure: map the AUTHORITATIVE final `write_line` outcome (D6) of a dispatch's
@@ -128,7 +187,7 @@ fn injection_outcome(
 
 /// The detail recorded for an injection's final `write_line` result: empty on
 /// success; for a missing session of a terminated worktree, how to recover.
-fn injection_detail(result: &Result<(), PtyBackendError>, terminated: bool) -> String {
+pub(crate) fn injection_detail(result: &Result<(), PtyBackendError>, terminated: bool) -> String {
     match result {
         Ok(()) => String::new(),
         Err(PtyBackendError::NoSuchSession) if terminated => {
@@ -174,7 +233,7 @@ fn inject_steps(
 /// The pause matters — a contiguous `text\r` burst reads to the TUI as a paste
 /// (embedded newline, no submit), so the Enter must arrive as a distinct, later
 /// keystroke. Empirically tunable; raise it if the TUI still fails to submit.
-const SUBMIT_DELAY: Duration = Duration::from_millis(60);
+pub(crate) const SUBMIT_DELAY: Duration = Duration::from_millis(60);
 
 /// Delay between dispatch steps so the target TUI finishes processing one submitted
 /// line before the next arrives. Empirically tunable.
@@ -184,7 +243,7 @@ const INTER_STEP_DELAY: Duration = Duration::from_millis(80);
 /// collapse whitespace runs — so an interpolated title/description can't submit the
 /// line early or smuggle an escape sequence. `split_whitespace` alone leaves
 /// non-whitespace C0 controls like ESC intact, hence the explicit map first.
-fn collapse(s: &str) -> String {
+pub(crate) fn collapse(s: &str) -> String {
     s.chars()
         .map(|c| if c.is_control() { ' ' } else { c })
         .collect::<String>()
@@ -236,10 +295,43 @@ fn render_steps(steps: &[String], ctx: &DispatchContext) -> Vec<String> {
 /// worktree gets `claude_steps`, a Codex worktree gets `codex_steps`. This is the
 /// ONE place the per-CLI branch lives; `render_steps` stays CLI-agnostic.
 fn select_ritual_steps(cfg: &DispatchConfig, cli: CliKind) -> &[String] {
-    match cli {
-        CliKind::Claude => &cfg.claude_steps,
-        CliKind::Codex => &cfg.codex_steps,
+    cfg.steps_for(cli)
+}
+
+/// Pure: the session state the lane rules read for a worktree whose send gate is
+/// `gate`. Only `Go` is `idle`; a fresh non-idle view keeps its state (`offline`
+/// holds the lane as offline); a stale view or an agent not ready for input holds it
+/// like a busy session, with the reason in the state's words.
+fn lane_state(gate: &Gate) -> String {
+    match gate {
+        Gate::Go => "idle".to_string(),
+        Gate::NotIdle(state) => state.clone(),
+        Gate::Stale(link) => format!("not confirmed idle (herdr status is stale, {link})"),
+        Gate::NotReady(hold) => format!("not ready for input ({})", not_ready_why(*hold)),
     }
+}
+
+/// The send gate of every worktree the lanes may ask about: the configured ones, the
+/// pool, and any the engine has a view of. `settling(worktree, view)` says whether a
+/// send just typed into that view still holds it.
+fn lane_gates(
+    views: &ProjectViews,
+    config: &ProjectConfig,
+    settling: impl Fn(&str, &keitora_tasks::StatusSession) -> bool,
+) -> HashMap<String, Gate> {
+    let configured = config.worktrees();
+    let mut names: Vec<String> = configured.clone();
+    names.extend(config.dispatch_pool());
+    names.extend(views.views.keys().cloned());
+    names.sort();
+    names.dedup();
+    names
+        .into_iter()
+        .map(|w| {
+            let g = dispatch_gate(views, &w, &configured, |view| settling(&w, view));
+            (w, g)
+        })
+        .collect()
 }
 
 /// Every lane input the rules read, loaded once per apply or pump under the gate.
@@ -247,21 +339,28 @@ struct Lanes {
     tasks: Vec<TaskWithDeps>,
     /// Ids of cards already typed into their lane's session and not yet claimed.
     sent: HashSet<i64>,
-    sessions: Vec<WorktreeSession>,
+    /// The engine's views of the project's sessions, read once.
+    views: ProjectViews,
+    /// Each worktree's send gate, keyed by worktree, computed lazily from `views`.
+    gates: HashMap<String, Gate>,
 }
 
 impl Lanes {
     async fn load(
         backend: &dyn TaskBackend,
         config: &ProjectConfig,
-        client: &SharedBackend,
+        engine: &SessionEngine,
+        drive: Option<&DriveRuntime>,
     ) -> Result<Self, String> {
-        // Live state via the shared reconciled view, so the idle rule matches
-        // `sessions_list`. The AUTHORITATIVE liveness check is still the daemon's
-        // `write_line` result when a send happens (D6).
-        let live = client.live_set_snapshot();
-        let bg = background_set(client.as_ref()); // on-demand, exact; empty on RPC error
-        let sessions = crate::tasks::reconciled_sessions(&live, &bg, &config.project.name, config)?;
+        // Live state via the engine's send gate, the one drive sends use: only a
+        // fresh, settled, input-ready idle agent no send is still settling into is
+        // free. The backend's `write_line` result stays the final word on whether a
+        // send landed (D6).
+        let project = &config.project.name;
+        let views = engine.views(project);
+        let gates = lane_gates(&views, config, |w, view| {
+            drive.is_some_and(|rt| rt.send_settling(project, w, view, SEND_SETTLE_TIMEOUT))
+        });
         let filter = ListFilter {
             archive_days: config.tasks.archive_days,
             ..ListFilter::default()
@@ -277,17 +376,27 @@ impl Lanes {
         Ok(Lanes {
             tasks,
             sent,
-            sessions,
+            views,
+            gates,
         })
     }
 
-    /// `(state, last_heartbeat)` of `worktree`'s session; `offline` when it has none.
+    /// `(state, last_heartbeat)` of `worktree`'s session for the lane rules
+    /// ([`lane_state`]); `offline` when it has none. The heartbeat is the view's
+    /// state-change marker, which moves whenever herdr reports the session again.
     fn session(&self, worktree: &str) -> (String, String) {
-        self.sessions
-            .iter()
-            .find(|s| s.worktree == worktree)
-            .map(|s| (s.state.clone(), s.last_heartbeat.clone()))
-            .unwrap_or_else(|| ("offline".to_string(), String::new()))
+        let state = self
+            .gates
+            .get(worktree)
+            .map(lane_state)
+            .unwrap_or_else(|| "offline".to_string());
+        let heartbeat = self
+            .views
+            .views
+            .get(worktree)
+            .map(|v| format!("{:?}:{}", v.state_change_seq, v.last_change_at))
+            .unwrap_or_default();
+        (state, heartbeat)
     }
 
     fn hold(&self, worktree: &str) -> Option<LaneHold> {
@@ -344,6 +453,8 @@ async fn send_front(
     lanes: &mut Lanes,
     worktree: &str,
     client: &SharedBackend,
+    engine: &SessionEngine,
+    drive: Option<&DriveRuntime>,
     memo: &mut SendMemo,
     user: &keitora_tasks::UserConfig,
     auto: bool,
@@ -374,13 +485,9 @@ async fn send_front(
         worktree,
     };
     // Resolve the target worktree's CLI so the injected ritual matches it: worktree
-    // entry `cli` → user `default_cli` → `CliKind::Claude`. Only reached for a live,
-    // idle session (the lane is free), which for Codex needs its own liveness signal
-    // (`.codex/hooks.json`).
-    let entry = config
-        .worktree_entries()
-        .into_iter()
-        .find(|e| e.name == worktree);
+    // entry `cli` → user `default_cli` → `CliKind::Claude`. Only reached when the lane
+    // is free: the send gate holds a settled, input-ready idle agent, whichever CLI.
+    let entry = config.worktree_entry(worktree);
     let resolved_cli = keitora_tasks::resolve_cli(entry.as_ref(), user);
     let steps = render_steps(select_ritual_steps(&config.dispatch, resolved_cli), &ctx);
     let key = SessionKey {
@@ -406,6 +513,8 @@ async fn send_front(
         .dispatch_log_add(task_id, worktree, decision, &detail)
         .await;
     if outcome.dispatched {
+        // Hold the worktree until the agent's turn starts, as a drive send does.
+        note_dispatch_delivery(engine, drive, &key, &lanes.views);
         lanes.sent.insert(task_id);
         memo.failed.remove(&memo_key);
         FrontSend::Sent {
@@ -442,8 +551,10 @@ pub async fn dispatch_apply(
     worktree: String,
     task_id: i64,
     client: State<'_, SharedBackend>,
+    engine: State<'_, SharedEngine>,
     gate: State<'_, DispatchGate>,
     registry: State<'_, TransferRegistry>,
+    drive: State<'_, DriveRuntime>,
 ) -> Result<DispatchOutcome, String> {
     apply(
         Some(&worktree),
@@ -451,8 +562,10 @@ pub async fn dispatch_apply(
         ApplyMode::Board,
         None,
         client.inner(),
+        engine.inner(),
         &gate,
         &registry,
+        Some(drive.inner()),
     )
     .await
 }
@@ -463,8 +576,10 @@ pub async fn dispatch_apply(
 pub async fn dispatch_auto(
     task_id: i64,
     client: State<'_, SharedBackend>,
+    engine: State<'_, SharedEngine>,
     gate: State<'_, DispatchGate>,
     registry: State<'_, TransferRegistry>,
+    drive: State<'_, DriveRuntime>,
 ) -> Result<DispatchOutcome, String> {
     apply(
         None,
@@ -472,8 +587,10 @@ pub async fn dispatch_auto(
         ApplyMode::Board,
         None,
         client.inner(),
+        engine.inner(),
         &gate,
         &registry,
+        Some(drive.inner()),
     )
     .await
 }
@@ -482,14 +599,17 @@ pub async fn dispatch_auto(
 /// executor ([`run_dispatch_requests`]). `worktree: None` (or empty) auto-picks.
 /// `project` is the project to dispatch in; `None` means the active one (the
 /// board's).
+#[allow(clippy::too_many_arguments)] // the command's managed state, passed through
 async fn apply(
     worktree: Option<&str>,
     task_id: i64,
     mode: ApplyMode,
     project: Option<ProjectConfig>,
     client: &SharedBackend,
+    engine: &SessionEngine,
     gate: &DispatchGate,
     registry: &TransferRegistry,
+    drive: Option<&DriveRuntime>,
 ) -> Result<DispatchOutcome, String> {
     // Hold the gate for the whole apply so checks → reserve → send → log are atomic
     // vs. every other dispatch. Cancel-safe and non-poisoning.
@@ -503,7 +623,7 @@ async fn apply(
         None => crate::tasks::open_backend()?,
     };
     let backend = backend.as_ref();
-    let mut lanes = Lanes::load(backend, &config, client).await?;
+    let mut lanes = Lanes::load(backend, &config, engine, drive).await?;
     let project = config.project.name.clone();
 
     let worktree = match worktree.filter(|w| !w.is_empty()) {
@@ -566,7 +686,7 @@ async fn apply(
     // From here on NEVER return Err: the task is reserved, and a retry would re-send.
     let user = keitora_tasks::UserConfig::load().unwrap_or_default();
     let front = send_front(
-        backend, &config, &mut lanes, &worktree, client, &mut memo, &user, false,
+        backend, &config, &mut lanes, &worktree, client, engine, drive, &mut memo, &user, false,
     )
     .await;
     let outcome = match front {
@@ -728,16 +848,35 @@ fn request_refusal(
     worktree: &str,
     configured: &[String],
 ) -> Option<String> {
-    if !configured.is_empty() && !configured.iter().any(|w| w == worktree) {
-        return Some(format!(
-            "unknown worktree `{worktree}`; expected one of: {}",
-            configured.join(", ")
-        ));
+    if let Some(reason) = unknown_worktree_refusal(worktree, configured) {
+        return Some(reason);
     }
     let Some(task) = task else {
         return Some(format!("task #{task_id} not found"));
     };
     keitora_tasks::dispatch::task_refusal(task, worktree)
+}
+
+/// Pure: why the send gate holds an agent, in a lane's pending reason.
+fn not_ready_why(hold: Hold) -> &'static str {
+    match hold {
+        Hold::Starting => "starting",
+        Hold::Unsettled => "settling",
+        Hold::SendSettling => "a send to it is still settling",
+        Hold::Link(_) | Hold::FirstSnapshot | Hold::Stale => "herdr status is stale",
+    }
+}
+
+/// Pure: `Some(reason)` when `worktree` is not one of the project's `configured`
+/// worktrees. An empty list doesn't restrict, matching how `reconciled_sessions`
+/// scopes. Shared by dispatch and drive requests so both word it the same.
+pub(crate) fn unknown_worktree_refusal(worktree: &str, configured: &[String]) -> Option<String> {
+    (!configured.is_empty() && !configured.iter().any(|w| w == worktree)).then(|| {
+        format!(
+            "unknown worktree `{worktree}`; expected one of: {}",
+            configured.join(", ")
+        )
+    })
 }
 
 /// How old a pending dispatch request may be before the app refuses it rather than
@@ -755,25 +894,58 @@ fn request_outcome(result: &Result<DispatchOutcome, String>) -> (&'static str, S
     }
 }
 
-/// Called from the tasks-DB watchers on each debounced write of registered project
-/// `project`'s DB (`local`): start [`run_dispatch_requests`] if CLI dispatch requests
-/// are pending, else [`pump_lanes`] if any card is reserved to a lane. Both checks
-/// are cheap indexed reads.
-pub(crate) fn spawn_pending_requests<R: tauri::Runtime>(
+/// Whether `local` holds pending dispatch or drive requests: the engine polls hot for
+/// the project while so. Reads only `status`.
+pub(crate) fn has_pending_requests(local: &keitora_tasks::LocalStore) -> bool {
+    local.dispatch_requests_has_pending().unwrap_or(false)
+        || local.drive_requests_has_pending().unwrap_or(false)
+}
+
+/// Called from the background tasks-DB watcher on each debounced write of registered
+/// project `project`'s DB (`local`): start [`pump_lanes`] if any card is reserved to
+/// a lane (a cheap indexed read). Pending requests are the pipeline's
+/// (`crate::pipeline::on_db_event`).
+pub(crate) fn spawn_lane_pump<R: tauri::Runtime>(
     app: &tauri::AppHandle<R>,
     local: &keitora_tasks::LocalStore,
     project: &str,
 ) {
-    let has_pending = local
-        .dispatch_requests_pending()
-        .is_ok_and(|p| !p.is_empty());
-    if has_pending {
-        // Each request's apply sends what it can; the writes it makes wake the
-        // watcher again, which then pumps the rest.
-        tauri::async_runtime::spawn(run_dispatch_requests(app.clone(), project.to_string()));
-    } else if local.has_reserved_tasks() {
+    if local.has_reserved_tasks() {
         tauri::async_runtime::spawn(pump_lanes(app.clone(), project.to_string()));
     }
+}
+
+/// Pump a project's lanes when an engine view change could free one (a session
+/// turned idle, settled, came up or turned fresh; see `crate::drive::could_unblock`):
+/// those changes write nothing to the tasks DB, so the watchers would miss them until
+/// [`pump_tick`]. Runs on the status loop's thread, so it only spawns; the pump reads
+/// the store.
+pub(crate) fn watch_engine<R: tauri::Runtime>(app: &tauri::AppHandle<R>, engine: &SharedEngine) {
+    let app = app.clone();
+    engine.subscribe(Box::new(move |changes| {
+        let mut projects: Vec<String> = changes
+            .iter()
+            .filter(|c| crate::drive::could_unblock(c))
+            .map(|c| c.key.project.clone())
+            .collect();
+        projects.sort();
+        projects.dedup();
+        for project in projects {
+            let app = app.clone();
+            tauri::async_runtime::spawn(async move {
+                let reserved = keitora_tasks::UserConfig::load()
+                    .ok()
+                    .and_then(|u| u.project_config_by_name(&project))
+                    .and_then(|pc| {
+                        keitora_tasks::LocalStore::open(&pc.tasks.db_path.to_string_lossy()).ok()
+                    })
+                    .is_some_and(|l| l.has_reserved_tasks());
+                if reserved {
+                    pump_lanes(app, project).await;
+                }
+            });
+        }
+    }));
 }
 
 /// The automatic send: for each pool worktree of registered project `project`, send
@@ -783,13 +955,16 @@ pub(crate) fn spawn_pending_requests<R: tauri::Runtime>(
 pub(crate) async fn pump_lanes<R: tauri::Runtime>(app: tauri::AppHandle<R>, project: String) {
     use tauri::Manager;
 
-    let (Some(client), Some(gate), Some(registry)) = (
+    let (Some(client), Some(engine), Some(gate), Some(registry)) = (
         app.try_state::<SharedBackend>(),
+        app.try_state::<SharedEngine>(),
         app.try_state::<DispatchGate>(),
         app.try_state::<TransferRegistry>(),
     ) else {
         return; // still starting up; the next DB event retries
     };
+    let drive = app.try_state::<DriveRuntime>();
+    let drive = drive.as_ref().map(|d| d.inner());
     let Some(config) = keitora_tasks::UserConfig::load()
         .ok()
         .and_then(|u| u.project_config_by_name(&project))
@@ -804,7 +979,7 @@ pub(crate) async fn pump_lanes<R: tauri::Runtime>(app: tauri::AppHandle<R>, proj
             return;
         }
     };
-    let mut lanes = match Lanes::load(backend.as_ref(), &config, client.inner()).await {
+    let mut lanes = match Lanes::load(backend.as_ref(), &config, engine.inner(), drive).await {
         Ok(l) => l,
         Err(e) => {
             log::warn!("auto-send: cannot read {project}'s lanes: {e}");
@@ -822,6 +997,8 @@ pub(crate) async fn pump_lanes<R: tauri::Runtime>(app: tauri::AppHandle<R>, proj
             &mut lanes,
             &worktree,
             client.inner(),
+            engine.inner(),
+            drive,
             &mut memo,
             &user,
             true,
@@ -837,9 +1014,9 @@ pub(crate) async fn pump_lanes<R: tauri::Runtime>(app: tauri::AppHandle<R>, proj
 const PUMP_TICK: Duration = Duration::from_secs(10);
 
 /// Run [`pump_lanes`] for every registered project with a card reserved to a lane,
-/// every [`PUMP_TICK`]. The tasks-DB watchers cover session hooks and task writes;
-/// this covers what changes liveness without a DB write (a pane coming up, a herdr
-/// agent leaving a dialog). Cheap when nothing is pending: one indexed read per
+/// every [`PUMP_TICK`]. The tasks-DB watcher covers task writes and [`watch_engine`]
+/// the session changes that can free a lane; this is the backstop for anything both
+/// miss. Cheap when nothing is pending: one indexed read per
 /// project.
 pub(crate) async fn pump_tick<R: tauri::Runtime>(app: tauri::AppHandle<R>) {
     loop {
@@ -877,13 +1054,15 @@ pub(crate) async fn run_dispatch_requests<R: tauri::Runtime>(
 ) {
     use tauri::Manager;
 
-    let (Some(client), Some(gate), Some(registry)) = (
+    let (Some(client), Some(engine), Some(gate), Some(registry)) = (
         app.try_state::<SharedBackend>(),
+        app.try_state::<SharedEngine>(),
         app.try_state::<DispatchGate>(),
         app.try_state::<TransferRegistry>(),
     ) else {
         return; // still starting up; the next DB event retries
     };
+    let drive = app.try_state::<DriveRuntime>();
     let Some(config) = keitora_tasks::UserConfig::load()
         .ok()
         .and_then(|u| u.project_config_by_name(&project))
@@ -911,6 +1090,8 @@ pub(crate) async fn run_dispatch_requests<R: tauri::Runtime>(
             return;
         }
     };
+    // Poll hot while the project has requests; re-read once they are served.
+    engine.set_pending(&project, has_pending_requests(&local));
     for req in pending {
         match local.dispatch_request_begin(req.id) {
             Ok(true) => {}
@@ -926,8 +1107,10 @@ pub(crate) async fn run_dispatch_requests<R: tauri::Runtime>(
             ApplyMode::Request,
             Some(config.clone()),
             client.inner(),
+            engine.inner(),
             &gate,
             &registry,
+            drive.as_ref().map(|d| d.inner()),
         )
         .await;
         let target = match &result {
@@ -949,13 +1132,20 @@ pub(crate) async fn run_dispatch_requests<R: tauri::Runtime>(
             log::warn!("dispatch request {}: cannot record outcome: {e}", req.id);
         }
     }
+    engine.set_pending(&project, has_pending_requests(&local));
 }
 
-/// `Some(error)` when `worktree` of `project` is mid-transfer; dispatch must not
-/// inject into it.
-fn transfer_refusal(registry: &TransferRegistry, project: &str, worktree: &str) -> Option<String> {
+/// `Some(error)` when `worktree` of `project` is mid-transfer or mid-switch;
+/// dispatch must not inject into it.
+pub(crate) fn transfer_refusal(
+    registry: &TransferRegistry,
+    project: &str,
+    worktree: &str,
+) -> Option<String> {
     registry.is_transferring(project, worktree).then(|| {
-        format!("a transfer is in progress for worktree `{worktree}`; try again when it finishes")
+        format!(
+            "a transfer or switch is in progress for worktree `{worktree}`; try again when it finishes"
+        )
     })
 }
 
@@ -997,12 +1187,27 @@ mod tests {
     }
 
     #[test]
+    fn switch_refuses_while_a_transfer_is_running() {
+        let r = TransferRegistry::new();
+        let _guard = r.begin("proj-a", "alpha").unwrap();
+        assert!(r.begin("proj-a", "alpha").is_err(), "a switch cannot begin");
+        assert_eq!(
+            transfer_refusal(&r, "proj-a", "alpha").as_deref(),
+            Some(
+                "a transfer or switch is in progress for worktree `alpha`; try again when it finishes"
+            )
+        );
+    }
+
+    #[test]
     fn transfer_refusal_message_is_exact() {
         let r = TransferRegistry::new();
         let _guard = r.begin("proj-a", "alpha").unwrap();
         assert_eq!(
             transfer_refusal(&r, "proj-a", "alpha").as_deref(),
-            Some("a transfer is in progress for worktree `alpha`; try again when it finishes")
+            Some(
+                "a transfer or switch is in progress for worktree `alpha`; try again when it finishes"
+            )
         );
     }
 
@@ -1121,6 +1326,7 @@ mod tests {
         config: ProjectConfig,
         fake: std::sync::Arc<crate::backend::fake::FakeBackend>,
         client: SharedBackend,
+        engine: SharedEngine,
     }
 
     fn send_fixture() -> SendFixture {
@@ -1129,6 +1335,12 @@ mod tests {
         let backend = keitora_tasks::SqliteBackend::open(&db.to_string_lossy()).unwrap();
         let mut config = ProjectConfig::scaffold(&dir.path().join("proj"));
         config.project.name = "proj".to_string();
+        config.effective_worktrees = Some(
+            ["alpha", "bravo"]
+                .into_iter()
+                .map(keitora_tasks::WorktreeEntry::name_only)
+                .collect(),
+        );
         let fake = std::sync::Arc::new(crate::backend::fake::FakeBackend::new());
         let client: SharedBackend = fake.clone();
         SendFixture {
@@ -1137,18 +1349,18 @@ mod tests {
             config,
             fake,
             client,
+            engine: crate::engine::SessionEngine::new_for_test(std::sync::Arc::new(
+                crate::engine::tests::FakeEvidence::default(),
+            )),
         }
     }
 
-    fn session(worktree: &str, state: &str, heartbeat: &str) -> WorktreeSession {
-        WorktreeSession {
-            project: String::new(),
-            worktree: worktree.to_string(),
-            state: state.to_string(),
-            current_task_id: None,
-            pid: None,
-            last_heartbeat: heartbeat.to_string(),
-        }
+    /// The engine's view of `worktree` in `state`, last reported at `heartbeat`
+    /// (`t<n>`): settled and ready for input.
+    fn session(worktree: &str, state: &str, heartbeat: &str) -> keitora_tasks::StatusSession {
+        let mut v = view(worktree, state, false);
+        v.last_change_at = heartbeat.trim_start_matches('t').parse().unwrap();
+        v
     }
 
     async fn reserve(f: &SendFixture, title: &str, priority: &str, wt: &str) -> i64 {
@@ -1161,7 +1373,7 @@ mod tests {
         t.id
     }
 
-    async fn lanes_for(f: &SendFixture, sessions: Vec<WorktreeSession>) -> Lanes {
+    async fn lanes_for(f: &SendFixture, sessions: Vec<keitora_tasks::StatusSession>) -> Lanes {
         let tasks = f.backend.list(&ListFilter::default()).await.unwrap();
         let sent = f
             .backend
@@ -1171,10 +1383,20 @@ mod tests {
             .into_iter()
             .map(|r| r.task_id)
             .collect();
+        let views = ProjectViews {
+            ready: true,
+            link: crate::engine::HerdrLink::Up,
+            views: sessions
+                .into_iter()
+                .map(|v| (v.worktree.clone(), v))
+                .collect(),
+        };
+        let gates = lane_gates(&views, &f.config, |_, _| false);
         Lanes {
             tasks,
             sent,
-            sessions,
+            views,
+            gates,
         }
     }
 
@@ -1190,6 +1412,8 @@ mod tests {
             lanes,
             "alpha",
             &f.client,
+            &f.engine,
+            None,
             memo,
             &keitora_tasks::UserConfig::default(),
             auto,
@@ -1370,50 +1594,221 @@ mod tests {
         );
     }
 
-    /// Gate test: a session that is `idle` per the DB but present in the background
-    /// set reconciles to `busy`, and a busy lane holds — so the dispatcher never
-    /// injects into a session running background work.
+    fn gate_of(views: &ProjectViews) -> Gate {
+        dispatch_gate(views, "alpha", &[], |_| false)
+    }
+
+    /// An engine view of `worktree` in `state`: settled and ready for input when idle.
+    fn view(worktree: &str, state: &str, stale: bool) -> keitora_tasks::StatusSession {
+        keitora_tasks::StatusSession {
+            project: "proj".to_string(),
+            worktree: worktree.to_string(),
+            state: state.to_string(),
+            agent: if state == "offline" {
+                "absent"
+            } else {
+                "present"
+            }
+            .to_string(),
+            agent_kind: None,
+            herdr_status: None,
+            settled: true,
+            stale,
+            interactive_ready: None,
+            pane_id: None,
+            terminal_id: None,
+            agent_session: None,
+            state_change_seq: None,
+            completion_seq: None,
+            brokered: false,
+            escalated_reason: None,
+            last_change_at: 0,
+        }
+    }
+
+    fn views_of(
+        ready: bool,
+        link: crate::engine::HerdrLink,
+        v: Option<keitora_tasks::StatusSession>,
+    ) -> ProjectViews {
+        ProjectViews {
+            ready,
+            link,
+            views: v.map(|v| (v.worktree.clone(), v)).into_iter().collect(),
+        }
+    }
+
+    fn up(v: keitora_tasks::StatusSession) -> ProjectViews {
+        views_of(true, crate::engine::HerdrLink::Up, Some(v))
+    }
+
+    /// A session herdr reports working reads `busy` and is never injected into, so the
+    /// dispatcher never writes into a session running background work.
     #[test]
     fn idle_with_background_task_gates_dispatch() {
-        use crate::backend::{apply_reconcile, SessionKey};
-        use keitora_tasks::WorktreeSession;
-        use std::collections::HashSet;
-
-        // Build a session that the DB reports as idle.
-        let session = WorktreeSession {
-            project: String::new(),
-            worktree: "sayo".to_string(),
-            state: "idle".to_string(),
-            current_task_id: Some(5),
-            pid: Some(9999),
-            last_heartbeat: "2026-06-22T00:00:00Z".to_string(),
-        };
-
-        let key = SessionKey {
-            project: "proj".to_string(),
-            worktree: "sayo".to_string(),
-        };
-
-        // Session is live (present in the daemon live-set) …
-        let mut live: HashSet<SessionKey> = HashSet::new();
-        live.insert(key.clone());
-
-        // … and the daemon reports it is running a background task.
-        let mut bg: HashSet<SessionKey> = HashSet::new();
-        bg.insert(key.clone());
-
-        // Stage-003 override: idle + bg in live-set → busy.
-        let reconciled = apply_reconcile(&[session], &live, &bg, "proj");
         assert_eq!(
-            reconciled[0].state, "busy",
-            "idle+bg session must reconcile to busy"
+            gate_of(&up(view("alpha", "busy", false))),
+            Gate::NotIdle("busy".into())
+        );
+    }
+
+    /// A session whose agent herdr reports `blocked` reads `waiting`: not idle.
+    #[test]
+    fn dispatch_refuses_a_blocked_lane() {
+        assert_eq!(
+            gate_of(&up(view("alpha", "waiting", false))),
+            Gate::NotIdle("waiting".into())
+        );
+    }
+
+    #[test]
+    fn dispatch_gates_on_idle_and_offline_views() {
+        assert_eq!(gate_of(&up(view("alpha", "idle", false))), Gate::Go);
+        assert_eq!(
+            gate_of(&up(view("alpha", "offline", false))),
+            Gate::NotIdle("offline".into())
+        );
+        // No session at all, once the engine is ready: offline.
+        assert_eq!(
+            gate_of(&views_of(true, crate::engine::HerdrLink::Up, None)),
+            Gate::NotIdle("offline".into())
+        );
+        // A worktree outside the configured list has no session dispatch can see.
+        let wts = vec!["bravo".to_string()];
+        assert_eq!(
+            dispatch_gate(&up(view("alpha", "idle", false)), "alpha", &wts, |_| false),
+            Gate::NotIdle("offline".into())
+        );
+    }
+
+    /// A delivered dispatch holds its worktree like a drive send: the next drive send
+    /// or dispatch waits for the turn to start, and the engine polls hot meanwhile.
+    #[test]
+    fn a_delivered_dispatch_holds_the_worktree_until_its_turn_starts() {
+        let engine = crate::engine::SessionEngine::new_for_test(std::sync::Arc::new(
+            crate::engine::tests::FakeEvidence::default(),
+        ));
+        let rt = DriveRuntime::default();
+        let key = SessionKey {
+            project: "proj".into(),
+            worktree: "alpha".into(),
+        };
+        let mut idle = view("alpha", "idle", false);
+        idle.state_change_seq = Some(7);
+        let views = up(idle.clone());
+        assert_eq!(engine.mode(), crate::engine::Mode::Cold);
+
+        note_dispatch_delivery(&engine, Some(&rt), &key, &views);
+        assert_eq!(engine.mode(), crate::engine::Mode::Hot);
+        let settling = |v: &keitora_tasks::StatusSession| {
+            rt.send_settling("proj", "alpha", v, SEND_SETTLE_TIMEOUT)
+        };
+        assert_eq!(
+            dispatch_gate(&views, "alpha", &[], settling),
+            Gate::NotReady(Hold::SendSettling),
+            "the next dispatch waits"
+        );
+        let drive_sets = crate::drive::SessionSets {
+            views: views.clone(),
+            terminated: Default::default(),
+            hooks: Default::default(),
+            at_ms: 0,
+        };
+        assert!(
+            matches!(
+                drive_sets.send_gate("alpha", false, settling),
+                crate::drive::SendGate::Wait(_)
+            ),
+            "a drive send waits too"
+        );
+        // The turn starts (state_change_seq moves): the hold ends.
+        let mut moved = idle;
+        moved.state_change_seq = Some(8);
+        assert_eq!(dispatch_gate(&up(moved), "alpha", &[], settling), Gate::Go);
+    }
+
+    /// An agent drive would make wait (starting, not settled, not ready for input, or
+    /// a send still settling into it) gets nothing injected either.
+    #[test]
+    fn dispatch_waits_wherever_a_drive_send_would() {
+        let mut starting = view("alpha", "busy", false);
+        starting.agent = "starting".into();
+        assert_eq!(gate_of(&up(starting)), Gate::NotReady(Hold::Starting));
+        let mut not_ready = view("alpha", "idle", false);
+        not_ready.interactive_ready = Some(false);
+        assert_eq!(gate_of(&up(not_ready)), Gate::NotReady(Hold::Starting));
+        let mut unsettled = view("alpha", "idle", false);
+        unsettled.settled = false;
+        assert_eq!(gate_of(&up(unsettled)), Gate::NotReady(Hold::Unsettled));
+        assert_eq!(
+            dispatch_gate(&up(view("alpha", "idle", false)), "alpha", &[], |_| true),
+            Gate::NotReady(Hold::SendSettling)
         );
 
-        // The lane rule: busy holds the lane, so the dispatcher never injects.
+        // The lane rules read each of these as a held lane, never a free one.
+        for gate in [
+            Gate::NotReady(Hold::Starting),
+            Gate::NotReady(Hold::SendSettling),
+            Gate::Stale("up"),
+            Gate::NotIdle("busy".into()),
+        ] {
+            assert!(
+                lane_hold(&[], "alpha", &lane_state(&gate), &HashSet::new()).is_some(),
+                "{gate:?} must hold the lane"
+            );
+        }
         assert_eq!(
-            lane_hold(&[], "sayo", &reconciled[0].state, &HashSet::new()),
-            Some(LaneHold::Busy("busy".to_string())),
-            "a busy session must hold its lane even with a live PTY"
+            lane_hold(&[], "alpha", &lane_state(&Gate::Go), &HashSet::new()),
+            None
+        );
+        assert_eq!(
+            lane_hold(
+                &[],
+                "alpha",
+                &lane_state(&Gate::NotIdle("offline".into())),
+                &HashSet::new()
+            ),
+            Some(LaneHold::Offline)
+        );
+        let hold = lane_hold(
+            &[],
+            "alpha",
+            &lane_state(&Gate::NotReady(Hold::Unsettled)),
+            &HashSet::new(),
+        );
+        assert_eq!(
+            pending_reason("alpha", hold.as_ref(), 0),
+            "pending: @alpha is not ready for input (settling)"
+        );
+    }
+
+    #[test]
+    fn dispatch_treats_a_stale_session_as_not_idle() {
+        use crate::engine::HerdrLink;
+        let gate = gate_of(&up(view("alpha", "idle", true)));
+        assert_eq!(
+            gate,
+            Gate::Stale("up"),
+            "a board drag leaves the card pending"
+        );
+        // Before the first snapshot even a missing session is stale.
+        assert_eq!(
+            gate_of(&views_of(false, HerdrLink::Up, None)),
+            Gate::Stale("up")
+        );
+        assert_eq!(
+            gate_of(&views_of(
+                false,
+                HerdrLink::Recovering,
+                Some(view("alpha", "idle", false))
+            )),
+            Gate::Stale("recovering")
+        );
+        assert_eq!(
+            lane_hold(&[], "alpha", &lane_state(&gate), &HashSet::new()),
+            Some(LaneHold::Busy(
+                "not confirmed idle (herdr status is stale, up)".into()
+            ))
         );
     }
 
@@ -1509,6 +1904,7 @@ mod tests {
                 "/workflow pick up #{task_number}: {task_title}".to_string(),
             ],
             codex_steps: vec![],
+            antigravity_steps: vec![],
         };
         let steps = render_steps(&cfg.claude_steps, &ctx);
         assert_eq!(
@@ -1531,6 +1927,7 @@ mod tests {
         let cfg = DispatchConfig {
             claude_steps: vec!["/clear".to_string(), "   ".to_string(), "/park".to_string()],
             codex_steps: vec![],
+            antigravity_steps: vec![],
         };
         let steps = render_steps(&cfg.claude_steps, &ctx);
         assert_eq!(steps, vec!["/clear".to_string(), "/park".to_string()]);
@@ -1549,6 +1946,7 @@ mod tests {
         let cfg = DispatchConfig {
             claude_steps: vec!["   ".to_string(), "\t".to_string()],
             codex_steps: vec![],
+            antigravity_steps: vec![],
         };
         let steps = render_steps(&cfg.claude_steps, &ctx);
         assert_eq!(steps.len(), 1, "must fall back to one default line");
@@ -1571,6 +1969,7 @@ mod tests {
         let cfg = DispatchConfig {
             claude_steps: vec!["go {task_title}".to_string()],
             codex_steps: vec![],
+            antigravity_steps: vec![],
         };
         let line = &render_steps(&cfg.claude_steps, &ctx)[0];
         assert!(
@@ -1589,6 +1988,7 @@ mod tests {
         let cfg = DispatchConfig {
             claude_steps: vec!["/clear".to_string(), "/park".to_string()],
             codex_steps: vec!["/codex-step".to_string()],
+            antigravity_steps: vec![],
         };
         assert_eq!(
             select_ritual_steps(&cfg, CliKind::Claude),
@@ -1601,6 +2001,7 @@ mod tests {
         let cfg = DispatchConfig {
             claude_steps: vec!["/clear".to_string()],
             codex_steps: vec!["/codex-step".to_string(), "/codex-step-2".to_string()],
+            antigravity_steps: vec![],
         };
         assert_eq!(
             select_ritual_steps(&cfg, CliKind::Codex),
@@ -1623,6 +2024,7 @@ mod tests {
         let cfg = DispatchConfig {
             claude_steps: vec!["/clear".to_string()],
             codex_steps: vec![],
+            antigravity_steps: vec![],
         };
         let steps = render_steps(select_ritual_steps(&cfg, CliKind::Codex), &ctx);
         assert_eq!(

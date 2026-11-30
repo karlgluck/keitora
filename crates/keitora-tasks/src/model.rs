@@ -25,6 +25,34 @@ pub struct WorktreeSession {
     pub current_task_id: Option<i64>,
     pub pid: Option<i64>,
     pub last_heartbeat: String,
+    /// The worktree driving this one, if it is driven.
+    #[serde(default)]
+    pub driven_by: Option<String>,
+    /// A brokered prompt (pending and not stale) is waiting on the driver.
+    #[serde(default)]
+    pub brokered: bool,
+    /// While the session is `waiting` and its newest prompt was escalated to the
+    /// human, why it was escalated.
+    #[serde(default)]
+    pub escalated_reason: Option<String>,
+    /// Agent presence from the session engine (`present` | `starting` | `absent`);
+    /// `None` when no engine view was overlaid (a bare hook row).
+    #[serde(default)]
+    pub agent: Option<String>,
+    /// herdr's own agent status for the pane, when an engine view was overlaid.
+    #[serde(default)]
+    pub herdr_status: Option<String>,
+    /// The state could not be confirmed against a fresh herdr snapshot.
+    #[serde(default)]
+    pub stale: bool,
+}
+
+impl WorktreeSession {
+    /// The agent is still launching (engine presence `starting`); its `busy` is not a
+    /// turn, so a later `idle` must not read as a finished turn.
+    pub fn is_starting(&self) -> bool {
+        self.agent.as_deref() == Some("starting")
+    }
 }
 
 /// A worktree's active (claimed) task, as the rail shows it on the worktree's lane.

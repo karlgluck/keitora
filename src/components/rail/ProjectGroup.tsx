@@ -49,6 +49,8 @@ import {
   sentinelAbove,
 } from "../../lib/railGroupView";
 import { moveWorktree } from "../../lib/worktreeOrder";
+import { useHealth } from "../HealthProvider";
+import { HealthGlyph } from "./HealthGlyph";
 import { Lane, type LaneOpenTarget } from "./Lane";
 
 function groupClass(group: GroupModel, open: boolean): string {
@@ -87,6 +89,7 @@ function HeaderSummary({
 }) {
   const { key, summaryStats: stats } = group;
   const view = headerView(stats, open);
+  const health = useHealth(group.resolvedName);
   const workCls = ["lane-work-dot", view.work ?? "off", view.work && !reduceMotion ? "live" : ""]
     .filter(Boolean)
     .join(" ");
@@ -101,6 +104,7 @@ function HeaderSummary({
           <span className="rail-group-name" title={key}>
             {key}
           </span>
+          <HealthGlyph findings={health} scope="project" />
           {view.waiting && (
             <span
               className={reduceMotion ? "rail-group-wait" : "rail-group-wait pulse"}
@@ -109,6 +113,14 @@ function HeaderSummary({
             />
           )}
           <span className="rail-group-meta" aria-hidden="true">
+            {view.driven > 0 && (
+              <span
+                className="rail-group-driven"
+                title={`${view.driven} worktree${view.driven === 1 ? "" : "s"} driven by another worktree`}
+              >
+                {view.driven} driven
+              </span>
+            )}
             <span
               className={workCls}
               title={
@@ -447,6 +459,7 @@ export const ProjectGroup = memo(function ProjectGroup({
             ) : (
               <LaneList
                 lanes={lanes}
+                project={group.resolvedName}
                 order={group.order}
                 selected={isActive ? selected : null}
                 badges={badges}

@@ -11,12 +11,15 @@ import {
   stageChipText,
   stageChipTone,
 } from "../../lib/activity";
+import { driveKind, driveTag } from "../../lib/drive";
 import type { WorkflowState, WorktreeActivity, WorktreeStatus } from "../../lib/ipc";
-import { blockAnimates } from "../../lib/laneState";
+import { blockAnimates, blockClassName } from "../../lib/laneState";
 import { isWindows } from "../../lib/platform";
 import type { LaneModel } from "../../lib/railGroups";
 import { usePrefersReducedMotion } from "../../lib/usePrefersReducedMotion";
+import { useHealth } from "../HealthProvider";
 import { ProviderGlyph } from "../ProviderGlyph";
+import { HealthGlyph } from "./HealthGlyph";
 
 const STATUS_LABEL: Record<WorktreeStatus, string> = {
   available: "",
@@ -152,6 +155,7 @@ const SHELL_LABEL = isWindows ? "Open PowerShell" : "Open terminal";
 // every lane and an unchanged lane skips re-rendering.
 export const Lane = memo(function Lane({
   lane,
+  project,
   isSelected,
   hintBadge,
   hintVisible,
@@ -163,6 +167,8 @@ export const Lane = memo(function Lane({
   onEmoji,
 }: {
   lane: LaneModel;
+  /** The project's resolved name (health findings are keyed by it). */
+  project: string;
   isSelected: boolean;
   hintBadge?: number;
   hintVisible: boolean;
@@ -176,18 +182,23 @@ export const Lane = memo(function Lane({
   onEmoji: (worktree: string, x: number, y: number) => void;
 }) {
   const reduceMotion = usePrefersReducedMotion();
+  const health = useHealth(project, lane.name);
   const { activity: act, task, building, attn, terminated } = lane;
   const ok = lane.status === "available";
   const badge = hintBadge;
   // Path/state on hovering the name only — not the whole row — so the tooltip
   // never sits over the task line's marquee.
+  const drive = lane.drive;
+  const deciding = driveKind(drive, lane.sessionState) === "deciding";
   const nameTitle = terminated
     ? `${lane.name} — ${TERMINATED_LABEL}`
-    : lane.sessionState
-      ? `${lane.name} — ${attn === "waiting" ? WAITING_LABEL : lane.sessionState}`
-      : ok
-        ? lane.path
-        : `${lane.name} — ${STATUS_LABEL[lane.status]}`;
+    : deciding
+      ? `${lane.name} — ${drive?.drivenBy} deciding`
+      : lane.sessionState
+        ? `${lane.name} — ${attn === "waiting" ? WAITING_LABEL : lane.sessionState}`
+        : ok
+          ? lane.path
+          : `${lane.name} — ${STATUS_LABEL[lane.status]}`;
   const rowCls = [
     "lane-row",
     ok ? "" : "disabled",
@@ -200,14 +211,12 @@ export const Lane = memo(function Lane({
   // attention (waiting), except on the selected lane (you're already looking at it)
   // or when motion is reduced. A finished worktree stays steady green.
   const animates = !terminated && blockAnimates(attn);
-  const blockCls = [
-    "wt-block",
-    lane.blockState,
-    animates ? "attn" : "",
-    animates && !isSelected && !reduceMotion ? "pulse" : "",
-  ]
-    .filter(Boolean)
-    .join(" ");
+  // A stale lane (state not confirmed against herdr) is dimmed.
+  const blockCls = blockClassName(lane.blockState, {
+    animates,
+    pulse: !isSelected && !reduceMotion,
+    stale: lane.stale,
+  });
   // Small live dot in the name row when the worktree is doing something now (a build
   // or a busy tracked agent): green/teal while building, amber for a busy agent.
   const workDotCls = ["lane-work-dot", building ? "working" : "busy", reduceMotion ? "" : "live"]
@@ -218,6 +227,8 @@ export const Lane = memo(function Lane({
     const r = e.currentTarget.getBoundingClientRect();
     onEmoji(lane.name, r.left, r.bottom);
   };
+  const tag = driveTag(drive, lane.sessionState);
+  const stage = ok && !!act?.workflow;
   return (
     <div
       className={rowCls}
@@ -255,6 +266,7 @@ export const Lane = memo(function Lane({
           <span className="lane-name" title={nameTitle}>
             {lane.name}
           </span>
+          <HealthGlyph findings={health} scope="lane" />
           {task && <span className="lane-status mono">#{task.id}</span>}
           {!lane.sessionState && !ok && (
             <span className="lane-status">{STATUS_LABEL[lane.status]}</span>
@@ -319,7 +331,16 @@ export const Lane = memo(function Lane({
             </span>
           )}
         </div>
-        {ok && act?.workflow && <StageChip workflow={act.workflow} />}
+        {(tag || stage) && (
+          <div className="lane-meta">
+            {tag && (
+              <span className={tag.className} title={tag.title}>
+                {tag.text}
+              </span>
+            )}
+            {stage && act?.workflow && <StageChip workflow={act.workflow} />}
+          </div>
+        )}
         {task && <Marquee text={task.title} outerClassName="lane-task" />}
         {ok && act?.branch && <Marquee text={`⎇ ${act.branch}`} outerClassName="lane-branch" />}
         {ok && showBuildBar(act) && act?.build && <LaneBuild build={act.build} />}

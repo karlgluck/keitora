@@ -64,21 +64,111 @@ pub(crate) fn expand_tilde(s: &str) -> PathBuf {
 /// liveness source, and the rail glyph — everything currently hardcoded to
 /// "claude" routes through it.
 ///
-/// Serializes/deserializes as the bare TOML strings `"claude"` / `"codex"` (e.g.
+/// Serializes/deserializes as the bare TOML strings `"claude"` / `"codex"` /
+/// `"antigravity"` (e.g.
 /// `cli = "codex"` on a worktree table, `default_cli = "codex"` on `UserConfig`).
 /// Mirrors [`crate::model::WorktreeStatus`]'s `rename_all = "snake_case"`
 /// convention, extended to `Deserialize` since — unlike `WorktreeStatus` — this
 /// type must round-trip through TOML.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Default, Serialize, Deserialize)]
+#[derive(
+    Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, Default, Serialize, Deserialize,
+)]
 #[serde(rename_all = "snake_case")]
 pub enum CliKind {
     #[default]
     Claude,
     Codex,
+    Antigravity,
 }
 
-/// Claude session ids are embedded as bare shell arguments on every platform.
-pub fn is_safe_claude_session_id(id: &str) -> bool {
+/// Number of providers; the length of [`CliKind::ALL`].
+pub const CLI_COUNT: usize = 3;
+
+/// Static facts about one provider.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct ProviderSpec {
+    pub cli: CliKind,
+    /// Display name: "Claude" / "Codex" / "Antigravity".
+    pub title: &'static str,
+    /// Config/serde name: "claude" / "codex" / "antigravity". Names the TOML
+    /// provider table, the `[dispatch] <key>_steps` key and the stored cli value.
+    pub config_key: &'static str,
+    /// Executable name: "claude" / "codex" / "agy".
+    pub binary: &'static str,
+    /// herdr `agent start --kind` value: "claude" / "codex" / "agy".
+    pub herdr_kind: &'static str,
+    /// herdr `integration install` target: "claude" / "codex" / "antigravity-cli".
+    pub herdr_integration: &'static str,
+    /// Agent names herdr may report in `agent_session.agent`.
+    pub herdr_agent_names: &'static [&'static str],
+    /// herdr's integration for it is installed only once the provider is found on
+    /// this machine, so switching a worktree to it runs the install again (a
+    /// provider installed after start-up is integrated without a restart).
+    pub integration_on_switch: bool,
+}
+
+/// Indexed by `CliKind` discriminant (declaration order).
+static SPECS: [ProviderSpec; CLI_COUNT] = [
+    ProviderSpec {
+        cli: CliKind::Claude,
+        title: "Claude",
+        config_key: "claude",
+        binary: "claude",
+        herdr_kind: "claude",
+        herdr_integration: "claude",
+        herdr_agent_names: &["claude"],
+        integration_on_switch: false,
+    },
+    ProviderSpec {
+        cli: CliKind::Codex,
+        title: "Codex",
+        config_key: "codex",
+        binary: "codex",
+        herdr_kind: "codex",
+        herdr_integration: "codex",
+        herdr_agent_names: &["codex"],
+        integration_on_switch: false,
+    },
+    ProviderSpec {
+        cli: CliKind::Antigravity,
+        title: "Antigravity",
+        config_key: "antigravity",
+        binary: "agy",
+        herdr_kind: "agy",
+        herdr_integration: "antigravity-cli",
+        herdr_agent_names: &["antigravity_cli", "antigravity-cli", "agy"],
+        integration_on_switch: true,
+    },
+];
+
+impl CliKind {
+    /// Display order, used everywhere providers are listed.
+    pub const ALL: [CliKind; CLI_COUNT] = [CliKind::Claude, CliKind::Codex, CliKind::Antigravity];
+
+    pub fn spec(self) -> &'static ProviderSpec {
+        &SPECS[self as usize]
+    }
+
+    /// Parse a provider from its config key (`"claude"`, `"codex"`, `"antigravity"`)
+    /// or its executable name (`"agy"`). Case-sensitive, matching the stored form.
+    pub fn from_name(name: &str) -> Option<CliKind> {
+        CliKind::ALL.into_iter().find(|c| {
+            let spec = c.spec();
+            spec.config_key == name || spec.binary == name
+        })
+    }
+
+    /// The provider whose agent herdr reports as `agent` (any of its
+    /// [`ProviderSpec::herdr_agent_names`]).
+    pub fn from_herdr_agent(agent: &str) -> Option<CliKind> {
+        CliKind::ALL
+            .into_iter()
+            .find(|c| c.spec().herdr_agent_names.contains(&agent))
+    }
+}
+
+/// Session ids are embedded as bare shell arguments on every platform.
+pub fn is_safe_session_id(id: &str) -> bool {
     id.len() <= 128
         && id.as_bytes().first().is_some_and(u8::is_ascii_alphanumeric)
         && id
@@ -175,13 +265,27 @@ pub struct DispatchConfig {
     /// Same, for a Codex session.
     #[serde(default)]
     pub codex_steps: Vec<String>,
+    /// Same, for an Antigravity session.
+    #[serde(default)]
+    pub antigravity_steps: Vec<String>,
 }
 
 impl DispatchConfig {
     /// True when no steps are configured for either CLI, so the whole `[dispatch]`
     /// table can be omitted from the serialized TOML rather than written empty.
     pub fn is_empty(&self) -> bool {
-        self.claude_steps.is_empty() && self.codex_steps.is_empty()
+        self.claude_steps.is_empty()
+            && self.codex_steps.is_empty()
+            && self.antigravity_steps.is_empty()
+    }
+
+    /// The configured ritual steps for `cli`.
+    pub fn steps_for(&self, cli: CliKind) -> &[String] {
+        match cli {
+            CliKind::Claude => &self.claude_steps,
+            CliKind::Codex => &self.codex_steps,
+            CliKind::Antigravity => &self.antigravity_steps,
+        }
     }
 }
 
@@ -248,6 +352,10 @@ pub struct UserConfig {
     /// when empty.
     #[serde(default, skip_serializing_if = "ProviderConfig::is_empty")]
     pub codex: ProviderConfig,
+    /// User-level `antigravity` location + autonomy default. Omitted from TOML
+    /// when empty.
+    #[serde(default, skip_serializing_if = "ProviderConfig::is_empty")]
+    pub antigravity: ProviderConfig,
     /// User-level default CLI: the fallback for a worktree whose entry has
     /// no explicit `cli`. `None` (unconfigured) resolves to `CliKind::Claude` via
     /// [`resolve_cli`]. Omitted from TOML when unset.
@@ -374,6 +482,10 @@ pub struct UpdatesConfig {
     /// `agent_skip_codex`.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub agent_skip_claude: Option<String>,
+    /// An Antigravity version the user chose to skip. Same rule as
+    /// `agent_skip_codex`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub agent_skip_antigravity: Option<String>,
 }
 
 impl UpdatesConfig {
@@ -389,6 +501,7 @@ impl UpdatesConfig {
             && self.agent_check_hours.is_none()
             && self.agent_skip_codex.is_none()
             && self.agent_skip_claude.is_none()
+            && self.agent_skip_antigravity.is_none()
     }
 
     /// The effective agent CLI check interval in hours: unset → 6, `0` stays
@@ -404,6 +517,24 @@ impl UpdatesConfig {
     /// Whether automatic update checks are enabled (unset → true).
     pub fn auto_check(&self) -> bool {
         self.auto_check.unwrap_or(true)
+    }
+
+    /// The version of `cli` the user chose to skip, if any.
+    pub fn skipped(&self, cli: CliKind) -> Option<&str> {
+        match cli {
+            CliKind::Claude => self.agent_skip_claude.as_deref(),
+            CliKind::Codex => self.agent_skip_codex.as_deref(),
+            CliKind::Antigravity => self.agent_skip_antigravity.as_deref(),
+        }
+    }
+
+    /// Mutable access to the skipped version of `cli`.
+    pub fn skipped_mut(&mut self, cli: CliKind) -> &mut Option<String> {
+        match cli {
+            CliKind::Claude => &mut self.agent_skip_claude,
+            CliKind::Codex => &mut self.agent_skip_codex,
+            CliKind::Antigravity => &mut self.agent_skip_antigravity,
+        }
     }
 }
 
@@ -666,6 +797,8 @@ pub struct WorktreeEntry {
     /// Claude session to resume after a Claude→Codex→Claude round-trip.
     /// Registry-only — never written to the committed `[tasks].worktrees` file.
     pub claude_session_id: Option<String>,
+    /// Last Antigravity conversation to resume on restart. Registry-only.
+    pub antigravity_conversation_id: Option<String>,
     /// Per-worktree diff-view base override. `None` ⇒ fall back to the project default
     /// ([`ProjectMeta::diff_base`]), then [`DiffBase::Auto`].
     /// Registry-only — never written to the committed `[tasks].worktrees` file.
@@ -696,6 +829,43 @@ impl<T> FieldIntent<T> {
     }
 }
 
+/// What a registry write does to each provider's stored conversation id.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ProviderIds {
+    pub claude: FieldIntent<String>,
+    pub codex: FieldIntent<String>,
+    pub antigravity: FieldIntent<String>,
+}
+
+impl ProviderIds {
+    /// Every id kept.
+    pub fn keep() -> Self {
+        ProviderIds {
+            claude: FieldIntent::Keep,
+            codex: FieldIntent::Keep,
+            antigravity: FieldIntent::Keep,
+        }
+    }
+
+    /// `self` with `cli`'s intent replaced.
+    pub fn with(mut self, cli: CliKind, intent: FieldIntent<String>) -> Self {
+        match cli {
+            CliKind::Claude => self.claude = intent,
+            CliKind::Codex => self.codex = intent,
+            CliKind::Antigravity => self.antigravity = intent,
+        }
+        self
+    }
+
+    pub fn get(&self, cli: CliKind) -> &FieldIntent<String> {
+        match cli {
+            CliKind::Claude => &self.claude,
+            CliKind::Codex => &self.codex,
+            CliKind::Antigravity => &self.antigravity,
+        }
+    }
+}
+
 impl WorktreeEntry {
     /// A legacy / unmigrated entry: name only, path to be backfilled by repair.
     pub fn name_only(name: impl Into<String>) -> Self {
@@ -705,6 +875,7 @@ impl WorktreeEntry {
             cli: None,
             codex_thread_id: None,
             claude_session_id: None,
+            antigravity_conversation_id: None,
             diff_base: None,
             dispatch: None,
         }
@@ -718,6 +889,7 @@ impl WorktreeEntry {
             cli: None,
             codex_thread_id: None,
             claude_session_id: None,
+            antigravity_conversation_id: None,
             diff_base: None,
             dispatch: None,
         }
@@ -745,6 +917,8 @@ enum WorktreeEntryRepr {
         #[serde(default)]
         claude_session_id: Option<String>,
         #[serde(default)]
+        antigravity_conversation_id: Option<String>,
+        #[serde(default)]
         diff_base: Option<DiffBase>,
         #[serde(default, skip_serializing_if = "Option::is_none")]
         dispatch: Option<bool>,
@@ -763,6 +937,7 @@ impl Serialize for WorktreeEntry {
             || self.cli.is_some()
             || self.codex_thread_id.is_some()
             || self.claude_session_id.is_some()
+            || self.antigravity_conversation_id.is_some()
             || self.diff_base.is_some()
             || self.dispatch.is_some()
         {
@@ -772,6 +947,7 @@ impl Serialize for WorktreeEntry {
                 cli: self.cli,
                 codex_thread_id: self.codex_thread_id.clone(),
                 claude_session_id: self.claude_session_id.clone(),
+                antigravity_conversation_id: self.antigravity_conversation_id.clone(),
                 diff_base: self.diff_base.clone(),
                 dispatch: self.dispatch,
             }
@@ -794,6 +970,7 @@ impl<'de> Deserialize<'de> for WorktreeEntry {
                 cli: None,
                 codex_thread_id: None,
                 claude_session_id: None,
+                antigravity_conversation_id: None,
                 diff_base: None,
                 dispatch: None,
             },
@@ -803,6 +980,7 @@ impl<'de> Deserialize<'de> for WorktreeEntry {
                 cli,
                 codex_thread_id,
                 claude_session_id,
+                antigravity_conversation_id,
                 diff_base,
                 dispatch,
             } => WorktreeEntry {
@@ -811,6 +989,7 @@ impl<'de> Deserialize<'de> for WorktreeEntry {
                 cli,
                 codex_thread_id,
                 claude_session_id,
+                antigravity_conversation_id,
                 diff_base,
                 dispatch,
             },
@@ -838,6 +1017,7 @@ fn merge_worktree_registry_fields(
             if merged.cli.is_none()
                 || merged.codex_thread_id.is_none()
                 || merged.claude_session_id.is_none()
+                || merged.antigravity_conversation_id.is_none()
                 || merged.diff_base.is_none()
                 || merged.dispatch.is_none()
             {
@@ -852,6 +1032,10 @@ fn merge_worktree_registry_fields(
                     }
                     if merged.claude_session_id.is_none() {
                         merged.claude_session_id = old.claude_session_id.clone();
+                    }
+                    if merged.antigravity_conversation_id.is_none() {
+                        merged.antigravity_conversation_id =
+                            old.antigravity_conversation_id.clone();
                     }
                     if merged.diff_base.is_none() {
                         merged.diff_base = old.diff_base.clone();
@@ -899,6 +1083,9 @@ pub struct ProjectRef {
     /// Per-machine `[dispatch].codex_steps` override.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub codex_dispatch_steps: Option<Vec<String>>,
+    /// Per-machine `[dispatch].antigravity_steps` override.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub antigravity_dispatch_steps: Option<Vec<String>>,
     /// Per-machine `[project].diff_base` override (diff-view comparison base).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub diff_base: Option<DiffBase>,
@@ -926,6 +1113,7 @@ impl ProjectRef {
             log_retention_days: None,
             dispatch_steps: None,
             codex_dispatch_steps: None,
+            antigravity_dispatch_steps: None,
             diff_base: None,
         }
     }
@@ -944,6 +1132,7 @@ pub struct ProjectSettingsPatch {
     pub log_retention_days: Option<Option<i64>>,
     pub dispatch_steps: Option<Option<Vec<String>>>,
     pub codex_dispatch_steps: Option<Option<Vec<String>>>,
+    pub antigravity_dispatch_steps: Option<Option<Vec<String>>>,
     pub diff_base: Option<Option<DiffBase>>,
 }
 
@@ -967,6 +1156,9 @@ impl ProjectSettingsPatch {
         }
         if let Some(v) = &self.codex_dispatch_steps {
             pref.codex_dispatch_steps = v.clone();
+        }
+        if let Some(v) = &self.antigravity_dispatch_steps {
+            pref.antigravity_dispatch_steps = v.clone();
         }
         if let Some(v) = &self.diff_base {
             pref.diff_base = v.clone();
@@ -1047,6 +1239,7 @@ impl UserConfig {
                     entry.log_retention_days = None;
                     entry.dispatch_steps = None;
                     entry.codex_dispatch_steps = None;
+                    entry.antigravity_dispatch_steps = None;
                     entry.diff_base = None;
                     entry.worktree_order.clear();
                     entry.worktree_emoji.clear();
@@ -1202,8 +1395,7 @@ impl UserConfig {
         root: &Path,
         worktree: &str,
         cli: CliKind,
-        codex_thread_id: FieldIntent<String>,
-        claude_session_id: FieldIntent<String>,
+        ids: ProviderIds,
         current: &[WorktreeEntry],
     ) -> Result<bool, ResolveError> {
         let target = canonical_key(root);
@@ -1225,10 +1417,11 @@ impl UserConfig {
                 };
                 let entry = &mut list[idx];
                 entry.cli = Some(cli);
-                codex_thread_id.clone().apply(&mut entry.codex_thread_id);
-                claude_session_id
+                ids.codex.clone().apply(&mut entry.codex_thread_id);
+                ids.claude.clone().apply(&mut entry.claude_session_id);
+                ids.antigravity
                     .clone()
-                    .apply(&mut entry.claude_session_id);
+                    .apply(&mut entry.antigravity_conversation_id);
                 pref.worktrees = Some(list);
                 matched = true;
             }
@@ -1429,7 +1622,7 @@ impl UserConfig {
 ///   which is what the registry always used before.
 ///
 /// The temp file is removed when any step fails.
-pub(crate) fn write_atomic(path: &Path, bytes: &[u8]) -> std::io::Result<()> {
+pub fn write_atomic(path: &Path, bytes: &[u8]) -> std::io::Result<()> {
     use std::io::Write as _;
     use std::sync::atomic::{AtomicU64, Ordering};
     static SEQ: AtomicU64 = AtomicU64::new(0);
@@ -1509,6 +1702,9 @@ pub struct ProjectConfig {
     /// Optional per-project `codex` override. Omitted from TOML when empty.
     #[serde(default, skip_serializing_if = "ProviderConfig::is_empty")]
     pub codex: ProviderConfig,
+    /// Optional per-project `antigravity` override. Omitted from TOML when empty.
+    #[serde(default, skip_serializing_if = "ProviderConfig::is_empty")]
+    pub antigravity: ProviderConfig,
     /// Optional per-project `keitora` CLI override (for session hooks). Omitted from
     /// TOML when empty.
     #[serde(default, skip_serializing_if = "CliConfig::is_empty")]
@@ -1653,6 +1849,16 @@ impl ProjectConfig {
             .into_iter()
             .filter(|w| self.in_dispatch_pool(w))
             .collect()
+    }
+
+    /// The effective entry named `name`, if any (see [`Self::worktree_entries`]).
+    pub fn worktree_entry(&self, name: &str) -> Option<WorktreeEntry> {
+        self.effective_worktrees
+            .as_deref()
+            .unwrap_or(&self.tasks.worktrees)
+            .iter()
+            .find(|e| e.name == name)
+            .cloned()
     }
 
     /// The effective diff-view base for `worktree_name`: the per-worktree override
@@ -1836,6 +2042,7 @@ impl ProjectConfig {
             },
             claude: ProviderConfig::default(),
             codex: ProviderConfig::default(),
+            antigravity: ProviderConfig::default(),
             cli: CliConfig::default(),
             dispatch: DispatchConfig::default(),
         }
@@ -2123,6 +2330,9 @@ fn apply_registry_overrides(cfg: &mut ProjectConfig, pref: &ProjectRef) {
     if let Some(steps) = &pref.codex_dispatch_steps {
         cfg.dispatch.codex_steps = steps.clone();
     }
+    if let Some(steps) = &pref.antigravity_dispatch_steps {
+        cfg.dispatch.antigravity_steps = steps.clone();
+    }
     if let Some(b) = &pref.diff_base {
         cfg.project.diff_base = Some(b.clone());
     }
@@ -2252,18 +2462,38 @@ fn resolve_active_in(cwd: impl FnOnce() -> PathBuf) -> Result<ProjectConfig, Res
 // ---------------------------------------------------------------------------
 
 /// Select the per-CLI [`ProviderConfig`] on a [`ProjectConfig`] by [`CliKind`].
-fn project_provider(project: &ProjectConfig, cli: CliKind) -> &ProviderConfig {
+pub fn project_provider(project: &ProjectConfig, cli: CliKind) -> &ProviderConfig {
     match cli {
         CliKind::Claude => &project.claude,
         CliKind::Codex => &project.codex,
+        CliKind::Antigravity => &project.antigravity,
+    }
+}
+
+/// Mutable [`project_provider`].
+pub fn project_provider_mut(project: &mut ProjectConfig, cli: CliKind) -> &mut ProviderConfig {
+    match cli {
+        CliKind::Claude => &mut project.claude,
+        CliKind::Codex => &mut project.codex,
+        CliKind::Antigravity => &mut project.antigravity,
     }
 }
 
 /// Select the per-CLI [`ProviderConfig`] on a [`UserConfig`] by [`CliKind`].
-fn user_provider(user: &UserConfig, cli: CliKind) -> &ProviderConfig {
+pub fn user_provider(user: &UserConfig, cli: CliKind) -> &ProviderConfig {
     match cli {
         CliKind::Claude => &user.claude,
         CliKind::Codex => &user.codex,
+        CliKind::Antigravity => &user.antigravity,
+    }
+}
+
+/// Mutable [`user_provider`].
+pub fn user_provider_mut(user: &mut UserConfig, cli: CliKind) -> &mut ProviderConfig {
+    match cli {
+        CliKind::Claude => &mut user.claude,
+        CliKind::Codex => &mut user.codex,
+        CliKind::Antigravity => &mut user.antigravity,
     }
 }
 
@@ -2640,6 +2870,12 @@ fn herdr_release_order(release_dirs: &[PathBuf], exe_name: &str) -> Vec<PathBuf>
     out
 }
 
+/// Antigravity's (`agy`) state dir under `home`: `<home>/.gemini/antigravity-cli`
+/// (its `settings.json`, `conversations/` and `brain/` live there).
+pub fn agy_state_dir(home: &Path) -> PathBuf {
+    home.join(".gemini").join("antigravity-cli")
+}
+
 /// Where the standalone herdr installer unpacks releases under `home`:
 /// `<home>/.herdr/packages/standalone/releases`.
 pub fn herdr_releases_dir_with_home(home: &Path) -> PathBuf {
@@ -2714,10 +2950,33 @@ pub fn herdr_well_known_paths() -> Vec<PathBuf> {
 /// session-hook installer as the friendly default when no local build / override
 /// applies. Mirrors [`discover_claude`] but without the well-known-location
 /// fallbacks (a CLI the user installed is expected to be on PATH).
+///
+/// Uses the per-process cached login PATH, so a PATH fix made while the app runs is not
+/// seen; the CLI install status/install commands use [`keitora_on_path_fresh`] instead.
 #[cfg(unix)]
 pub fn keitora_on_path() -> Option<String> {
-    let path = login_path()?;
-    find_in_path(&path, "keitora").map(|p| p.to_string_lossy().into_owned())
+    keitora_in_login_path(cached_login_path())
+}
+
+/// [`keitora_on_path`] with a fresh login-shell PATH probe instead of the per-process cache,
+/// so a user who just fixed their PATH (e.g. added `~/.local/bin` to a profile) is seen
+/// without an app restart. Spawns a login shell: never call it on the app's setup thread.
+#[cfg(unix)]
+pub fn keitora_on_path_fresh() -> Option<String> {
+    keitora_in_login_path(login_path())
+}
+
+/// Windows: the process PATH is the only source and is read on every call, so this is
+/// [`keitora_on_path`].
+#[cfg(windows)]
+pub fn keitora_on_path_fresh() -> Option<String> {
+    keitora_on_path()
+}
+
+/// `keitora` in a `:`-separated login `path`, if any. Pure apart from the file probes.
+#[cfg(unix)]
+fn keitora_in_login_path(path: Option<String>) -> Option<String> {
+    find_in_path(&path?, "keitora").map(|p| p.to_string_lossy().into_owned())
 }
 
 /// Windows: search the process `PATH` (`;`-separated) for `keitora.exe`/`.cmd`/`.bat`
@@ -2811,7 +3070,44 @@ pub fn discover_cli(cli: CliKind) -> Option<String> {
             )
             .map(|p| p.to_string_lossy().into_owned())
         }
+        // Only `agy`, never `antigravity` (that name is the IDE launcher). The installer's
+        // `~/.local/bin/agy` comes before the login `$PATH`.
+        CliKind::Antigravity => {
+            if let Some(found) = first_executable(
+                &agy_unix_candidates(dirs::home_dir().as_deref()),
+                &is_executable_file,
+            ) {
+                return Some(found.to_string_lossy().into_owned());
+            }
+            let path = login_path()?;
+            find_in_path(&path, "agy").map(|p| p.to_string_lossy().into_owned())
+        }
     }
+}
+
+/// unix install location for `agy`: `<home>/.local/bin/agy`. A `None` home gives an empty list.
+#[cfg_attr(not(unix), allow(dead_code))]
+pub(crate) fn agy_unix_candidates(home: Option<&Path>) -> Vec<PathBuf> {
+    home.map(|h| vec![h.join(".local").join("bin").join("agy")])
+        .unwrap_or_default()
+}
+
+/// Windows install locations for `agy`, in priority order: `<local_app_data>/agy/bin/agy.exe`
+/// (the official installer, which does not update the PATH of running processes), then
+/// `<home>/.local/bin/agy.exe`. A `None` input drops its entry.
+#[cfg_attr(not(windows), allow(dead_code))]
+pub(crate) fn agy_windows_candidates(
+    local_app_data: Option<&Path>,
+    home: Option<&Path>,
+) -> Vec<PathBuf> {
+    let mut v = Vec::new();
+    if let Some(lad) = local_app_data {
+        v.push(lad.join("agy").join("bin").join("agy.exe"));
+    }
+    if let Some(h) = home {
+        v.push(h.join(".local").join("bin").join("agy.exe"));
+    }
+    v
 }
 
 /// Well-known unix install locations for `codex`, in priority order: Homebrew (Apple silicon),
@@ -2871,9 +3167,31 @@ fn discover_cached_with(
 /// so an install made mid-session is found without running the login shell on every call.
 /// Never call it on the app's setup thread (the first call may run the login shell).
 pub fn discover_cli_cached(cli: CliKind) -> Option<String> {
+    discover_cached_with(
+        discover_cache(),
+        cli,
+        std::time::Instant::now(),
+        &discover_cli,
+    )
+}
+
+/// The process-wide cache behind [`discover_cli_cached`].
+fn discover_cache() -> &'static CliCache {
     static CACHE: std::sync::OnceLock<CliCache> = std::sync::OnceLock::new();
-    let cache = CACHE.get_or_init(Default::default);
-    discover_cached_with(cache, cli, std::time::Instant::now(), &discover_cli)
+    CACHE.get_or_init(Default::default)
+}
+
+/// Forget every remembered discovery miss, so the next [`discover_cli_cached`] call
+/// probes again (an agent installed moments ago is then found). Hits are kept.
+pub fn invalidate_discovery_misses() {
+    drop_misses(discover_cache());
+}
+
+fn drop_misses(cache: &CliCache) {
+    cache
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .retain(|_, (_, found)| found.is_some());
 }
 
 /// Windows `codex` discovery, in priority order: native-installer
@@ -2910,45 +3228,73 @@ pub fn discover_cli(cli: CliKind) -> Option<String> {
             )
             .map(|p| p.to_string_lossy().into_owned())
         }
+        // Only `agy`, never `antigravity` (that name is the IDE launcher).
+        CliKind::Antigravity => {
+            let lad = std::env::var_os("LOCALAPPDATA").map(PathBuf::from);
+            let candidates = agy_windows_candidates(lad.as_deref(), dirs::home_dir().as_deref());
+            if let Some(found) = candidates.iter().find(|p| is_executable_file(p)) {
+                return Some(found.to_string_lossy().into_owned());
+            }
+            let path = std::env::var_os("PATH")?;
+            find_on_path_windows(&path.to_string_lossy(), &["agy.exe", "agy.cmd", "agy.bat"])
+                .map(|p| p.to_string_lossy().into_owned())
+        }
     }
 }
 
 // ---------------------------------------------------------------------------
-// Windows: expose the bundled `keitora` CLI on spawned terminals' PATH
+// Bundled `keitora` CLI: locate it, mirror it, expose it on spawned terminals' PATH
 // ---------------------------------------------------------------------------
 
-/// Windows: pick the bundled `keitora` CLI sibling to mirror onto PATH for terminals the
-/// herdr server spawns. Prefers the packaged sidecar `keitora-cli.exe` (unambiguous); otherwise a
-/// dev-build `keitora.exe` — but ONLY when a sibling `keitora-app.exe` is also present. That
-/// guard mirrors `cli_install::locate_installable`: on a pre-rename branch `keitora.exe` is
-/// the GUI app, not the CLI, and must never be exposed as `keitora`. Pure (takes the dir).
-///
-/// This is the **canonical Windows CLI-resolver**. The GUI installer's
-/// `cli_install::{sidecar_candidate, locate_installable}` join extension-less names
-/// (`"keitora"`, `"keitora-app"`) and so only match on Unix; their Windows install path is
-/// deferred. When that lands, route its Windows resolution through
-/// this function rather than re-deriving the `keitora-app` rename guard a third time.
-#[cfg(windows)]
-fn pick_cli_source(dir: &Path) -> Option<PathBuf> {
-    let bundled = dir.join("keitora-cli.exe");
-    if bundled.is_file() {
-        return Some(bundled);
+/// `%LOCALAPPDATA%/keitora/bin` (the per-user data dir's equivalent elsewhere): where the
+/// managed copy of the `keitora` CLI lives on Windows (`keitora.exe`).
+pub fn managed_keitora_bin_dir() -> Option<PathBuf> {
+    dirs::data_local_dir().map(|d| d.join("keitora").join("bin"))
+}
+
+/// True if `a` and `b` name the same path (on Windows case-insensitively and with
+/// either separator, as its file system treats them). Lexical: no file-system access.
+pub fn same_file_name(a: &Path, b: &Path) -> bool {
+    if cfg!(windows) {
+        let norm = |p: &Path| p.to_string_lossy().replace('/', "\\").to_lowercase();
+        norm(a) == norm(b)
+    } else {
+        a == b
     }
-    let dev = dir.join("keitora.exe");
-    if dev.is_file() && dir.join("keitora-app.exe").is_file() {
+}
+
+/// The `keitora` CLI shipped beside the running app executable `current_exe`. Prefers the
+/// packaged sidecar `keitora-cli` (unambiguous); otherwise a dev-build `keitora` — but ONLY
+/// when a sibling `keitora-app` is also present (on a pre-rename branch `keitora` is the GUI
+/// app, not the CLI) and never the running executable itself. Names carry the platform exe
+/// suffix. The canonical resolver: the Windows PATH mirror, the CLI installer and the session
+/// hooks all go through it rather than re-deriving the guards. Pure apart from stat calls.
+pub fn bundled_cli(current_exe: &Path) -> Option<PathBuf> {
+    let dir = current_exe.parent()?;
+    let exe = std::env::consts::EXE_SUFFIX;
+    let usable = |p: &Path| is_executable_file(p) && !same_file_name(p, current_exe);
+    let sidecar = dir.join(format!("keitora-cli{exe}"));
+    if usable(&sidecar) {
+        return Some(sidecar);
+    }
+    let dev = dir.join(format!("keitora{exe}"));
+    // `is_file()` (not `exists()`) so a directory named `keitora-app` can't satisfy the marker.
+    if usable(&dev) && dir.join(format!("keitora-app{exe}")).is_file() {
         return Some(dev);
     }
     None
 }
 
-/// Windows: true if the per-user `keitora.exe` alias at `dst` is missing or stale relative to
-/// `src` (differs in length or modified-time). Stat-only — no hashing on the spawn path.
-/// Total: if `dst` (or `src`) metadata is unreadable, err toward refreshing rather than
-/// serving a possibly-bad copy.
-#[cfg(windows)]
-fn alias_needs_refresh(src: &Path, dst: &Path) -> bool {
-    let (Ok(s), Ok(d)) = (std::fs::metadata(src), std::fs::metadata(dst)) else {
+/// True if the mirror at `dst` is missing or differs from `src` by length or modified time.
+/// Stat-only (no hashing): [`mirror_file`] copies the source's modified time onto the copy,
+/// so equal stats mean the copy came from this source. Unreadable `dst` → true; unreadable
+/// `src` → false (nothing to refresh from).
+pub fn mirror_is_stale(src: &Path, dst: &Path) -> bool {
+    let Ok(d) = std::fs::metadata(dst) else {
         return true;
+    };
+    let Ok(s) = std::fs::metadata(src) else {
+        return false;
     };
     if s.len() != d.len() {
         return true;
@@ -2957,6 +3303,105 @@ fn alias_needs_refresh(src: &Path, dst: &Path) -> bool {
         (Ok(sm), Ok(dm)) => sm != dm,
         // modified-time unavailable on this fs → lengths matched, treat as fresh.
         _ => false,
+    }
+}
+
+/// Copy `src` over `dst` without ever leaving a half-written `dst`: copy to a per-call unique
+/// temp sibling (carrying `src`'s modified time), then rename it into place. Windows will not
+/// replace an exe that is running, but it does let one be renamed, so on a failed rename the
+/// old `dst` is moved aside first; leftovers from earlier moves are swept best-effort on the
+/// next call. Creates `dst`'s parent dir. Calls within one process are serialized; another
+/// process's in-flight files are protected by their unique names and the sweep's age floor.
+pub fn mirror_file(src: &Path, dst: &Path) -> std::io::Result<()> {
+    static MIRROR_LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
+    let _guard = MIRROR_LOCK
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner);
+    mirror_file_unlocked(src, dst)
+}
+
+fn mirror_file_unlocked(src: &Path, dst: &Path) -> std::io::Result<()> {
+    let ctx =
+        |what: String, e: std::io::Error| std::io::Error::new(e.kind(), format!("{what}: {e}"));
+    let dir = dst
+        .parent()
+        .ok_or_else(|| std::io::Error::other(format!("{} has no parent dir", dst.display())))?;
+    let name = dst
+        .file_name()
+        .map(|n| n.to_string_lossy().into_owned())
+        .ok_or_else(|| std::io::Error::other(format!("{} has no file name", dst.display())))?;
+    std::fs::create_dir_all(dir).map_err(|e| ctx(format!("creating {}", dir.display()), e))?;
+    sweep_moved_aside(dir, &name, MOVED_ASIDE_MIN_AGE);
+    let suffix = mirror_suffix();
+    let tmp = dir.join(format!("{name}.refresh-{suffix}"));
+    let copied = std::fs::copy(src, &tmp).and_then(|_| {
+        let mtime = std::fs::metadata(src)?.modified()?;
+        std::fs::OpenOptions::new()
+            .write(true)
+            .open(&tmp)?
+            .set_modified(mtime)
+    });
+    if let Err(e) = copied {
+        let _ = std::fs::remove_file(&tmp);
+        return Err(ctx(
+            format!("copying {} -> {}", src.display(), tmp.display()),
+            e,
+        ));
+    }
+    if std::fs::rename(&tmp, dst).is_ok() {
+        return Ok(());
+    }
+    let aside = dir.join(format!("{name}.old-{suffix}"));
+    if let Err(e) = std::fs::rename(dst, &aside) {
+        let _ = std::fs::remove_file(&tmp);
+        return Err(ctx(format!("moving {} aside", dst.display()), e));
+    }
+    if let Err(e) = std::fs::rename(&tmp, dst) {
+        let _ = std::fs::rename(&aside, dst);
+        let _ = std::fs::remove_file(&tmp);
+        return Err(ctx(format!("replacing {}", dst.display()), e));
+    }
+    let _ = std::fs::remove_file(&aside); // still running → swept next time
+    Ok(())
+}
+
+/// Moved-aside copies younger than this may belong to another process's in-flight
+/// [`mirror_file`] (it renames back on a failed replace), so the sweep leaves them.
+const MOVED_ASIDE_MIN_AGE: std::time::Duration = std::time::Duration::from_secs(5 * 60);
+
+/// A temp-name suffix unique per [`mirror_file`] call: pid (across processes), a process-wide
+/// counter (across calls in this process), and the clock's nanos (across pid reuse).
+fn mirror_suffix() -> String {
+    static SEQ: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+    let seq = SEQ.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+    let nanos = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|d| d.subsec_nanos())
+        .unwrap_or(0);
+    format!("{}-{seq}-{nanos}", std::process::id())
+}
+
+/// Best-effort removal of `<name>.old-*` files left in `dir` by [`mirror_file`], skipping any
+/// modified within `min_age` (or whose age can't be read).
+fn sweep_moved_aside(dir: &Path, name: &str, min_age: std::time::Duration) {
+    let prefix = format!("{name}.old-");
+    let Ok(entries) = std::fs::read_dir(dir) else {
+        return;
+    };
+    let now = std::time::SystemTime::now();
+    for entry in entries.flatten() {
+        if !entry.file_name().to_string_lossy().starts_with(&prefix) {
+            continue;
+        }
+        let old_enough = entry
+            .metadata()
+            .and_then(|m| m.modified())
+            .ok()
+            .and_then(|m| now.duration_since(m).ok())
+            .is_some_and(|age| age >= min_age);
+        if old_enough {
+            let _ = std::fs::remove_file(entry.path());
+        }
     }
 }
 
@@ -2992,109 +3437,24 @@ pub fn windows_keitora_bin_dir() -> Option<PathBuf> {
     BIN_DIR.get_or_init(ensure_windows_keitora_alias).clone()
 }
 
-/// Ensure `dst` mirrors `src` inside `bin_dir`, creating the dir and refreshing only when
-/// stale. `Ok(())` means `dst` is usable afterward — either freshly copied, already fresh,
-/// or kept after a *recoverable* failure (a present-but-unreplaceable `dst`); `Err` means
-/// there is no usable `dst`. Pure of env/global state (takes concrete paths) so the
-/// copy/refresh/fallback branches are unit-testable. Split out of [`ensure_windows_keitora_alias`].
+/// Ensure `dst` mirrors `src`, refreshing only when stale. `Ok(())` means `dst` is usable
+/// afterward — freshly mirrored, already fresh, or kept after a *recoverable* failure (a
+/// present-but-unreplaceable `dst`); `Err` means there is no usable `dst`. Pure of
+/// env/global state so the branches are unit-testable.
 #[cfg(windows)]
-fn refresh_alias(src: &Path, bin_dir: &Path, dst: &Path) -> std::io::Result<()> {
-    if let Err(e) = std::fs::create_dir_all(bin_dir) {
-        // A pre-existing `dst` is still usable even if we can't (re)create the dir.
-        return if dst.is_file() { Ok(()) } else { Err(e) };
-    }
-    sweep_set_aside_aliases(bin_dir);
-    if !alias_needs_refresh(src, dst) {
+fn refresh_alias(src: &Path, dst: &Path) -> std::io::Result<()> {
+    if !mirror_is_stale(src, dst) {
         return Ok(());
     }
-    // Copy to a temp sibling then swap it in, so a concurrent reader never sees a
-    // half-written exe and a locked `dst` (a running `keitora.exe`) can't be corrupted.
-    let tmp = bin_dir.join("keitora.exe.new");
-    match std::fs::copy(src, &tmp).and_then(|_| swap_in_alias(&tmp, dst, bin_dir)) {
-        Ok(()) => Ok(()),
-        Err(e) => {
-            let _ = std::fs::remove_file(&tmp);
-            // Keep a present `dst` rather than fail, but say so: agents keep running
-            // the old build until it is replaced.
-            if dst.is_file() {
-                log::warn!(
-                    "keitora CLI at {} was not updated and stays at an older build: {e}",
-                    dst.display()
-                );
-                Ok(())
-            } else {
-                Err(e)
-            }
-        }
-    }
-}
-
-/// Prefix of a replaced `keitora.exe` moved aside by [`swap_in_alias`].
-#[cfg(windows)]
-const SET_ASIDE_ALIAS: &str = "keitora.exe.old-";
-
-/// Move `tmp` over `dst`. Windows can't replace or delete a running `keitora.exe` (a
-/// session hook, `task watch`), but it can rename one: after a few quick retries the
-/// locked file is moved aside (deleted by a later [`sweep_set_aside_aliases`], once it
-/// has exited) and `tmp` takes its place. On failure the old `dst` is put back.
-#[cfg(windows)]
-fn swap_in_alias(tmp: &Path, dst: &Path, bin_dir: &Path) -> std::io::Result<()> {
-    const TRIES: u32 = 3;
-    let mut last = None;
-    for attempt in 0..TRIES {
-        match std::fs::rename(tmp, dst) {
-            Ok(()) => return Ok(()),
-            Err(e) => last = Some(e),
-        }
-        if attempt + 1 < TRIES {
-            std::thread::sleep(std::time::Duration::from_millis(100));
-        }
-    }
-    let err = last.expect("at least one try");
-    if !dst.exists() {
-        return Err(err);
-    }
-    let stamp = std::time::SystemTime::now()
-        .duration_since(std::time::UNIX_EPOCH)
-        .map(|d| d.as_nanos())
-        .unwrap_or_default();
-    let aside = bin_dir.join(format!("{SET_ASIDE_ALIAS}{}-{stamp}", std::process::id()));
-    std::fs::rename(dst, &aside)?;
-    if let Err(e) = std::fs::rename(tmp, dst) {
-        let _ = std::fs::rename(&aside, dst);
-        return Err(e);
-    }
-    Ok(())
-}
-
-/// Delete the `keitora.exe` copies [`swap_in_alias`] moved aside. One still running
-/// can't be deleted yet; it is left for a later start.
-#[cfg(windows)]
-fn sweep_set_aside_aliases(bin_dir: &Path) {
-    let Ok(entries) = std::fs::read_dir(bin_dir) else {
-        return;
-    };
-    for entry in entries.flatten() {
-        if entry
-            .file_name()
-            .to_string_lossy()
-            .starts_with(SET_ASIDE_ALIAS)
-        {
-            let _ = std::fs::remove_file(entry.path());
-        }
-    }
+    // Best-effort: a `dst` that already exists is kept rather than failing the spawn.
+    mirror_file(src, dst).or_else(|e| if dst.is_file() { Ok(()) } else { Err(e) })
 }
 
 /// Windows: the per-user `keitora.exe` copy the app puts first on agent panes' `PATH`
 /// (see [`windows_keitora_bin_dir`]), whether or not it exists yet.
 #[cfg(windows)]
 pub fn windows_keitora_alias_path() -> Option<PathBuf> {
-    Some(
-        dirs::data_local_dir()?
-            .join("keitora")
-            .join("bin")
-            .join("keitora.exe"),
-    )
+    Some(managed_keitora_bin_dir()?.join("keitora.exe"))
 }
 
 /// The uncached body of [`windows_keitora_bin_dir`] — resolves the env-derived paths, then
@@ -3102,10 +3462,10 @@ pub fn windows_keitora_alias_path() -> Option<PathBuf> {
 #[cfg(windows)]
 fn ensure_windows_keitora_alias() -> Option<PathBuf> {
     let exe = std::env::current_exe().ok()?;
-    let src = pick_cli_source(exe.parent()?)?;
-    let dst = windows_keitora_alias_path()?;
-    let bin_dir = dst.parent()?.to_path_buf();
-    match refresh_alias(&src, &bin_dir, &dst) {
+    let src = bundled_cli(&exe)?;
+    let bin_dir = managed_keitora_bin_dir()?;
+    let dst = bin_dir.join("keitora.exe");
+    match refresh_alias(&src, &dst) {
         Ok(()) => Some(bin_dir),
         Err(e) => {
             log::warn!("keitora CLI install failed: {e}");
@@ -3256,7 +3616,16 @@ pub fn config_path() -> crate::Result<PathBuf> {
 /// Best-effort current worktree name: basename of the git toplevel, else
 /// `"unknown"`. Used by the CLI to derive the acting worktree.
 pub fn current_worktree() -> String {
-    if let Some(root) = git_toplevel() {
+    worktree_name_of(git_toplevel())
+}
+
+/// [`current_worktree`] as seen from `dir` instead of the process cwd.
+pub fn current_worktree_in(dir: &Path) -> String {
+    worktree_name_of(git_toplevel_in(Some(dir)))
+}
+
+fn worktree_name_of(toplevel: Option<PathBuf>) -> String {
+    if let Some(root) = toplevel {
         if let Some(name) = root.file_name() {
             return name.to_string_lossy().into_owned();
         }
@@ -3776,8 +4145,7 @@ mod tests {
                     &root,
                     "feat",
                     CliKind::Codex,
-                    FieldIntent::Set("thr-1".into()),
-                    FieldIntent::Keep,
+                    ProviderIds::keep().with(CliKind::Codex, FieldIntent::Set("thr-1".into())),
                     &current,
                 )
                 .unwrap();
@@ -3799,8 +4167,7 @@ mod tests {
                 &root,
                 "feat",
                 CliKind::Codex,
-                FieldIntent::Clear,
-                FieldIntent::Keep,
+                ProviderIds::keep().with(CliKind::Codex, FieldIntent::Clear),
                 &current,
             )
             .unwrap();
@@ -3819,8 +4186,7 @@ mod tests {
                 &root,
                 "feat",
                 CliKind::Claude,
-                FieldIntent::Keep,
-                FieldIntent::Keep,
+                ProviderIds::keep(),
                 &current,
             )
             .unwrap();
@@ -3841,8 +4207,7 @@ mod tests {
                 &root,
                 "feat",
                 CliKind::Codex,
-                FieldIntent::Clear,
-                FieldIntent::Keep,
+                ProviderIds::keep().with(CliKind::Codex, FieldIntent::Clear),
                 &current,
             )
             .unwrap();
@@ -3862,8 +4227,7 @@ mod tests {
                 &root,
                 "feat",
                 CliKind::Codex,
-                FieldIntent::Set("thr-1".into()),
-                FieldIntent::Keep,
+                ProviderIds::keep().with(CliKind::Codex, FieldIntent::Set("thr-1".into())),
                 &current,
             )
             .unwrap();
@@ -3882,8 +4246,7 @@ mod tests {
                 &root,
                 "feat",
                 CliKind::Codex,
-                FieldIntent::Set("thr-1".into()),
-                FieldIntent::Keep,
+                ProviderIds::keep().with(CliKind::Codex, FieldIntent::Set("thr-1".into())),
                 &current,
             )
             .unwrap();
@@ -3902,8 +4265,7 @@ mod tests {
                     Path::new("/code/other"),
                     "feat",
                     CliKind::Codex,
-                    FieldIntent::Set("thr-1".into()),
-                    FieldIntent::Keep,
+                    ProviderIds::keep().with(CliKind::Codex, FieldIntent::Set("thr-1".into())),
                     &current,
                 )
                 .unwrap();
@@ -3921,8 +4283,7 @@ mod tests {
                 &root,
                 "feat",
                 CliKind::Codex,
-                FieldIntent::Set("thr-1".into()),
-                FieldIntent::Keep,
+                ProviderIds::keep().with(CliKind::Codex, FieldIntent::Set("thr-1".into())),
                 &current,
             )
             .unwrap();
@@ -3944,8 +4305,7 @@ mod tests {
                 Path::new("/code/b"),
                 "wt",
                 CliKind::Codex,
-                FieldIntent::Set("thr-1".into()),
-                FieldIntent::Keep,
+                ProviderIds::keep().with(CliKind::Codex, FieldIntent::Set("thr-1".into())),
                 &current,
             )
             .unwrap();
@@ -3972,6 +4332,49 @@ mod tests {
     }
 
     #[test]
+    fn agy_unix_candidates_is_home_local_bin() {
+        assert_eq!(
+            agy_unix_candidates(Some(Path::new("/home/u"))),
+            vec![Path::new("/home/u").join(".local").join("bin").join("agy")]
+        );
+        assert!(agy_unix_candidates(None).is_empty());
+    }
+
+    #[test]
+    fn agy_windows_candidates_prefers_localappdata_then_home() {
+        let lad = Path::new("C:/Users/x/AppData/Local");
+        let home = Path::new("C:/Users/x");
+        let lad_exe = lad.join("agy").join("bin").join("agy.exe");
+        let home_exe = home.join(".local").join("bin").join("agy.exe");
+        assert_eq!(
+            agy_windows_candidates(Some(lad), Some(home)),
+            vec![lad_exe.clone(), home_exe.clone()]
+        );
+        assert_eq!(agy_windows_candidates(Some(lad), None), vec![lad_exe]);
+        assert_eq!(agy_windows_candidates(None, Some(home)), vec![home_exe]);
+        assert!(agy_windows_candidates(None, None).is_empty());
+    }
+
+    #[test]
+    fn agy_candidates_never_name_the_ide_launcher() {
+        let home = Path::new("/home/u");
+        let all = agy_unix_candidates(Some(home))
+            .into_iter()
+            .chain(agy_windows_candidates(Some(Path::new("/lad")), Some(home)));
+        for c in all {
+            let name = c.file_name().unwrap().to_string_lossy().into_owned();
+            assert!(
+                name != "antigravity" && name != "antigravity.exe",
+                "IDE launcher candidate {c:?}"
+            );
+            assert!(
+                name == "agy" || name == "agy.exe",
+                "unexpected candidate {c:?}"
+            );
+        }
+    }
+
+    #[test]
     fn first_executable_picks_first_match() {
         let cands = codex_unix_candidates(Some(Path::new("/home/u")));
         let hit = first_executable(&cands, &|p| {
@@ -3979,6 +4382,46 @@ mod tests {
         });
         assert_eq!(hit, Some(PathBuf::from("/usr/local/bin/codex")));
         assert_eq!(first_executable(&cands, &|_| false), None);
+    }
+
+    #[test]
+    fn invalidating_misses_reprobes_misses_and_keeps_hits() {
+        use std::cell::Cell;
+        use std::time::Instant;
+        let cache = CliCache::default();
+        let now = Instant::now();
+        let calls = Cell::new(0);
+        let probe = |c: CliKind| {
+            calls.set(calls.get() + 1);
+            (c == CliKind::Codex).then(|| "/x/codex".to_string())
+        };
+        assert_eq!(
+            discover_cached_with(&cache, CliKind::Antigravity, now, &probe),
+            None
+        );
+        assert!(discover_cached_with(&cache, CliKind::Codex, now, &probe).is_some());
+        assert_eq!(calls.get(), 2);
+
+        // Within the miss TTL, nothing is probed again.
+        discover_cached_with(&cache, CliKind::Antigravity, now, &probe);
+        assert_eq!(calls.get(), 2);
+
+        drop_misses(&cache);
+        let found = |_c: CliKind| {
+            calls.set(calls.get() + 1);
+            Some("/x/agy".to_string())
+        };
+        assert_eq!(
+            discover_cached_with(&cache, CliKind::Antigravity, now, &found).as_deref(),
+            Some("/x/agy"),
+            "a dropped miss is probed again"
+        );
+        assert_eq!(
+            discover_cached_with(&cache, CliKind::Codex, now, &found).as_deref(),
+            Some("/x/codex"),
+            "a hit survives invalidation"
+        );
+        assert_eq!(calls.get(), 3);
     }
 
     #[test]
@@ -5646,6 +6089,7 @@ relay_url = \"https://relay.example\"
             },
             claude: ProviderConfig::default(),
             codex: ProviderConfig::default(),
+            antigravity: ProviderConfig::default(),
             cli: CliConfig::default(),
             dispatch: DispatchConfig::default(),
         };
@@ -5683,6 +6127,7 @@ relay_url = \"https://relay.example\"
             },
             claude: ProviderConfig::default(),
             codex: ProviderConfig::default(),
+            antigravity: ProviderConfig::default(),
             cli: CliConfig::default(),
             dispatch: DispatchConfig::default(),
         };
@@ -5722,6 +6167,7 @@ relay_url = \"https://relay.example\"
             },
             claude: ProviderConfig::default(),
             codex: ProviderConfig::default(),
+            antigravity: ProviderConfig::default(),
             cli: CliConfig::default(),
             dispatch: DispatchConfig::default(),
         };
@@ -5767,6 +6213,7 @@ relay_url = \"https://relay.example\"
             },
             claude: ProviderConfig::default(),
             codex: ProviderConfig::default(),
+            antigravity: ProviderConfig::default(),
             cli: CliConfig::default(),
             dispatch: DispatchConfig::default(),
         };
@@ -5805,6 +6252,7 @@ relay_url = \"https://relay.example\"
             },
             claude: ProviderConfig::default(),
             codex: ProviderConfig::default(),
+            antigravity: ProviderConfig::default(),
             cli: CliConfig::default(),
             dispatch: DispatchConfig::default(),
         };
@@ -5882,6 +6330,7 @@ relay_url = \"https://relay.example\"
             log_retention_days: Some(Some(14)),
             dispatch_steps: Some(Some(vec!["/clear".to_string()])),
             codex_dispatch_steps: None,
+            antigravity_dispatch_steps: None,
             diff_base: None,
         };
         let matched = reg.set_project_settings_by_root(&root, patch).unwrap();
@@ -6148,6 +6597,7 @@ db_path = \"tasks.db\"
         let cfg = DispatchConfig {
             claude_steps: vec!["/clear".to_string()],
             codex_steps: vec![],
+            antigravity_steps: vec![],
         };
         assert!(!cfg.is_empty());
     }
@@ -6333,6 +6783,23 @@ idle_shutdown_secs = 60
 
     // Exercises the unix execute-bit discriminator (`:`-separated PATH + 0o755);
     // the windows runnability/PATHEXT path is a stage-050 concern with its own test.
+    #[cfg(unix)]
+    #[test]
+    fn keitora_in_login_path_reads_the_given_path_not_a_cache() {
+        let tmp = TempDir::new().unwrap();
+        let bin = tmp.path().join("bin");
+        std::fs::create_dir_all(&bin).unwrap();
+        let path = format!("/nonexistent-dir:{}", bin.display());
+        // Not there yet; after the user "fixes" it, the same probe sees it.
+        assert_eq!(keitora_in_login_path(Some(path.clone())), None);
+        mk_exe(&bin.join("keitora"));
+        assert_eq!(
+            keitora_in_login_path(Some(path)),
+            Some(bin.join("keitora").to_string_lossy().into_owned())
+        );
+        assert_eq!(keitora_in_login_path(None), None);
+    }
+
     #[cfg(unix)]
     #[test]
     fn find_in_path_returns_first_executable_match() {
@@ -6530,42 +6997,198 @@ idle_shutdown_secs = 60
         assert_eq!(find_on_path_windows(";;", &names), None);
     }
 
-    // Windows CLI-alias resolution: prefer the bundled `keitora-cli.exe`, fall back to
-    // a dev `keitora.exe` ONLY behind the `keitora-app.exe` rename guard.
-    #[cfg(windows)]
-    #[test]
-    fn pick_cli_source_prefers_bundled_then_guarded_dev() {
-        let tmp = TempDir::new().unwrap();
-        let d = tmp.path();
-        // Empty dir → nothing to mirror.
-        assert_eq!(pick_cli_source(d), None);
-        // A bare dev `keitora.exe` without the `keitora-app.exe` marker is NOT trusted (it could
-        // be a pre-rename GUI app).
-        std::fs::write(d.join("keitora.exe"), b"MZ").unwrap();
-        assert_eq!(pick_cli_source(d), None);
-        // With the marker present, the dev CLI is selected.
-        std::fs::write(d.join("keitora-app.exe"), b"MZ").unwrap();
-        assert_eq!(pick_cli_source(d), Some(d.join("keitora.exe")));
-        // The packaged sidecar wins over the dev build when both exist.
-        std::fs::write(d.join("keitora-cli.exe"), b"MZ").unwrap();
-        assert_eq!(pick_cli_source(d), Some(d.join("keitora-cli.exe")));
+    fn named(dir: &Path, name: &str) -> PathBuf {
+        dir.join(format!("{name}{}", std::env::consts::EXE_SUFFIX))
     }
 
-    #[cfg(windows)]
+    /// Write an executable stand-in (exec bit set on unix).
+    fn mk_exe(p: &Path) {
+        std::fs::write(p, b"bin").unwrap();
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            std::fs::set_permissions(p, std::fs::Permissions::from_mode(0o755)).unwrap();
+        }
+    }
+
+    /// Give `p` a distinct, fixed modified time so staleness is deterministic.
+    fn set_mtime(p: &Path, secs: u64) {
+        let t = std::time::UNIX_EPOCH + std::time::Duration::from_secs(secs);
+        std::fs::OpenOptions::new()
+            .write(true)
+            .open(p)
+            .unwrap()
+            .set_modified(t)
+            .unwrap();
+    }
+
+    // Prefer the bundled `keitora-cli`, fall back to a dev `keitora` ONLY behind the
+    // `keitora-app` rename guard, and never hand out the running exe.
     #[test]
-    fn alias_needs_refresh_on_missing_or_size_change() {
+    fn bundled_cli_prefers_sidecar_then_guarded_dev() {
+        let tmp = TempDir::new().unwrap();
+        let d = tmp.path();
+        let app = named(d, "keitora-app");
+        mk_exe(&app);
+        // No CLI beside the app -> nothing.
+        assert_eq!(bundled_cli(&app), None);
+        // A bare dev `keitora` is trusted only with the `keitora-app` marker present (it is).
+        let dev = named(d, "keitora");
+        mk_exe(&dev);
+        assert_eq!(bundled_cli(&app), Some(dev.clone()));
+        // The packaged sidecar wins over the dev build when both exist.
+        let sidecar = named(d, "keitora-cli");
+        mk_exe(&sidecar);
+        assert_eq!(bundled_cli(&app), Some(sidecar));
+    }
+
+    #[test]
+    fn bundled_cli_rejects_unmarked_dev_build_and_the_running_exe() {
+        let tmp = TempDir::new().unwrap();
+        let d = tmp.path();
+        // Pre-rename build: the GUI itself is `keitora`, with no marker and no CLI beside it.
+        let gui = named(d, "keitora");
+        mk_exe(&gui);
+        assert_eq!(bundled_cli(&gui), None);
+        // Even with a marker, the running exe is never returned as the CLI.
+        mk_exe(&named(d, "keitora-app"));
+        assert_eq!(bundled_cli(&gui), None);
+        // A non-executable sidecar is ignored on unix (it would fail the hook guard).
+        // Its own dir, so the marked dev `keitora` above can't be picked up as the fallback.
+        #[cfg(unix)]
+        {
+            let tmp2 = TempDir::new().unwrap();
+            let d2 = tmp2.path();
+            let other = named(d2, "other-app");
+            std::fs::write(named(d2, "keitora-cli"), b"cli").unwrap();
+            assert_eq!(bundled_cli(&other), None);
+        }
+    }
+
+    #[test]
+    fn mirror_is_stale_on_missing_or_size_change() {
         let tmp = TempDir::new().unwrap();
         let src = tmp.path().join("keitora-cli.exe");
         let dst = tmp.path().join("keitora.exe");
         std::fs::write(&src, b"MZ-v1").unwrap();
-        // dst missing → refresh.
-        assert!(alias_needs_refresh(&src, &dst));
-        // identical copy → no refresh.
+        // dst missing -> stale.
+        assert!(mirror_is_stale(&src, &dst));
+        // identical copy -> fresh.
         std::fs::copy(&src, &dst).unwrap();
-        assert!(!alias_needs_refresh(&src, &dst));
-        // different length → refresh.
+        set_mtime(&src, 1_000_000_000);
+        set_mtime(&dst, 1_000_000_000);
+        assert!(!mirror_is_stale(&src, &dst));
+        // same length, different mtime -> stale.
+        set_mtime(&src, 2_000_000_000);
+        assert!(mirror_is_stale(&src, &dst));
+        // different length -> stale.
         std::fs::write(&src, b"MZ-version-two-longer").unwrap();
-        assert!(alias_needs_refresh(&src, &dst));
+        assert!(mirror_is_stale(&src, &dst));
+        // unreadable src with a dst present -> nothing to refresh from.
+        assert!(!mirror_is_stale(&tmp.path().join("missing.exe"), &dst));
+    }
+
+    #[test]
+    fn mirror_file_carries_mtime_and_leaves_no_temp_files() {
+        let tmp = TempDir::new().unwrap();
+        let src = tmp.path().join("src.exe");
+        let dst = tmp.path().join("bin").join("keitora.exe");
+        std::fs::write(&src, b"V1").unwrap();
+        set_mtime(&src, 1_500_000_000);
+        // Creates the parent dir, copies, and the copy reads as fresh.
+        mirror_file(&src, &dst).unwrap();
+        assert_eq!(std::fs::read(&dst).unwrap(), b"V1");
+        assert!(!mirror_is_stale(&src, &dst));
+        // Replaces a stale copy of the same length (mtime only).
+        std::fs::write(&src, b"V2").unwrap();
+        set_mtime(&src, 1_600_000_000);
+        assert!(mirror_is_stale(&src, &dst));
+        mirror_file(&src, &dst).unwrap();
+        assert_eq!(std::fs::read(&dst).unwrap(), b"V2");
+        let names: Vec<_> = std::fs::read_dir(dst.parent().unwrap())
+            .unwrap()
+            .map(|e| e.unwrap().file_name())
+            .collect();
+        assert_eq!(names, vec![std::ffi::OsString::from("keitora.exe")]);
+    }
+
+    #[test]
+    fn mirror_file_sweeps_leftover_moved_aside_copies() {
+        let tmp = TempDir::new().unwrap();
+        let src = tmp.path().join("src.exe");
+        let dst = tmp.path().join("keitora.exe");
+        std::fs::write(&src, b"new").unwrap();
+        std::fs::write(&dst, b"old").unwrap();
+        let leftover = tmp.path().join("keitora.exe.old-1234");
+        std::fs::write(&leftover, b"older").unwrap();
+        set_mtime(&leftover, 1_000_000_000);
+        mirror_file(&src, &dst).unwrap();
+        assert_eq!(std::fs::read(&dst).unwrap(), b"new");
+        assert!(!leftover.exists());
+    }
+
+    #[test]
+    fn mirror_sweep_spares_recent_moved_aside_copies() {
+        // A fresh `.old-*` may be another process's in-flight move-aside: keep it.
+        let tmp = TempDir::new().unwrap();
+        let fresh = tmp.path().join("keitora.exe.old-99-0-1");
+        let stale = tmp.path().join("keitora.exe.old-98-0-1");
+        let unrelated = tmp.path().join("other.exe.old-1");
+        for p in [&fresh, &stale, &unrelated] {
+            std::fs::write(p, b"x").unwrap();
+        }
+        set_mtime(&stale, 1_000_000_000);
+        set_mtime(&unrelated, 1_000_000_000);
+        sweep_moved_aside(tmp.path(), "keitora.exe", MOVED_ASIDE_MIN_AGE);
+        assert!(fresh.exists());
+        assert!(!stale.exists());
+        assert!(unrelated.exists());
+    }
+
+    #[test]
+    fn mirror_suffix_is_unique_per_call() {
+        let a = mirror_suffix();
+        let b = mirror_suffix();
+        assert_ne!(a, b);
+        assert!(a.starts_with(&format!("{}-", std::process::id())));
+    }
+
+    #[test]
+    fn mirror_file_concurrent_calls_in_one_process_all_succeed() {
+        let tmp = TempDir::new().unwrap();
+        let dst = tmp.path().join("bin").join("keitora.exe");
+        let srcs: Vec<_> = (0..8)
+            .map(|i| {
+                let p = tmp.path().join(format!("src{i}.exe"));
+                std::fs::write(&p, format!("V{i}")).unwrap();
+                p
+            })
+            .collect();
+        std::thread::scope(|s| {
+            for src in &srcs {
+                let dst = &dst;
+                s.spawn(move || mirror_file(src, dst).unwrap());
+            }
+        });
+        let body = std::fs::read_to_string(&dst).unwrap();
+        assert!(body.starts_with('V'));
+        let names: Vec<_> = std::fs::read_dir(dst.parent().unwrap())
+            .unwrap()
+            .map(|e| e.unwrap().file_name())
+            .collect();
+        assert_eq!(names, vec![std::ffi::OsString::from("keitora.exe")]);
+    }
+
+    #[test]
+    fn cli_kind_from_name_accepts_config_key_and_binary() {
+        for c in CliKind::ALL {
+            assert_eq!(CliKind::from_name(c.spec().config_key), Some(c));
+            assert_eq!(CliKind::from_name(c.spec().binary), Some(c));
+        }
+        assert_eq!(CliKind::from_name("agy"), Some(CliKind::Antigravity));
+        assert_eq!(CliKind::from_name("Claude"), None, "case-sensitive");
+        assert_eq!(CliKind::from_name(""), None);
+        assert_eq!(CliKind::from_name("gemini"), None);
     }
 
     #[cfg(windows)]
@@ -6596,7 +7219,7 @@ idle_shutdown_secs = 60
     /// be replaced. A running copy of a system exe stands in for it here.
     #[cfg(windows)]
     #[test]
-    fn refresh_alias_replaces_a_running_dst_and_sweeps_it_later() {
+    fn refresh_alias_replaces_a_running_dst() {
         let tmp = TempDir::new().unwrap();
         let bin = tmp.path().join("bin");
         std::fs::create_dir_all(&bin).unwrap();
@@ -6611,25 +7234,22 @@ idle_shutdown_secs = 60
         let src = tmp.path().join("src.exe");
         std::fs::write(&src, b"NEW BUILD").unwrap();
 
-        let result = refresh_alias(&src, &bin, &dst);
-        let aside = |bin: &Path| {
-            std::fs::read_dir(bin)
-                .unwrap()
-                .flatten()
-                .filter(|e| e.file_name().to_string_lossy().starts_with(SET_ASIDE_ALIAS))
-                .count()
-        };
-        let set_aside = aside(&bin);
+        let result = refresh_alias(&src, &dst);
+        let set_aside = std::fs::read_dir(&bin)
+            .unwrap()
+            .flatten()
+            .filter(|e| {
+                e.file_name()
+                    .to_string_lossy()
+                    .starts_with("keitora.exe.old-")
+            })
+            .count();
         let _ = running.kill();
         let _ = running.wait();
 
         result.unwrap();
         assert_eq!(std::fs::read(&dst).unwrap(), b"NEW BUILD");
         assert_eq!(set_aside, 1, "the running copy was moved aside");
-        assert!(!bin.join("keitora.exe.new").exists());
-        // Once it has exited, the next refresh deletes it.
-        refresh_alias(&src, &bin, &dst).unwrap();
-        assert_eq!(aside(&bin), 0);
     }
 
     #[cfg(windows)]
@@ -6640,16 +7260,13 @@ idle_shutdown_secs = 60
         let bin = tmp.path().join("bin");
         let dst = bin.join("keitora.exe");
         std::fs::write(&src, b"V1").unwrap();
-        // dst missing → creates bin dir + copies.
-        refresh_alias(&src, &bin, &dst).unwrap();
+        // dst missing -> creates bin dir + copies.
+        refresh_alias(&src, &dst).unwrap();
         assert_eq!(std::fs::read(&dst).unwrap(), b"V1");
-        // fresh (same len + copied mtime) → no-op, and no temp left behind.
-        refresh_alias(&src, &bin, &dst).unwrap();
+        // fresh (same len + copied mtime) -> no-op, and no temp left behind.
+        refresh_alias(&src, &dst).unwrap();
         assert_eq!(std::fs::read(&dst).unwrap(), b"V1");
-        assert!(
-            !bin.join("keitora.exe.new").exists(),
-            "no orphaned temp file"
-        );
+        assert_eq!(std::fs::read_dir(&bin).unwrap().count(), 1);
     }
 
     #[cfg(windows)]
@@ -6662,21 +7279,20 @@ idle_shutdown_secs = 60
         std::fs::create_dir_all(&bin).unwrap();
         std::fs::write(&dst, b"OLD-AND-LONGER").unwrap();
         std::fs::write(&src, b"NEW").unwrap();
-        refresh_alias(&src, &bin, &dst).unwrap();
+        refresh_alias(&src, &dst).unwrap();
         assert_eq!(std::fs::read(&dst).unwrap(), b"NEW");
     }
 
     #[cfg(windows)]
     #[test]
-    fn refresh_alias_falls_back_to_existing_dst_when_src_unreadable() {
+    fn refresh_alias_keeps_existing_dst_when_src_unreadable() {
         let tmp = TempDir::new().unwrap();
         let src = tmp.path().join("missing-src.exe"); // never created
         let bin = tmp.path().join("bin");
         let dst = bin.join("keitora.exe");
         std::fs::create_dir_all(&bin).unwrap();
         std::fs::write(&dst, b"EXISTING").unwrap();
-        // src unreadable but a usable dst already exists → recoverable: keep it.
-        refresh_alias(&src, &bin, &dst).unwrap();
+        refresh_alias(&src, &dst).unwrap();
         assert_eq!(std::fs::read(&dst).unwrap(), b"EXISTING");
     }
 
@@ -6685,10 +7301,9 @@ idle_shutdown_secs = 60
     fn refresh_alias_errs_when_src_missing_and_no_dst() {
         let tmp = TempDir::new().unwrap();
         let src = tmp.path().join("missing-src.exe");
-        let bin = tmp.path().join("bin");
-        let dst = bin.join("keitora.exe");
-        // No source to copy and no prior dst → no usable alias.
-        assert!(refresh_alias(&src, &bin, &dst).is_err());
+        let dst = tmp.path().join("bin").join("keitora.exe");
+        // No source to copy and no prior dst -> no usable alias.
+        assert!(refresh_alias(&src, &dst).is_err());
         assert!(!dst.exists());
     }
 
@@ -6826,6 +7441,7 @@ idle_shutdown_secs = 60
             },
             claude: ProviderConfig::default(),
             codex: ProviderConfig::default(),
+            antigravity: ProviderConfig::default(),
             cli: CliConfig::default(),
             dispatch: DispatchConfig::default(),
         }
@@ -7410,6 +8026,7 @@ owner = "acme-corp"
             cli: Some(CliKind::Codex),
             codex_thread_id: Some("thread-abc".to_string()),
             claude_session_id: None,
+            antigravity_conversation_id: None,
             diff_base: None,
             dispatch: None,
         };
@@ -7482,6 +8099,7 @@ owner = "acme-corp"
             cli: Some(CliKind::Codex),
             codex_thread_id: Some("keep-me".to_string()),
             claude_session_id: Some("sid-keep".to_string()),
+            antigravity_conversation_id: None,
             diff_base: None,
             dispatch: None,
         }]);
@@ -7523,6 +8141,7 @@ owner = "acme-corp"
             cli: Some(CliKind::Claude),
             codex_thread_id: None,
             claude_session_id: None,
+            antigravity_conversation_id: None,
             diff_base: None,
             dispatch: None,
         }]);
@@ -7533,6 +8152,7 @@ owner = "acme-corp"
             cli: Some(CliKind::Codex),
             codex_thread_id: None,
             claude_session_id: None,
+            antigravity_conversation_id: None,
             diff_base: None,
             dispatch: None,
         }];
@@ -7610,10 +8230,9 @@ owner = "acme-corp"
 
     #[test]
     fn claude_session_id_accepts_only_safe_shell_tokens() {
-        assert!(is_safe_claude_session_id(
-            "1b4f1234-5678-90ab-cdef-1234567890ab"
-        ));
-        assert!(is_safe_claude_session_id("agent_session-1"));
+        assert!(is_safe_session_id("1b4f1234-5678-90ab-cdef-1234567890ab"));
+        assert!(is_safe_session_id("agent_session-1"));
+        assert!(is_safe_session_id("0b9e6c3e-1f2a-4c5d-8e7f-a1b2c3d4e5f6"));
 
         for invalid in [
             "",
@@ -7627,9 +8246,9 @@ owner = "acme-corp"
             "session/id",
             "session.id",
         ] {
-            assert!(!is_safe_claude_session_id(invalid), "accepted {invalid:?}");
+            assert!(!is_safe_session_id(invalid), "accepted {invalid:?}");
         }
-        assert!(!is_safe_claude_session_id(&"a".repeat(129)));
+        assert!(!is_safe_session_id(&"a".repeat(129)));
     }
 
     /// `resolve_cli` precedence: worktree entry `cli` → user `default_cli` → Claude.
@@ -7733,5 +8352,294 @@ owner = "acme-corp"
         apply_registry_overrides(&mut cfg, &over);
         assert_eq!(cfg.dispatch.claude_steps, vec!["/claude-step".to_string()]);
         assert_eq!(cfg.dispatch.codex_steps, vec!["/codex-step".to_string()]);
+    }
+
+    // --- provider model ---
+
+    #[test]
+    fn cli_kind_serde_round_trips_all_variants() {
+        #[derive(Serialize, Deserialize, PartialEq, Debug)]
+        struct W {
+            cli: CliKind,
+        }
+        for (cli, name) in [
+            (CliKind::Claude, "claude"),
+            (CliKind::Codex, "codex"),
+            (CliKind::Antigravity, "antigravity"),
+        ] {
+            let text = toml::to_string(&W { cli }).unwrap();
+            assert_eq!(text.trim(), format!("cli = \"{name}\""));
+            assert_eq!(toml::from_str::<W>(&text).unwrap(), W { cli });
+        }
+        assert!(toml::from_str::<W>("cli = \"gemini\"").is_err());
+    }
+
+    #[test]
+    fn cli_kind_all_is_display_order() {
+        assert_eq!(
+            CliKind::ALL,
+            [CliKind::Claude, CliKind::Codex, CliKind::Antigravity]
+        );
+        assert_eq!(CliKind::ALL.len(), CLI_COUNT);
+    }
+
+    #[test]
+    fn spec_config_key_is_the_serde_name() {
+        for c in CliKind::ALL {
+            assert_eq!(
+                serde_json::to_value(c).unwrap(),
+                serde_json::Value::String(c.spec().config_key.to_string())
+            );
+        }
+    }
+
+    #[test]
+    fn provider_specs_match_the_table() {
+        for c in CliKind::ALL {
+            assert_eq!(c.spec().cli, c);
+        }
+        let s = CliKind::Claude.spec();
+        assert_eq!(
+            (s.title, s.binary, s.herdr_kind, s.herdr_integration),
+            ("Claude", "claude", "claude", "claude")
+        );
+        assert_eq!(s.herdr_agent_names, ["claude"]);
+        let s = CliKind::Codex.spec();
+        assert_eq!(
+            (s.title, s.binary, s.herdr_kind, s.herdr_integration),
+            ("Codex", "codex", "codex", "codex")
+        );
+        assert_eq!(s.herdr_agent_names, ["codex"]);
+        let s = CliKind::Antigravity.spec();
+        assert_eq!(
+            (s.title, s.binary, s.herdr_kind, s.herdr_integration),
+            ("Antigravity", "agy", "agy", "antigravity-cli")
+        );
+        assert_eq!(
+            s.herdr_agent_names,
+            ["antigravity_cli", "antigravity-cli", "agy"]
+        );
+        let on_switch: Vec<CliKind> = CliKind::ALL
+            .into_iter()
+            .filter(|c| c.spec().integration_on_switch)
+            .collect();
+        assert_eq!(on_switch, [CliKind::Antigravity]);
+    }
+
+    #[test]
+    fn cli_kind_orders_by_declaration() {
+        assert!(CliKind::Claude < CliKind::Codex);
+        assert!(CliKind::Codex < CliKind::Antigravity);
+    }
+
+    #[test]
+    fn antigravity_table_round_trips() {
+        let user = UserConfig {
+            antigravity: ProviderConfig {
+                path: Some("/x/agy".to_string()),
+                autonomy: Some(true),
+            },
+            ..UserConfig::default()
+        };
+        let text = toml::to_string(&user).unwrap();
+        assert!(text.contains("[antigravity]"), "{text}");
+        let back = toml::from_str::<UserConfig>(&text).unwrap();
+        assert_eq!(back.antigravity.path.as_deref(), Some("/x/agy"));
+        assert_eq!(back.antigravity.autonomy, Some(true));
+        let empty = toml::to_string(&UserConfig::default()).unwrap();
+        assert!(!empty.contains("antigravity"), "{empty}");
+    }
+
+    #[test]
+    fn dispatch_is_empty_counts_antigravity_steps() {
+        let cfg = DispatchConfig {
+            antigravity_steps: vec!["a".into()],
+            ..Default::default()
+        };
+        assert!(!cfg.is_empty());
+    }
+
+    #[test]
+    fn updates_is_empty_counts_agent_skip_antigravity() {
+        let cfg = UpdatesConfig {
+            agent_skip_antigravity: Some("1.5.18".into()),
+            ..Default::default()
+        };
+        assert!(!cfg.is_empty());
+    }
+
+    #[test]
+    fn provider_selectors_cover_antigravity() {
+        let user = UserConfig {
+            antigravity: ProviderConfig {
+                path: Some("/user/agy".to_string()),
+                autonomy: Some(false),
+            },
+            ..UserConfig::default()
+        };
+        let mut proj = ProjectConfig::scaffold(Path::new("/tmp/p"));
+        proj.antigravity.path = Some("/proj/agy".to_string());
+        proj.antigravity.autonomy = Some(true);
+        assert_eq!(
+            resolve_provider_path(CliKind::Antigravity, None, &user).as_deref(),
+            Some("/user/agy")
+        );
+        assert_eq!(
+            resolve_provider_path(CliKind::Antigravity, Some(&proj), &user).as_deref(),
+            Some("/proj/agy")
+        );
+        assert!(!resolve_autonomy(CliKind::Antigravity, None, &user));
+        assert!(resolve_autonomy(CliKind::Antigravity, Some(&proj), &user));
+    }
+
+    // --- per-provider persistence ---
+
+    #[test]
+    fn project_antigravity_table_round_trips() {
+        let mut proj = ProjectConfig::scaffold(Path::new("/tmp/p"));
+        let without = toml::to_string(&proj).unwrap();
+        assert!(!without.contains("antigravity"), "{without}");
+        proj.antigravity.path = Some("/x/agy".to_string());
+        proj.dispatch.antigravity_steps = vec!["/a".to_string()];
+        let text = toml::to_string(&proj).unwrap();
+        assert!(text.contains("[antigravity]"), "{text}");
+        assert!(text.contains("antigravity_steps"), "{text}");
+        let back: ProjectConfig = toml::from_str(&text).unwrap();
+        assert_eq!(back.antigravity.path.as_deref(), Some("/x/agy"));
+        assert_eq!(back.dispatch.antigravity_steps, vec!["/a".to_string()]);
+    }
+
+    #[test]
+    fn worktree_entry_round_trips_antigravity_conversation_id() {
+        #[derive(Serialize, Deserialize)]
+        struct W {
+            wt: Vec<WorktreeEntry>,
+        }
+        let mut entry = WorktreeEntry::name_only("alpha");
+        entry.antigravity_conversation_id = Some("conv-1".to_string());
+        let text = toml::to_string(&W {
+            wt: vec![entry.clone()],
+        })
+        .unwrap();
+        assert!(
+            text.contains("antigravity_conversation_id = \"conv-1\""),
+            "path-less entry with an id must serialize as a table:\n{text}"
+        );
+        let back: W = toml::from_str(&text).unwrap();
+        assert_eq!(back.wt, vec![entry]);
+
+        let bare: W = toml::from_str("wt = [\"alpha\"]").unwrap();
+        assert_eq!(bare.wt[0].antigravity_conversation_id, None);
+    }
+
+    #[test]
+    fn merge_carries_forward_antigravity_conversation_id() {
+        let mut old = WorktreeEntry::new("alpha", "/code/alpha");
+        old.antigravity_conversation_id = Some("conv-1".to_string());
+        let incoming = vec![WorktreeEntry::new("alpha", "/code/alpha")];
+        let merged = merge_worktree_registry_fields(Some(&[old]), &incoming);
+        assert_eq!(
+            merged[0].antigravity_conversation_id.as_deref(),
+            Some("conv-1")
+        );
+    }
+
+    #[test]
+    fn provider_ids_with_and_get() {
+        let ids = ProviderIds::keep();
+        for cli in CliKind::ALL {
+            assert_eq!(ids.get(cli), &FieldIntent::Keep);
+        }
+        let ids = ProviderIds::keep().with(CliKind::Antigravity, FieldIntent::Set("c".into()));
+        assert_eq!(ids.get(CliKind::Antigravity), &FieldIntent::Set("c".into()));
+        assert_eq!(ids.get(CliKind::Claude), &FieldIntent::Keep);
+        assert_eq!(ids.get(CliKind::Codex), &FieldIntent::Keep);
+        let ids = ids.with(CliKind::Claude, FieldIntent::Clear);
+        assert_eq!(ids.claude, FieldIntent::Clear);
+        assert_eq!(ids.antigravity, FieldIntent::Set("c".into()));
+    }
+
+    #[test]
+    fn provider_state_set_and_clear_antigravity_id() {
+        with_config_home(|_| {
+            let (mut reg, root, mut current) = provider_fixture();
+            current[1].codex_thread_id = Some("thr-1".into());
+            current[1].claude_session_id = Some("sess-1".into());
+            reg.set_worktree_provider_state_by_root(
+                &root,
+                "feat",
+                CliKind::Antigravity,
+                ProviderIds::keep().with(CliKind::Antigravity, FieldIntent::Set("c1".into())),
+                &current,
+            )
+            .unwrap();
+            let reloaded = UserConfig::load().unwrap();
+            let e = entry_of(&reloaded, "acme", "feat");
+            assert_eq!(e.cli, Some(CliKind::Antigravity));
+            assert_eq!(e.antigravity_conversation_id.as_deref(), Some("c1"));
+            assert_eq!(e.codex_thread_id.as_deref(), Some("thr-1"));
+            assert_eq!(e.claude_session_id.as_deref(), Some("sess-1"));
+
+            reg.set_worktree_provider_state_by_root(
+                &root,
+                "feat",
+                CliKind::Antigravity,
+                ProviderIds::keep().with(CliKind::Antigravity, FieldIntent::Clear),
+                &current,
+            )
+            .unwrap();
+            let reloaded = UserConfig::load().unwrap();
+            let e = entry_of(&reloaded, "acme", "feat");
+            assert_eq!(e.antigravity_conversation_id, None);
+            assert_eq!(e.codex_thread_id.as_deref(), Some("thr-1"));
+            assert_eq!(e.claude_session_id.as_deref(), Some("sess-1"));
+        });
+    }
+
+    #[test]
+    fn antigravity_dispatch_override_flows_through_effective_config() {
+        let tmp = TempDir::new().unwrap();
+        let root = tmp.path().join("proj");
+        std::fs::create_dir_all(&root).unwrap();
+        std::fs::write(
+            root.join("keitora.toml"),
+            "[project]\nname = \"proj\"\n\n[tasks]\ndb_path = \"tasks.db\"\n\n\
+             [dispatch]\nantigravity_steps = [\"/committed\"]\n",
+        )
+        .unwrap();
+
+        let mut pref = ProjectRef::new(root.clone());
+        assert_eq!(
+            effective_config(&pref).unwrap().dispatch.antigravity_steps,
+            vec!["/committed".to_string()]
+        );
+
+        ProjectSettingsPatch {
+            antigravity_dispatch_steps: Some(Some(vec!["s".to_string()])),
+            ..Default::default()
+        }
+        .apply_to(&mut pref);
+        assert_eq!(
+            effective_config(&pref).unwrap().dispatch.antigravity_steps,
+            vec!["s".to_string()]
+        );
+
+        ProjectSettingsPatch {
+            antigravity_dispatch_steps: Some(None),
+            ..Default::default()
+        }
+        .apply_to(&mut pref);
+        assert_eq!(pref.antigravity_dispatch_steps, None);
+
+        let mut cfg = UserConfig::default();
+        cfg.register("p", PathBuf::from("/code/old"));
+        cfg.projects
+            .get_mut("p")
+            .unwrap()
+            .antigravity_dispatch_steps = Some(vec!["s".to_string()]);
+        cfg.register("p", PathBuf::from("/code/old"));
+        assert!(cfg.projects["p"].antigravity_dispatch_steps.is_some());
+        cfg.register("p", PathBuf::from("/code/new"));
+        assert!(cfg.projects["p"].antigravity_dispatch_steps.is_none());
     }
 }

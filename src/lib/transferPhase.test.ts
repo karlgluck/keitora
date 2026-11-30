@@ -1,5 +1,5 @@
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
-import type { TransferOutcome, TransferProgress } from "./ipc";
+import type { CliKind, TransferOutcome, TransferProgress } from "./ipc";
 import {
   blocksInput,
   canCancel,
@@ -7,6 +7,7 @@ import {
   formatElapsed,
   freshToastMessage,
   isMidTurn,
+  midTurnNote,
   progressLabel,
   RESTARTING_BACKSTOP_MS,
   restartAfterFailure,
@@ -48,6 +49,10 @@ const fresh: TransferOutcome = {
 };
 const done: TransferOutcome = { kind: "done" };
 
+/** The outcome report `finish` emits after the toast and settle. */
+const report = (ok: boolean, message: string) =>
+  ({ kind: "report", ...DIAG, ok, message }) as const;
+
 /** Fold `events` from an empty map, collecting every effect. */
 function run(events: TransferEvent[], start: TransferMap = new Map()) {
   let map = start;
@@ -65,6 +70,7 @@ function entry(over: Partial<TransferEntry> = {}): TransferEntry {
     project: "proj",
     worktree: "alpha",
     to: "codex",
+    mode: "transfer",
     phase: "importing",
     startedAt: 0,
     progress: null,
@@ -82,6 +88,7 @@ describe("transferReducer", () => {
       project: "proj",
       worktree: "alpha",
       to: "codex",
+      mode: "transfer",
       phase: "importing",
       startedAt: 1000,
       progress: null,
@@ -180,6 +187,7 @@ describe("transferReducer", () => {
     expect(effects).toEqual([
       { kind: "toast", message: "Transfer cancelled.", diagnostics: null },
       { kind: "settle", ...DIAG },
+      report(false, "Transfer cancelled."),
     ]);
   });
 
@@ -189,11 +197,13 @@ describe("transferReducer", () => {
     expect(codex.effects).toEqual([
       { kind: "toast", message: "boom", diagnostics: DIAG },
       { kind: "settle", ...DIAG },
+      report(false, "boom"),
     ]);
     const claude = run([begin("claude"), { type: "failed", key: KEY, error: "boom" }]);
     expect(claude.effects).toEqual([
       { kind: "toast", message: "boom", diagnostics: null },
       { kind: "settle", ...DIAG },
+      report(false, "boom"),
     ]);
   });
 
@@ -207,6 +217,7 @@ describe("transferReducer", () => {
     expect(effects.slice(1)).toEqual([
       { kind: "toast", message: "Transferred alpha to Codex.", diagnostics: DIAG },
       { kind: "settle", ...DIAG },
+      report(true, "Transferred alpha to Codex."),
     ]);
   });
 
@@ -220,6 +231,7 @@ describe("transferReducer", () => {
     expect(effects.slice(1)).toEqual([
       { kind: "toast", message: "Transferred alpha to Claude.", diagnostics: null },
       { kind: "settle", ...DIAG },
+      report(true, "Transferred alpha to Claude."),
       { kind: "inject_handoff", ...DIAG },
     ]);
   });
@@ -254,6 +266,10 @@ describe("transferReducer", () => {
         diagnostics: DIAG,
       },
       { kind: "settle", ...DIAG },
+      report(
+        true,
+        "Couldn't carry the Claude history over (Codex did not start in time). Started a fresh Codex session.",
+      ),
     ]);
   });
 
@@ -268,6 +284,7 @@ describe("transferReducer", () => {
     expect(effects.slice(1)).toEqual([
       { kind: "toast", message: err, diagnostics: DIAG },
       { kind: "settle", ...DIAG },
+      report(false, err),
     ]);
   });
 
@@ -285,6 +302,10 @@ describe("transferReducer", () => {
         diagnostics: DIAG,
       },
       { kind: "settle", ...DIAG },
+      report(
+        true,
+        "Codex couldn't resume the imported conversation. Started a fresh Codex session.",
+      ),
     ]);
   });
 
@@ -374,7 +395,39 @@ describe("transferReducer", () => {
         diagnostics: DIAG,
       },
       { kind: "settle", ...DIAG },
+      report(
+        false,
+        "Codex did not report that it started within 120 seconds. Check the alpha pane.",
+      ),
     ]);
+  });
+
+  it("report is ok only for a restart that spawned, and every terminal path reports once", () => {
+    const reports = (events: TransferEvent[]) =>
+      run(events).effects.filter((e) => e.kind === "report");
+    const ok = reports([
+      begin(),
+      { type: "outcome", key: KEY, outcome: imported },
+      { type: "spawn_settled", key: KEY, result: { ok: true } },
+    ]);
+    expect(ok).toEqual([report(true, "Transferred alpha to Codex.")]);
+    const failures: TransferEvent[][] = [
+      [begin(), { type: "failed", key: KEY, error: "boom" }],
+      [begin(), { type: "outcome", key: KEY, outcome: { kind: "cancelled" } }],
+      [
+        begin(),
+        { type: "outcome", key: KEY, outcome: imported },
+        { type: "spawn_settled", key: KEY, result: { ok: false, error: "no codex" } },
+      ],
+      [begin(), { type: "outcome", key: KEY, outcome: imported }, { type: "backstop", key: KEY }],
+    ];
+    for (const events of failures) {
+      const r = reports(events);
+      expect(r).toHaveLength(1);
+      expect(r[0]).toMatchObject({ ok: false });
+    }
+    // A step that does not end the transfer reports nothing.
+    expect(reports([begin(), { type: "outcome", key: KEY, outcome: imported }])).toEqual([]);
   });
 
   it("backstop on an importing entry is ignored", () => {
@@ -395,6 +448,124 @@ describe("transferReducer", () => {
     expect(map.has(KEY)).toBe(false);
     expect(map.get(otherKey)?.phase).toBe("importing");
     expect(effects.every((e) => !("project" in e) || e.project === "proj")).toBe(true);
+  });
+});
+
+describe("transferReducer: switch", () => {
+  const beginSwitch = (to: CliKind = "antigravity") =>
+    ({ type: "begin", project: "proj", worktree: "alpha", to, now: 1000, mode: "switch" }) as const;
+  const switched: TransferOutcome = { kind: "switched", from: "claude", to: "antigravity" };
+
+  it("begin switch enters restarting with no result", () => {
+    const { map, effects } = run([beginSwitch()]);
+    expect(map.get(KEY)).toEqual({
+      project: "proj",
+      worktree: "alpha",
+      to: "antigravity",
+      mode: "switch",
+      phase: "restarting",
+      startedAt: 1000,
+      progress: null,
+      cancelling: false,
+      result: null,
+    });
+    expect(effects).toEqual([]);
+  });
+
+  it("switched outcome requests a fresh restart", () => {
+    const { map, effects } = run([beginSwitch(), { type: "outcome", key: KEY, outcome: switched }]);
+    expect(effects).toEqual([{ kind: "restart", project: "proj", worktree: "alpha", fresh: true }]);
+    expect(map.get(KEY)?.result).toEqual({ kind: "switched" });
+    expect(map.get(KEY)?.phase).toBe("restarting");
+  });
+
+  it("switched outcome is ignored for a transfer entry", () => {
+    const start = run([begin()]).map;
+    const step = transferReducer(start, { type: "outcome", key: KEY, outcome: switched });
+    expect(step.map).toBe(start);
+    expect(step.effects).toEqual([]);
+  });
+
+  it("a second outcome is ignored", () => {
+    const start = run([beginSwitch(), { type: "outcome", key: KEY, outcome: switched }]).map;
+    const step = transferReducer(start, { type: "outcome", key: KEY, outcome: switched });
+    expect(step.map).toBe(start);
+    expect(step.effects).toEqual([]);
+  });
+
+  it("switch failure finishes with the error and no diagnostics", () => {
+    const { map, effects } = run([
+      beginSwitch(),
+      { type: "failed", key: KEY, error: "Antigravity isn't installed" },
+    ]);
+    expect(map.size).toBe(0);
+    expect(effects).toEqual([
+      { kind: "toast", message: "Antigravity isn't installed", diagnostics: null },
+      { kind: "settle", project: "proj", worktree: "alpha" },
+      report(false, "Antigravity isn't installed"),
+    ]);
+  });
+
+  it("a switch to Codex gets no Codex diagnostics on failure", () => {
+    const start: TransferMap = new Map([
+      [
+        KEY,
+        entry({ mode: "switch", to: "codex", phase: "restarting", result: { kind: "switched" } }),
+      ],
+    ]);
+    const { effects } = run(
+      [{ type: "spawn_settled", key: KEY, result: { ok: false, error: "boom" } }],
+      start,
+    );
+    expect(effects[0]).toEqual({ kind: "toast", message: "boom", diagnostics: null });
+  });
+
+  it('switch spawn_settled ok toasts "Switched alpha to Antigravity." and settles', () => {
+    const { map, effects } = run([
+      beginSwitch(),
+      { type: "outcome", key: KEY, outcome: switched },
+      { type: "spawn_settled", key: KEY, result: { ok: true } },
+    ]);
+    expect(map.size).toBe(0);
+    expect(effects.slice(1)).toEqual([
+      { kind: "toast", message: "Switched alpha to Antigravity.", diagnostics: null },
+      { kind: "settle", project: "proj", worktree: "alpha" },
+      report(true, "Switched alpha to Antigravity."),
+    ]);
+  });
+
+  it("spawn_settled before the outcome is ignored", () => {
+    const start = run([beginSwitch()]).map;
+    const step = transferReducer(start, {
+      type: "spawn_settled",
+      key: KEY,
+      result: { ok: true },
+    });
+    expect(step.map).toBe(start);
+    expect(step.effects).toEqual([]);
+  });
+
+  it("cancel_requested is ignored for a switch", () => {
+    const start = run([beginSwitch("codex")]).map;
+    const step = transferReducer(start, { type: "cancel_requested", key: KEY });
+    expect(step.map).toBe(start);
+  });
+
+  it("switch backstop names the target", () => {
+    const { effects } = run([beginSwitch(), { type: "backstop", key: KEY }]);
+    expect(effects).toEqual([
+      {
+        kind: "toast",
+        message:
+          "Antigravity did not report that it started within 120 seconds. Check the alpha pane.",
+        diagnostics: null,
+      },
+      { kind: "settle", project: "proj", worktree: "alpha" },
+      report(
+        false,
+        "Antigravity did not report that it started within 120 seconds. Check the alpha pane.",
+      ),
+    ]);
   });
 });
 
@@ -447,6 +618,12 @@ describe("transfer helpers", () => {
     expect(blocksInput(undefined)).toBe(false);
   });
 
+  it("blocksInput is true while a switch awaits its outcome and false after", () => {
+    const awaiting = entry({ mode: "switch", to: "antigravity", phase: "restarting" });
+    expect(blocksInput(awaiting)).toBe(true);
+    expect(blocksInput({ ...awaiting, result: { kind: "switched" } })).toBe(false);
+  });
+
   it("isMidTurn is true for busy and waiting only", () => {
     expect(isMidTurn("busy")).toBe(true);
     expect(isMidTurn("waiting")).toBe(true);
@@ -482,22 +659,44 @@ describe("transfer helpers", () => {
       confirm: false,
       fresh: false,
       transfer: true,
+      drive: false,
     });
     expect(restartPlan({ transfer: true, fresh: true }, "running")).toEqual({
       confirm: false,
       fresh: true,
       transfer: true,
+      drive: false,
     });
     expect(restartPlan({ transfer: false, fresh: false }, "running")).toEqual({
       confirm: true,
       fresh: false,
       transfer: false,
+      drive: false,
     });
     expect(restartPlan({ transfer: false, fresh: true }, "ended")).toEqual({
       confirm: false,
       fresh: true,
       transfer: false,
+      drive: false,
     });
+  });
+
+  it("restartPlan's drive flavour never confirms and honours fresh", () => {
+    expect(restartPlan({ transfer: false, fresh: true, drive: true }, "running")).toEqual({
+      confirm: false,
+      fresh: true,
+      transfer: false,
+      drive: true,
+    });
+    expect(restartPlan({ transfer: false, fresh: false, drive: true }, "running")).toEqual({
+      confirm: false,
+      fresh: false,
+      transfer: false,
+      drive: true,
+    });
+    // Without the flag a live session still asks first.
+    const plain = restartPlan({ transfer: false, fresh: true, drive: false }, "running");
+    expect(plain.confirm).toBe(true);
   });
 
   it("shouldStartTransfer rejects re-entry", () => {
@@ -531,6 +730,21 @@ describe("transfer helpers", () => {
       message: "Failed to launch codex — is it on PATH?",
       detail: claudeStrict,
     });
+  });
+
+  it("spawnFailedCopy names the provider's binary", () => {
+    expect(spawnFailedCopy("antigravity", null).message).toBe(
+      "Failed to launch agy — is it on PATH?",
+    );
+    const strict = "agy did not start: x";
+    expect(spawnFailedCopy("antigravity", strict)).toEqual({ message: strict, detail: null });
+  });
+
+  it("midTurnNote names the agent that is mid-turn", () => {
+    expect(midTurnNote("codex").startsWith("Codex is in the middle of a turn")).toBe(true);
+    expect(midTurnNote("claude")).toBe(
+      "Claude is in the middle of a turn. That in-flight turn will not be carried over.",
+    );
   });
 
   it("spawnFailedCopy names an update prompt instead of blaming PATH", () => {
@@ -586,7 +800,7 @@ describe("createTransferController", () => {
     vi.advanceTimersByTime(119_999);
     expect(run).not.toHaveBeenCalled();
     vi.advanceTimersByTime(1);
-    expect(run.mock.calls.map(([e]) => e.kind)).toEqual(["toast", "settle"]);
+    expect(run.mock.calls.map(([e]) => e.kind)).toEqual(["toast", "settle", "report"]);
     expect(onChange).toHaveBeenCalledTimes(1);
     expect(onChange.mock.calls[0][0].size).toBe(0);
     expect(ctl.getMap().size).toBe(0);
@@ -620,7 +834,13 @@ describe("createTransferController", () => {
     expect(order).toEqual([]);
     // The handoff is injected after the restarted session reported its spawn.
     ctl.dispatch({ type: "spawn_settled", key: KEY, result: { ok: true } });
-    expect(order).toEqual(["change", "run:toast", "run:settle", "run:inject_handoff"]);
+    expect(order).toEqual([
+      "change",
+      "run:toast",
+      "run:settle",
+      "run:report",
+      "run:inject_handoff",
+    ]);
   });
 
   it("a progress event that changes nothing visible does not notify", () => {
@@ -668,6 +888,28 @@ describe("createTransferController", () => {
     expect(ctl.getMap().has(otherKey)).toBe(false);
   });
 
+  it("switch backstop fires after RESTARTING_BACKSTOP_MS, covering the backend call", () => {
+    const ctl = createTransferController({ run, onChange });
+    ctl.dispatch({
+      type: "begin",
+      project: "proj",
+      worktree: "alpha",
+      to: "antigravity",
+      now: 0,
+      mode: "switch",
+    });
+    expect(vi.getTimerCount()).toBe(1);
+    vi.advanceTimersByTime(RESTARTING_BACKSTOP_MS - 1);
+    expect(run).not.toHaveBeenCalled();
+    vi.advanceTimersByTime(1);
+    expect(run.mock.calls.map(([e]) => e.kind)).toEqual(["toast", "settle", "report"]);
+    const toast = run.mock.calls[0][0];
+    expect(toast.kind === "toast" && toast.message.startsWith("Antigravity did not report")).toBe(
+      true,
+    );
+    expect(ctl.getMap().size).toBe(0);
+  });
+
   it("a custom backstopMs is honoured", () => {
     const ctl = createTransferController({ run, onChange, backstopMs: 5_000 });
     ctl.dispatch(begin());
@@ -676,7 +918,7 @@ describe("createTransferController", () => {
     vi.advanceTimersByTime(4_999);
     expect(run).not.toHaveBeenCalled();
     vi.advanceTimersByTime(1);
-    expect(run.mock.calls.map(([e]) => e.kind)).toEqual(["toast", "settle"]);
+    expect(run.mock.calls.map(([e]) => e.kind)).toEqual(["toast", "settle", "report"]);
   });
 });
 
@@ -685,6 +927,7 @@ describe("shouldHonourSignal", () => {
     project: "proj",
     worktree: "alpha",
     to: "codex",
+    mode: "transfer",
     phase,
     startedAt: 0,
     progress: null,

@@ -10,13 +10,14 @@
 //! `PtyBackendError` is not `Clone`, so scripted results are built per test and
 //! consumed from `VecDeque`s rather than cloned.
 
-use std::collections::{HashSet, VecDeque};
+use std::collections::{HashMap, HashSet, VecDeque};
 use std::sync::{Arc, Mutex};
 
 use super::{
     AgentLaunch, AttachResult, OutputSink, PtyBackend, PtyBackendError, SessionKey, SessionSummary,
     StatusPayload,
 };
+use crate::engine::model::AgentObs;
 
 /// One recorded trait call (args captured where a test might assert on them).
 #[derive(Debug, Clone, PartialEq)]
@@ -86,6 +87,9 @@ pub enum Call {
     Shutdown,
     Restart,
     RefreshIntegration,
+    AgentSnapshot {
+        key: SessionKey,
+    },
 }
 
 #[derive(Default)]
@@ -95,6 +99,10 @@ struct FakeState {
     calls: Vec<Call>,
     write_line_results: VecDeque<Result<(), PtyBackendError>>,
     paste_results: VecDeque<Result<(), PtyBackendError>>,
+    /// `read_history` answers: `(key, lines)` asked for, and the scripted results
+    /// (the trait default's "unavailable" error once empty).
+    read_history_asks: Vec<(SessionKey, u32)>,
+    read_history_results: VecDeque<Result<String, PtyBackendError>>,
     kill_results: VecDeque<Result<(), PtyBackendError>>,
     /// `spawn` answers `Ok(1)` once this is empty.
     spawn_results: VecDeque<Result<u64, PtyBackendError>>,
@@ -115,6 +123,8 @@ struct FakeState {
     /// `restart` answers `Ok(())` once this is empty.
     restart_results: VecDeque<Result<(), PtyBackendError>>,
     floor: Option<Arc<crate::deps::floor::FloorSlot>>,
+    /// What `agent_snapshot` answers per key (`Ok(None)` when unset).
+    agents: HashMap<SessionKey, AgentObs>,
 }
 
 /// A scriptable, call-logging [`PtyBackend`] for tests.
@@ -150,6 +160,16 @@ impl FakeBackend {
     /// Script the next `paste` result.
     pub fn push_paste(&self, r: Result<(), PtyBackendError>) {
         self.state.lock().unwrap().paste_results.push_back(r);
+    }
+
+    /// Script the next `read_history` result.
+    pub fn push_read_history(&self, r: Result<String, PtyBackendError>) {
+        self.state.lock().unwrap().read_history_results.push_back(r);
+    }
+
+    /// Every `read_history` call so far, as `(key, lines)`.
+    pub fn read_history_asks(&self) -> Vec<(SessionKey, u32)> {
+        self.state.lock().unwrap().read_history_asks.clone()
     }
 
     /// Script the next `spawn` result (a terminated key still refuses first).
@@ -219,6 +239,15 @@ impl FakeBackend {
     /// Expose `slot` as the backend's floor slot.
     pub fn set_floor_slot(&self, slot: Arc<crate::deps::floor::FloorSlot>) {
         self.state.lock().unwrap().floor = Some(slot);
+    }
+
+    /// Set (or, with `None`, clear) the agent entry `agent_snapshot` reports for `key`.
+    pub fn set_agent(&self, key: SessionKey, agent: Option<AgentObs>) {
+        let mut st = self.state.lock().unwrap();
+        match agent {
+            Some(a) => st.agents.insert(key, a),
+            None => st.agents.remove(&key),
+        };
     }
 
     /// Snapshot of the recorded call log.
@@ -334,6 +363,16 @@ impl PtyBackend for FakeBackend {
         st.write_line_results.pop_front().unwrap_or(Ok(()))
     }
 
+    fn read_history(&self, key: &SessionKey, lines: u32) -> Result<String, PtyBackendError> {
+        let mut st = self.state.lock().unwrap();
+        st.read_history_asks.push((key.clone(), lines));
+        st.read_history_results.pop_front().unwrap_or_else(|| {
+            Err(PtyBackendError::Other(
+                "history is not available on this backend".to_string(),
+            ))
+        })
+    }
+
     fn resize(&self, key: &SessionKey, cols: u16, rows: u16) -> Result<(), PtyBackendError> {
         self.state.lock().unwrap().calls.push(Call::Resize {
             key: key.clone(),
@@ -350,6 +389,14 @@ impl PtyBackend for FakeBackend {
             Some(r) => r,
             None => Ok(st.pane_shell.clone()),
         }
+    }
+
+    /// The entry [`FakeBackend::set_agent`] set, or `None`. Recorded as
+    /// [`Call::AgentSnapshot`].
+    fn agent_snapshot(&self, key: &SessionKey) -> Result<Option<AgentObs>, PtyBackendError> {
+        let mut st = self.state.lock().unwrap();
+        st.calls.push(Call::AgentSnapshot { key: key.clone() });
+        Ok(st.agents.get(key).cloned())
     }
 
     fn run_line(&self, key: &SessionKey, gen: u64, line: &str) -> Result<(), PtyBackendError> {
@@ -487,6 +534,22 @@ impl PtyBackend for FakeBackend {
 mod tests {
     use super::*;
     use crate::backend::LaunchPolicy;
+
+    #[test]
+    fn agent_snapshot_answers_the_set_agent_and_is_recorded() {
+        let b = FakeBackend::new();
+        let key = SessionKey {
+            project: "proj".into(),
+            worktree: "alpha".into(),
+        };
+        assert_eq!(b.agent_snapshot(&key).unwrap(), None);
+        let o = crate::engine::model::obs("w1:p1", "idle", 3, Some(3));
+        b.set_agent(key.clone(), Some(o.clone()));
+        assert_eq!(b.agent_snapshot(&key).unwrap(), Some(o));
+        b.set_agent(key.clone(), None);
+        assert_eq!(b.agent_snapshot(&key).unwrap(), None);
+        assert_eq!(b.calls(), vec![Call::AgentSnapshot { key: key.clone() }; 3]);
+    }
 
     #[test]
     fn spawn_agent_records_the_launch_and_returns_generation_one() {
