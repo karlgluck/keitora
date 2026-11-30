@@ -22,7 +22,7 @@ use std::rc::Rc;
 
 use crate::a11y::labels;
 use crate::board::dispatch_menu::Decision;
-use crate::board::lanes::OPEN_LANE;
+use crate::board::lanes::{DONE_LANE, OPEN_LANE};
 use crate::board::tag_filter::filter_tags;
 use gpui_kit::base::{Selectable, TestTextExt};
 use gpui_kit::component::checkbox::Checkbox;
@@ -49,6 +49,9 @@ use crate::theme::{BoardColors, RailTheme};
 /// The side lanes' width range (`min-w-[224px] max-w-[272px]`).
 pub const SIDE_MIN: f32 = 224.0;
 pub const SIDE_MAX: f32 = 272.0;
+/// The Ready lane's width while it holds no card: a narrow drop target, so an empty
+/// Ready doesn't take room from the worktree rows.
+pub const READY_EMPTY_WIDTH: f32 = 112.0;
 /// The tag list's height cap (`max-h-[240px]`).
 pub const TAG_LIST_MAX: f32 = 240.0;
 /// The tag filter's key context (the search field inside it is `"Input"`).
@@ -731,11 +734,11 @@ impl Render for SideLaneView {
             .children(filter)
             .child(super::count_chip(lane.count, b))
             .children(toggle);
-        // Only Open is a drop target: its body shows the decision while a card is
+        // Open and Ready are drop targets: their bodies show the decision while a card is
         // dragged (Done's header still shows its chip).
         let affordance = lane
             .decision
-            .filter(|_| lane.key == OPEN_LANE)
+            .filter(|_| lane.key != DONE_LANE)
             .map(|d| (d, decision_look(d, lane.over, b)));
         let body = (!is_collapsed).then(|| {
             let empty = lane.cards.is_empty().then(|| {

@@ -25,6 +25,7 @@ use keitora_demo::{Action, ActionKind};
 
 use super::menu_item_id;
 use super::tests::{open, open_sized, Rig};
+use crate::board::lanes::READY_LANE;
 use crate::focus::View;
 use crate::ids;
 use crate::state_file::StateFile;
@@ -109,9 +110,9 @@ impl Rig {
         );
     }
 
-    /// The middle of a lane: a worktree row, or `open`.
+    /// The middle of a lane: a worktree row, `open`, `@ready` or `done`.
     fn lane_point(&self, cx: &mut TestAppContext, key: &str) -> Point<Pixels> {
-        if key == "open" || key == "done" {
+        if crate::board::lanes::is_side_lane(key) {
             self.centre(cx, ids::board_lane(key))
         } else {
             // Over the row's name column, clear of its cards.
@@ -333,6 +334,32 @@ fn a_drop_on_open_releases_an_assigned_card(cx: &mut TestAppContext) {
     assert_eq!(r.actions(), [Action::TaskRelease { id: 15 }]);
     assert!(r.open_ids(cx).contains(&15));
     assert!(!r.row_ids(cx, "main").contains(&15));
+}
+
+#[gpui::test]
+fn a_drop_on_ready_pauses_a_card_and_remembers_its_worktree(cx: &mut TestAppContext) {
+    let r = open(cx, View::Board);
+    r.mock.clear_log();
+    r.drag_drop(cx, 15, READY_LANE);
+    assert_eq!(
+        r.actions(),
+        [Action::TaskReady {
+            id: 15,
+            pending: None
+        }]
+    );
+    let (ready, from) = cx.read(|cx| {
+        let s = r.board.read(cx).store();
+        let ids: Vec<i64> = s.ready_lane().unwrap().cards.iter().map(|c| c.id).collect();
+        (ids, s.task(15).unwrap().last_worktree.clone())
+    });
+    assert_eq!(ready, [15]);
+    assert_eq!(from.as_deref(), Some("main"));
+    assert!(!r.row_ids(cx, "main").contains(&15));
+    // Dropped there again: back where it was, nothing called.
+    r.mock.clear_log();
+    r.drag_drop(cx, 15, READY_LANE);
+    assert!(r.actions().is_empty());
 }
 
 #[gpui::test]
@@ -724,6 +751,7 @@ fn the_dispatch_menu_rows_are_named(cx: &mut TestAppContext) {
             ("@main → pending (busy)", false),
             ("@alpha → pending (waiting)", false),
             ("@charlie → pending (offline)", false),
+            ("Move to Ready", false),
             ("Move to backlog", false)
         ]
     );

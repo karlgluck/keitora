@@ -18,7 +18,8 @@ use clap::{Parser, Subcommand};
 use keitora_tasks::{
     current_worktree, find_legacy_config, migrate_legacy, resolve, user_config_path, BackendError,
     ClaimOutcome, Config, DispatchLogEntry, DispatchRequest, ListFilter, LocalStore, ProjectConfig,
-    ResolveError, Task, TaskBackend, TaskUpdate, UserConfig, WorktreeSession, PRIORITIES, STATUSES,
+    ResolveError, Task, TaskBackend, TaskUpdate, UserConfig, WorktreeSession, PENDING, PRIORITIES,
+    STATUSES,
 };
 use serde_json::json;
 
@@ -187,6 +188,15 @@ enum TaskCmd {
     Cancel { id: i64 },
     /// Punt a task to the backlog (hidden from the board and from dispatch)
     Backlog { id: i64 },
+    /// Move a task to Ready: out of its worktree's lane while it waits on a next step,
+    /// remembering the worktree so dispatching it again resumes there
+    Ready {
+        id: i64,
+        /// What it waits on: planning, implementation, merge, ci_playtest,
+        /// editor_playtest, quiet_machine or unblocking
+        #[arg(long)]
+        pending: Option<String>,
+    },
     /// Bring a backlog, done or cancelled task back to open, unassigned
     #[command(visible_alias = "unbacklog")]
     Reopen { id: i64 },
@@ -206,6 +216,9 @@ enum TaskCmd {
         /// The task's pull request ("" clears it)
         #[arg(long = "pr")]
         pr: Option<String>,
+        /// What the task waits on (see `task ready`; "" clears it)
+        #[arg(long)]
+        pending: Option<String>,
         /// Replace the tags (comma-separated; "" clears them)
         #[arg(long = "tags")]
         tags: Option<String>,
@@ -287,6 +300,7 @@ fn status_label(s: &str) -> String {
         "open" => "\x1b[37mopen\x1b[0m",
         "active" => "\x1b[32mactive\x1b[0m",
         "review" => "\x1b[33mreview\x1b[0m",
+        "ready" => "\x1b[36mready\x1b[0m",
         "backlog" => "\x1b[35mbacklog\x1b[0m",
         "done" => "\x1b[90mdone\x1b[0m",
         "cancelled" => "\x1b[90mcancelled\x1b[0m",
@@ -913,6 +927,12 @@ async fn run_task(
                 if let Some(p) = &t.pr_url {
                     println!("  PR: {p}");
                 }
+                if let Some(p) = &t.pending {
+                    println!("  Pending: {p}");
+                }
+                if let Some(w) = &t.last_worktree {
+                    println!("  Last worktree: @{w}");
+                }
                 if !twd.blocked_by.is_empty() {
                     let ids = twd
                         .blocked_by
@@ -1011,6 +1031,13 @@ async fn run_task(
             backend.backlog(id, &me).await?;
             emit_ok(json, &format!("  Moved task #{id} to backlog"))?;
         }
+        TaskCmd::Ready { id, pending } => {
+            if let Some(p) = pending.as_deref().filter(|p| !p.is_empty()) {
+                validate(p, &PENDING, "pending")?;
+            }
+            backend.ready(id, &me, pending.as_deref()).await?;
+            emit_ok(json, &format!("  Moved task #{id} to Ready"))?;
+        }
         TaskCmd::Reopen { id } => {
             let task = backend.reopen(id, &me).await?;
             emit_task_msg(json, &task, &format!("  Reopened task #{id}"))?;
@@ -1024,6 +1051,7 @@ async fn run_task(
             status,
             branch,
             pr,
+            pending,
             tags,
         } => {
             if let Some(p) = &priority {
@@ -1039,6 +1067,7 @@ async fn run_task(
                 status,
                 branch,
                 pr_url: pr,
+                pending,
                 tags: tags.as_deref().map(parse_tags),
             };
             backend.update(id, &me, &upd).await?;
@@ -1067,8 +1096,8 @@ async fn run_task(
             };
             let tasks = backend.list(&filter).await?;
 
-            // Columns: open, each worktree, [backlog], done.
-            let mut order: Vec<String> = vec!["open".into()];
+            // Columns: open, ready, each worktree, [backlog], done.
+            let mut order: Vec<String> = vec!["open".into(), "ready".into()];
             order.extend(config.worktrees.iter().cloned());
             if backlog {
                 order.push("backlog".into());
@@ -1084,6 +1113,8 @@ async fn run_task(
                 let t = twd.task;
                 let col = if t.status == "done" || t.status == "cancelled" {
                     "done".to_string()
+                } else if t.status == "ready" {
+                    "ready".to_string()
                 } else if t.status == "backlog" {
                     if backlog {
                         "backlog".to_string()
@@ -1107,7 +1138,7 @@ async fn run_task(
             } else {
                 for col in &order {
                     let list = &columns[col];
-                    if col == "done" && list.is_empty() {
+                    if (col == "done" || col == "ready") && list.is_empty() {
                         continue;
                     }
                     println!("\n  \x1b[1m{}\x1b[0m ({})", col.to_uppercase(), list.len());
@@ -2840,6 +2871,8 @@ mod tests {
             tags: vec![],
             branch: None,
             pr_url: None,
+            pending: None,
+            last_worktree: None,
             created_at: "2026-01-01 00:00:00".into(),
             updated_at: "2026-01-01 00:00:00".into(),
         }

@@ -4,7 +4,9 @@
 
 use futures::future::BoxFuture;
 use futures::FutureExt;
-use keitora_surfaces::tasks::{BoardSnapshot, ClaimResult, DispatchOutcome};
+use keitora_surfaces::tasks::{
+    BoardSnapshot, ClaimResult, DispatchOutcome, Pending, PrStatus, TaskUpdatePatch,
+};
 use keitora_surfaces::{BackendError, EventReceiver, Keitora};
 
 /// Something the board asks the backend to do.
@@ -22,6 +24,12 @@ pub enum BoardIntent {
     Backlog { id: i64 },
     /// Bring a backlog task back to Open.
     Reopen { id: i64 },
+    /// Pause a task in Ready, waiting on `pending` (`None`: what it waited on).
+    Ready { id: i64, pending: Option<Pending> },
+    /// Set what a task waits on (`None` clears it).
+    SetPending { id: i64, pending: Option<Pending> },
+    /// Look up the live state of the Ready cards' PRs.
+    PrStatuses { urls: Vec<String> },
 }
 
 /// The typed result of a board intent's call.
@@ -34,6 +42,9 @@ pub enum BoardDone {
     Dispatched(Result<DispatchOutcome, BackendError>),
     Backlogged(Result<(), BackendError>),
     Reopened(Result<(), BackendError>),
+    Readied(Result<(), BackendError>),
+    PendingSet(Result<(), BackendError>),
+    PrStatuses(Result<Vec<PrStatus>, BackendError>),
 }
 
 #[derive(Clone)]
@@ -70,6 +81,20 @@ impl BoardController {
                 .boxed(),
             BoardIntent::Backlog { id } => b.task_backlog(*id).map(BoardDone::Backlogged).boxed(),
             BoardIntent::Reopen { id } => b.task_reopen(*id).map(BoardDone::Reopened).boxed(),
+            BoardIntent::Ready { id, pending } => {
+                b.task_ready(*id, *pending).map(BoardDone::Readied).boxed()
+            }
+            BoardIntent::SetPending { id, pending } => {
+                let patch = TaskUpdatePatch {
+                    pending: Some(pending.map_or("", Pending::as_str).to_string()),
+                    ..TaskUpdatePatch::default()
+                };
+                b.task_update(*id, patch).map(BoardDone::PendingSet).boxed()
+            }
+            BoardIntent::PrStatuses { urls } => b
+                .pr_statuses(urls.clone())
+                .map(BoardDone::PrStatuses)
+                .boxed(),
         };
         async move { (intent, done.await) }.boxed()
     }

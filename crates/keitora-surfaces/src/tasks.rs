@@ -17,6 +17,9 @@ pub enum TaskStatus {
     /// The assignee finished and the work awaits a human, who marks it done. The task
     /// keeps its assignee, and so its board lane, meanwhile.
     Review,
+    /// Work in a worktree is paused on a next step outside it (its [`Task::pending`]); the
+    /// task leaves its lane but remembers it as [`Task::last_worktree`].
+    Ready,
     Backlog,
     Done,
     Cancelled,
@@ -29,6 +32,7 @@ impl TaskStatus {
             TaskStatus::Open => "open",
             TaskStatus::Active => "active",
             TaskStatus::Review => "review",
+            TaskStatus::Ready => "ready",
             TaskStatus::Backlog => "backlog",
             TaskStatus::Done => "done",
             TaskStatus::Cancelled => "cancelled",
@@ -74,6 +78,148 @@ impl Priority {
     }
 }
 
+/// What a Ready task waits on (its `pending` field), in the order the picker lists them.
+#[derive(Serialize, Deserialize, Clone, Copy, Debug, PartialEq, Eq, Hash)]
+#[serde(rename_all = "snake_case")]
+pub enum Pending {
+    Planning,
+    Implementation,
+    Merge,
+    CiPlaytest,
+    EditorPlaytest,
+    QuietMachine,
+    Unblocking,
+}
+
+impl Pending {
+    pub const ALL: [Pending; 7] = [
+        Pending::Planning,
+        Pending::Implementation,
+        Pending::Merge,
+        Pending::CiPlaytest,
+        Pending::EditorPlaytest,
+        Pending::QuietMachine,
+        Pending::Unblocking,
+    ];
+
+    /// The wire spelling (`keitora_tasks::PENDING`).
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Pending::Planning => "planning",
+            Pending::Implementation => "implementation",
+            Pending::Merge => "merge",
+            Pending::CiPlaytest => "ci_playtest",
+            Pending::EditorPlaytest => "editor_playtest",
+            Pending::QuietMachine => "quiet_machine",
+            Pending::Unblocking => "unblocking",
+        }
+    }
+
+    /// The value a wire spelling names, if any.
+    pub fn parse(s: &str) -> Option<Pending> {
+        Pending::ALL.into_iter().find(|p| p.as_str() == s)
+    }
+
+    /// What the board calls it.
+    pub fn label(self) -> &'static str {
+        match self {
+            Pending::Planning => "Planning",
+            Pending::Implementation => "Implementation",
+            Pending::Merge => "Merge",
+            Pending::CiPlaytest => "CI Playtest",
+            Pending::EditorPlaytest => "Editor Playtest",
+            Pending::QuietMachine => "Quiet Machine",
+            Pending::Unblocking => "Unblocking",
+        }
+    }
+
+    /// What it means, for a tooltip.
+    pub fn hint(self) -> &'static str {
+        match self {
+            Pending::Planning => "not started yet",
+            Pending::Implementation => "the workflow loop",
+            Pending::Merge => "waiting for the GitHub merge queue",
+            Pending::CiPlaytest => "waiting for the tests on a [ci] push to its PR",
+            Pending::EditorPlaytest => "build and play it locally",
+            Pending::QuietMachine => "a local run that needs the machine to itself",
+            Pending::Unblocking => "can't make progress yet; kept for later",
+        }
+    }
+}
+
+/// A pull request's live state, as `gh` reports it (`keitora_tasks::pr_status::PrStatus`).
+#[derive(Serialize, Deserialize, Clone, Debug, PartialEq, Eq)]
+pub struct PrStatus {
+    pub url: String,
+    /// `merged`, `closed`, `queued`, `conflicted`, `tests_failing`, `tests_running` or
+    /// `ready_to_merge`.
+    pub merge: String,
+    /// The latest `[ci]` push's build: `building`, `build_available`, `build_failed` or
+    /// `no_ci_push`.
+    pub ci: String,
+}
+
+/// The PR state a Ready card shows for what it waits on: the merge state while it waits
+/// on Merge, the `[ci]` build while it waits on CI Playtest, else nothing. The flag is
+/// set when the state needs a human (conflicted, failing, closed).
+pub fn pr_status_line(pending: Option<Pending>, status: &PrStatus) -> Option<(String, bool)> {
+    match pending? {
+        Pending::Merge => {
+            let m = status.merge.as_str();
+            let text = match m {
+                "merged" => "Merged",
+                "closed" => "Closed",
+                "queued" => "Queued",
+                "conflicted" => "Conflicted",
+                "tests_failing" => "Tests Failing",
+                "tests_running" => "Tests Running",
+                "ready_to_merge" => "Ready to Merge",
+                other => other,
+            };
+            let bad = matches!(m, "conflicted" | "tests_failing" | "closed");
+            Some((text.to_string(), bad))
+        }
+        Pending::CiPlaytest => {
+            let c = status.ci.as_str();
+            let text = match c {
+                "building" => "Building",
+                "build_available" => "Build Available",
+                "build_failed" => "Build Failed",
+                "no_ci_push" => "No [ci] push",
+                other => other,
+            };
+            Some((text.to_string(), c == "build_failed"))
+        }
+        _ => None,
+    }
+}
+
+/// The PR URLs whose state the board follows: Ready tasks waiting on Merge or CI Playtest
+/// that have a PR, sorted and without repeats.
+pub fn watched_pr_urls<'a>(tasks: impl IntoIterator<Item = &'a Task>) -> Vec<String> {
+    let mut urls: Vec<String> = tasks
+        .into_iter()
+        .filter(|t| t.status == TaskStatus::Ready)
+        .filter(|t| {
+            matches!(
+                t.pending.as_deref().and_then(Pending::parse),
+                Some(Pending::Merge | Pending::CiPlaytest)
+            )
+        })
+        .filter_map(|t| t.pr_url.clone())
+        .collect();
+    urls.sort();
+    urls.dedup();
+    urls
+}
+
+/// The `pending` a Ready task should move on to given its PR's state, or `None` to leave
+/// it: once the PR is queued or merged, a CI Playtest has given way to the Merge.
+pub fn follow_pending(pending: Option<Pending>, status: &PrStatus) -> Option<Pending> {
+    (pending == Some(Pending::CiPlaytest) && matches!(status.merge.as_str(), "queued" | "merged"))
+        .then_some(Pending::Merge)
+}
+
 /// A task row.
 #[derive(Serialize, Deserialize, Clone, Debug, PartialEq, Eq)]
 pub struct Task {
@@ -95,6 +241,12 @@ pub struct Task {
     pub branch: Option<String>,
     #[serde(default)]
     pub pr_url: Option<String>,
+    /// What the task waits on (a [`Pending`] spelling), if anything.
+    #[serde(default)]
+    pub pending: Option<String>,
+    /// The worktree the task last left for Ready; dispatching it again prefers it.
+    #[serde(default)]
+    pub last_worktree: Option<String>,
     #[serde(default)]
     pub created_at: String,
     #[serde(default)]
@@ -115,6 +267,8 @@ impl Task {
             tags: Vec::new(),
             branch: None,
             pr_url: None,
+            pending: None,
+            last_worktree: None,
             created_at: String::new(),
             updated_at: String::new(),
         }
@@ -206,6 +360,9 @@ pub struct TaskUpdatePatch {
     pub status: Option<TaskStatus>,
     pub branch: Option<String>,
     pub pr_url: Option<String>,
+    /// A [`Pending`] spelling; `Some("")` clears it.
+    #[serde(default)]
+    pub pending: Option<String>,
     /// Replaces the task's whole tag set (`Some(vec![])` clears it).
     pub tags: Option<Vec<String>>,
 }
@@ -220,6 +377,7 @@ impl TaskUpdatePatch {
             ("status", self.status.is_some()),
             ("branch", self.branch.is_some()),
             ("pr_url", self.pr_url.is_some()),
+            ("pending", self.pending.is_some()),
             ("tags", self.tags.is_some()),
         ];
         set.into_iter()
@@ -320,7 +478,8 @@ mod tests {
         let wire = json!({
             "id": 7, "title": "Fix it", "description": "", "status": "active",
             "priority": "urgent", "assigned_to": "alpha", "created_by": null,
-            "tags": ["bug"], "branch": null, "pr_url": null,
+            "tags": ["bug"], "branch": null, "pr_url": null, "pending": null,
+            "last_worktree": null,
             "created_at": "2026-01-01 00:00:00", "updated_at": "2026-01-01 00:00:00",
             "blocked_by": [3], "blocks": []
         });
@@ -346,6 +505,8 @@ mod tests {
         for s in [
             TaskStatus::Open,
             TaskStatus::Active,
+            TaskStatus::Review,
+            TaskStatus::Ready,
             TaskStatus::Backlog,
             TaskStatus::Done,
             TaskStatus::Cancelled,
@@ -415,6 +576,90 @@ mod tests {
             ..Default::default()
         };
         assert_eq!(clear.fields(), ["tags"]);
+    }
+
+    #[test]
+    fn pending_spellings_round_trip() {
+        for p in Pending::ALL {
+            assert_eq!(serde_json::to_value(p).unwrap(), p.as_str());
+            assert_eq!(Pending::parse(p.as_str()), Some(p));
+        }
+        assert_eq!(Pending::parse("lunch"), None);
+        assert_eq!(Pending::CiPlaytest.label(), "CI Playtest");
+    }
+
+    fn pr(merge: &str, ci: &str) -> PrStatus {
+        PrStatus {
+            url: "https://github.com/me/proj/pull/7".into(),
+            merge: merge.into(),
+            ci: ci.into(),
+        }
+    }
+
+    #[test]
+    fn a_ready_card_shows_the_pr_state_for_what_it_waits_on() {
+        let s = pr("conflicted", "build_available");
+        assert_eq!(
+            pr_status_line(Some(Pending::Merge), &s),
+            Some(("Conflicted".to_string(), true))
+        );
+        assert_eq!(
+            pr_status_line(Some(Pending::CiPlaytest), &s),
+            Some(("Build Available".to_string(), false))
+        );
+        assert_eq!(pr_status_line(Some(Pending::Planning), &s), None);
+        assert_eq!(pr_status_line(None, &s), None);
+        assert_eq!(
+            pr_status_line(Some(Pending::Merge), &pr("ready_to_merge", "x")),
+            Some(("Ready to Merge".to_string(), false))
+        );
+    }
+
+    #[test]
+    fn the_board_watches_ready_prs_waiting_on_merge_or_ci() {
+        let mut a = Task::new(1, "a", TaskStatus::Ready);
+        a.pending = Some("merge".into());
+        a.pr_url = Some("https://github.com/me/proj/pull/2".into());
+        let mut b = a.clone();
+        b.id = 2;
+        b.pending = Some("ci_playtest".into());
+        b.pr_url = Some("https://github.com/me/proj/pull/1".into());
+        let mut dup = a.clone();
+        dup.id = 3;
+        let mut planning = a.clone();
+        planning.pending = Some("planning".into());
+        planning.pr_url = Some("https://github.com/me/proj/pull/9".into());
+        let mut active = a.clone();
+        active.status = TaskStatus::Active;
+        active.pr_url = Some("https://github.com/me/proj/pull/8".into());
+        let mut no_pr = a.clone();
+        no_pr.pr_url = None;
+        let tasks = [a, b, dup, planning, active, no_pr];
+        assert_eq!(
+            watched_pr_urls(&tasks),
+            [
+                "https://github.com/me/proj/pull/1",
+                "https://github.com/me/proj/pull/2"
+            ]
+        );
+    }
+
+    #[test]
+    fn a_ci_playtest_moves_on_to_merge_once_its_pr_is_queued() {
+        for merge in ["queued", "merged"] {
+            assert_eq!(
+                follow_pending(Some(Pending::CiPlaytest), &pr(merge, "building")),
+                Some(Pending::Merge)
+            );
+        }
+        assert_eq!(
+            follow_pending(Some(Pending::CiPlaytest), &pr("tests_running", "x")),
+            None
+        );
+        assert_eq!(
+            follow_pending(Some(Pending::Merge), &pr("queued", "x")),
+            None
+        );
     }
 
     #[test]

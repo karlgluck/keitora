@@ -10,9 +10,11 @@
 
 use std::collections::{HashMap, HashSet};
 
-use crate::board::lanes::OPEN_LANE;
+use crate::board::lanes::{OPEN_LANE, READY_LANE};
 use keitora_surfaces::card_state::{would_send_now, CardState as Shown};
-use keitora_surfaces::tasks::{DispatchOutcome, TaskStatus, TaskWithDeps, ALREADY_DISPATCHED};
+use keitora_surfaces::tasks::{
+    DispatchOutcome, Pending, TaskStatus, TaskWithDeps, ALREADY_DISPATCHED,
+};
 use keitora_surfaces::SessionState;
 
 // ── classifyDispatch ─────────────────────────────────────────────────────────
@@ -87,8 +89,10 @@ pub enum Decision {
     Dispatch,
     /// Any other pool lane: assigned there, pending.
     Queue,
-    /// The Open lane, for an assigned card.
+    /// The Open lane, for an assigned or Ready card.
     Release,
+    /// The Ready lane: the card pauses there, remembering its worktree.
+    Ready,
     /// Refused; the card snaps back.
     Invalid,
 }
@@ -100,6 +104,7 @@ impl Decision {
             Decision::Dispatch => "Dispatch ↵",
             Decision::Queue => "Pending",
             Decision::Release => "Release",
+            Decision::Ready => "Ready",
             Decision::Invalid => "—",
         }
     }
@@ -136,7 +141,7 @@ impl Judgement {
 }
 
 /// Judge a drop of `card` on lane `lane_key` (`is_worktree` for a worktree row, in the
-/// dispatch pool or not; otherwise only the Open lane is a target).
+/// dispatch pool or not; otherwise only the Open and Ready lanes are targets).
 pub fn judge_lane(
     card: &TaskWithDeps,
     lane_key: &str,
@@ -148,9 +153,29 @@ pub fn judge_lane(
     if card.status.is_terminal() {
         return Judgement::invalid(Some(format!("#{id} is {}", card.status.as_str())));
     }
+    if lane_key == READY_LANE {
+        // Ready pauses any live card out of the backlog, remembering its worktree.
+        return match card.status {
+            TaskStatus::Ready => Judgement::invalid(None),
+            TaskStatus::Backlog => {
+                Judgement::invalid(Some(format!("#{id} is in the backlog; reopen it first")))
+            }
+            _ => Judgement {
+                decision: Decision::Ready,
+                reason: None,
+            },
+        };
+    }
     if !is_worktree {
-        // Done is never a target; Open releases an assigned card.
-        return if lane_key == OPEN_LANE && card.assigned_to.is_some() {
+        // Done is never a target. Open releases an assigned or Ready card; a card in
+        // review goes to Ready or gets marked done, not back to Open.
+        if lane_key == OPEN_LANE && card.status == TaskStatus::Review {
+            return Judgement::invalid(Some(format!(
+                "#{id} is in review; move it to Ready or mark it done"
+            )));
+        }
+        let releasable = card.assigned_to.is_some() || card.status == TaskStatus::Ready;
+        return if lane_key == OPEN_LANE && releasable {
             Judgement {
                 decision: Decision::Release,
                 reason: None,
@@ -288,7 +313,7 @@ pub fn decision_style(decision: Option<Decision>, is_over: bool) -> DecisionStyl
             fill: DecisionFill::Raised,
             ..plain
         },
-        (Some(Decision::Release), over) => DecisionStyle {
+        (Some(Decision::Release | Decision::Ready), over) => DecisionStyle {
             border: DecisionBorder::Line,
             dashed: true,
             fill: if over {
@@ -396,6 +421,10 @@ pub struct DispatchMenuModel {
     pub targets: Vec<MenuTarget>,
     /// "Release to Open" is offered.
     pub release: bool,
+    /// "Move to Ready" is offered (a live card not already there).
+    pub ready: bool,
+    /// A Ready card: what it waits on now, listed with every value to pick another.
+    pub pending: Option<Option<Pending>>,
     /// "Move to backlog", "Reopen from backlog", or a finished card's "Reopen".
     pub backlog: Option<BacklogItem>,
     /// A done or cancelled card: the menu offers only Reopen, under no label.
@@ -403,10 +432,10 @@ pub struct DispatchMenuModel {
 }
 
 impl DispatchMenuModel {
-    /// A separator goes above Release and the backlog entry (not when they lead a finished
-    /// card's menu).
+    /// A separator goes above Release, Move to Ready and the backlog entry (not when they
+    /// lead a finished card's menu).
     pub fn tail_separator(&self) -> bool {
-        !self.finished && (self.release || self.backlog.is_some())
+        !self.finished && (self.release || self.ready || self.backlog.is_some())
     }
 
     /// The entry a bare letter picks while the menu is open (`menuShortcut`): `d` the
@@ -451,6 +480,12 @@ pub const BACKLOG_ITEM: &str = "Move to backlog";
 pub const REOPEN_ITEM: &str = "Reopen from backlog";
 /// A done or cancelled card's menu entry.
 pub const REOPEN_FINISHED_ITEM: &str = "Reopen";
+/// The entry that pauses a card in Ready.
+pub const READY_ITEM: &str = "Move to Ready";
+/// The label over a Ready card's pending choices.
+pub const PENDING_LABEL: &str = "Waiting on";
+/// The choice that clears what a Ready card waits on.
+pub const PENDING_NONE_ITEM: &str = "Nothing set";
 
 /// The menu for `card` showing `shown`, over the board's `worktree_names`, the dispatch
 /// `pool` (`None`: every worktree) and the lane rules' context.
@@ -463,7 +498,12 @@ pub fn dispatch_menu_targets(
 ) -> DispatchMenuModel {
     let backlog = matches!(shown, Shown::Backlog) || card.status == TaskStatus::Backlog;
     let blocked = card.is_blocked();
-    let dispatchable = !backlog && !blocked && matches!(shown, Shown::Open | Shown::Pending { .. });
+    let dispatchable = !backlog
+        && !blocked
+        && matches!(
+            shown,
+            Shown::Open | Shown::Pending { .. } | Shown::Ready { .. }
+        );
     let in_pool = |w: &str| pool.is_none_or(|p| p.iter().any(|x| x == w));
     let pool_lanes: Vec<&String> = worktree_names.iter().filter(|w| in_pool(w)).collect();
     let mut targets = Vec::new();
@@ -507,12 +547,15 @@ pub fn dispatch_menu_targets(
     // Active and review cards belong to their worktree's lane, so they can't go to the
     // backlog (Mark done lives in the Inspector). Finished cards offer only Reopen.
     let in_lane = matches!(card.status, TaskStatus::Active | TaskStatus::Review);
+    let is_ready = card.status == TaskStatus::Ready;
     DispatchMenuModel {
         blocked: blocked && !terminal,
         empty_pool: dispatchable && pool_lanes.is_empty(),
         auto: dispatchable && !pool_lanes.is_empty(),
         targets,
         release: !terminal && card.assigned_to.is_some(),
+        ready: !terminal && !backlog && !is_ready,
+        pending: is_ready.then(|| card.pending.as_deref().and_then(Pending::parse)),
         backlog: if terminal {
             Some(BacklogItem::ReopenFinished)
         } else if backlog {
@@ -739,6 +782,83 @@ mod tests {
             Decision::Invalid,
             "Done is never a target"
         );
+    }
+
+    #[test]
+    fn the_ready_lane_takes_live_cards_out_of_the_backlog() {
+        let ctx = Ctx::new(&[("a", Idle)], &[], &[]);
+        let j = |c: &TaskWithDeps| judge_lane(c, READY_LANE, false, true, &ctx.get());
+        for c in [
+            card(1, TaskStatus::Active, Some("a")),
+            card(2, TaskStatus::Review, Some("a")),
+            card(3, TaskStatus::Open, Some("a")),
+            card(4, TaskStatus::Open, None),
+        ] {
+            assert_eq!(
+                j(&c),
+                Judgement {
+                    decision: Decision::Ready,
+                    reason: None
+                }
+            );
+        }
+        assert_eq!(
+            j(&card(5, TaskStatus::Backlog, None)).reason.as_deref(),
+            Some("#5 is in the backlog; reopen it first")
+        );
+        assert_eq!(
+            j(&card(6, TaskStatus::Ready, None)),
+            Judgement::invalid(None),
+            "already there"
+        );
+        assert_eq!(Decision::Ready.chip_label(), "Ready");
+    }
+
+    #[test]
+    fn a_ready_card_goes_back_out_to_a_worktree_or_to_open() {
+        let c = card(7, TaskStatus::Ready, None);
+        let ctx = Ctx::new(&[("a", Idle)], std::slice::from_ref(&c), &[]);
+        assert_eq!(decide(&c, "a", &ctx), Decision::Dispatch);
+        assert_eq!(
+            judge_lane(&c, OPEN_LANE, false, true, &ctx.get()).decision,
+            Decision::Release
+        );
+    }
+
+    #[test]
+    fn a_card_in_review_goes_to_ready_not_open() {
+        let ctx = Ctx::new(&[], &[], &[]);
+        let c = card(8, TaskStatus::Review, Some("a"));
+        assert_eq!(
+            judge_lane(&c, OPEN_LANE, false, true, &ctx.get())
+                .reason
+                .as_deref(),
+            Some("#8 is in review; move it to Ready or mark it done")
+        );
+    }
+
+    #[test]
+    fn a_ready_cards_menu_dispatches_and_picks_what_it_waits_on() {
+        let mut c = card(9, TaskStatus::Ready, None);
+        c.task.pending = Some("merge".into());
+        let ctx = Ctx::new(&[("a", Idle)], std::slice::from_ref(&c), &[]);
+        let shown = Shown::Ready {
+            from: Some("a".into()),
+            pending: Some("merge".into()),
+        };
+        let m = menu(&c, &shown, &["a"], None, &ctx);
+        assert!(m.auto && !m.ready && !m.release);
+        assert_eq!(m.pending, Some(Some(Pending::Merge)));
+        assert_eq!(m.backlog, Some(BacklogItem::Move));
+        // A live card elsewhere offers Move to Ready and no pending choices.
+        let active = card(10, TaskStatus::Active, Some("a"));
+        let shown = Shown::Active {
+            worktree: Some("a".into()),
+        };
+        let m = menu(&active, &shown, &["a"], None, &ctx);
+        assert!(m.ready && m.pending.is_none() && m.tail_separator());
+        let done = card(11, TaskStatus::Done, None);
+        assert!(!menu(&done, &Shown::Done, &["a"], None, &ctx).ready);
     }
 
     #[test]
@@ -1012,6 +1132,8 @@ mod tests {
             auto: true,
             targets: Vec::new(),
             release: false,
+            ready: true,
+            pending: None,
             backlog: Some(BacklogItem::Move),
             finished: false,
         };

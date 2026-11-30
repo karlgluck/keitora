@@ -29,6 +29,7 @@ mod task_cache;
 
 use std::collections::{BTreeSet, HashMap, HashSet};
 use std::rc::Rc;
+use std::time::{Duration, Instant};
 
 use gpui_kit::SharedString;
 
@@ -36,13 +37,15 @@ use crate::board::dispatch_menu::{
     dispatch_menu_targets, judge_lane, Decision, DispatchMenuModel, Judgement, LaneCtx,
 };
 use crate::board::lanes::{
-    build_lanes, lane_status_text, row_status_text, Lane, LaneKind, DONE_LANE, OPEN_LANE,
+    build_lanes, is_side_lane, lane_status_text, row_status_text, Lane, LaneKind, DONE_LANE,
+    OPEN_LANE, READY_LANE,
 };
 use crate::board::store::task_cache::{tasks_for_project, TaskCache};
 use crate::board::tag_filter::{active_selection, available_tags, filter_tasks_by_tags};
 use keitora_surfaces::card_state::{card_states, sent_ids, CardState as Shown};
 use keitora_surfaces::tasks::{
-    BoardSnapshot, DispatchFailure, Reservation, TaskStatus, TaskWithDeps,
+    follow_pending, watched_pr_urls, BoardSnapshot, DispatchFailure, Pending, PrStatus,
+    Reservation, TaskStatus, TaskWithDeps,
 };
 use keitora_surfaces::{SessionState, WorktreeSession};
 
@@ -75,13 +78,13 @@ pub struct FlyIn {
 #[derive(Clone, Debug, PartialEq)]
 pub struct CardDragState {
     pub id: i64,
-    /// By lane key: every worktree row, `open` and `done`.
+    /// By lane key: every worktree row, `open`, `@ready` and `done`.
     pub decisions: HashMap<String, Decision>,
     /// The lane under the pointer.
     pub over: Option<String>,
 }
 
-/// A side lane (Open or Done) as the board view draws it.
+/// A side lane (Open, Ready or Done) as the board view draws it.
 #[derive(Clone, Debug)]
 pub struct SideLane {
     pub key: SharedString,
@@ -92,7 +95,7 @@ pub struct SideLane {
     pub cards: Cards,
     /// The lane's decision for the card being dragged.
     pub decision: Option<Decision>,
-    /// The dragged card is over this lane (Open only: Done is never a target).
+    /// The dragged card is over this lane (Open or Ready: Done is never a target).
     pub over: bool,
     /// Open only: every tag on the lane's cards (no filter control without any).
     pub tags: Rc<[String]>,
@@ -195,6 +198,8 @@ pub struct BoardChanges {
     pub board: bool,
     /// The Open lane changed.
     pub open: bool,
+    /// The Ready lane changed.
+    pub ready: bool,
     /// The Done lane changed (its cards, or its collapse).
     pub done: bool,
     /// The active project changed: the board must be read again.
@@ -208,6 +213,7 @@ impl BoardChanges {
         self.list |= o.list;
         self.board |= o.board;
         self.open |= o.open;
+        self.ready |= o.ready;
         self.done |= o.done;
         self.project |= o.project;
         self
@@ -218,6 +224,7 @@ impl BoardChanges {
             && !self.list
             && !self.board
             && !self.open
+            && !self.ready
             && !self.done
             && !self.project
     }
@@ -264,8 +271,14 @@ pub struct BoardStore {
     /// Tasks with a claim, release, dispatch or backlog move in flight: a second one is
     /// ignored.
     inflight: HashSet<i64>,
+    /// The live state of the Ready cards' PRs, by URL, as last looked up.
+    pr_statuses: HashMap<String, PrStatus>,
+    /// The PRs last looked up, and when: the same set isn't looked up again sooner than
+    /// [`PR_LOOKUP_GAP`] (each lookup runs `gh`).
+    pr_asked: Option<(Vec<String>, Instant)>,
     // Derived.
     open: Option<SideLane>,
+    ready: Option<SideLane>,
     done: Option<SideLane>,
     rows: Vec<RowProps>,
 }
@@ -354,6 +367,11 @@ impl BoardStore {
         self.open.as_ref()
     }
 
+    /// The Ready lane: paused cards, waiting on a next step.
+    pub fn ready_lane(&self) -> Option<&SideLane> {
+        self.ready.as_ref()
+    }
+
     /// The Done lane, while show done is on.
     pub fn done_lane(&self) -> Option<&SideLane> {
         self.done.as_ref().filter(|_| self.show_done)
@@ -379,6 +397,7 @@ impl BoardStore {
             .iter()
             .map(|r| &r.cards)
             .chain(self.open.iter().map(|l| &l.cards))
+            .chain(self.ready.iter().map(|l| &l.cards))
             .chain(self.done.iter().map(|l| &l.cards))
     }
 
@@ -415,6 +434,7 @@ impl BoardStore {
             self.fly_in = None;
             self.drag = None;
             self.menu = None;
+            self.pr_asked = None;
             // The new project's board isn't read yet, even when the cache seeds it.
             self.loaded_for = None;
         }
@@ -579,8 +599,7 @@ impl BoardStore {
             tasks: &self.tasks,
             sent: &parts.1,
         };
-        let worktree = key != OPEN_LANE && key != DONE_LANE;
-        judge_lane(t, key, worktree, self.in_pool(key), &ctx)
+        judge_lane(t, key, !is_side_lane(key), self.in_pool(key), &ctx)
     }
 
     /// Each lane's decision for dropping `id` (`None` for a task not on the board).
@@ -592,7 +611,7 @@ impl BoardStore {
             .worktree_names
             .iter()
             .map(String::as_str)
-            .chain([OPEN_LANE, DONE_LANE]);
+            .chain([OPEN_LANE, READY_LANE, DONE_LANE]);
         Some(
             keys.map(|k| (k.to_string(), self.judge_with(t, k, &parts).decision))
                 .collect(),
@@ -637,6 +656,11 @@ impl BoardStore {
                     l.over = on;
                     ch.open = true;
                 }
+            } else if k == READY_LANE {
+                if let Some(l) = self.ready.as_mut() {
+                    l.over = on;
+                    ch.ready = true;
+                }
             } else if let Some(r) = self.rows.iter_mut().find(|r| r.key == k) {
                 r.over = on;
                 ch.rows.insert(k);
@@ -678,6 +702,7 @@ impl BoardStore {
         }
         for (lane, changed) in [
             (&mut self.open, &mut ch.open),
+            (&mut self.ready, &mut ch.ready),
             (&mut self.done, &mut ch.done),
         ] {
             if let Some(l) = lane.as_mut() {
@@ -718,6 +743,9 @@ impl BoardStore {
         }
         if let Some(l) = self.open.as_mut() {
             ch.open = patch(&mut l.cards);
+        }
+        if let Some(l) = self.ready.as_mut() {
+            ch.ready = patch(&mut l.cards);
         }
         if let Some(l) = self.done.as_mut() {
             ch.done = patch(&mut l.cards);
@@ -770,6 +798,64 @@ impl BoardStore {
             self.pool.as_deref(),
             &ctx,
         ))
+    }
+
+    // ── Ready cards' PRs ─────────────────────────────────────────────────────
+
+    /// The PRs to look up now, if any: those of the Ready cards waiting on Merge or CI
+    /// Playtest, unless the same set was asked for less than [`PR_LOOKUP_GAP`] before
+    /// `now`. Asking marks them asked at `now`.
+    pub fn pr_lookup(&mut self, now: Instant) -> Option<Vec<String>> {
+        let urls = watched_pr_urls(self.tasks.iter().map(|t| &t.task));
+        if urls.is_empty() {
+            self.pr_asked = None;
+            return None;
+        }
+        if let Some((asked, at)) = &self.pr_asked {
+            if *asked == urls && now.saturating_duration_since(*at) < PR_LOOKUP_GAP {
+                return None;
+            }
+        }
+        self.pr_asked = Some((urls.clone(), now));
+        Some(urls)
+    }
+
+    /// A lookup of `urls` came back with `found` (a PR that couldn't be read is left out,
+    /// and keeps its last state).
+    pub fn set_pr_statuses(&mut self, urls: &[String], found: Vec<PrStatus>) -> BoardChanges {
+        let mut changed = false;
+        for s in found {
+            if urls.contains(&s.url) && self.pr_statuses.get(&s.url) != Some(&s) {
+                self.pr_statuses.insert(s.url.clone(), s);
+                changed = true;
+            }
+        }
+        if changed {
+            self.recompute()
+        } else {
+            BoardChanges::default()
+        }
+    }
+
+    /// The live state of the PR at `url`, as last looked up.
+    #[cfg(test)]
+    pub fn pr_status(&self, url: &str) -> Option<&PrStatus> {
+        self.pr_statuses.get(url)
+    }
+
+    /// The Ready cards whose wait has moved on with their PR (a CI Playtest whose PR
+    /// reached the merge queue now waits on the Merge), with what they wait on now. A
+    /// card with a call in flight is left for the next look.
+    pub fn pending_moves(&self) -> Vec<(i64, Pending)> {
+        self.tasks
+            .iter()
+            .filter(|t| t.status == TaskStatus::Ready && !self.inflight.contains(&t.id))
+            .filter_map(|t| {
+                let status = self.pr_statuses.get(t.pr_url.as_deref()?)?;
+                let pending = t.pending.as_deref().and_then(Pending::parse);
+                follow_pending(pending, status).map(|p| (t.id, p))
+            })
+            .collect()
     }
 
     // ── Tag filter ───────────────────────────────────────────────────────────
@@ -871,9 +957,10 @@ impl BoardStore {
                     let shown = self.shown.get(&t.id).unwrap_or(&open);
                     let state = card_state(t, &c, shown);
                     let fly = fly_for(t, &c);
+                    let pr = t.pr_url.as_deref().and_then(|u| self.pr_statuses.get(u));
                     let content = match old.get(&t.id) {
-                        Some(o) if o.matches(t, state, shown, fly) => Rc::clone(o),
-                        _ => Rc::new(CardContent::new(t, state, shown, fly)),
+                        Some(o) if o.matches_with_pr(t, state, shown, fly, pr) => Rc::clone(o),
+                        _ => Rc::new(CardContent::with_pr(t, state, shown, fly, pr)),
                     };
                     CardView {
                         content,
@@ -897,6 +984,7 @@ impl BoardStore {
             }
         };
         let mut open = None;
+        let mut ready = None;
         let mut done = None;
         let mut pruned = None;
         let mut rows = Vec::with_capacity(lanes.len());
@@ -922,6 +1010,19 @@ impl BoardStore {
                         tags: list(last.map(|l| &l.tags), tags),
                         selected_tags: list(last.map(|l| &l.selected_tags), active),
                         backlog: Some((self.show_backlog, self.backlog.len())),
+                    });
+                }
+                LaneKind::Ready => {
+                    let last = self.ready.as_ref();
+                    ready = Some(SideLane {
+                        key: text(last.map(|l| &l.key), &lane.key),
+                        label: text(last.map(|l| &l.label), &lane.label),
+                        status: text(last.map(|l| &l.status), &lane_status_text(lane)),
+                        count: lane.count,
+                        cards: cards(lane, &lane.tasks, last.map(|l| &l.cards)),
+                        decision: decision(&lane.key),
+                        over: over(&lane.key),
+                        ..SideLane::default()
                     });
                 }
                 LaneKind::Done => {
@@ -967,6 +1068,7 @@ impl BoardStore {
             list: rows.len() != self.rows.len()
                 || rows.iter().zip(&self.rows).any(|(a, b)| a.key != b.key),
             open: open != self.open,
+            ready: ready != self.ready,
             done: done != self.done,
             ..BoardChanges::default()
         };
@@ -976,11 +1078,15 @@ impl BoardStore {
             }
         }
         self.open = open;
+        self.ready = ready;
         self.done = done;
         self.rows = rows;
         ch
     }
 }
+
+/// The least time between two lookups of the same Ready cards' PRs.
+pub const PR_LOOKUP_GAP: Duration = Duration::from_secs(30);
 
 /// A project's board besides its tasks and reservations, cached for a switch back.
 #[derive(Clone, Debug, Default)]
@@ -1119,6 +1225,127 @@ mod tests {
             board_inputs(Some("proj"), false, &[], &[], Some("main")),
             BoardInputs::default()
         );
+    }
+
+    fn ready_task(id: i64, pending: &str, pr: &str) -> TaskWithDeps {
+        let mut t = task(id, TaskStatus::Ready, None);
+        t.task.pending = Some(pending.into());
+        t.task.pr_url = Some(pr.into());
+        t.task.last_worktree = Some("alpha".into());
+        t
+    }
+
+    fn pr(url: &str, merge: &str, ci: &str) -> PrStatus {
+        PrStatus {
+            url: url.into(),
+            merge: merge.into(),
+            ci: ci.into(),
+        }
+    }
+
+    const PR1: &str = "https://github.com/me/proj/pull/1";
+
+    #[test]
+    fn ready_cards_sit_in_the_ready_lane_and_take_drops() {
+        let mut s = loaded(
+            "proj",
+            vec![
+                ready_task(1, "merge", PR1),
+                task(2, TaskStatus::Active, Some("alpha")),
+            ],
+        );
+        let ready = s.ready_lane().unwrap();
+        assert_eq!(ready.cards.iter().map(|c| c.id).collect::<Vec<_>>(), [1]);
+        assert_eq!(&*ready.label, "Ready");
+        assert_eq!(
+            s.shown(1).clone(),
+            Shown::Ready {
+                from: Some("alpha".into()),
+                pending: Some("merge".into()),
+            }
+        );
+        assert_eq!(s.content(1).state.phase, Phase::Ready);
+        s.begin_drag(2).unwrap();
+        assert_eq!(s.decision(2, READY_LANE), Some(Decision::Ready));
+        let ch = s.set_over(Some(READY_LANE.into()));
+        assert!(ch.ready && s.ready_lane().unwrap().over);
+        assert_eq!(
+            s.drop_target(),
+            Some((READY_LANE.into(), Decision::Ready, 2))
+        );
+    }
+
+    #[test]
+    fn ready_prs_are_looked_up_no_sooner_than_the_gap() {
+        let mut s = loaded("proj", vec![ready_task(1, "merge", PR1)]);
+        let t0 = Instant::now();
+        assert_eq!(s.pr_lookup(t0), Some(vec![PR1.to_string()]));
+        assert_eq!(s.pr_lookup(t0 + Duration::from_secs(5)), None);
+        assert_eq!(s.pr_lookup(t0 + PR_LOOKUP_GAP), Some(vec![PR1.to_string()]));
+        // Nothing to watch: nothing to look up.
+        let mut idle = loaded("proj", vec![task(1, TaskStatus::Open, None)]);
+        assert_eq!(idle.pr_lookup(t0), None);
+    }
+
+    #[test]
+    fn a_looked_up_pr_shows_on_its_ready_card() {
+        let mut s = loaded("proj", vec![ready_task(1, "merge", PR1)]);
+        assert_eq!(s.content(1).note.as_deref(), Some("Merge · from @alpha"));
+        let urls = [PR1.to_string()];
+        let ch = s.set_pr_statuses(&urls, vec![pr(PR1, "tests_failing", "no_ci_push")]);
+        assert!(ch.ready);
+        let c = s.content(1);
+        assert_eq!(
+            c.note.as_deref(),
+            Some("Merge · from @alpha · Tests Failing")
+        );
+        assert!(c.note_bad);
+        // The same state again changes nothing.
+        let again = s.set_pr_statuses(&urls, vec![pr(PR1, "tests_failing", "no_ci_push")]);
+        assert!(again.is_empty());
+        assert!(s.pr_status(PR1).is_some());
+    }
+
+    #[test]
+    fn a_pr_lookup_runs_only_with_prs_to_look_up_and_a_failed_one_keeps_the_last() {
+        use crate::board::controller::{BoardDone, BoardIntent};
+        let mut s = loaded("proj", vec![ready_task(1, "merge", PR1)]);
+        assert!(!s.begin(&BoardIntent::PrStatuses { urls: vec![] }).run);
+        let urls = vec![PR1.to_string()];
+        assert!(s.begin(&BoardIntent::PrStatuses { urls: urls.clone() }).run);
+        let ok = BoardDone::PrStatuses(Ok(vec![pr(PR1, "queued", "building")]));
+        s.settle(BoardIntent::PrStatuses { urls: urls.clone() }, ok);
+        let failed = BoardDone::PrStatuses(Err(keitora_surfaces::BackendError::Failed(
+            "gh: offline".into(),
+        )));
+        let f = s.settle(BoardIntent::PrStatuses { urls }, failed);
+        assert!(f.changes.is_empty() && f.notices.is_empty());
+        assert_eq!(s.pr_status(PR1).map(|p| p.merge.as_str()), Some("queued"));
+    }
+
+    #[test]
+    fn a_ci_playtest_whose_pr_is_queued_moves_on_to_merge() {
+        let mut s = loaded(
+            "proj",
+            vec![
+                ready_task(1, "ci_playtest", PR1),
+                ready_task(2, "merge", PR1),
+            ],
+        );
+        assert!(s.pending_moves().is_empty(), "nothing looked up yet");
+        s.set_pr_statuses(&[PR1.to_string()], vec![pr(PR1, "queued", "building")]);
+        assert_eq!(s.pending_moves(), [(1, Pending::Merge)]);
+    }
+
+    impl BoardStore {
+        /// The content of card `id`, wherever it is drawn.
+        fn content(&self, id: i64) -> Rc<CardContent> {
+            self.lanes_cards()
+                .flat_map(|cards| cards.iter())
+                .find(|c| c.id == id)
+                .map(|c| c.content.clone())
+                .unwrap()
+        }
     }
 
     #[test]

@@ -63,6 +63,12 @@ pub enum CardState {
     /// Its agent finished: it waits on a human to review it and mark it done. It keeps its
     /// lane without holding it.
     Review { worktree: Option<String> },
+    /// Paused in the Ready column on a next step: `from` is the worktree it left (dispatching
+    /// it again resumes there), `pending` what it waits on.
+    Ready {
+        from: Option<String>,
+        pending: Option<String>,
+    },
     /// Waits on unfinished tasks.
     Blocked { by: Vec<i64> },
     /// Done or cancelled.
@@ -178,6 +184,10 @@ pub fn card_states(
             },
             TaskStatus::Review => CardState::Review {
                 worktree: t.task.assigned_to.clone(),
+            },
+            TaskStatus::Ready => CardState::Ready {
+                from: t.task.last_worktree.clone(),
+                pending: t.task.pending.clone(),
             },
             TaskStatus::Open if t.is_blocked() => CardState::Blocked {
                 by: t.blocked_by.clone(),
@@ -434,6 +444,31 @@ mod tests {
                 worktree: "a".into(),
                 reason: "pending: next on @a".into(),
                 failure: None,
+            }
+        );
+    }
+
+    /// A Ready card shows the worktree it came from and what it waits on, even when
+    /// something blocks it.
+    #[test]
+    fn a_ready_card_shows_where_it_came_from_and_what_it_waits_on() {
+        let mut t = task(8, TaskStatus::Ready, None, Priority::Normal, vec![2]);
+        t.task.last_worktree = Some("a".into());
+        t.task.pending = Some("merge".into());
+        let states = card_states(
+            &[t],
+            &[],
+            &["a".to_string()],
+            &sessions(&[("a", SessionState::Idle)]),
+            &[],
+            &[],
+            None,
+        );
+        assert_eq!(
+            states[&8],
+            CardState::Ready {
+                from: Some("a".into()),
+                pending: Some("merge".into()),
             }
         );
     }

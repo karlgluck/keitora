@@ -51,7 +51,7 @@ const SCOPE_REMEDIATION: &str = "run `gh auth refresh -s project`";
 /// `C:\…` entries) on `:` would corrupt it. On non-unix we inherit the
 /// already-correct PATH unchanged.
 #[cfg(unix)]
-fn gh_command() -> tokio::process::Command {
+pub(crate) fn gh_command() -> tokio::process::Command {
     let mut cmd = tokio::process::Command::new("gh");
     cmd.no_window();
     // `var_os` + lossy so a non-UTF-8 PATH still augments (rather than dropping the
@@ -69,7 +69,7 @@ fn gh_command() -> tokio::process::Command {
 /// `.no_window()` suppresses the console window Windows would otherwise flash for
 /// every `gh` spawn from the GUI.
 #[cfg(not(unix))]
-fn gh_command() -> tokio::process::Command {
+pub(crate) fn gh_command() -> tokio::process::Command {
     let mut cmd = tokio::process::Command::new("gh");
     cmd.no_window();
     cmd

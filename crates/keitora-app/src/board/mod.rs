@@ -1,5 +1,5 @@
 //! The board (`Board.tsx` and `board/LaneLayout.tsx`): a header (Board, the inline error,
-//! "show done" and "+ New"), then the Open lane, the scrolling worktree
+//! "show done" and "+ New"), then the Open lane, the Ready lane, the scrolling worktree
 //! rows, and the Done lane while show done is on. The current worktree's row (the
 //! rail's selected one) is marked, and scrolled into view when the board is entered or
 //! the rail's selection moves while it shows. A click on a row outside its cards makes
@@ -28,6 +28,14 @@
 //! the selected card) lets the backend pick a pool worktree. **The backlog** shows in
 //! the Open lane while its toggle is on; `b` (or the card menu, or `d, b`) moves the
 //! selected card there or reopens it.
+//!
+//! **Ready** holds cards paused on a next step: a drop there (from a worktree's lane, or
+//! Open), or the menu's "Move to Ready", takes the card off its lane, remembering the
+//! worktree it left, and dispatching it again resumes there. The menu of a Ready card
+//! picks what it waits on. For one waiting on Merge or CI Playtest the card shows its
+//! PR's live state, looked up with `gh` after each board read (no sooner than
+//! [`store::PR_LOOKUP_GAP`] for the same PRs) and every [`PR_TICK`] while the board
+//! shows; a CI Playtest whose PR reaches the merge queue moves on to Merge.
 //!
 //! **Drag** (`DndContext` in `Board.tsx`): a card's `on_drag` picks it up in the store,
 //! which gives every lane its `decide_lane` decision (each row and lane is notified
@@ -73,14 +81,15 @@ mod tests;
 use std::collections::{HashMap, HashSet};
 use std::rc::Rc;
 use std::sync::Arc;
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use crate::board::card_nav::{LaneKind, Move, NavBoard, NavCard, NavLane};
 use crate::board::dispatch_menu::{
     BacklogItem, Decision, DispatchMenuModel, MenuShortcut, AUTO_HINT, AUTO_ITEM, BLOCKED_NOTE,
-    DISPATCH_MENU_LABEL, EMPTY_POOL_NOTE, RELEASE_ITEM,
+    DISPATCH_MENU_LABEL, EMPTY_POOL_NOTE, PENDING_LABEL, PENDING_NONE_ITEM, READY_ITEM,
+    RELEASE_ITEM,
 };
-use crate::board::lanes::{DONE_LANE, OPEN_LANE};
+use crate::board::lanes::{DONE_LANE, OPEN_LANE, READY_LANE};
 use crate::rail::drop::VSpan;
 use crate::theme::color::Rgba;
 use futures::StreamExt;
@@ -92,6 +101,7 @@ use gpui_kit::{
     Focusable, FontWeight, IntoElement, KeyDownEvent, Pixels, Point, Render, Role, ScrollHandle,
     SharedString, StyleRefinement, Subscription, Task, TestSupportExt, WeakEntity, Window,
 };
+use keitora_surfaces::tasks::Pending;
 use keitora_surfaces::SessionState;
 use keitora_surfaces::{Event, Keitora, Tasks};
 
@@ -149,6 +159,9 @@ pub const DISPATCH_TOAST: &str = "board-dispatch";
 pub const DROP_TOAST: &str = "board-drop";
 /// How long a fly-in lasts when the agent never claims the card.
 pub const FLY_IN_TIME: Duration = Duration::from_secs(4);
+/// How often the Ready cards' PRs are looked up again while the board shows, besides
+/// after each board read.
+pub const PR_TICK: Duration = Duration::from_secs(60);
 
 pub struct BoardView {
     store: BoardStore,
@@ -159,9 +172,11 @@ pub struct BoardView {
     state: StateFile,
     rows: HashMap<SharedString, Entity<RowView>>,
     open: Entity<SideLaneView>,
+    ready: Entity<SideLaneView>,
     done: Entity<SideLaneView>,
     /// The side lanes' widths, worked out from their text when they change.
     open_width: Option<f32>,
+    ready_width: Option<f32>,
     done_width: Option<f32>,
     hooks: Rc<CardHooks>,
     focus: FocusHandle,
@@ -209,6 +224,8 @@ pub struct BoardView {
     _inspector_sub: Subscription,
     _rail_sub: Subscription,
     _events: Task<()>,
+    /// Looks the Ready cards' PRs up again every [`PR_TICK`].
+    _pr_tick: Task<()>,
 }
 
 impl BoardView {
@@ -268,10 +285,20 @@ impl BoardView {
             menu_slot.clone(),
             cards_focus.clone(),
         ));
-        let (open, done) = lane_props(&store);
+        let pr_tick = cx.spawn(async move |this, cx| loop {
+            cx.background_executor().timer(PR_TICK).await;
+            if this.update(cx, |b, cx| b.look_up_prs(cx)).is_err() {
+                break;
+            }
+        });
+        let (open, ready, done) = lane_props(&store);
         let open = {
             let (hooks, weak) = (hooks.clone(), weak.clone());
             cx.new(|cx| SideLaneView::new(open, hooks, weak, cx))
+        };
+        let ready = {
+            let (hooks, weak) = (hooks.clone(), weak.clone());
+            cx.new(|cx| SideLaneView::new(ready, hooks, weak, cx))
         };
         let done = {
             let hooks = hooks.clone();
@@ -284,8 +311,10 @@ impl BoardView {
             state,
             rows: HashMap::new(),
             open,
+            ready,
             done,
             open_width: None,
+            ready_width: None,
             done_width: None,
             hooks,
             focus: cx.focus_handle(),
@@ -312,6 +341,7 @@ impl BoardView {
             rail: rail.downgrade(),
             _rail_sub: rail_sub,
             _events: pump,
+            _pr_tick: pr_tick,
         };
         let all = BoardChanges {
             rows: view
@@ -414,6 +444,8 @@ impl BoardView {
     /// Fold an intent's result: notify what changed, raise its toasts, fly a fresh inject
     /// in, and read the board again when asked.
     fn settled(&mut self, intent: BoardIntent, done: BoardDone, cx: &mut Context<Self>) {
+        let read = matches!(intent, BoardIntent::Reload { .. });
+        let looked_up = matches!(intent, BoardIntent::PrStatuses { .. });
         let f = self.store.settle(intent, done);
         self.sync(f.changes, cx);
         for n in f.notices {
@@ -424,6 +456,35 @@ impl BoardView {
         }
         if f.reload {
             self.reload(cx);
+        }
+        if read || looked_up {
+            self.follow_prs(cx);
+        }
+        if read {
+            self.look_up_prs(cx);
+        }
+    }
+
+    /// Look the Ready cards' PRs up, when the board shows and they weren't just looked up.
+    fn look_up_prs(&mut self, cx: &mut Context<Self>) {
+        if !self.shown {
+            return;
+        }
+        if let Some(urls) = self.store.pr_lookup(Instant::now()) {
+            self.act(BoardIntent::PrStatuses { urls }, cx);
+        }
+    }
+
+    /// Move each Ready card whose wait moved on with its PR to what it waits on now.
+    fn follow_prs(&mut self, cx: &mut Context<Self>) {
+        for (id, pending) in self.store.pending_moves() {
+            self.act(
+                BoardIntent::SetPending {
+                    id,
+                    pending: Some(pending),
+                },
+                cx,
+            );
         }
     }
 
@@ -459,16 +520,23 @@ impl BoardView {
         if ch.is_empty() {
             return;
         }
-        if ch.open || ch.done || ch.board {
+        if ch.open || ch.ready || ch.done || ch.board {
             // A lane's width is worked out again only when something it depends on
             // changed: not for a drag's decision or hover, a selection or the menu.
-            let (open, done) = lane_props(&self.store);
+            let (open, ready, done) = lane_props(&self.store);
             let old = self.open.read(cx).props();
             if old != &open {
                 if width_changed(old, &open) {
                     self.open_width = None;
                 }
                 self.open.update(cx, |l, cx| l.set_props(open, cx));
+            }
+            let old = self.ready.read(cx).props();
+            if old != &ready {
+                if width_changed(old, &ready) {
+                    self.ready_width = None;
+                }
+                self.ready.update(cx, |l, cx| l.set_props(ready, cx));
             }
             let old = self.done.read(cx).props();
             if old != &done {
@@ -611,6 +679,17 @@ impl BoardView {
     /// Bring a backlog task back to Open.
     pub fn reopen(&mut self, id: i64, cx: &mut Context<Self>) {
         self.act(BoardIntent::Reopen { id }, cx);
+    }
+
+    /// Pause a task in Ready (off its lane, remembering the worktree), waiting on what
+    /// it waited on.
+    pub fn ready(&mut self, id: i64, cx: &mut Context<Self>) {
+        self.act(BoardIntent::Ready { id, pending: None }, cx);
+    }
+
+    /// Set what a Ready task waits on (`None` clears it).
+    pub fn set_pending(&mut self, id: i64, pending: Option<Pending>, cx: &mut Context<Self>) {
+        self.act(BoardIntent::SetPending { id, pending }, cx);
     }
 
     /// Open a task's PR (a review card's button, the Inspector's link) through the run's
@@ -820,6 +899,9 @@ impl BoardView {
         if s.open_lane().is_some_and(|l| has(&l.cards)) {
             return Some(CardLane::Open);
         }
+        if s.ready_lane().is_some_and(|l| has(&l.cards)) {
+            return Some(CardLane::Ready);
+        }
         if let Some(ix) = s.rows().iter().position(|r| has(&r.cards)) {
             return Some(CardLane::Row(ix));
         }
@@ -832,6 +914,7 @@ impl BoardView {
     fn notify_card(&mut self, id: i64, cx: &mut Context<Self>) {
         match self.lane_of(id) {
             Some(CardLane::Open) => self.open.update(cx, |_, cx| cx.notify()),
+            Some(CardLane::Ready) => self.ready.update(cx, |_, cx| cx.notify()),
             Some(CardLane::Done) => self.done.update(cx, |_, cx| cx.notify()),
             Some(CardLane::Row(ix)) => {
                 let key = &self.store.rows()[ix].key;
@@ -914,6 +997,24 @@ impl BoardView {
         }
     }
 
+    /// "Move to Ready": only if the card can still go there.
+    pub fn menu_ready(&mut self, id: i64, cx: &mut Context<Self>) {
+        if self.store.decision(id, READY_LANE) == Some(Decision::Ready) {
+            self.ready(id, cx);
+        }
+    }
+
+    /// A Ready card's "Waiting on" pick: only while it is still in Ready.
+    pub fn menu_pending(&mut self, id: i64, pending: Option<Pending>, cx: &mut Context<Self>) {
+        let ready = self
+            .store
+            .task(id)
+            .is_some_and(|t| t.status == keitora_surfaces::tasks::TaskStatus::Ready);
+        if ready {
+            self.set_pending(id, pending, cx);
+        }
+    }
+
     /// "Move to backlog", "Reopen from backlog", or a finished card's "Reopen".
     pub fn menu_backlog(&mut self, id: i64, item: BacklogItem, cx: &mut Context<Self>) {
         match item {
@@ -969,6 +1070,7 @@ impl BoardView {
         let s = &self.store;
         let cards = match self.lane_of(id)? {
             CardLane::Open => &s.open_lane()?.cards,
+            CardLane::Ready => &s.ready_lane()?.cards,
             CardLane::Done if s.done_collapsed() => return None,
             CardLane::Done => &s.done_lane()?.cards,
             CardLane::Row(ix) => &s.rows()[ix].cards,
@@ -999,6 +1101,9 @@ impl BoardView {
         let mut lanes = Vec::new();
         if let Some(open) = s.open_lane() {
             lanes.push(side(&open.cards));
+        }
+        if let Some(ready) = s.ready_lane() {
+            lanes.push(side(&ready.cards));
         }
         let first_row = lanes.len();
         for r in s.rows() {
@@ -1088,6 +1193,7 @@ impl BoardView {
     fn reveal(&mut self, id: i64, cx: &mut Context<Self>) {
         let ix = match self.lane_of(id) {
             Some(CardLane::Open) => return self.open.update(cx, |v, cx| v.reveal(id, cx)),
+            Some(CardLane::Ready) => return self.ready.update(cx, |v, cx| v.reveal(id, cx)),
             Some(CardLane::Done) => return self.done.update(cx, |v, cx| v.reveal(id, cx)),
             Some(CardLane::Row(ix)) => ix,
             None => return,
@@ -1140,6 +1246,7 @@ impl BoardView {
             .and_then(|(x, y)| self.geom.target(x, y, self.rows_scroll_y()))
             .and_then(|t| match t {
                 Target::Open => Some(OPEN_LANE.to_string()),
+                Target::Ready => Some(READY_LANE.to_string()),
                 Target::Done => Some(DONE_LANE.to_string()),
                 Target::Row(i) => self.store.rows().get(i).map(|r| r.key.to_string()),
             });
@@ -1213,10 +1320,13 @@ impl BoardView {
         match target {
             Some((key, d, id)) if d.applies_dispatch() => self.dispatch(&key, id, cx),
             Some((_, Decision::Release, id)) => self.release(id, cx),
+            Some((_, Decision::Ready, id)) => self.ready(id, cx),
             Some((key, Decision::Invalid, id)) => {
                 let reason = self.store.judge(id, &key).and_then(|j| j.reason);
                 if let Some(reason) = reason {
-                    let lane = if key == OPEN_LANE || key == DONE_LANE {
+                    let lane = if key == READY_LANE {
+                        "Ready".to_string()
+                    } else if key == OPEN_LANE || key == DONE_LANE {
                         key
                     } else {
                         format!("@{key}")
@@ -1242,9 +1352,9 @@ impl BoardView {
         self.sync(ch, cx);
     }
 
-    /// The columns were laid out (the board body's prepaint): the side lanes and the
-    /// rows area, in that order, as they show.
-    fn record_columns(&mut self, bounds: &[Bounds<Pixels>], open: bool, done: bool) {
+    /// The columns were laid out (the board body's prepaint): Open, Ready, the rows area
+    /// and Done, in that order, as they show.
+    fn record_columns(&mut self, bounds: &[Bounds<Pixels>], open: bool, ready: bool, done: bool) {
         let rect = |b: &Bounds<Pixels>| {
             Rect::new(
                 f32::from(b.left()),
@@ -1255,6 +1365,7 @@ impl BoardView {
         };
         let mut it = bounds.iter();
         self.geom.open = if open { it.next().map(rect) } else { None };
+        self.geom.ready = if ready { it.next().map(rect) } else { None };
         self.geom.rows_view = it.next().map(rect);
         self.geom.done = if done { it.next().map(rect) } else { None };
     }
@@ -1296,6 +1407,10 @@ impl BoardView {
 
     pub fn open_lane(&self) -> &Entity<SideLaneView> {
         &self.open
+    }
+
+    pub fn ready_lane(&self) -> &Entity<SideLaneView> {
+        &self.ready
     }
 
     pub fn geometry(&self) -> &DropGeometry {
@@ -1526,6 +1641,35 @@ fn dispatch_menu(
     if model.tail_separator() {
         menu = menu.separator();
     }
+    if model.ready {
+        let board = board.clone();
+        menu = menu.item(
+            PopupMenuItem::element(move |_, _| {
+                div()
+                    .id(menu_item_id(READY_ITEM))
+                    .w_full()
+                    .flex()
+                    .items_center()
+                    .gap(px(8.))
+                    .text_size(px(11.5))
+                    .text_color(hsla(t.tx2))
+                    .child(
+                        div()
+                            .flex_none()
+                            .size(px(6.))
+                            .rounded_full()
+                            .bg(hsla(t.tx3)),
+                    )
+                    .child(READY_ITEM)
+                    .test_support()
+                    .test_text(READY_ITEM)
+            })
+            .accessibility_label(READY_ITEM)
+            .on_click(move |_, _, cx| {
+                let _ = board.update(cx, |b, cx| b.menu_ready(id, cx));
+            }),
+        );
+    }
     if model.release {
         let board = board.clone();
         menu = menu.item(
@@ -1592,6 +1736,69 @@ fn dispatch_menu(
             }),
         );
     }
+    if let Some(current) = model.pending {
+        menu = pending_choices(menu, current, id, board, t);
+    }
+    menu
+}
+
+/// A Ready card's "Waiting on" choices, the current one checked: every value, then
+/// clearing it.
+fn pending_choices(
+    mut menu: PopupMenu,
+    current: Option<Pending>,
+    id: i64,
+    board: &WeakEntity<BoardView>,
+    t: &'static RailTheme,
+) -> PopupMenu {
+    menu = menu.separator().item(
+        PopupMenuItem::element(move |_, _| {
+            let label = PENDING_LABEL.to_uppercase();
+            div()
+                .text_size(px(10.))
+                .text_color(hsla(t.tx3))
+                .child(label.clone())
+                .test_text(label)
+        })
+        .accessibility_label(PENDING_LABEL.to_uppercase())
+        .accessibility_role(gpui_kit::Role::Heading)
+        .disabled(true),
+    );
+    let choices = Pending::ALL
+        .into_iter()
+        .map(|p| (Some(p), p.label(), p.hint()))
+        .chain([(None, PENDING_NONE_ITEM, "clear what it waits on")]);
+    for (value, label, hint) in choices {
+        let on = value == current;
+        let board = board.clone();
+        let text = if on {
+            format!("{label} ✓")
+        } else {
+            label.to_string()
+        };
+        let name: SharedString = text.clone().into();
+        menu = menu.item(
+            PopupMenuItem::element(move |_, _| {
+                div()
+                    .id(menu_item_id(label))
+                    .w_full()
+                    .flex()
+                    .items_center()
+                    .gap(px(8.))
+                    .text_size(px(11.5))
+                    .text_color(hsla(if on { t.accent_text } else { t.tx2 }))
+                    .child(label)
+                    .children(on.then(|| div().ml_auto().text_size(px(10.)).child("✓")))
+                    .test_support()
+                    .test_text(text.clone())
+            })
+            .accessibility_label(name)
+            .accessibility_description(hint)
+            .on_click(move |_, _, cx| {
+                let _ = board.update(cx, |b, cx| b.menu_pending(id, value, cx));
+            }),
+        );
+    }
     menu
 }
 
@@ -1599,6 +1806,7 @@ fn dispatch_menu(
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum CardLane {
     Open,
+    Ready,
     Done,
     Row(usize),
 }
@@ -1667,15 +1875,19 @@ fn count_chip(n: usize, b: &BoardColors) -> gpui_kit::Div {
         .child(n.to_string())
 }
 
-/// The side lanes' props from the store.
-fn lane_props(s: &BoardStore) -> (LaneProps, LaneProps) {
+/// The side lanes' props from the store: Open, Ready and Done.
+fn lane_props(s: &BoardStore) -> (LaneProps, LaneProps, LaneProps) {
     let empty = |key: &'static str| store::SideLane {
         key: key.into(),
         ..store::SideLane::default()
     };
     (
         LaneProps {
-            lane: s.open_lane().cloned().unwrap_or_else(|| empty("open")),
+            lane: s.open_lane().cloned().unwrap_or_else(|| empty(OPEN_LANE)),
+            collapsed: None,
+        },
+        LaneProps {
+            lane: s.ready_lane().cloned().unwrap_or_else(|| empty(READY_LANE)),
             collapsed: None,
         },
         LaneProps {
@@ -1816,11 +2028,20 @@ impl Render for BoardView {
             .child(new);
 
         let show_open = s.open_lane().is_some();
+        let show_ready = s.ready_lane().is_some();
         let show_done = s.done_lane().is_some();
         let collapsed = s.done_collapsed();
         let measure = WindowMeasure(window);
         let open_width = *self.open_width.get_or_insert_with(|| {
             side_lane_width(&self.open.read(cx).props().lane, false, &measure)
+        });
+        let ready_width = *self.ready_width.get_or_insert_with(|| {
+            let lane = &self.ready.read(cx).props().lane;
+            if lane.cards.is_empty() {
+                lane::READY_EMPTY_WIDTH
+            } else {
+                side_lane_width(lane, false, &measure)
+            }
         });
         let done_width = *self.done_width.get_or_insert_with(|| {
             side_lane_width(&self.done.read(cx).props().lane, collapsed, &measure)
@@ -1830,6 +2051,7 @@ impl Render for BoardView {
         let a11y = crate::a11y::uncached(window, cx);
         let cached = |view: gpui_kit::AnyView, style| crate::a11y::cached_view(view, style, a11y);
         let open = show_open.then(|| cached(self.open.clone().into(), lane_style(open_width)));
+        let ready = show_ready.then(|| cached(self.ready.clone().into(), lane_style(ready_width)));
         let done = show_done.then(|| cached(self.done.clone().into(), lane_style(done_width)));
         let rows: Vec<_> = self
             .store
@@ -1877,7 +2099,7 @@ impl Render for BoardView {
                     .children(rows),
             )
             .test_support();
-        let (has_open, has_done) = (open.is_some(), done.is_some());
+        let (has_open, has_ready, has_done) = (open.is_some(), ready.is_some(), done.is_some());
         let cards_focus = self.cards_focus.clone();
         let inspector_width = if self.inspector.read(cx).collapsed() {
             inspector::COLLAPSED_WIDTH
@@ -1925,7 +2147,7 @@ impl Render for BoardView {
                             // The columns' bounds: the side lanes and the rows area.
                             .on_children_prepainted(move |bounds, _, cx| {
                                 let _ = board.update(cx, |b, cx| {
-                                    b.record_columns(&bounds, has_open, has_done);
+                                    b.record_columns(&bounds, has_open, has_ready, has_done);
                                     b.reveal_current_if_due(cx);
                                 });
                             })
@@ -1938,6 +2160,7 @@ impl Render for BoardView {
                                 b.cards_key(e, window, cx)
                             }))
                             .children(open)
+                            .children(ready)
                             .child(rows)
                             .children(done)
                             .test_support()

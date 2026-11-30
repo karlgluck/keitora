@@ -379,6 +379,41 @@ pub fn backlog_and_reopen(make: Make) {
     );
 }
 
+/// Ready takes a task off its lane, remembering the worktree, and records what it waits
+/// on; a one-click Dispatch sends it back to that worktree. A backlog or done task can't go
+/// there.
+pub fn ready_parks_a_task_and_dispatch_resumes_it(make: Make) {
+    use crate::tasks::Pending;
+    let s = make(&tasks_world().without_server());
+    let b = &s.keitora;
+    block_on(b.tasks.task_ready(3, Some(Pending::Merge))).unwrap();
+    let t = task_of(b, 3);
+    assert_eq!(
+        (
+            t.status,
+            t.assigned_to.as_deref(),
+            t.last_worktree.as_deref(),
+            t.pending.as_deref()
+        ),
+        (TaskStatus::Ready, None, Some("alpha"), Some("merge"))
+    );
+    let patch = crate::tasks::TaskUpdatePatch {
+        pending: Some("ci_playtest".into()),
+        ..Default::default()
+    };
+    block_on(b.tasks.task_update(3, patch)).unwrap();
+    assert_eq!(task_of(b, 3).pending.as_deref(), Some("ci_playtest"));
+    let out = block_on(b.tasks.dispatch_apply("", 3)).unwrap();
+    assert_eq!(out.worktree.as_deref(), Some("alpha"));
+    let t = task_of(b, 3);
+    assert_eq!(
+        (t.status, t.assigned_to.as_deref()),
+        (TaskStatus::Open, Some("alpha"))
+    );
+    assert!(is_invalid(block_on(b.tasks.task_ready(5, None))), "backlog");
+    assert!(is_invalid(block_on(b.tasks.task_ready(4, None))), "done");
+}
+
 /// A human's Mark done finishes another worktree's task, keeping its assignee; Reopen then
 /// puts it back to open, unassigned.
 pub fn mark_done_then_reopen(make: Make) {
@@ -535,6 +570,10 @@ macro_rules! tasks_contract {
             #[test]
             fn backlog_and_reopen() {
                 c::tasks::backlog_and_reopen(&make);
+            }
+            #[test]
+            fn ready_parks_a_task_and_dispatch_resumes_it() {
+                c::tasks::ready_parks_a_task_and_dispatch_resumes_it(&make);
             }
             #[test]
             fn mark_done_then_reopen() {

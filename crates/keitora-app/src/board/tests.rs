@@ -77,7 +77,8 @@ pub(super) struct Shell {
     clip: TempDir,
 }
 
-/// The focus shell in `view`, in a 1280-wide window `height` tall.
+/// The focus shell in `view`, in a 1760-wide window `height` tall (room for the rail, the
+/// Open and Ready lanes, the rows and the inspector).
 pub(super) fn open_shell(
     cx: &mut TestAppContext,
     view: View,
@@ -111,7 +112,7 @@ pub(super) fn open_shell(
             WindowOptions {
                 window_bounds: Some(WindowBounds::Windowed(Bounds {
                     origin: Point::default(),
-                    size: size(px(1600.), px(height)),
+                    size: size(px(1760.), px(height)),
                 })),
                 ..Default::default()
             },

@@ -44,6 +44,8 @@ impl Rect {
 pub struct DropGeometry {
     /// The Open lane's column, when it shows.
     pub open: Option<Rect>,
+    /// The Ready lane's column, when it shows.
+    pub ready: Option<Rect>,
     /// The Done lane's column, when it shows (never a target, but a drop there is one
     /// that does nothing rather than one that missed).
     pub done: Option<Rect>,
@@ -59,6 +61,7 @@ pub struct DropGeometry {
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Target {
     Open,
+    Ready,
     Done,
     /// The worktree row at this index.
     Row(usize),
@@ -101,6 +104,9 @@ impl DropGeometry {
     pub fn target(&self, x: f32, y: f32, scroll_y: f32) -> Option<Target> {
         if self.open.is_some_and(|r| r.contains(x, y)) {
             return Some(Target::Open);
+        }
+        if self.ready.is_some_and(|r| r.contains(x, y)) {
+            return Some(Target::Ready);
         }
         if self.done.is_some_and(|r| r.contains(x, y)) {
             return Some(Target::Done);
@@ -193,6 +199,7 @@ mod tests {
     fn geom() -> DropGeometry {
         DropGeometry {
             open: Some(Rect::new(0.0, 50.0, 240.0, 600.0)),
+            ready: None,
             done: Some(Rect::new(920.0, 50.0, 1160.0, 600.0)),
             rows_view: Some(Rect::new(260.0, 50.0, 900.0, 450.0)),
             rows: vec![
@@ -203,6 +210,18 @@ mod tests {
             ],
             scroll_y: 0.0,
         }
+    }
+
+    #[test]
+    fn the_ready_column_is_a_target_beside_open() {
+        let g = DropGeometry {
+            ready: Some(Rect::new(250.0, 50.0, 490.0, 600.0)),
+            rows_view: Some(Rect::new(500.0, 50.0, 900.0, 450.0)),
+            ..geom()
+        };
+        assert_eq!(g.target(100.0, 300.0, 0.0), Some(Target::Open));
+        assert_eq!(g.target(300.0, 300.0, 0.0), Some(Target::Ready));
+        assert_eq!(g.target(245.0, 300.0, 0.0), None, "the gap between them");
     }
 
     fn at(x: f32, y: f32, scroll: f32) -> Option<Target> {

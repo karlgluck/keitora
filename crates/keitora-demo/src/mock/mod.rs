@@ -48,8 +48,8 @@ use keitora_surfaces::settings::{
 };
 use keitora_surfaces::tasks::{
     BoardSnapshot, ClaimOutcome, ClaimResult, DepNode, DispatchOutcome, DoneResult, LogEntry,
-    Priority, Reservation, Task, TaskDetail, TaskStatus, TaskUpdatePatch, TaskWithDeps,
-    ALREADY_DISPATCHED,
+    Pending, PrStatus, Priority, Reservation, Task, TaskDetail, TaskStatus, TaskUpdatePatch,
+    TaskWithDeps, ALREADY_DISPATCHED,
 };
 use keitora_surfaces::updates::{
     UpdatePhase, UpdateProgress, UpdateProgressEvent, UpdateSnapshot, UpdateStatus,
@@ -171,6 +171,7 @@ pub enum ActionKind {
     TaskRelease,
     TaskBacklog,
     TaskReopen,
+    TaskReady,
     TaskMarkDone,
     TaskAddDep,
     TaskRemoveDep,
@@ -300,6 +301,10 @@ pub enum Action {
     },
     TaskReopen {
         id: i64,
+    },
+    TaskReady {
+        id: i64,
+        pending: Option<Pending>,
     },
     TaskMarkDone {
         id: i64,
@@ -473,6 +478,7 @@ impl Action {
             Action::TaskRelease { .. } => ActionKind::TaskRelease,
             Action::TaskBacklog { .. } => ActionKind::TaskBacklog,
             Action::TaskReopen { .. } => ActionKind::TaskReopen,
+            Action::TaskReady { .. } => ActionKind::TaskReady,
             Action::TaskMarkDone { .. } => ActionKind::TaskMarkDone,
             Action::TaskAddDep { .. } => ActionKind::TaskAddDep,
             Action::TaskRemoveDep { .. } => ActionKind::TaskRemoveDep,
@@ -672,6 +678,8 @@ struct State {
     doctor_reads: u64,
     /// Prompts typed into sessions by dispatches, in order.
     typed: Vec<TypedPrompt>,
+    /// What `pr_statuses` reports, by PR URL (`set_pr_status`); a PR not here can't be read.
+    pr_statuses: BTreeMap<String, PrStatus>,
     /// Injected tasks the agent hasn't claimed yet: ticks left, by `(resolved, id)`.
     claims: BTreeMap<(String, i64), u32>,
     diff: DiffWorld,
@@ -911,6 +919,7 @@ impl State {
             board_reads: 0,
             doctor_reads: 0,
             typed: Vec::new(),
+            pr_statuses: BTreeMap::new(),
             claims: BTreeMap::new(),
             diff: DiffWorld::default(),
             legacy: None,
@@ -2069,6 +2078,14 @@ impl State {
         {
             return Ok(here.to_string());
         }
+        // A card back from Ready resumes on the worktree it left, when that is in the pool.
+        if let Some(last) = t
+            .last_worktree
+            .as_deref()
+            .filter(|w| pool.iter().any(|p| p == w))
+        {
+            return Ok(last.to_string());
+        }
         let tasks: Vec<TaskWithDeps> = p.tasks.iter().flatten().cloned().collect();
         let sent = card_state::sent_ids(&p.reservations);
         let lanes: Vec<PoolLane> = pool
@@ -2156,7 +2173,11 @@ impl State {
             .iter()
             .find(|s| s.worktree == worktree);
         let idle = seam::dispatch_gate(row, live, true, false) == seam::Gate::Go;
-        self.edit_task(i, id, |t| t.task.assigned_to = Some(worktree.to_string()));
+        // A Ready card is reopened as it is reserved.
+        self.edit_task(i, id, |t| {
+            t.task.assigned_to = Some(worktree.to_string());
+            t.task.status = TaskStatus::Open;
+        });
         self.log(i, id, WRITER, "assigned", &format!("to @{worktree}"));
         if !idle {
             self.tasks_changed(i);
@@ -2270,6 +2291,35 @@ impl State {
             t.task.status = TaskStatus::Open;
         });
         self.log(i, id, WRITER, "status_changed", "open");
+        self.tasks_changed(i);
+        Ok(())
+    }
+
+    /// Move task `id` to Ready: off its lane, remembering the worktree it held, waiting on
+    /// `pending` (`None` keeps what it waited on).
+    fn ready(&mut self, id: i64, pending: Option<Pending>) -> BackendResult<()> {
+        let i = self.board_idx()?;
+        let t = self.task(i, id)?;
+        if let Some(why) = rules::ready_refusal(id, t.status.as_str()) {
+            return Err(BackendError::Invalid(why));
+        }
+        let from = t.assigned_to.clone();
+        self.edit_task(i, id, |t| {
+            let t = &mut t.task;
+            if let Some(w) = t.assigned_to.take() {
+                t.last_worktree = Some(w);
+            }
+            t.status = TaskStatus::Ready;
+            if let Some(p) = pending {
+                t.pending = Some(p.as_str().to_string());
+            }
+        });
+        self.forget_dispatch(i, id);
+        let detail = match from {
+            Some(w) => format!("ready (from @{w})"),
+            None => "ready".to_string(),
+        };
+        self.log(i, id, WRITER, "status_changed", &detail);
         self.tasks_changed(i);
         Ok(())
     }
@@ -2480,6 +2530,9 @@ impl State {
             return Err(BackendError::Invalid(why));
         }
         self.found(i, id)?;
+        if let Some(why) = patch.pending.as_deref().and_then(rules::pending_refusal) {
+            return Err(BackendError::Invalid(why));
+        }
         let fields = patch.fields().join(", ");
         self.edit_task(i, id, |t| {
             let t = &mut t.task;
@@ -2500,6 +2553,9 @@ impl State {
             }
             if let Some(v) = patch.pr_url {
                 t.pr_url = Some(v);
+            }
+            if let Some(v) = patch.pending {
+                t.pending = Some(v).filter(|p| !p.is_empty());
             }
             if let Some(v) = patch.tags {
                 t.tags = v;
@@ -3805,6 +3861,14 @@ impl Demo {
     /// Every prompt a dispatch typed into a session, in order.
     pub fn typed_prompts(&self) -> Vec<TypedPrompt> {
         self.inner.lock().typed.clone()
+    }
+
+    /// What `pr_statuses` reports for the PR at `status.url` from now on.
+    pub fn set_pr_status(&self, status: PrStatus) {
+        self.inner
+            .lock()
+            .pr_statuses
+            .insert(status.url.clone(), status);
     }
 
     /// The board's agent hook: the worktree a task is reserved to claims it, as its

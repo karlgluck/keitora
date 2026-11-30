@@ -1,8 +1,8 @@
 //! The Tasks Surface: the active project's task board.
 
 use crate::tasks::{
-    BoardSnapshot, ClaimResult, DispatchOutcome, DoneResult, Priority, Task, TaskDetail,
-    TaskUpdatePatch,
+    BoardSnapshot, ClaimResult, DispatchOutcome, DoneResult, Pending, PrStatus, Priority, Task,
+    TaskDetail, TaskUpdatePatch,
 };
 use crate::ActiveTask;
 use crate::BackendFuture;
@@ -74,6 +74,14 @@ pub trait Tasks: Send + Sync {
     /// Bring a backlog, done or cancelled task back to `open`, unassigned. Refused for any
     /// other task (release it instead).
     fn task_reopen(&self, id: i64) -> BackendFuture<()>;
+    /// Move a task to Ready: off its lane (the worktree it held is kept as its
+    /// `last_worktree`, where dispatching it again resumes), waiting on `pending` (`None`
+    /// keeps what it waited on). Refused for a backlog, done or cancelled task.
+    fn task_ready(&self, id: i64, pending: Option<Pending>) -> BackendFuture<()>;
+    /// The live state of each pull request in `urls` (its merge state and the build of its
+    /// latest `[ci]` push), read with `gh` off the backend's worker. A PR that can't be read
+    /// is left out, so one bad link doesn't hide the rest.
+    fn pr_statuses(&self, urls: Vec<String>) -> BackendFuture<Vec<PrStatus>>;
     /// A human's Mark done from the board or the Inspector: finish the task whoever holds
     /// it, keeping its assignee as the record of who did the work, with the open tasks that
     /// no longer wait on anything. The app acts, never the CLI, so the agent-session

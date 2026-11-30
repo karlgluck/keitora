@@ -514,6 +514,17 @@ pub struct PoolLane {
     pub last_dispatched: Option<String>,
 }
 
+/// Pure: the worktree a task last left for Ready, when it is one of the pool `lanes`, so
+/// dispatching the task again resumes there (queued if the lane is busy) rather than
+/// wherever [`pick_worktree`] would send it.
+pub fn resume_worktree<'a>(task: &Task, lanes: &'a [PoolLane]) -> Option<&'a str> {
+    let last = task.last_worktree.as_deref()?;
+    lanes
+        .iter()
+        .map(|l| l.worktree.as_str())
+        .find(|w| *w == last)
+}
+
 /// Pure: auto-pick a worktree for a one-click Dispatch from the pool `lanes` (in
 /// config order). A free lane with an empty queue wins, least recently dispatched
 /// first (never-dispatched before any); otherwise the lane with the shortest queue,
@@ -535,7 +546,8 @@ pub fn pick_worktree(lanes: &[PoolLane]) -> Option<&PoolLane> {
 
 /// Pure: the lane a one-click Dispatch of `task` goes to, from the pool `lanes` (in config
 /// order): a card already pending on a pool lane stays there (Dispatch on it retries that
-/// lane); otherwise [`pick_worktree`]. `None` when the pool is empty.
+/// lane); a card back from Ready resumes on the worktree it left ([`resume_worktree`]);
+/// otherwise [`pick_worktree`]. `None` when the pool is empty.
 pub fn auto_pick(task: &TaskWithDeps, lanes: &[PoolLane]) -> Option<String> {
     let here = task
         .task
@@ -543,7 +555,8 @@ pub fn auto_pick(task: &TaskWithDeps, lanes: &[PoolLane]) -> Option<String> {
         .as_deref()
         .filter(|_| task.task.status == "open")
         .filter(|a| lanes.iter().any(|l| l.worktree == *a));
-    here.map(str::to_string)
+    here.or_else(|| resume_worktree(&task.task, lanes))
+        .map(str::to_string)
         .or_else(|| pick_worktree(lanes).map(|l| l.worktree.clone()))
 }
 
@@ -598,6 +611,17 @@ pub fn dispatch_failures(tasks: &[TaskWithDeps], log: &[DispatchLogEntry]) -> Ve
 mod tests {
     use super::*;
 
+    #[test]
+    fn resume_worktree_prefers_the_last_worktree_in_the_pool() {
+        let pool = vec![pool("alpha", true, 0, None), pool("bravo", false, 3, None)];
+        let mut t = task();
+        assert_eq!(resume_worktree(&t, &pool), None);
+        t.last_worktree = Some("bravo".to_string());
+        assert_eq!(resume_worktree(&t, &pool), Some("bravo"));
+        t.last_worktree = Some("charlie".to_string());
+        assert_eq!(resume_worktree(&t, &pool), None);
+    }
+
     fn task() -> Task {
         Task {
             id: 19,
@@ -610,6 +634,8 @@ mod tests {
             tags: vec![],
             branch: Some("llm/user/keitora/0019".to_string()),
             pr_url: None,
+            pending: None,
+            last_worktree: None,
             created_at: "2026-06-21".to_string(),
             updated_at: "2026-06-21".to_string(),
         }
@@ -1335,5 +1361,16 @@ mod tests {
         let free = lane_card(5, "open", None, "normal");
         assert_eq!(auto_pick(&free, &lanes).as_deref(), Some("bravo"));
         assert_eq!(auto_pick(&free, &[]), None);
+    }
+
+    #[test]
+    fn auto_pick_resumes_a_ready_card_on_the_worktree_it_left() {
+        let lanes = vec![pool("alpha", true, 0, None), pool("bravo", false, 3, None)];
+        let mut back = lane_card(5, "ready", None, "normal");
+        back.task.last_worktree = Some("bravo".to_string());
+        // Busy and queued, but it is where the work is.
+        assert_eq!(auto_pick(&back, &lanes).as_deref(), Some("bravo"));
+        back.task.last_worktree = Some("charlie".to_string());
+        assert_eq!(auto_pick(&back, &lanes).as_deref(), Some("alpha"));
     }
 }

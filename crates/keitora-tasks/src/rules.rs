@@ -37,7 +37,8 @@ pub fn claim_refusal(
 }
 
 /// Why task `id` may not be reserved to `worktree` (a dispatch's assign), in the store's
-/// order: held by another worktree, blocked, not `open`.
+/// order: held by another worktree, blocked, not `open` or `ready` (a `ready` task is
+/// reopened as it is reserved).
 pub fn reserve_refusal(
     id: i64,
     status: &str,
@@ -51,10 +52,27 @@ pub fn reserve_refusal(
     if let Some(why) = blocked_refusal(id, blocked_by) {
         return Some(why);
     }
-    if status != "open" {
+    if status != "open" && status != "ready" {
         return Some(format!("task #{id} is not open (it is {status})"));
     }
     None
+}
+
+/// Why `pending` is no value a task may wait on (`""`, which clears it, is fine).
+pub fn pending_refusal(pending: &str) -> Option<String> {
+    (!pending.is_empty() && !crate::PENDING.contains(&pending)).then(|| {
+        format!(
+            "unknown pending '{pending}' (expected one of: {})",
+            crate::PENDING.join(", ")
+        )
+    })
+}
+
+/// Why task `id` in `status` may not move to Ready: only work not yet finished (open,
+/// active, in review, or already ready) can pause there.
+pub fn ready_refusal(id: i64, status: &str) -> Option<String> {
+    (!matches!(status, "open" | "active" | "review" | "ready"))
+        .then(|| format!("task #{id} cannot be moved to Ready (it is {status})"))
 }
 
 /// Why task `id` in `status` may not be released: a done, cancelled or backlog task has
@@ -231,6 +249,7 @@ mod tests {
             );
         }
         assert_eq!(reserve_refusal(7, "open", None, &[], "alpha"), None);
+        assert_eq!(reserve_refusal(7, "ready", None, &[], "alpha"), None);
         // Already reserved to the same worktree is no refusal.
         assert_eq!(
             reserve_refusal(7, "open", Some("alpha"), &[], "alpha"),
@@ -244,6 +263,26 @@ mod tests {
             reserve_refusal(7, "active", None, &[2], "alpha").as_deref(),
             Some("task #7 is blocked by: #2")
         );
+    }
+
+    #[test]
+    fn pending_takes_the_known_values_or_empty() {
+        assert_eq!(pending_refusal(""), None);
+        assert_eq!(pending_refusal("ci_playtest"), None);
+        assert!(pending_refusal("lunch").is_some_and(|m| m.starts_with("unknown pending 'lunch'")));
+    }
+
+    #[test]
+    fn only_unfinished_work_moves_to_ready() {
+        for status in ["open", "active", "review", "ready"] {
+            assert_eq!(ready_refusal(3, status), None);
+        }
+        for status in ["backlog", "done", "cancelled"] {
+            assert_eq!(
+                ready_refusal(3, status),
+                Some(format!("task #3 cannot be moved to Ready (it is {status})"))
+            );
+        }
     }
 
     #[test]

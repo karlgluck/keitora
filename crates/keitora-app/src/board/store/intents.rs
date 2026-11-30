@@ -60,11 +60,20 @@ impl BoardStore {
             BoardIntent::Claim { .. } if self.inputs.actor.is_none() => {
                 return BoardBegun::default();
             }
+            // A lookup holds no task; one with nothing to look up doesn't run.
+            BoardIntent::PrStatuses { urls } => {
+                return BoardBegun {
+                    run: !urls.is_empty(),
+                    ..BoardBegun::default()
+                };
+            }
             BoardIntent::Claim { id, .. }
             | BoardIntent::Release { id }
             | BoardIntent::Dispatch { id, .. }
             | BoardIntent::Backlog { id }
-            | BoardIntent::Reopen { id } => *id,
+            | BoardIntent::Reopen { id }
+            | BoardIntent::Ready { id, .. }
+            | BoardIntent::SetPending { id, .. } => *id,
         };
         // A second call for a task while one is in flight is ignored.
         if !self.inflight.insert(id) {
@@ -140,6 +149,22 @@ impl BoardStore {
             (BoardIntent::Reopen { id }, BoardDone::Reopened(r)) => {
                 self.inflight.remove(&id);
                 self.moved(r, format!("Reopened #{id}"), &mut f);
+            }
+            (BoardIntent::Ready { id, .. }, BoardDone::Readied(r)) => {
+                self.inflight.remove(&id);
+                self.moved(r, format!("Moved #{id} to Ready"), &mut f);
+            }
+            (BoardIntent::SetPending { id, .. }, BoardDone::PendingSet(r)) => {
+                self.inflight.remove(&id);
+                match r {
+                    Ok(()) => f.reload = true,
+                    Err(e) => self.action_failed(None, &e, &mut f),
+                }
+            }
+            // A lookup that failed leaves the last states up (`gh` may be briefly away):
+            // it falls to the catch-all below.
+            (BoardIntent::PrStatuses { urls }, BoardDone::PrStatuses(Ok(list))) => {
+                f.changes = self.set_pr_statuses(&urls, list);
             }
             // A result never meets another intent's kind (the controller pairs them).
             _ => {}

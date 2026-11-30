@@ -435,6 +435,7 @@ fn status_color(s: TaskStatus, t: &RailTheme) -> Hsla {
         TaskStatus::Open => t.tx3,
         TaskStatus::Active => t.accent,
         TaskStatus::Review => t.waiting,
+        TaskStatus::Ready => t.normal,
         TaskStatus::Backlog | TaskStatus::Cancelled => t.offline,
         TaskStatus::Done => t.idle,
     })

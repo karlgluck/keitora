@@ -1,8 +1,9 @@
 //! The live Tasks Surface.
 
+use futures::FutureExt;
 use keitora_surfaces::tasks::{
-    BoardSnapshot, ClaimResult, DispatchOutcome, DoneResult, Priority, Task, TaskDetail,
-    TaskUpdatePatch,
+    BoardSnapshot, ClaimResult, DispatchOutcome, DoneResult, Pending, PrStatus, Priority, Task,
+    TaskDetail, TaskUpdatePatch,
 };
 use keitora_surfaces::{ActiveTask, BackendFuture};
 
@@ -111,6 +112,28 @@ impl keitora_surfaces::Tasks for Exec {
 
     fn task_reopen(&self, id: i64) -> BackendFuture<()> {
         self.write(move |s| tasks::task_reopen(s, id))
+    }
+
+    fn task_ready(&self, id: i64, pending: Option<Pending>) -> BackendFuture<()> {
+        self.write(move |s| tasks::task_ready(s, id, pending))
+    }
+
+    /// Each lookup runs `gh` over the network, so the batch runs on a thread of its own,
+    /// never the worker every board read and write waits on.
+    fn pr_statuses(&self, urls: Vec<String>) -> BackendFuture<Vec<PrStatus>> {
+        let (tx, rx) = futures::channel::oneshot::channel();
+        let spawned = std::thread::Builder::new()
+            .name("keitora-pr-status".into())
+            .spawn(move || {
+                let _ = tx.send(tasks::pr_statuses(&urls));
+            });
+        async move {
+            if spawned.is_err() {
+                return Ok(Vec::new());
+            }
+            Ok(rx.await.unwrap_or_default())
+        }
+        .boxed()
     }
 
     fn task_mark_done(&self, id: i64) -> BackendFuture<DoneResult> {

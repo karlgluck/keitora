@@ -137,6 +137,7 @@ keitora task new "Fix pause menu"   # add a task
 keitora task claim <id>             # take a task for this worktree
 keitora task review <id> --pr <url> # hand finished work over for review
 keitora task update <id> --pr <url> # set or change the task's PR
+keitora task ready <id> --pending merge  # pause it in Ready until its next step is done
 keitora task done <id>              # mark it done after review, and see what it unblocked
 ```
 
@@ -166,6 +167,17 @@ An agent finishes by pushing its branch, opening a PR and running `task review` 
 branch and PR, until a human marks it done in the Inspector or with `task done`.
 `task reopen` brings a done task back to open. Inside an agent session
 `task done` refuses without `--force`, so a habit or an old prompt can't skip the review.
+
+A task whose work in its worktree is paused on a next step goes to **Ready**: drag its card from
+the worktree onto the Ready column, use **Move to Ready** in the card menu, or run `task ready`.
+Ready remembers the worktree the task came from, and dispatching the task again sends it back there
+when that worktree is in the dispatch pool. A Ready task's **pending** field says what it waits on:
+Planning, Implementation, Merge, CI Playtest, Editor Playtest, Quiet Machine or Unblocking (pick it
+under **Waiting on** in the Ready card's menu, or `task update <id> --pending <value>`). While it waits on Merge or CI Playtest and has
+a PR, the card shows the PR's merge state (Tests Failing, Tests Running, Ready to Merge, Conflicted,
+Queued, Merged) or the build from its latest `[ci]` push (Building, Build Available), read with `gh`
+when the board refreshes (at most every 30 seconds) and every minute while it shows. A CI Playtest whose PR reaches the merge queue moves on to Merge by
+itself. The GitHub task backend stores `pending` but can't move tasks to Ready yet.
 
 If `keitora` isn't on your `PATH`, the app offers to install it for you.
 

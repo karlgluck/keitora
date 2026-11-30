@@ -38,8 +38,8 @@ use keitora_core::session::SessionKey;
 use keitora_core::transfer::PaneError;
 use keitora_surfaces::rules::{dispatch_gate, Gate};
 use keitora_surfaces::tasks::{
-    BoardSnapshot, ClaimOutcome, ClaimResult, DispatchOutcome, DoneResult, Priority, Task,
-    TaskDetail, TaskUpdatePatch, ALREADY_DISPATCHED,
+    BoardSnapshot, ClaimOutcome, ClaimResult, DispatchOutcome, DoneResult, Pending, PrStatus,
+    Priority, Task, TaskDetail, TaskUpdatePatch, ALREADY_DISPATCHED,
 };
 use keitora_surfaces::ActiveTask;
 use keitora_surfaces::{BackendError, APP_ACTOR};
@@ -339,6 +339,7 @@ pub(crate) fn task_update(
         status: patch.status.map(|st| st.as_str().to_string()),
         branch: patch.branch,
         pr_url: patch.pr_url,
+        pending: patch.pending,
         tags: patch.tags,
     };
     if upd.is_empty() {
@@ -409,6 +410,30 @@ pub(crate) fn task_backlog(s: &State, id: i64) -> Result<(), BackendError> {
         let _ = block_on(store.dispatch_log_add(id, &lane, "released", "moved to the backlog"));
     }
     Ok(())
+}
+
+/// Move a task to Ready as the app: off its lane (recorded in the audit trail, so a "sent"
+/// mark never outlives it), the lane kept as where dispatching it again resumes.
+pub(crate) fn task_ready(s: &State, id: i64, pending: Option<Pending>) -> Result<(), BackendError> {
+    let (store, _) = s.writable_store()?;
+    let lane = block_on(store.require(id)).map_err(err)?.assigned_to;
+    block_on(store.ready(id, APP_ACTOR, pending.map(Pending::as_str))).map_err(err)?;
+    if let Some(lane) = lane {
+        let _ = block_on(store.dispatch_log_add(id, &lane, "released", "moved to Ready"));
+    }
+    Ok(())
+}
+
+/// Each PR's live state, looked up with `gh`; one that can't be read is left out.
+pub(crate) fn pr_statuses(urls: &[String]) -> Vec<PrStatus> {
+    keitora_tasks::pr_status::fetch_all_blocking(urls)
+        .into_iter()
+        .map(|s| PrStatus {
+            url: s.url,
+            merge: s.merge.to_string(),
+            ci: s.ci.to_string(),
+        })
+        .collect()
 }
 
 /// Bring a backlog, done or cancelled task back to `open`, unassigned. Refused (in the

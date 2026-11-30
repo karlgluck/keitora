@@ -2,8 +2,8 @@
 
 use futures::future::{self, FutureExt};
 use keitora_surfaces::tasks::{
-    BoardSnapshot, ClaimResult, DispatchOutcome, DoneResult, Priority, Task, TaskDetail,
-    TaskUpdatePatch,
+    BoardSnapshot, ClaimResult, DispatchOutcome, DoneResult, Pending, PrStatus, Priority, Task,
+    TaskDetail, TaskUpdatePatch,
 };
 use keitora_surfaces::{ActiveTask, BackendError, BackendFuture, Tasks};
 
@@ -148,6 +148,20 @@ impl Tasks for Demo {
 
     fn task_reopen(&self, id: i64) -> BackendFuture<()> {
         self.act(Action::TaskReopen { id }, move |st| st.reopen(id))
+    }
+
+    fn task_ready(&self, id: i64, pending: Option<Pending>) -> BackendFuture<()> {
+        self.act(Action::TaskReady { id, pending }, move |st| {
+            st.ready(id, pending)
+        })
+    }
+
+    fn pr_statuses(&self, urls: Vec<String>) -> BackendFuture<Vec<PrStatus>> {
+        self.read(move |st| {
+            urls.iter()
+                .filter_map(|u| st.pr_statuses.get(u).cloned())
+                .collect()
+        })
     }
 
     fn task_mark_done(&self, id: i64) -> BackendFuture<DoneResult> {

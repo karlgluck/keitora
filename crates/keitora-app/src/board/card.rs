@@ -3,18 +3,20 @@
 //! the row's height) for the worktree rows.
 //!
 //! Every card shows one state (`keitora_surfaces::card_state`): open, backlog, pending
-//! (with why it waits, or why its last send failed), sent, active, review, blocked or
-//! done, as a chip in its head and, for a pending card, a note under its title (a card in
-//! review shows its branch there instead). A card pending or
+//! (with why it waits, or why its last send failed), sent, active, review, ready, blocked
+//! or done, as a chip in its head and, for a pending card, a note under its title (a card
+//! in review shows its branch there instead; a Ready card what it waits on, the worktree it
+//! came from and, waiting on Merge or CI Playtest, its PR's live state). A card pending or
 //! sent on its row is reserved (a dashed rail and border, the priority as a dot); a sent
 //! one gets the brighter accent, a failed one the urgent border. Its actions are what its
 //! state allows: Dispatch (one click, the backend picks a pool worktree) and Claim on an
 //! open card, Retry on a failed one, Release on a reserved one (on hover unless it
-//! failed), Reopen on a backlog card, and a card in review's PR, when it has one. Mark done
+//! failed), Reopen on a backlog card, Dispatch on a Ready card (back to the worktree it
+//! left), and a card in review's or Ready card's PR, when it has one. Mark done
 //! lives in the Inspector, not on the card. Buttons stop the press, so they never select
 //! the card or start a drag.
 //!
-//! A card that isn't terminal (nor in the backlog or in review) is a drag source (GPUI's
+//! A card that isn't terminal (nor in the backlog) is a drag source (GPUI's
 //! `on_drag`, lifting a [`CardPreview`]). Every card has a caret that opens its menu:
 //! "Dispatch to…"; a done or cancelled card's offers only Reopen. While dragged a card
 //! stays in place at 40%. The open menu is drawn by the card that owns it, anchored under
@@ -29,6 +31,7 @@
 //! menu is open, or the card is selected), the tags are one element ([`Chips`]), and a
 //! compact card takes its width from its text, measured once, so layout never has to.
 
+use std::borrow::Cow;
 use std::cell::{Cell, RefCell};
 use std::ops::Deref;
 use std::rc::Rc;
@@ -46,7 +49,9 @@ use gpui_kit::{
     TextRun, Window,
 };
 use keitora_surfaces::card_state::CardState as Shown;
-use keitora_surfaces::tasks::{Priority, TaskStatus, TaskWithDeps};
+use keitora_surfaces::tasks::{
+    pr_status_line, Pending, PrStatus, Priority, TaskStatus, TaskWithDeps,
+};
 
 use super::store::FlyIn;
 use super::test_text;
@@ -87,6 +92,8 @@ pub enum Phase {
     Active,
     /// Its agent finished; a human reviews it and marks it done.
     Review,
+    /// Paused in Ready on a next step.
+    Ready,
     Blocked,
     Done,
 }
@@ -103,6 +110,7 @@ impl Phase {
             Shown::Sent { .. } => Phase::Sent,
             Shown::Active { .. } => Phase::Active,
             Shown::Review { .. } => Phase::Review,
+            Shown::Ready { .. } => Phase::Ready,
             Shown::Blocked { .. } => Phase::Blocked,
             Shown::Done => Phase::Done,
         }
@@ -129,7 +137,8 @@ pub struct CardState {
     pub release: bool,
     /// It has the menu caret (every card: a finished one's menu offers Reopen).
     pub caret: bool,
-    /// Neither terminal, in the backlog nor in review: it can be dragged.
+    /// Neither terminal nor in the backlog: it can be dragged (a card in review only to
+    /// Ready).
     pub drag: bool,
 }
 
@@ -155,22 +164,22 @@ pub fn card_state(t: &TaskWithDeps, c: &CardContext, shown: &Shown) -> CardState
         _ => false,
     };
     let backlog = phase == Phase::Backlog;
-    // A card in review keeps its lane until a human marks it done: it stays put.
-    let review = phase == Phase::Review;
     let free = !on_lane && !backlog && open && !t.is_blocked();
+    // A Ready card dispatches again (to the worktree it left, when that is in the pool).
+    let resumable = phase == Phase::Ready && !t.is_blocked();
     CardState {
         phase,
         open,
         terminal,
         reserved: on_lane,
         emphasized: on_lane && phase == Phase::Sent,
-        dispatch: free && phase == Phase::Open && c.can_dispatch,
+        dispatch: ((free && phase == Phase::Open) || resumable) && c.can_dispatch,
         retry: on_lane && phase == Phase::Failed,
         reopen: backlog,
         claim: free && c.actor,
         release: on_lane,
         caret: true,
-        drag: !terminal && !backlog && !review,
+        drag: !terminal && !backlog,
     }
 }
 
@@ -206,6 +215,15 @@ pub fn state_chip(shown: &Shown) -> Option<(&'static str, String)> {
             "backlog",
             "hidden from dispatch; reopen it to work on it".to_string(),
         )),
+        Shown::Ready { from, .. } => Some((
+            "ready",
+            match from {
+                Some(w) => {
+                    format!("paused; dispatching it resumes on @{w} when that is in the pool")
+                }
+                None => "paused until its next step is done".to_string(),
+            },
+        )),
         _ => None,
     }
 }
@@ -220,19 +238,44 @@ pub fn pending_note(shown: &Shown) -> Option<&str> {
     }
 }
 
-/// The line under a card's title: a pending card's [`pending_note`], or the branch of a
-/// card in review (what the reviewer looks at).
-pub fn card_note<'a>(t: &'a TaskWithDeps, shown: &'a Shown) -> Option<&'a str> {
+/// The line under a card's title: a pending card's [`pending_note`], the branch of a card
+/// in review (what the reviewer looks at), or a Ready card's [`ready_note`].
+pub fn card_note<'a>(
+    t: &'a TaskWithDeps,
+    shown: &'a Shown,
+    pr: Option<&PrStatus>,
+) -> Option<Cow<'a, str>> {
     match shown {
-        Shown::Review { .. } => t.branch.as_deref(),
-        _ => pending_note(shown),
+        Shown::Review { .. } => t.branch.as_deref().map(Cow::Borrowed),
+        Shown::Ready { .. } => ready_note(shown, pr).map(|(n, _)| Cow::Owned(n)),
+        _ => pending_note(shown).map(Cow::Borrowed),
     }
 }
 
-/// The PR a card in review links to (a cleared one, `""`, is none).
+/// A Ready card's line: what it waits on, the worktree it came from, and its PR's live
+/// state for that wait (Merge or CI Playtest), e.g. "Merge · from @alpha · Tests Failing".
+/// The flag is set when the PR's state needs a human.
+pub fn ready_note(shown: &Shown, pr: Option<&PrStatus>) -> Option<(String, bool)> {
+    let Shown::Ready { from, pending } = shown else {
+        return None;
+    };
+    let pending = pending.as_deref().and_then(Pending::parse);
+    let mut parts = vec![pending.map_or("waiting on…", Pending::label).to_string()];
+    if let Some(w) = from {
+        parts.push(format!("from @{w}"));
+    }
+    let line = pr.and_then(|s| pr_status_line(pending, s));
+    let bad = line.as_ref().is_some_and(|(_, bad)| *bad);
+    if let Some((text, _)) = line {
+        parts.push(text);
+    }
+    Some((parts.join(" · "), bad))
+}
+
+/// The PR a card in review or in Ready links to (a cleared one, `""`, is none).
 fn review_pr<'a>(t: &'a TaskWithDeps, shown: &Shown) -> Option<&'a str> {
     match shown {
-        Shown::Review { .. } => t.pr_url.as_deref().filter(|u| !u.is_empty()),
+        Shown::Review { .. } | Shown::Ready { .. } => t.pr_url.as_deref().filter(|u| !u.is_empty()),
         _ => None,
     }
 }
@@ -245,6 +288,7 @@ fn chip_kind(phase: Phase) -> &'static str {
         Phase::Sent => "sent",
         Phase::Active => "active",
         Phase::Review => "review",
+        Phase::Ready => "ready",
         Phase::Backlog => "backlog",
         Phase::Open | Phase::Blocked | Phase::Done => "state",
     }
@@ -297,8 +341,11 @@ pub struct CardContent {
     /// The state chip and its tooltip.
     pub chip: Option<(SharedString, SharedString)>,
     /// A pending card's note: why it waits, or why its send failed; a card in review's
-    /// branch.
+    /// branch; a Ready card's wait.
     pub note: Option<SharedString>,
+    /// The note says something needs a human (a Ready card's PR is failing or
+    /// conflicted).
+    pub note_bad: bool,
     /// A card in review's PR, opened by its PR button.
     pub pr_url: Option<SharedString>,
     /// The worktree this card was just injected into, and its line ("sent → @wt", while
@@ -311,7 +358,20 @@ pub struct CardContent {
 }
 
 impl CardContent {
+    /// [`Self::with_pr`] with no PR state known.
+    #[cfg(test)]
     pub fn new(t: &TaskWithDeps, state: CardState, shown: &Shown, fly_in: Option<&str>) -> Self {
+        Self::with_pr(t, state, shown, fly_in, None)
+    }
+
+    /// A card's content, with the live state of its PR, which a Ready card shows.
+    pub fn with_pr(
+        t: &TaskWithDeps,
+        state: CardState,
+        shown: &Shown,
+        fly_in: Option<&str>,
+        pr: Option<&PrStatus>,
+    ) -> Self {
         let id = t.id;
         let blocked = t.is_blocked().then(|| {
             let ids: Vec<String> = t.blocked_by.iter().map(|b| format!("#{b}")).collect();
@@ -324,7 +384,8 @@ impl CardContent {
             .map(|w| SharedString::from(format!("sent → @{w}")));
         let chip: Option<(SharedString, SharedString)> =
             state_chip(shown).map(|(text, title)| (text.into(), title.into()));
-        let note = card_note(t, shown).map(|n| SharedString::from(n.to_string()));
+        let note = card_note(t, shown, pr).map(|n| SharedString::from(n.into_owned()));
+        let note_bad = ready_note(shown, pr).is_some_and(|(_, bad)| bad);
         let pr_url = review_pr(t, shown).map(|u| SharedString::from(u.to_string()));
         // The one badge a card carries besides the blocked pill: its state chip, or the
         // done check.
@@ -377,6 +438,7 @@ impl CardContent {
             },
             chip,
             note,
+            note_bad,
             pr_url,
             fly_in: fly_in.map(|w| SharedString::from(w.to_string())),
             fly,
@@ -384,14 +446,27 @@ impl CardContent {
         }
     }
 
-    /// This content still shows `t` in `state` (compared without allocating): the
-    /// recompute reuses it.
+    /// [`Self::matches_with_pr`] with no PR state known.
+    #[cfg(test)]
     pub fn matches(
         &self,
         t: &TaskWithDeps,
         state: CardState,
         shown: &Shown,
         fly_in: Option<&str>,
+    ) -> bool {
+        self.matches_with_pr(t, state, shown, fly_in, None)
+    }
+
+    /// This content still shows `t` in `state`, its PR in state `pr` (compared without
+    /// allocating, but for a Ready card's line): the recompute reuses it.
+    pub fn matches_with_pr(
+        &self,
+        t: &TaskWithDeps,
+        state: CardState,
+        shown: &Shown,
+        fly_in: Option<&str>,
+        pr: Option<&PrStatus>,
     ) -> bool {
         self.id == t.id
             && self.state == state
@@ -405,7 +480,7 @@ impl CardContent {
                 .take(MAX_VISIBLE_TAGS)
                 .map(String::as_str))
             && *self.blocked_by == *t.blocked_by
-            && self.note.as_deref() == card_note(t, shown)
+            && self.note.as_deref() == card_note(t, shown, pr).as_deref()
             && self.pr_url.as_deref() == review_pr(t, shown)
             && self.fly_in.as_deref() == fly_in
     }
@@ -437,6 +512,13 @@ impl CardContent {
             if self.pr_url.is_some() {
                 out.push(PR);
             }
+        } else if s.phase == Phase::Ready {
+            if s.dispatch {
+                out.push("Dispatch");
+            }
+            if self.pr_url.is_some() {
+                out.push(PR);
+            }
         } else {
             if s.dispatch {
                 out.push("Dispatch");
@@ -449,7 +531,7 @@ impl CardContent {
     }
 }
 
-/// A card in review's PR link.
+/// A card in review's or Ready card's PR link.
 pub const PR: &str = "PR ↗";
 
 /// What changes as the user interacts: patched in place, never rebuilt.
@@ -747,6 +829,7 @@ pub fn enter_hint(s: &CardState) -> Option<&'static str> {
             Phase::Sent => Some("sent"),
             Phase::Active => Some("active"),
             Phase::Review => Some("in review"),
+            Phase::Ready => Some("ready"),
             _ => None,
         },
     }
@@ -944,7 +1027,11 @@ pub fn task_card(
                 .whitespace_nowrap()
                 .text_size(px(10.))
                 .line_height(px(13.))
-                .text_color(if s.failed() { b.urgent } else { b.tx3 })
+                .text_color(if s.failed() || c.note_bad {
+                    b.urgent
+                } else {
+                    b.tx3
+                })
                 .child(line.clone())
                 .test_support(),
             || line.clone(),
@@ -1100,7 +1187,7 @@ pub fn decision_chip(id: SharedString, d: Decision, b: &BoardColors) -> impl Int
     let (fg, bg, border) = match d {
         Decision::Dispatch => (b.accent_text, b.chip_dispatch_bg, clear),
         Decision::Queue => (b.chip_queue_fg, clear, b.chip_queue_border),
-        Decision::Release => (b.tx2, clear, b.line),
+        Decision::Release | Decision::Ready => (b.tx2, clear, b.line),
         Decision::Invalid => (b.tx3, clear, b.line),
     };
     let label = d.chip_label();
@@ -1566,8 +1653,8 @@ mod tests {
         assert_eq!(&*c.ids.reopen, "card-reopen:1");
     }
 
-    /// A card in review stays on its lane: no drag, no dispatch or claim; it offers its PR
-    /// and shows its branch under its title. Mark done is the Inspector's.
+    /// A card in review stays on its lane: no dispatch or claim (it drags only to Ready);
+    /// it offers its PR and shows its branch under its title. Mark done is the Inspector's.
     #[test]
     fn a_card_in_review_offers_its_pr_and_stays_put() {
         let mut t = task(4, TaskStatus::Review, Some("alpha"));
@@ -1578,7 +1665,7 @@ mod tests {
         };
         let s = card_state(&t, &ctx("alpha", true), &shown);
         assert_eq!(s.phase, Phase::Review);
-        assert!(s.caret && !s.drag && !s.claim && !s.dispatch && !s.release);
+        assert!(s.caret && s.drag && !s.claim && !s.dispatch && !s.release);
         assert_eq!(s.primary(), None);
         assert_eq!(enter_hint(&s), Some("in review"));
         let c = content(&t, &ctx("alpha", true), &shown);

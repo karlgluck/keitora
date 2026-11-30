@@ -11,12 +11,21 @@ use keitora_surfaces::{SessionState, WorktreeSession};
 pub const OPEN_LANE: &str = "open";
 /// The Done lane's key.
 pub const DONE_LANE: &str = "done";
+/// The Ready lane's key. Prefixed so it can't collide with a worktree's name.
+pub const READY_LANE: &str = "@ready";
+
+/// A side lane's key (Open, Ready or Done): any other key is a worktree row's.
+pub fn is_side_lane(key: &str) -> bool {
+    matches!(key, OPEN_LANE | READY_LANE | DONE_LANE)
+}
 
 /// Which kind of lane.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 pub enum LaneKind {
     /// The Open lane: open or active tasks with no known assignee.
     Unassigned,
+    /// Ready tasks: paused on a next step, out of their worktree's lane.
+    Ready,
     Worktree,
     /// Done and cancelled tasks.
     Done,
@@ -46,12 +55,13 @@ impl Lane {
     }
 }
 
-/// Lanes from tasks, worktrees and sessions: Open, then each worktree in
+/// Lanes from tasks, worktrees and sessions: Open, Ready, then each worktree in
 /// `worktree_names` order (offline ones included), then Done.
 ///
 /// - backlog → left out, unless `include_backlog` (the Open lane's backlog toggle): then
 ///   in the Open lane, after the open cards;
 /// - done or cancelled → Done;
+/// - ready → Ready (paused, waiting on its `pending` step);
 /// - assigned to a known worktree → that worktree's lane (a card in review included: it
 ///   keeps its lane until a human marks it done), active tasks first, then review (the
 ///   sort is stable, so the rest keep their order);
@@ -63,6 +73,7 @@ pub fn build_lanes(
     include_backlog: bool,
 ) -> Vec<Lane> {
     let mut unassigned = Vec::new();
+    let mut ready = Vec::new();
     let mut backlog = Vec::new();
     let mut done = Vec::new();
     let mut by_wt: HashMap<&str, Vec<TaskWithDeps>> = worktree_names
@@ -73,6 +84,7 @@ pub fn build_lanes(
     for t in tasks {
         match t.status {
             TaskStatus::Done | TaskStatus::Cancelled => done.push(t.clone()),
+            TaskStatus::Ready => ready.push(t.clone()),
             TaskStatus::Backlog => {
                 if include_backlog {
                     backlog.push(t.clone());
@@ -88,7 +100,7 @@ pub fn build_lanes(
     }
 
     unassigned.extend(backlog);
-    let mut lanes = Vec::with_capacity(worktree_names.len() + 2);
+    let mut lanes = Vec::with_capacity(worktree_names.len() + 3);
     let count = unassigned.len();
     lanes.push(Lane {
         key: OPEN_LANE.to_string(),
@@ -97,6 +109,15 @@ pub fn build_lanes(
         tasks: unassigned,
         session: None,
         count,
+        is_empty_offline: false,
+    });
+    lanes.push(Lane {
+        key: READY_LANE.to_string(),
+        kind: LaneKind::Ready,
+        label: "Ready".to_string(),
+        count: ready.len(),
+        tasks: ready,
+        session: None,
         is_empty_offline: false,
     });
     for n in worktree_names {
@@ -150,6 +171,7 @@ fn queued_count(lane: &Lane) -> usize {
 pub fn lane_status_text(lane: &Lane) -> String {
     match lane.kind {
         LaneKind::Unassigned => return "unassigned · drag to a worktree".to_string(),
+        LaneKind::Ready => return "paused · waiting on a next step".to_string(),
         LaneKind::Done => return "completed".to_string(),
         LaneKind::Worktree => {}
     }
@@ -296,7 +318,7 @@ mod tests {
     fn orders_open_then_worktrees_in_input_order_then_done() {
         let lanes = build_lanes(&[], &names(&["wt-b", "wt-a"]), &no_sessions(), false);
         let keys: Vec<&str> = lanes.iter().map(|l| l.key.as_str()).collect();
-        assert_eq!(keys, ["open", "wt-b", "wt-a", "done"]);
+        assert_eq!(keys, ["open", "@ready", "wt-b", "wt-a", "done"]);
     }
 
     #[test]
@@ -482,6 +504,38 @@ mod tests {
     fn status_of_the_open_lane() {
         let l = mk_lane("open", LaneKind::Unassigned, None, vec![]);
         assert_eq!(lane_status_text(&l), "unassigned · drag to a worktree");
+    }
+
+    #[test]
+    fn status_of_the_ready_lane() {
+        let l = mk_lane(READY_LANE, LaneKind::Ready, None, vec![]);
+        assert_eq!(lane_status_text(&l), "paused · waiting on a next step");
+    }
+
+    #[test]
+    fn puts_ready_tasks_in_the_ready_lane_after_open() {
+        let mut paused = task(1, TaskStatus::Ready, None);
+        paused.task.last_worktree = Some("wt-a".into());
+        let tasks = vec![
+            paused,
+            task(2, TaskStatus::Open, None),
+            task(3, TaskStatus::Active, Some("wt-a")),
+        ];
+        let lanes = build_lanes(&tasks, &names(&["wt-a"]), &no_sessions(), false);
+        let kinds: Vec<LaneKind> = lanes.iter().map(|l| l.kind).collect();
+        assert_eq!(
+            kinds,
+            [
+                LaneKind::Unassigned,
+                LaneKind::Ready,
+                LaneKind::Worktree,
+                LaneKind::Done
+            ]
+        );
+        assert_eq!(ids(lane(&lanes, READY_LANE)), [1]);
+        assert_eq!(ids(lane(&lanes, OPEN_LANE)), [2]);
+        assert_eq!(ids(lane(&lanes, "wt-a")), [3]);
+        assert!(is_side_lane(READY_LANE) && !is_side_lane("wt-a"));
     }
 
     #[test]

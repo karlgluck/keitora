@@ -810,7 +810,7 @@ mod tests {
         let rendered = format!("{:#?}", Scenario::large());
         assert_eq!(
             fnv1a(rendered.as_bytes()),
-            0x9796_6e3e_eae3_329a,
+            0xdaf4_94a6_6a04_0de2,
             "len {}",
             rendered.len()
         );
