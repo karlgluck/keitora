@@ -14,12 +14,13 @@ export type PendingAction =
   | { kind: "terminate" }
   | { kind: "launch"; fresh: boolean }
   | { kind: "diff" }
-  | { kind: "new-worktree" };
+  | { kind: "new-worktree" }
+  | { kind: "board" };
 
 export interface PendingIntent {
   /** Resolved name of the switch target. */
   project: string;
-  /** Lane to focus on arrival; null for "new-worktree" and plain project switches. */
+  /** Lane to focus on arrival; null for "new-worktree", "board" and plain project switches. */
   worktree: string | null;
   action: PendingAction | null;
 }

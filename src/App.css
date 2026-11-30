@@ -1926,9 +1926,7 @@ html[data-theme="light"] .rail-group-head[data-stuck="true"] {
   border-radius: calc(var(--radius-chip) - 1px);
   cursor: pointer;
 }
-/* The monogram tile: the project's initial on a soft wash of its hue. On hover or keyboard
-   focus the letter gives way to the chevron (turned down while open), so the tile is also
-   the open/closed affordance. */
+/* The monogram tile: the project's initial on a soft wash of its hue. */
 .rail-group-tile {
   position: relative;
   flex: none;
@@ -1941,29 +1939,12 @@ html[data-theme="light"] .rail-group-head[data-stuck="true"] {
   box-shadow: inset 0 0 0 1px color-mix(in srgb, var(--proj) 34%, transparent);
   color: var(--proj);
 }
-.rail-group-mono,
-.rail-group-chev {
-  grid-area: 1 / 1;
-}
 .rail-group-mono {
+  grid-area: 1 / 1;
   font-size: 11.5px;
   font-weight: 700;
   line-height: 1;
   letter-spacing: 0.01em;
-}
-.rail-group-chev {
-  opacity: 0;
-}
-.rail-group-head:hover .rail-group-mono,
-.rail-group-toggle:focus-visible .rail-group-mono {
-  opacity: 0;
-}
-.rail-group-head:hover .rail-group-chev,
-.rail-group-toggle:focus-visible .rail-group-chev {
-  opacity: 1;
-}
-.rail-group.open .rail-group-chev {
-  transform: rotate(90deg);
 }
 
 /* Title row (name, then the work dot and count at the far end) over the subtitle, then the
@@ -2402,14 +2383,6 @@ html[data-theme="light"] .rail-group-overlay .rail-group-head {
     transition:
       background-color 0.12s,
       box-shadow 0.12s;
-  }
-  .rail-group-chev {
-    transition:
-      transform 120ms ease-out,
-      opacity 0.12s;
-  }
-  .rail-group-mono {
-    transition: opacity 0.12s;
   }
   .rail-group-actions {
     transition: opacity 0.12s;
