@@ -55,6 +55,7 @@ pub mod lane;
 pub mod lane_state;
 pub mod lanes;
 pub mod row;
+pub mod selection_sync;
 pub mod store;
 pub mod tag_filter;
 
@@ -238,8 +239,11 @@ impl BoardView {
                 let moved = inputs.actor != this.store.inputs().actor;
                 let ch = this.store.set_inputs(inputs);
                 this.sync(ch, cx);
-                if moved && this.shown {
-                    this.request_current_reveal(cx);
+                if moved {
+                    this.follow_current_worktree(cx);
+                    if this.shown {
+                        this.request_current_reveal(cx);
+                    }
                 }
             }
         });
@@ -519,10 +523,43 @@ impl BoardView {
 
     // ── Actions ──────────────────────────────────────────────────────────────
 
-    /// Select a card (a click on it).
+    /// Select a card (a click on it, or the keyboard). A card in a worktree's row makes
+    /// that worktree current, as a click on the row does.
     pub fn select(&mut self, id: i64, cx: &mut Context<Self>) {
         let ch = self.store.select(Some(id));
         self.sync(ch, cx);
+        let names = &self.store.inputs().worktree_names;
+        let worktree = self
+            .store
+            .task(id)
+            .and_then(|t| selection_sync::card_worktree(t, names))
+            .filter(|w| self.store.inputs().actor.as_deref() != Some(*w))
+            .map(str::to_string);
+        if let Some(worktree) = worktree {
+            let _ = self
+                .rail
+                .update(cx, |r, cx| r.select_available_lane(&worktree, cx));
+        }
+    }
+
+    /// The current worktree moved (the rail, the keyboard, a click on its row): select the
+    /// first card in its row, keeping a selected card already there; none when the row is
+    /// empty.
+    fn follow_current_worktree(&mut self, cx: &mut Context<Self>) {
+        let inputs = self.store.inputs();
+        let Some(worktree) = inputs.actor.clone() else {
+            return;
+        };
+        let next = selection_sync::card_for_worktree(
+            self.store.tasks(),
+            &inputs.worktree_names,
+            &worktree,
+            self.store.selected(),
+        );
+        if next != self.store.selected() {
+            let ch = self.store.select(next);
+            self.sync(ch, cx);
+        }
     }
 
     /// Select nothing (the inspector's task was deleted).

@@ -285,7 +285,6 @@ impl BoardStore {
     }
 
     /// The project's tasks, as last read.
-    #[cfg(test)]
     pub fn tasks(&self) -> &[TaskWithDeps] {
         &self.tasks
     }

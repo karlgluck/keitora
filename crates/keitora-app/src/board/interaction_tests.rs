@@ -1478,7 +1478,7 @@ fn clicking_a_worktree_row_makes_it_current_and_the_board_stays(cx: &mut TestApp
 }
 
 #[gpui::test]
-fn clicking_a_card_selects_it_and_leaves_the_current_worktree(cx: &mut TestAppContext) {
+fn clicking_a_card_selects_it_and_makes_its_worktree_current(cx: &mut TestAppContext) {
     let r = open(cx, View::Board);
     r.draw(cx);
     let at = r.win(cx, |w, cx| {
@@ -1490,9 +1490,36 @@ fn clicking_a_card_selects_it_and_leaves_the_current_worktree(cx: &mut TestAppCo
     assert_eq!(cx.read(|cx| r.board.read(cx).store().selected()), Some(16));
     assert_eq!(
         current_rows(&r, cx),
-        ["main"],
-        "bravo's card click left main current"
+        ["bravo"],
+        "bravo's card click made bravo current"
     );
+    assert_eq!(
+        cx.read(|cx| r.rail.read(cx).store().focus_target().worktree),
+        Some("bravo".to_string()),
+        "the rail followed"
+    );
+    assert_eq!(
+        cx.read(|cx| r.board.read(cx).store().selected()),
+        Some(16),
+        "kept"
+    );
+}
+
+/// Moving to a worktree selects the first card in its row; an empty row selects none.
+#[gpui::test]
+fn moving_to_a_worktree_selects_the_first_card_in_its_row(cx: &mut TestAppContext) {
+    let r = open(cx, View::Board);
+    let selected = |cx: &mut TestAppContext| cx.read(|cx| r.board.read(cx).store().selected());
+    let go = |cx: &mut TestAppContext, name: &str| {
+        cx.update(|cx| r.rail.update(cx, |v, cx| v.select_available_lane(name, cx)));
+        cx.run_until_parked();
+    };
+    go(cx, "alpha");
+    assert_eq!(selected(cx), Some(14), "alpha's active card leads its row");
+    go(cx, "bravo");
+    assert_eq!(selected(cx), Some(16));
+    go(cx, "charlie");
+    assert_eq!(selected(cx), None, "charlie's row is empty");
 }
 
 #[gpui::test]

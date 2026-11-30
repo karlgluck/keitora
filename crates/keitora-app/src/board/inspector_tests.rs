@@ -278,19 +278,24 @@ fn unclaim_gives_back_the_actor_s_task(cx: &mut TestAppContext) {
 #[gpui::test]
 fn the_footer_offers_only_what_applies(cx: &mut TestAppContext) {
     let r = open(cx, View::Board);
-    // Blocked: no Claim. Another worktree's active task: no Unclaim, but a human's Mark
-    // done.
-    for id in [21, 14] {
-        r.click(cx, ids::card(id));
-        for btn in [
-            ids::INSPECTOR_CLAIM,
-            ids::INSPECTOR_UNCLAIM,
-            ids::INSPECTOR_REOPEN,
-        ] {
-            assert!(!r.exists(cx, btn), "#{id}: {btn}");
-        }
-        assert!(r.exists(cx, ids::INSPECTOR_DELETE), "#{id}");
+    // Blocked: no Claim.
+    r.click(cx, ids::card(21));
+    for btn in [
+        ids::INSPECTOR_CLAIM,
+        ids::INSPECTOR_UNCLAIM,
+        ids::INSPECTOR_REOPEN,
+    ] {
+        assert!(!r.exists(cx, btn), "#21: {btn}");
     }
+    assert!(r.exists(cx, ids::INSPECTOR_DELETE), "#21");
+    // Selecting alpha's active task makes alpha current: it is the actor's own task, so
+    // Unclaim shows, with a human's Mark done.
+    r.click(cx, ids::card(14));
+    for btn in [ids::INSPECTOR_CLAIM, ids::INSPECTOR_REOPEN] {
+        assert!(!r.exists(cx, btn), "#14: {btn}");
+    }
+    assert!(r.exists(cx, ids::INSPECTOR_UNCLAIM), "#14");
+    assert!(r.exists(cx, ids::INSPECTOR_DELETE), "#14");
     assert!(r.exists(cx, ids::INSPECTOR_MARK_DONE), "#14 is active");
 }
 
