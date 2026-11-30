@@ -1377,6 +1377,7 @@ fn gate_db_at(
             base: Instant::now(),
             t: wall,
         }),
+        foreign: Box::new(|_| None),
     }
 }
 
@@ -1480,4 +1481,76 @@ fn gate_db_reads_the_wall_clock_on_every_call() {
         stop_reason(&db, "bravo", "alpha").unwrap(),
         Some("driver offline")
     );
+}
+
+/// The driven project `other` (bravo driven by `proj/alpha`), whose gate finds the
+/// driver's project `proj` in `home`: alpha's hook row there is `row_state`, and
+/// `status.db` holds `views` (of `proj`).
+fn cross_gate_db(
+    dir: &tempfile::TempDir,
+    row_state: &str,
+    heartbeat_at: i64,
+    views: &[keitora_tasks::StatusSession],
+) -> GateDb {
+    let home = dir.path().join("home.db");
+    LocalStore::open(home.to_str().unwrap())
+        .unwrap()
+        .session_upsert("alpha", row_state, None, None)
+        .unwrap();
+    let local = LocalStore::open(dir.path().join("tasks.db").to_str().unwrap()).unwrap();
+    local
+        .drive_bind("proj/alpha", "bravo", None, false)
+        .unwrap();
+    // A same-named worktree in the driven project says nothing about the driver.
+    local.session_upsert("alpha", "busy", None, None).unwrap();
+    let status = dir.path().join("status.db");
+    keitora_tasks::status_store::write_status_for_test(&status, live_writer(heartbeat_at), views)
+        .unwrap();
+    GateDb {
+        local,
+        project: "other".into(),
+        status: StatusReader::open(&status).unwrap(),
+        clock: Box::new(FakeClock {
+            base: Instant::now(),
+            t: Rc::default(),
+        }),
+        foreign: Box::new(move |key| {
+            (key == "proj").then(|| {
+                (
+                    LocalStore::open_read_only(home.to_str().unwrap()).unwrap(),
+                    PROJ.to_string(),
+                )
+            })
+        }),
+    }
+}
+
+#[test]
+fn gate_db_reads_a_driver_from_another_project_there() {
+    // No fresh engine: the driver's hook row in its own project.
+    let dir = tempfile::tempdir().unwrap();
+    let db = cross_gate_db(&dir, "offline", NOW - 16_000, &[]);
+    assert_eq!(
+        db.session_state("proj/alpha").unwrap().as_deref(),
+        Some("offline")
+    );
+    assert_eq!(
+        stop_reason(&db, "bravo", "proj/alpha").unwrap(),
+        Some("driver offline")
+    );
+    // A fresh engine view of the driver's project wins over its row.
+    let dir = tempfile::tempdir().unwrap();
+    let db = cross_gate_db(
+        &dir,
+        "offline",
+        NOW,
+        &[engine_view("alpha", "present", "idle")],
+    );
+    assert_eq!(
+        db.session_state("proj/alpha").unwrap().as_deref(),
+        Some("idle")
+    );
+    assert_eq!(stop_reason(&db, "bravo", "proj/alpha").unwrap(), None);
+    // A project the registry doesn't know reads as offline.
+    assert_eq!(db.session_state("gone-proj/alpha").unwrap(), None);
 }

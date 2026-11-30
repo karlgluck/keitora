@@ -175,15 +175,19 @@ function drivenVisual(l: LaneModel): DrivenVisual {
 }
 
 /**
- * Fill each driver lane's `drive.drives` from the same-named sibling lanes of its group
- * (a drive never crosses projects). A name with no sibling lane shows as offline.
+ * Fill each driver lane's `drive.drives` from the same-named sibling lanes of its group,
+ * and a worktree of another project (`other-proj/bravo`) from `elsewhere`. A name with
+ * no lane shows as offline.
  */
-export function attachDrivenSummaries(lanes: LaneModel[]): LaneModel[] {
+export function attachDrivenSummaries(
+  lanes: LaneModel[],
+  elsewhere?: (name: string) => LaneModel | undefined,
+): LaneModel[] {
   const byName = new Map(lanes.map((l) => [l.name, l]));
   return lanes.map((l) => {
     if (!l.drive || l.drive.drives.length === 0) return l;
     const drives = l.drive.drives.map(({ name }) => {
-      const sib = byName.get(name);
+      const sib = byName.get(name) ?? elsewhere?.(name);
       return sib
         ? { name, visual: drivenVisual(sib), pending: sib.drive?.pendingPrompts ?? 0 }
         : { name, visual: "offline" as const, pending: 0 };
@@ -263,7 +267,8 @@ export function activeRegistryKey(
 /** One GroupModel per project, in `projects` order. */
 export function buildGroups(i: BuildGroupsInput): GroupModel[] {
   const view = effectiveView(i.view ?? DEFAULT_RAIL_VIEW);
-  return i.projects.map((p) => {
+  // Every project's lanes first: a driver lane can drive a worktree of another project.
+  const built = i.projects.map((p) => {
     const key = p.name;
     const resolvedName = p.resolved_name;
     const isActive = i.activeResolvedName !== null && resolvedName === i.activeResolvedName;
@@ -309,7 +314,16 @@ export function buildGroups(i: BuildGroupsInput): GroupModel[] {
         );
       });
     }
-    lanes = attachDrivenSummaries(lanes);
+    return { p, key, resolvedName, isActive, rich, lanes };
+  });
+  const byKey = new Map(built.map((b) => [b.key, new Map(b.lanes.map((l) => [l.name, l]))]));
+  const inProject = (name: string): LaneModel | undefined => {
+    const cut = name.lastIndexOf("/");
+    return cut > 0 ? byKey.get(name.slice(0, cut))?.get(name.slice(cut + 1)) : undefined;
+  };
+
+  return built.map(({ p, key, resolvedName, isActive, rich, lanes: own }) => {
+    const lanes = attachDrivenSummaries(own, inProject);
 
     const emojiOf = (name: string) => (view.emoji ? (p.worktree_emoji?.[name] ?? null) : null);
     const sorted = sortWorktrees(
