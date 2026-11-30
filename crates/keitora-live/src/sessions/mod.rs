@@ -106,6 +106,7 @@ pub mod map;
 pub mod moved;
 pub(crate) mod overlay;
 pub mod pane_io;
+pub(crate) mod park;
 pub(crate) mod recovery;
 pub(crate) mod resume;
 

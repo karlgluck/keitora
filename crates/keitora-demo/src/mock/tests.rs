@@ -471,6 +471,25 @@ fn remove_project_drops_it_and_clears_the_active_one() {
 }
 
 #[test]
+fn park_types_into_a_live_session_only() {
+    let (m, _) = mock("normal");
+    block_on(m.session_park("my-game", "main")).unwrap();
+    assert!(actions(&m).contains(&Action::SessionPark {
+        project: "my-game".into(),
+        worktree: "main".into(),
+    }));
+    block_on(m.session_terminate("my-game", "main")).unwrap();
+    assert!(matches!(
+        block_on(m.session_park("my-game", "main")),
+        Err(BackendError::Unavailable(m)) if m.starts_with("could not park @main")
+    ));
+    assert!(matches!(
+        block_on(m.session_park("my-game", "nope")),
+        Err(BackendError::NotFound(_))
+    ));
+}
+
+#[test]
 fn terminate_then_launch_round_trips_a_session() {
     let (m, _) = mock("normal");
     let mut rx = m.subscribe();

@@ -1544,6 +1544,13 @@ impl RailView {
             PendingAction::Terminate => {
                 self.kill_session(SessionKill::Terminate, p.to_string(), w, cx)
             }
+            PendingAction::Park => self.dispatch(
+                RailIntent::Park {
+                    resolved: a.resolved.clone(),
+                    worktree: w,
+                },
+                cx,
+            ),
             PendingAction::Launch { fresh } => self.dispatch(
                 RailIntent::Launch {
                     resolved: a.resolved.clone(),

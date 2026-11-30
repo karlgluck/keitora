@@ -1331,7 +1331,7 @@ fn the_picker_reads_discovering_while_it_waits(cx: &mut TestAppContext) {
 fn the_worktree_menu_lists_each_lane_states_entries(cx: &mut TestAppContext) {
     let r = open(cx, "normal");
 
-    // A live Claude lane: restart, fresh, the moves (Antigravity isn't installed),
+    // A live Claude lane: restart, fresh, the moves (Antigravity isn't installed), park,
     // terminate.
     r.right_click(cx, ids::lane("my-game", "main"));
     assert!(r.exists(cx, ids::POPUP_MENU), "the menu opens");
@@ -1340,6 +1340,7 @@ fn the_worktree_menu_lists_each_lane_states_entries(cx: &mut TestAppContext) {
         ("Start fresh conversation", true),
         ("Transfer to Codex", true),
         ("Switch to Antigravity", false),
+        ("Park", true),
         ("Terminate session", true),
         // Every lane can open its folder or a terminal there.
         ("Open folder", true),
@@ -1476,6 +1477,32 @@ fn the_dispatch_pool_toggle_takes_a_lane_out_and_back(cx: &mut TestAppContext) {
     assert_eq!(
         rows.last(),
         Some(&("Accept dispatched tasks".to_string(), true))
+    );
+}
+
+/// The worktree menu's Park types `/park` into the session at once, with no confirm.
+#[gpui::test]
+fn park_types_into_the_lanes_session(cx: &mut TestAppContext) {
+    let r = open(cx, "normal");
+    r.mock.clear_log();
+    cx.update(|cx| {
+        r.rail.update(cx, |v, cx| {
+            v.pick_lane_item(
+                "my-game",
+                "main",
+                crate::board::lane_state::WorktreeMenuItem::Park,
+                cx,
+            )
+        })
+    });
+    cx.run_until_parked();
+    assert!(!r.exists(cx, ids::CONFIRM_OK), "nothing to confirm");
+    assert_eq!(
+        r.actions(),
+        [Action::SessionPark {
+            project: "my-game".into(),
+            worktree: "main".into(),
+        }]
     );
 }
 

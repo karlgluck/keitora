@@ -28,6 +28,8 @@ pub enum RailIntent {
         resolved: String,
         worktree: String,
     },
+    /// Type `/park` into a session (the worktree menu's Park).
+    Park { resolved: String, worktree: String },
     /// Launch a stopped session.
     Launch {
         resolved: String,
@@ -173,6 +175,9 @@ impl RailController {
                 worktree,
                 fresh,
             } => launched(k.sessions.session_launch(resolved, worktree, *fresh)),
+            RailIntent::Park { resolved, worktree } => {
+                unit(k.sessions.session_park(resolved, worktree))
+            }
             RailIntent::StartFresh { resolved, worktree } => k
                 .sessions
                 .recovery_start_fresh(resolved, worktree)

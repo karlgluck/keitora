@@ -58,6 +58,7 @@ pub fn worktree_item_label(item: WorktreeMenuItem) -> String {
         WorktreeMenuItem::Focus => "Focus".into(),
         WorktreeMenuItem::Restart => "Restart session".into(),
         WorktreeMenuItem::Fresh => "Start fresh conversation".into(),
+        WorktreeMenuItem::Park => "Park".into(),
         WorktreeMenuItem::Terminate => "Terminate session".into(),
         WorktreeMenuItem::Launch => "Launch".into(),
         WorktreeMenuItem::LaunchFresh => "Launch fresh".into(),
@@ -321,6 +322,7 @@ pub fn project_menu_rows(
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::board::lane_state::PendingAction;
     use crate::rail::drive_badge::DriveMenuItem;
     use CliKind::*;
     use WorktreeMenuItem as M;
@@ -380,7 +382,7 @@ mod tests {
     }
 
     #[test]
-    fn a_live_claude_lane_offers_restart_moves_and_terminate() {
+    fn a_live_claude_lane_offers_restart_moves_park_and_terminate() {
         let a = avail(true, false);
         let rows = worktree_menu_rows(&input(Claude, &a));
         assert_eq!(
@@ -390,6 +392,7 @@ mod tests {
                 ("Start fresh conversation", true),
                 ("Transfer to Codex", true),
                 ("Switch to Antigravity", false),
+                ("Park", true),
                 ("Terminate session", true),
             ])
         );
@@ -398,6 +401,21 @@ mod tests {
             _ => None,
         };
         assert_eq!(reason.as_deref(), Some("Antigravity isn't installed"));
+    }
+
+    #[test]
+    fn only_claude_offers_park() {
+        let a = avail(true, true);
+        for cli in [Codex, Antigravity] {
+            assert!(worktree_menu_rows(&input(cli, &a))
+                .iter()
+                .all(|r| r.item() != Some(M::Park)));
+        }
+        assert_eq!(
+            worktree_item_disabled_reason(M::Park, None, &a, true).as_deref(),
+            Some("A transfer or switch is in progress")
+        );
+        assert_eq!(lane_menu_action_of(M::Park), Some(PendingAction::Park));
     }
 
     #[test]
@@ -620,9 +638,7 @@ mod tests {
         );
     }
 
-    fn lane_menu_action_of(
-        item: WorktreeMenuItem,
-    ) -> Option<crate::board::lane_state::PendingAction> {
+    fn lane_menu_action_of(item: WorktreeMenuItem) -> Option<PendingAction> {
         crate::board::lane_state::lane_menu_action(item)
     }
 

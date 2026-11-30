@@ -85,6 +85,17 @@ impl Sessions for Demo {
         )
     }
 
+    fn session_park(&self, project: &str, worktree: &str) -> BackendFuture<()> {
+        let (p, w) = (project.to_string(), worktree.to_string());
+        self.act(
+            Action::SessionPark {
+                project: p.clone(),
+                worktree: w.clone(),
+            },
+            move |st| st.park(&p, &w),
+        )
+    }
+
     fn stop_all_sessions(&self) -> BackendFuture<()> {
         self.act(Action::StopAllSessions, State::stop_all_sessions)
     }

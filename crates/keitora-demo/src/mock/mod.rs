@@ -147,6 +147,7 @@ pub enum ActionKind {
     OpenWorktreeShell,
     RevealProjectRoot,
     SessionTerminate,
+    SessionPark,
     SessionLaunch,
     SessionRestart,
     Transfer,
@@ -429,6 +430,11 @@ pub enum Action {
         project: String,
         worktree: String,
     },
+    /// `/park` typed into a session.
+    SessionPark {
+        project: String,
+        worktree: String,
+    },
     DriveSwapsConfirmedHere,
     DriveSwapReport {
         project: String,
@@ -515,6 +521,7 @@ impl Action {
             Action::CancelTransfer { .. } => ActionKind::CancelTransfer,
             Action::TransferSettled { .. } => ActionKind::TransferSettled,
             Action::InjectHandoff { .. } => ActionKind::InjectHandoff,
+            Action::SessionPark { .. } => ActionKind::SessionPark,
             Action::DriveSwapsConfirmedHere => ActionKind::DriveSwapsConfirmedHere,
             Action::DriveSwapReport { .. } => ActionKind::DriveSwapReport,
             Action::SaveProjectSettings { .. } => ActionKind::SaveProjectSettings,
@@ -1387,6 +1394,27 @@ impl State {
         self.recount_sessions();
         self.events.push(Event::SessionsChanged);
         self.events.push(Event::WorktreesChanged);
+        Ok(())
+    }
+
+    /// Park types `/park` into a live session: refused when the worktree's session is
+    /// terminated or offline, as the live panes refuse a session that doesn't run.
+    fn park(&mut self, resolved: &str, worktree: &str) -> BackendResult<()> {
+        let i = self.session_target(resolved, worktree)?;
+        let p = &self.projects[i];
+        let terminated = p
+            .worktrees
+            .iter()
+            .any(|w| w.name == worktree && w.terminated);
+        let live = p
+            .sessions
+            .iter()
+            .any(|s| s.worktree == worktree && s.state != SessionState::Offline);
+        if terminated || !live {
+            return Err(BackendError::Unavailable(format!(
+                "could not park @{worktree}: no session runs there"
+            )));
+        }
         Ok(())
     }
 

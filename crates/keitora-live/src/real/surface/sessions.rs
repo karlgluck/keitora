@@ -102,6 +102,16 @@ impl keitora_surfaces::Sessions for Exec {
         self.session_job(move |se, s| se.terminate(s, &p, &w))
     }
 
+    /// Typed through the home's panes, only into a live session that runs the worktree's
+    /// agent; refused without a host.
+    fn session_park(&self, project: &str, worktree: &str) -> BackendFuture<()> {
+        let key = SessionKey {
+            project: project.to_string(),
+            worktree: worktree.to_string(),
+        };
+        self.job(move |s| crate::sessions::park::park(&*s.panes, &key))
+    }
+
     /// Closes the home server's session panes only; refused without one.
     fn stop_all_sessions(&self) -> BackendFuture<()> {
         self.session_job(|se, s| se.stop_all(s))

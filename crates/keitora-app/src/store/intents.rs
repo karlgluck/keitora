@@ -167,6 +167,12 @@ impl RailStore {
                     });
                 }
             }
+            RailIntent::Park { worktree, .. } => {
+                if let Some(e) = done.error() {
+                    let prefix = format!("Could not park {worktree}");
+                    f.notices.push(Notice::failure(Some(&prefix), e));
+                }
+            }
             RailIntent::RecoveryFocus { worktree, .. } => {
                 if let Some(e) = done.error() {
                     let prefix = format!("Could not resume {worktree}");
