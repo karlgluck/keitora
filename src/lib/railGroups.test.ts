@@ -789,6 +789,33 @@ describe("lane drive", () => {
     expect(b.summaryStats.dots).toEqual(["brokered", "waiting"]);
   });
 
+  it("summarizes a driven worktree of another project from that project's lane", () => {
+    const [a, b] = buildGroups(
+      input({
+        activity: new Map([
+          activity("alpha-res", "a1", { drives: ["beta/b1", "beta/b2", "gone-proj/x"] }),
+        ]),
+        overview: [
+          alphaOverview,
+          {
+            ...betaOverview,
+            sessions: [
+              driven("beta-res", "b1", "waiting", { driven_by: "alpha/a1", brokered: true }),
+              driven("beta-res", "b2", "busy", { driven_by: "alpha/a1" }),
+            ],
+          },
+        ],
+      }),
+    );
+    // Registry keys, not resolved names, name the other project.
+    expect(a.lanes[0].drive?.drives).toEqual([
+      { name: "beta/b1", visual: "deciding", pending: 0 },
+      { name: "beta/b2", visual: "busy", pending: 0 },
+      { name: "gone-proj/x", visual: "offline", pending: 0 },
+    ]);
+    expect(b.lanes[0].drive?.drivenBy).toBe("alpha/a1");
+  });
+
   it("counts driven lanes, and a group with none reports zero", () => {
     const [a, b] = buildGroups(
       input({ activity: new Map([activity("alpha-res", "a2", { drivenBy: "a1" })]) }),

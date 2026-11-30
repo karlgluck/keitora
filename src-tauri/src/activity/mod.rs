@@ -65,7 +65,8 @@ pub struct WorktreeActivity {
     /// The driver worktree when this worktree is driven.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub driven_by: Option<String>,
-    /// Worktrees this worktree drives (names, sorted); empty when it drives none.
+    /// Worktrees this worktree drives (names, sorted; one in another project as
+    /// `project/worktree`); empty when it drives none.
     #[serde(skip_serializing_if = "Vec::is_empty")]
     pub drives: Vec<String>,
     /// Pending, undecided brokered prompts for this worktree (0 when not driven).
@@ -203,9 +204,31 @@ fn drive_fields(info: Option<&ProjectDrives>, worktree: &str) -> DriveFields {
     }
 }
 
+/// The worktrees each driver from another project drives, keyed by that driver's
+/// qualified name (`proj/alpha`), each named `project/worktree`. `projects` pairs a
+/// project's registry name with its drive state; a drive whose driver is in the same
+/// project is left to [`drive_fields`].
+fn cross_project_drives<'a>(
+    projects: impl IntoIterator<Item = (&'a str, &'a ProjectDrives)>,
+) -> HashMap<String, Vec<String>> {
+    let mut out: HashMap<String, Vec<String>> = HashMap::new();
+    for (key, info) in projects {
+        for d in &info.drives {
+            if keitora_tasks::split_qualified(&d.driver).is_some() {
+                out.entry(d.driver.clone())
+                    .or_default()
+                    .push(keitora_tasks::qualify_worktree(key, &d.driven));
+            }
+        }
+    }
+    out
+}
+
 /// One enumerated worktree (resolved from the registry).
 #[derive(Clone)]
 struct WtRef {
+    /// The project's registry name: how a drive from another project names it.
+    key: String,
     project: String,
     worktree: String,
     path: PathBuf,
@@ -274,7 +297,7 @@ fn enumerate_worktrees() -> Vec<WtRef> {
         return Vec::new();
     };
     let mut out = Vec::new();
-    for pref in cfg.projects.values() {
+    for (key, pref) in &cfg.projects {
         let Ok(pc) = keitora_tasks::effective_config(pref) else {
             continue;
         };
@@ -291,6 +314,7 @@ fn enumerate_worktrees() -> Vec<WtRef> {
                 continue;
             }
             out.push(WtRef {
+                key: key.clone(),
                 project: project.clone(),
                 worktree: w.name,
                 path: w.path,
@@ -376,14 +400,30 @@ impl ActivityState {
             }
         }
 
+        // Drives whose driver is in another project than the driven worktree.
+        let keys: HashMap<PathBuf, String> = prepared
+            .iter()
+            .map(|p| (p.wt.db_path.clone(), p.wt.key.clone()))
+            .collect();
+        let cross = cross_project_drives(
+            project_drives
+                .iter()
+                .filter_map(|(path, info)| Some((keys.get(path)?.as_str(), info.as_ref()?))),
+        );
+
         prepared
             .into_iter()
             .map(|p| {
                 let key = composite(&p.wt.project, &p.wt.worktree);
-                let drive = drive_fields(
+                let mut drive = drive_fields(
                     project_drives.get(&p.wt.db_path).and_then(Option::as_ref),
                     &p.wt.worktree,
                 );
+                let me = keitora_tasks::qualify_worktree(&p.wt.key, &p.wt.worktree);
+                if let Some(more) = cross.get(&me) {
+                    drive.drives.extend(more.iter().cloned());
+                    drive.drives.sort();
+                }
                 let bp = build
                     .as_ref()
                     .filter(|(k, _)| *k == key)
@@ -570,6 +610,33 @@ mod tests {
             Some("alpha")
         );
         assert_eq!(drive_fields(Some(&empty), "bravo"), DriveFields::default());
+    }
+
+    #[test]
+    fn cross_project_drives_name_each_driven_worktree_by_its_project() {
+        let tmp = tempfile::tempdir().unwrap();
+        let path = tmp.path().join("tasks.db");
+        let local = keitora_tasks::LocalStore::open(&path.to_string_lossy()).unwrap();
+        local.drive_bind("alpha", "bravo", None, false).unwrap();
+        local
+            .drive_bind("proj/alpha", "charlie", None, false)
+            .unwrap();
+        local
+            .drive_bind("proj/alpha", "delta", None, false)
+            .unwrap();
+        drop(local);
+        let info = read_project_drives(&path).unwrap();
+        let cross = cross_project_drives([("other-proj", &info)]);
+        // The same-project drive (alpha -> bravo) is drive_fields' business.
+        assert_eq!(cross.len(), 1, "{cross:?}");
+        let mut driven = cross["proj/alpha"].clone();
+        driven.sort();
+        assert_eq!(driven, vec!["other-proj/charlie", "other-proj/delta"]);
+        // This project's own alpha drives only bravo.
+        assert_eq!(
+            drive_fields(Some(&info), "alpha").drives,
+            vec!["bravo".to_string()]
+        );
     }
 
     #[test]
