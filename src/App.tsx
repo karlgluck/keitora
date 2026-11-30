@@ -1089,11 +1089,16 @@ function AppInner() {
   );
 
   // Run a lane action in the active project, through the same handlers as the rail's
-  // worktree menu. Lane actions need a worktree; "new-worktree" is project-level.
+  // worktree menu. Lane actions need a worktree; "new-worktree" and "board" are
+  // project-level.
   const runPendingAction = useCallback(
     (action: PendingAction, worktree: string | null) => {
       if (action.kind === "new-worktree") {
         setWtOpen(true);
+        return;
+      }
+      if (action.kind === "board") {
+        setView("board");
         return;
       }
       if (worktree === null) return;
@@ -1296,6 +1301,15 @@ function AppInner() {
   const laneAction = useCallback((g: GroupModel, w: string, action: PendingAction) => {
     if (g.isActive && activeReadyRef.current) runPendingActionRef.current(action, w);
     else void handleSwitchProjectRef.current(g.key, g.summary, { select: w, silent: true, action });
+  }, []);
+  // A project header click shows that project's board, switching to it first if needed.
+  const showBoardIn = useCallback((g: GroupModel) => {
+    if (g.isActive && activeReadyRef.current) setView("board");
+    else
+      void handleSwitchProjectRef.current(g.key, g.summary, {
+        silent: true,
+        action: { kind: "board" },
+      });
   }, []);
   const newWorktreeIn = useCallback((g: GroupModel) => {
     if (g.isActive && activeReadyRef.current) setWtOpen(true);
@@ -1642,6 +1656,7 @@ function AppInner() {
           onOpenDiff={openLaneDiff}
           onLaneAction={laneAction}
           onNewWorktree={newWorktreeIn}
+          onShowBoard={showBoardIn}
           onNewTask={(g) => setNewTaskProject(g.key)}
           onReorder={persistProjectOrder}
           railView={railView}

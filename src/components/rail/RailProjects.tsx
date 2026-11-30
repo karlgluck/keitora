@@ -58,7 +58,7 @@ export function RailProjects({
   hintVisible,
   reduceMotion,
   emojiOn,
-  onToggle,
+  onShowBoard,
   onSelectLane,
   onOpenDiff,
   onOpenLane,
@@ -79,7 +79,7 @@ export function RailProjects({
   reduceMotion: boolean;
   /** Lanes show their emoji and offer to set one. */
   emojiOn: boolean;
-  onToggle: (key: string) => void;
+  onShowBoard: (g: GroupModel) => void;
   onSelectLane: (g: GroupModel, worktree: string) => void;
   onOpenDiff: (g: GroupModel, worktree: string) => void;
   onOpenLane: (g: GroupModel, worktree: string, target: LaneOpenTarget) => void;
@@ -200,7 +200,7 @@ export function RailProjects({
   );
 
   const sensors = useSensors(
-    // The threshold keeps a click on the header a toggle.
+    // The threshold keeps a click on the header a board switch.
     useSensor(PointerSensor, { activationConstraint: { distance: 4 } }),
     useSensor(KeyboardSensor, { coordinateGetter: keyboardCoordinates }),
   );
@@ -285,7 +285,7 @@ export function RailProjects({
             emojiOn={emojiOn}
             home={home}
             now={now}
-            onToggle={onToggle}
+            onShowBoard={onShowBoard}
             onSelectLane={onSelectLane}
             onOpenDiff={onOpenDiff}
             onOpenLane={onOpenLane}
