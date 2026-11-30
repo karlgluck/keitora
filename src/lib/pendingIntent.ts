@@ -12,6 +12,7 @@ export type PendingAction =
   | { kind: "transfer"; to: CliKind }
   | { kind: "switch"; to: CliKind }
   | { kind: "terminate" }
+  | { kind: "park" }
   | { kind: "launch"; fresh: boolean }
   | { kind: "diff" }
   | { kind: "new-worktree" }

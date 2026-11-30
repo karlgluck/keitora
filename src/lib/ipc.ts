@@ -798,6 +798,11 @@ export function sessionLaunch(
   });
 }
 
+/** Type `/park` into a worktree's agent session (the worktree menu's Park). */
+export function parkWorktree(project: string, worktree: string): Promise<void> {
+  return invoke("park_worktree", { project, worktree });
+}
+
 /** `t0` is the latency probe's keystroke stamp (epoch ms); omitted when the probe is off. */
 export function ptyWrite(project: string, id: string, data: string, t0?: number): Promise<void> {
   return invoke("pty_write", t0 === undefined ? { project, id, data } : { project, id, data, t0 });

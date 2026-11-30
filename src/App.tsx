@@ -78,6 +78,7 @@ import {
   onPtyResume,
   onTransferProgress,
   type ProjectSummary,
+  parkWorktree,
   previewClaudeTransfer,
   reorderProjects,
   setWorktreeEmoji,
@@ -1115,6 +1116,12 @@ function AppInner() {
         case "terminate":
           onTerminateSession(worktree);
           break;
+        case "park": {
+          const project = warmRef.current.active;
+          if (project === null) break;
+          parkWorktree(project, worktree).catch((e: unknown) => showToast(String(e)));
+          break;
+        }
         case "launch":
           onLaunchSession(worktree, { fresh: action.fresh });
           break;
@@ -1128,7 +1135,7 @@ function AppInner() {
         }
       }
     },
-    [onRestartSession, onTransfer, onSwitch, onTerminateSession, onLaunchSession],
+    [onRestartSession, onTransfer, onSwitch, onTerminateSession, onLaunchSession, showToast],
   );
   // Read through a ref by the rail's lane handlers, so they stay stable as the session
   // handlers change.

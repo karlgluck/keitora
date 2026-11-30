@@ -531,6 +531,27 @@ async fn send_front(
     }
 }
 
+/// The slash command the worktree menu's Park entry types into the agent: it resets
+/// the worktree onto its parking branch at the latest main.
+const PARK_COMMAND: &str = "/park";
+
+/// Type [`PARK_COMMAND`] into `key`'s agent session and submit it.
+fn park(client: &dyn PtyBackend, key: &SessionKey) -> Result<(), String> {
+    client
+        .write_line(key, PARK_COMMAND, SUBMIT_DELAY.as_millis() as u32)
+        .map_err(|e| format!("could not park @{}: {e}", key.worktree))
+}
+
+/// The worktree menu's Park: type `/park` into `project`/`worktree`'s agent session.
+#[tauri::command]
+pub fn park_worktree(
+    project: String,
+    worktree: String,
+    client: State<'_, SharedBackend>,
+) -> Result<(), String> {
+    park(client.as_ref(), &SessionKey { project, worktree })
+}
+
 /// Who is asking for a dispatch, which decides the up-front task checks.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum ApplyMode {
@@ -2076,6 +2097,29 @@ mod tests {
                 _ => None,
             })
             .collect()
+    }
+
+    #[test]
+    fn park_types_the_park_command_into_the_session() {
+        use crate::backend::fake::FakeBackend;
+        let fake = FakeBackend::new();
+        let key = SessionKey {
+            project: "proj".into(),
+            worktree: "alpha".into(),
+        };
+        park(&fake, &key).unwrap();
+        assert_eq!(
+            write_line_calls(&fake),
+            vec![(
+                key.clone(),
+                "/park".to_string(),
+                SUBMIT_DELAY.as_millis() as u32
+            )]
+        );
+
+        fake.push_write_line(Err(PtyBackendError::NoSuchSession));
+        let err = park(&fake, &key).unwrap_err();
+        assert!(err.starts_with("could not park @alpha"), "{err}");
     }
 
     #[test]

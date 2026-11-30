@@ -392,6 +392,7 @@ const WORKTREE_ITEM_LABEL: Record<
   focus: "Focus",
   restart: "Restart session",
   fresh: "Start fresh conversation",
+  park: "Park",
   terminate: "Terminate session",
   launch: "Launch",
   "launch-fresh": "Launch fresh",

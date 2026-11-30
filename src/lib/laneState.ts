@@ -76,7 +76,7 @@ export function blockClassName(
 
 /** One entry of the worktree context menu. Transfer and switch entries carry their target. */
 export type WorktreeMenuItem =
-  | { kind: "focus" | "restart" | "fresh" | "terminate" | "launch" | "launch-fresh" }
+  | { kind: "focus" | "restart" | "fresh" | "park" | "terminate" | "launch" | "launch-fresh" }
   | { kind: "transfer" | "switch"; to: CliKind }
   | { kind: DriveMenuItem };
 
@@ -90,7 +90,7 @@ export function menuItemKey(item: WorktreeMenuItem): string {
  * only be launched (resuming its conversation, or fresh); restarting, transferring or
  * switching it would bring it back behind the user's back. A live session offers a transfer
  * to each provider its conversation can be carried to, then a switch to every other
- * provider. A lane of a project other than the active one (`inactive`) leads with "focus",
+ * provider, then (Claude only, whose `/park` command it types) Park. A lane of a project other than the active one (`inactive`) leads with "focus",
  * which switches to that project and selects the lane. A driven lane ends with its drive
  * entries (take over, pause/resume, release), also when terminated, so a drive can always
  * be released.
@@ -107,6 +107,7 @@ export function worktreeMenuItems(
         { kind: "fresh" },
         ...transferTargets(cli).map((to): WorktreeMenuItem => ({ kind: "transfer", to })),
         ...switchTargets(cli).map((to): WorktreeMenuItem => ({ kind: "switch", to })),
+        ...(cli === "claude" ? [{ kind: "park" } as const] : []),
         { kind: "terminate" },
       ];
   const drive = driveMenuItems(opts?.drive ?? null).map((kind): WorktreeMenuItem => ({ kind }));
@@ -133,6 +134,8 @@ export function laneMenuAction(item: WorktreeMenuItem): PendingAction | null {
       return { kind: "transfer", to: item.to };
     case "switch":
       return { kind: "switch", to: item.to };
+    case "park":
+      return { kind: "park" };
     case "terminate":
       return { kind: "terminate" };
     case "launch":
@@ -165,14 +168,18 @@ export function actionDisabledReason(
 }
 
 /**
- * Why a session-killing worktree-menu entry (restart, start fresh, terminate) is disabled,
- * or `null` when it is enabled: the pane ignores those signals while a transfer or switch
- * owns it.
+ * Why a worktree-menu entry that kills or types into the session (restart, start fresh,
+ * park, terminate) is disabled, or `null` when it is enabled: the pane ignores those
+ * signals while a transfer or switch owns it.
  */
 export function sessionItemDisabledReason(
   item: WorktreeMenuItem,
   transferBusy: boolean,
 ): string | null {
-  const kills = item.kind === "restart" || item.kind === "fresh" || item.kind === "terminate";
+  const kills =
+    item.kind === "restart" ||
+    item.kind === "fresh" ||
+    item.kind === "park" ||
+    item.kind === "terminate";
   return kills && transferBusy ? "A transfer or switch is in progress" : null;
 }

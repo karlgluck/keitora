@@ -3102,6 +3102,7 @@ pub fn run() {
             tasks::task_mark_done,
             tasks::task_delete,
             dispatch::dispatch_apply,
+            dispatch::park_worktree,
             dispatch::dispatch_auto,
             crate::transfer::preview_claude_transfer,
             crate::transfer::transfer_worktree,
