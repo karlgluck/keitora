@@ -12,6 +12,7 @@ import { AgentUpdateDialogHost } from "./components/AgentUpdateDialog";
 import { AgentUpdatesProvider } from "./components/AgentUpdatesProvider";
 import { AttentionBannersProvider, useAttentionBanners } from "./components/AttentionBanners";
 import { Board } from "./components/Board";
+import { cardForWorktree, cardWorktree } from "./components/board/selectionSync";
 import { availableTags } from "./components/board/tagFilter";
 import { ConfirmDialogProvider, useConfirmDialog } from "./components/ConfirmDialog";
 import { CreateWorktreeDialog } from "./components/CreateWorktreeDialog";
@@ -1339,6 +1340,30 @@ function AppInner() {
       ),
     [activeWorktrees, activeGroupOrder],
   );
+  // The selected card and the current worktree follow each other: picking a card in a
+  // worktree's row makes that worktree current, and moving to a worktree selects the
+  // first card in its row (or none when the row is empty).
+  const selectCard = useCallback(
+    (id: number) => {
+      setSelectedTaskId(id);
+      const card = tasks?.find((t) => t.id === id);
+      const worktree = card ? cardWorktree(card, worktreeNames) : null;
+      if (worktree) selectBoardWorktree(worktree);
+    },
+    [tasks, worktreeNames, selectBoardWorktree],
+  );
+  // Read through refs so only a worktree change reselects, not every task reload
+  // (which would undo a card the user just closed).
+  const boardTasksRef = useRef(tasks);
+  boardTasksRef.current = tasks;
+  const worktreeNamesRef = useRef(worktreeNames);
+  worktreeNamesRef.current = worktreeNames;
+  useEffect(() => {
+    if (selected === null) return;
+    setSelectedTaskId((cur) =>
+      cardForWorktree(boardTasksRef.current ?? [], worktreeNamesRef.current, selected, cur),
+    );
+  }, [selected]);
   // Ordered project names for the cycle chords. Memoized so the keymap ctx stays
   // stable across project-list refreshes that don't change the names.
   const projectNames = useMemo(() => registryProjects.map((p) => p.name), [registryProjects]);
@@ -1679,7 +1704,7 @@ function AppInner() {
                 sessions={sessions}
                 actor={actor}
                 selectedId={selectedTaskId}
-                onSelect={setSelectedTaskId}
+                onSelect={selectCard}
                 reload={reloadTasks}
                 registerOpenCardMenu={registerOpenCardMenu}
                 dispatched={dispatched ?? []}
