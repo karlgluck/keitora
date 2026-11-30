@@ -782,6 +782,15 @@ async fn auto_pick(
     {
         return Ok(here);
     }
+    // A task back from Ready resumes in the worktree it left, if that is in the pool.
+    if let Some(last) = lanes
+        .tasks
+        .iter()
+        .find(|t| t.task.id == task_id)
+        .and_then(|t| keitora_tasks::dispatch::resume_worktree(&t.task, &pool))
+    {
+        return Ok(last.to_string());
+    }
     let log = backend.dispatch_log_list(500).await.unwrap_or_default();
     let candidates: Vec<PoolLane> = pool
         .iter()
@@ -1824,6 +1833,8 @@ mod tests {
             tags: vec![],
             branch: None,
             pr_url: None,
+            pending: None,
+            last_worktree: None,
             created_at: "2026-06-21".to_string(),
             updated_at: "2026-06-21".to_string(),
         }

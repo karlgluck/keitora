@@ -1,6 +1,6 @@
 // LaneLayout — three-region board layout.
 //
-// Open (unassigned) full-height left column | center flex-1 scrollable
+// Open (unassigned) and Ready full-height left columns | center flex-1 scrollable
 // column of WorktreeRows | Done full-height right column (only when showDone).
 
 import type { Decision } from "../../lib/useDispatchTargets";
@@ -36,6 +36,7 @@ export function LaneLayout({
 }: LaneLayoutProps) {
   const flyIn = env.flyIn;
   const unassignedLane = lanes.find((l) => l.kind === "unassigned");
+  const readyLane = lanes.find((l) => l.kind === "ready");
   const worktreeLanes = lanes.filter((l) => l.kind === "worktree");
   const doneLane = lanes.find((l) => l.kind === "done");
 
@@ -53,6 +54,18 @@ export function LaneLayout({
             decision={decisions.get(unassignedLane.key)}
             headerFlash={flyIn?.worktree === unassignedLane.key}
             backlog={backlog}
+            {...sharedProps}
+          />
+        </div>
+      )}
+
+      {/* Ready — paused cards waiting on a next step, beside Open */}
+      {readyLane && (
+        <div className="flex-none self-stretch">
+          <Lane
+            lane={readyLane}
+            decision={decisions.get(readyLane.key)}
+            headerFlash={false}
             {...sharedProps}
           />
         </div>

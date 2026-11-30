@@ -5,14 +5,18 @@
 //
 // Accent discipline (proposal §UX): SOLID accent = "act now" (the drop sends it);
 // DASHED/dim accent = "defer" (the drop assigns it and it waits as pending).
-// `release` is neutral; `invalid` is refused, with a reason the board toasts.
+// `release` and `ready` are neutral; `invalid` is refused, with a reason the board
+// toasts.
 
 import { useMemo } from "react";
 import { wouldSendNow } from "./cardState";
 import type { WorktreeSession } from "./sessions";
 import type { TaskWithDeps } from "./tasks";
 
-export type Decision = "dispatch" | "queue" | "release" | "invalid";
+export type Decision = "dispatch" | "queue" | "release" | "ready" | "invalid";
+
+/** The Ready lane's key. Prefixed so it can't collide with a worktree's name. */
+export const READY_LANE = "@ready";
 
 export interface LaneRef {
   key: string;
@@ -43,10 +47,23 @@ export function judgeLane(card: TaskWithDeps, lane: LaneRef, ctx: LaneContext): 
     return invalid(`#${id} is ${card.status}`);
   }
 
-  // The Open lane: releases an assigned card; anything else is already there.
+  // The Ready lane: parks a card that is out of the backlog, remembering its worktree.
+  if (lane.key === READY_LANE) {
+    if (card.status === "ready") return invalid(null);
+    if (card.status === "backlog") return invalid(`#${id} is in the backlog; reopen it first`);
+    return { decision: "ready", reason: null };
+  }
+
+  // The Open lane: releases an assigned or Ready card; anything else is already there.
+  // A card in review goes to Ready or gets marked done, not back to Open.
   if (!lane.isWorktree) {
     if (lane.key === "open") {
-      return card.assigned_to ? { decision: "release", reason: null } : invalid(null);
+      if (card.status === "review") {
+        return invalid(`#${id} is in review; move it to Ready or mark it done`);
+      }
+      return card.assigned_to || card.status === "ready"
+        ? { decision: "release", reason: null }
+        : invalid(null);
     }
     return invalid(null);
   }

@@ -22,6 +22,7 @@ mod local_store;
 mod migration;
 mod model;
 pub mod path_key;
+pub mod pr_status;
 mod sqlite_backend;
 pub mod status_store;
 pub mod sticky_notes;
@@ -102,7 +103,8 @@ pub use migration::{find_legacy_config, migrate_legacy};
 pub use model::{
     ActiveTask, DepNode, DispatchLogEntry, DispatchRequest, ListFilter, LogEntry, ResolvedWorktree,
     Task, TaskUpdate, TaskWithDeps, WorktreeCandidate, WorktreeSession, WorktreeStatus,
-    DISPATCH_REQUEST_OUTCOMES, DISPATCH_REQUEST_STATUSES, PRIORITIES, SESSION_STATES, STATUSES,
+    DISPATCH_REQUEST_OUTCOMES, DISPATCH_REQUEST_STATUSES, PENDING, PRIORITIES, SESSION_STATES,
+    STATUSES,
 };
 pub use sqlite_backend::SqliteBackend;
 pub use status_store::{
@@ -142,6 +144,11 @@ pub(crate) fn row_to_dispatch_log_entry(row: &Row) -> rusqlite::Result<DispatchL
     })
 }
 
+/// A nullable text column with `''` read as unset (a cleared `pending` is stored empty).
+fn non_empty(v: Option<String>) -> Option<String> {
+    v.filter(|s| !s.is_empty())
+}
+
 pub(crate) fn row_to_task(row: &Row) -> rusqlite::Result<Task> {
     let tags_str: String = row.get("tags")?;
     let tags: Vec<String> = serde_json::from_str(&tags_str).unwrap_or_default();
@@ -156,6 +163,8 @@ pub(crate) fn row_to_task(row: &Row) -> rusqlite::Result<Task> {
         tags,
         branch: row.get("branch")?,
         pr_url: row.get("pr_url")?,
+        pending: non_empty(row.get("pending")?),
+        last_worktree: non_empty(row.get("last_worktree")?),
         created_at: row.get("created_at")?,
         updated_at: row.get("updated_at")?,
     })

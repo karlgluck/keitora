@@ -21,11 +21,20 @@ import { Plus } from "lucide-react";
 import { useCallback, useEffect, useMemo, useRef, useState } from "react";
 import { cardStates, sentIds } from "../lib/cardState";
 import type { DispatchFailure, Reservation } from "../lib/dispatch";
+import { followPending, watchedPrUrls } from "../lib/pending";
 import type { WorktreeSession } from "../lib/sessions";
-import { backlogTask, errorMessage, reopenTask, type TaskWithDeps } from "../lib/tasks";
+import {
+  backlogTask,
+  errorMessage,
+  readyTask,
+  reopenTask,
+  type TaskWithDeps,
+  updateTask,
+} from "../lib/tasks";
 import { useDispatchActions } from "../lib/useDispatchActions";
 import { judgeLane, type LaneContext, useDispatchTargets } from "../lib/useDispatchTargets";
 import { useLocalStorageState } from "../lib/useLocalStorageState";
+import { usePrStatuses } from "../lib/usePrStatuses";
 import type { CardEnv } from "./board/cardHelpers";
 import { LaneLayout } from "./board/LaneLayout";
 import { useBoardLanes } from "./board/useBoardLanes";
@@ -178,6 +187,32 @@ export function Board({
     },
     [act, showToast],
   );
+  const runReady = useCallback(
+    (taskId: number) => {
+      act(() => readyTask(taskId).then(() => showToast(`Moved #${taskId} to Ready`)));
+    },
+    [act, showToast],
+  );
+  const runSetPending = useCallback(
+    (taskId: number, pending: string) => {
+      act(() => updateTask(taskId, { pending }));
+    },
+    [act],
+  );
+
+  // Live PR states for Ready cards waiting on Merge or CI Playtest, refreshed with the
+  // task list. A CI Playtest whose PR has reached the merge queue moves on to Merge.
+  const prStatuses = usePrStatuses(
+    useMemo(() => watchedPrUrls(tasks), [tasks]),
+    tasks,
+  );
+  useEffect(() => {
+    for (const t of tasks) {
+      if (t.status !== "ready" || !t.pr_url) continue;
+      const next = followPending(t.pending, prStatuses.get(t.pr_url));
+      if (next) runSetPending(t.id, next);
+    }
+  }, [prStatuses, tasks, runSetPending]);
 
   // Toast each failed send once, including those the backend's auto-send hit while
   // nobody was dragging. Failures already standing when the board mounts are shown on
@@ -239,6 +274,8 @@ export function Board({
       runDispatch(overKey, id);
     } else if (decision === "release") {
       runRelease(id);
+    } else if (decision === "ready") {
+      runReady(id);
     } else if (reason) {
       // A refused drop says why instead of silently snapping back.
       showToast(`Can't drop #${id} on ${lane.isWorktree ? `@${lane.key}` : lane.key}: ${reason}`);
@@ -263,6 +300,9 @@ export function Board({
     onRelease: runRelease,
     onBacklog: runBacklog,
     onReopen: runReopen,
+    onReady: runReady,
+    onSetPending: runSetPending,
+    prStatuses,
   };
 
   const board = (

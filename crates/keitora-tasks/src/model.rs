@@ -6,7 +6,30 @@ use std::path::PathBuf;
 
 /// Every task status. `review`: the assignee finished and the work awaits a human,
 /// who marks it done; the task keeps its assignee (and its board lane) meanwhile.
-pub const STATUSES: [&str; 6] = ["open", "active", "review", "backlog", "done", "cancelled"];
+/// `ready`: work in a worktree is paused on a next step outside it (see [`PENDING`]);
+/// the task leaves its lane but remembers it as `last_worktree`.
+pub const STATUSES: [&str; 7] = [
+    "open",
+    "active",
+    "review",
+    "ready",
+    "backlog",
+    "done",
+    "cancelled",
+];
+/// What a task is waiting on (its `pending` field), mostly while it is `ready`:
+/// not started yet, the workflow loop, the merge queue, CI tests on a `[ci]` push,
+/// a local editor playtest, a run that needs the machine to itself, or anything else
+/// holding it up.
+pub const PENDING: [&str; 7] = [
+    "planning",
+    "implementation",
+    "merge",
+    "ci_playtest",
+    "editor_playtest",
+    "quiet_machine",
+    "unblocking",
+];
 pub const PRIORITIES: [&str; 4] = ["low", "normal", "high", "urgent"];
 pub const SESSION_STATES: [&str; 4] = ["idle", "busy", "waiting", "offline"];
 
@@ -118,6 +141,12 @@ pub struct Task {
     pub tags: Vec<String>,
     pub branch: Option<String>,
     pub pr_url: Option<String>,
+    /// What the task is waiting on (one of [`PENDING`]), if anything.
+    #[serde(default)]
+    pub pending: Option<String>,
+    /// The worktree the task last left for Ready; dispatching it again prefers it.
+    #[serde(default)]
+    pub last_worktree: Option<String>,
     pub created_at: String,
     pub updated_at: String,
 }
@@ -229,6 +258,8 @@ pub struct TaskUpdate {
     pub status: Option<String>,
     pub branch: Option<String>,
     pub pr_url: Option<String>,
+    /// One of [`PENDING`]; `Some("")` clears it.
+    pub pending: Option<String>,
     /// Replaces the task's whole tag set (`Some(vec![])` clears it).
     pub tags: Option<Vec<String>>,
 }
@@ -241,6 +272,7 @@ impl TaskUpdate {
             && self.status.is_none()
             && self.branch.is_none()
             && self.pr_url.is_none()
+            && self.pending.is_none()
             && self.tags.is_none()
     }
 }

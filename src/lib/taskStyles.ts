@@ -46,6 +46,7 @@ export const STATUS_DOT: Record<TaskStatus, string> = {
   open: "bg-tx-3",
   active: "bg-accent",
   review: "bg-waiting",
+  ready: "bg-normal",
   backlog: "bg-offline",
   done: "bg-idle",
   cancelled: "bg-offline",

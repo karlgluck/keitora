@@ -264,6 +264,14 @@ pub struct PoolLane {
     pub last_dispatched: Option<String>,
 }
 
+/// Pure: the worktree a task left for Ready, when it is in the dispatch `pool`, so
+/// dispatching the task again resumes there (queued if the lane is busy) rather than
+/// wherever auto-pick would send it.
+pub fn resume_worktree<'a>(task: &Task, pool: &'a [String]) -> Option<&'a str> {
+    let last = task.last_worktree.as_deref()?;
+    pool.iter().map(String::as_str).find(|w| *w == last)
+}
+
 /// Pure: auto-pick a worktree for a one-click Dispatch from the pool `lanes` (in
 /// config order). A free lane with an empty queue wins, least recently dispatched
 /// first (never-dispatched before any); otherwise the lane with the shortest queue,
@@ -287,6 +295,17 @@ pub fn pick_worktree(lanes: &[PoolLane]) -> Option<&PoolLane> {
 mod tests {
     use super::*;
 
+    #[test]
+    fn resume_worktree_prefers_the_last_worktree_in_the_pool() {
+        let pool = vec!["alpha".to_string(), "bravo".to_string()];
+        let mut t = task();
+        assert_eq!(resume_worktree(&t, &pool), None);
+        t.last_worktree = Some("bravo".to_string());
+        assert_eq!(resume_worktree(&t, &pool), Some("bravo"));
+        t.last_worktree = Some("charlie".to_string());
+        assert_eq!(resume_worktree(&t, &pool), None);
+    }
+
     fn task() -> Task {
         Task {
             id: 19,
@@ -299,6 +318,8 @@ mod tests {
             tags: vec![],
             branch: Some("llm/user/keitora/0019".to_string()),
             pr_url: None,
+            pending: None,
+            last_worktree: None,
             created_at: "2026-06-21".to_string(),
             updated_at: "2026-06-21".to_string(),
         }

@@ -16,11 +16,13 @@ function queuedCount(lane: Lane): number {
  * Plain-language status string for a lane header.
  *
  * - Unassigned → "unassigned · drag to a worktree"
+ * - Ready      → "paused · waiting on a next step"
  * - Done       → "completed"
  * - Worktree   → state-derived ("idle · ready", "busy · N queued", "waiting · N queued", "offline")
  */
 export function laneStatusText(lane: Lane): string {
   if (lane.kind === "unassigned") return "unassigned · drag to a worktree";
+  if (lane.kind === "ready") return "paused · waiting on a next step";
   if (lane.kind === "done") return "completed";
 
   const state = lane.session?.state ?? "offline";

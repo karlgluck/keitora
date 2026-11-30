@@ -14,7 +14,7 @@ function invoke<T>(cmd: string, args?: Record<string, unknown>): Promise<T> {
   return getTransport().invoke<T>(cmd, args);
 }
 
-export type TaskStatus = "open" | "active" | "review" | "backlog" | "done" | "cancelled";
+export type TaskStatus = "open" | "active" | "review" | "ready" | "backlog" | "done" | "cancelled";
 export type Priority = "low" | "normal" | "high" | "urgent";
 
 export interface Task {
@@ -28,6 +28,10 @@ export interface Task {
   tags: string[];
   branch: string | null;
   pr_url: string | null;
+  /** What the task is waiting on (see `PENDING` in ./pending), if anything. */
+  pending?: string | null;
+  /** The worktree the task last left for Ready; dispatching it again prefers it. */
+  last_worktree?: string | null;
   created_at: string;
   updated_at: string;
 }
@@ -110,6 +114,8 @@ export interface TaskUpdatePatch {
   status?: TaskStatus;
   branch?: string;
   pr_url?: string;
+  /** One of `PENDING`; `""` clears it. */
+  pending?: string;
   /** Replaces the whole tag set; `[]` clears it. */
   tags?: string[];
 }
@@ -270,6 +276,12 @@ export function backlogTask(id: number): Promise<void> {
   return invoke("task_backlog", { id });
 }
 
+/** Move a task to Ready: out of its worktree's lane (remembered as `last_worktree`)
+ *  while it waits on `pending`, or on what it already waited on when omitted. */
+export function readyTask(id: number, pending?: string): Promise<void> {
+  return invoke("task_ready", { id, pending: pending ?? null });
+}
+
 /** Bring a backlog, done or cancelled task back to open, unassigned. */
 export function reopenTask(id: number): Promise<void> {
   return invoke("task_reopen", { id });
@@ -277,11 +289,12 @@ export function reopenTask(id: number): Promise<void> {
 
 /**
  * The finishing actions a human gets on a task: Mark done while it sits in a worktree
- * lane (active or in review), Reopen once it is finished (done or cancelled).
+ * lane (active or in review) or waits in Ready, Reopen once it is finished (done or
+ * cancelled).
  */
 export function finishActions(status: TaskStatus): { markDone: boolean; reopen: boolean } {
   return {
-    markDone: status === "active" || status === "review",
+    markDone: status === "active" || status === "review" || status === "ready",
     reopen: status === "done" || status === "cancelled",
   };
 }

@@ -24,6 +24,10 @@ describe("stateChip", () => {
     expect(stateChip({ kind: "sent", worktree: "a" })?.text).toBe("sent ✓");
     expect(stateChip({ kind: "active", worktree: "a" })?.text).toBe("active");
     expect(stateChip({ kind: "backlog" })?.text).toBe("backlog");
+    expect(stateChip({ kind: "ready", from: "a", pending: null })).toEqual({
+      text: "ready",
+      title: "paused; dispatching it resumes on @a when that is in the pool",
+    });
     expect(stateChip({ kind: "review", worktree: "a" })).toEqual({
       text: "review",
       title: "@a finished; mark it done once reviewed",

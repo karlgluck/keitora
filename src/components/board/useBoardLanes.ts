@@ -7,10 +7,11 @@
 import { useMemo } from "react";
 import type { WorktreeSession } from "../../lib/sessions";
 import type { TaskWithDeps } from "../../lib/tasks";
+import { READY_LANE } from "../../lib/useDispatchTargets";
 
 export interface Lane {
   key: string;
-  kind: "unassigned" | "worktree" | "done";
+  kind: "unassigned" | "ready" | "worktree" | "done";
   label: string;
   tasks: TaskWithDeps[];
   session?: WorktreeSession;
@@ -32,11 +33,12 @@ function laneRank(t: TaskWithDeps): number {
  *  - backlog → excluded, unless `includeBacklog` (the Open lane's backlog toggle):
  *    then shown in the Open lane, after the open cards.
  *  - done / cancelled → Done lane.
+ *  - ready → Ready lane (paused, waiting on its `pending` step).
  *  - assigned to a known worktree → that worktree lane (a card in review included:
  *    it keeps its lane until a human marks it done). Active cards lead, then review.
  *  - else (open/active with no known assignee) → Unassigned.
  *
- * Lane order: Unassigned, worktrees in `worktreeNames` order, Done.
+ * Lane order: Unassigned, Ready, worktrees in `worktreeNames` order, Done.
  * `worktreeNames` is the unfiltered list (includes offline worktrees).
  */
 export function buildLanes(
@@ -46,6 +48,7 @@ export function buildLanes(
   includeBacklog = false,
 ): Lane[] {
   const unassigned: TaskWithDeps[] = [];
+  const ready: TaskWithDeps[] = [];
   const backlog: TaskWithDeps[] = [];
   const done: TaskWithDeps[] = [];
   const byWt = new Map<string, TaskWithDeps[]>();
@@ -57,6 +60,8 @@ export function buildLanes(
     const s = t.status;
     if (s === "done" || s === "cancelled") {
       done.push(t);
+    } else if (s === "ready") {
+      ready.push(t);
     } else if (s === "backlog") {
       if (includeBacklog) backlog.push(t);
     } else {
@@ -96,6 +101,14 @@ export function buildLanes(
       label: "Open",
       tasks: unassigned,
       count: unassigned.length,
+      isEmptyOffline: false,
+    },
+    {
+      key: READY_LANE,
+      kind: "ready" as const,
+      label: "Ready",
+      tasks: ready,
+      count: ready.length,
       isEmptyOffline: false,
     },
     ...worktreeLanes,

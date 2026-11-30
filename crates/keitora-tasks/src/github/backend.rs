@@ -336,6 +336,8 @@ impl<A: GhApi> GitHubBackend<A> {
             tags: tags_from_labels(&issue.labels),
             branch: meta.branch.clone(),
             pr_url: meta.pr_url.clone(),
+            pending: meta.pending.clone(),
+            last_worktree: None,
             created_at: issue.created_at.clone(),
             updated_at: issue.updated_at.clone(),
         }
@@ -959,6 +961,12 @@ impl<A: GhApi> TaskBackend for GitHubBackend<A> {
         Ok(())
     }
 
+    async fn ready(&self, _id: i64, _actor: &str, _pending: Option<&str>) -> BackendResult<()> {
+        Err(BackendError::Permanent(
+            "Ready isn't supported by the GitHub task backend yet".to_string(),
+        ))
+    }
+
     async fn update(&self, id: i64, actor: &str, upd: &TaskUpdate) -> BackendResult<()> {
         if upd.is_empty() {
             return Err(BackendError::Conflict("nothing to update".to_string()));
@@ -1006,6 +1014,11 @@ impl<A: GhApi> TaskBackend for GitHubBackend<A> {
         if let Some(pr) = &upd.pr_url {
             meta.pr_url = Some(pr.clone());
             changed.push("pr_url");
+        }
+        if let Some(p) = &upd.pending {
+            crate::backend::check_pending(p)?;
+            meta.pending = Some(p.clone()).filter(|p| !p.is_empty());
+            changed.push("pending");
         }
         if let Some(tags) = &upd.tags {
             if let Some(bad) = tags.iter().find(|t| is_reserved_label(t)) {

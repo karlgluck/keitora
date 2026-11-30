@@ -218,6 +218,19 @@ pub(crate) fn dependents_conflict(id: i64, dependents: &[i64]) -> BackendError {
 
 // ---- Trait ---------------------------------------------------------------
 
+/// Refuse a `pending` value outside [`crate::PENDING`] (`""`, which clears it, is
+/// allowed).
+pub(crate) fn check_pending(p: &str) -> BackendResult<()> {
+    if p.is_empty() || crate::PENDING.contains(&p) {
+        Ok(())
+    } else {
+        Err(BackendError::Conflict(format!(
+            "unknown pending '{p}' (expected one of: {})",
+            crate::PENDING.join(", ")
+        )))
+    }
+}
+
 #[async_trait]
 pub trait TaskBackend: Send + Sync {
     // ======================================================================
@@ -451,6 +464,14 @@ pub trait TaskBackend: Send + Sync {
     /// Returns `NotFound` if no task with `id` exists.
     async fn backlog(&self, id: i64, actor: &str) -> BackendResult<()>;
 
+    /// Move `id` to Ready: `status = 'ready'`, its assignee (if any) kept as
+    /// `last_worktree` and cleared, and `pending` set when given (else kept). Allowed
+    /// from `open`, `active`, `review` and `ready`. Logs the action attributed to `actor`.
+    ///
+    /// Returns `Conflict` for any other status or an unknown `pending`, and `NotFound`
+    /// if no task with `id` exists.
+    async fn ready(&self, id: i64, actor: &str, pending: Option<&str>) -> BackendResult<()>;
+
     /// Apply a partial update patch. At least one field in `upd` must be `Some`;
     /// an all-`None` patch returns `Conflict("nothing to update")`.
     ///
@@ -494,7 +515,8 @@ pub trait TaskBackend: Send + Sync {
     /// Returns `Conflict` if:
     ///   - the task is already assigned to a *different* worktree, **or**
     ///   - the task has unfinished deps, **or**
-    ///   - `status` is not `'open'` (active/backlog/done/cancelled all rejected).
+    ///   - `status` is not `'open'` or `'ready'` (active/backlog/done/cancelled all
+    ///     rejected). A `'ready'` task is reopened as it is reserved.
     /// Returns `NotFound` if no task with `id` exists.
     async fn assign(&self, id: i64, actor: &str, worktree: &str) -> BackendResult<Task>;
 

@@ -21,7 +21,8 @@ use rusqlite::{params, params_from_iter, Connection, OptionalExtension, ToSql};
 use std::sync::Mutex;
 
 use crate::backend::{
-    BackendError, BackendResult, ClaimOutcome, Consistency, DoneOutcome, Reservation, TaskBackend,
+    check_pending, BackendError, BackendResult, ClaimOutcome, Consistency, DoneOutcome,
+    Reservation, TaskBackend,
 };
 use crate::model::{
     DepNode, DispatchLogEntry, ListFilter, LogEntry, Task, TaskUpdate, TaskWithDeps,
@@ -111,7 +112,7 @@ const TASKS_COLUMNS: &str = "
           title TEXT NOT NULL,
           description TEXT NOT NULL DEFAULT '',
           status TEXT NOT NULL DEFAULT 'open'
-            CHECK(status IN ('open', 'active', 'review', 'backlog', 'done', 'cancelled')),
+            CHECK(status IN ('open', 'active', 'review', 'ready', 'backlog', 'done', 'cancelled')),
           priority TEXT NOT NULL DEFAULT 'normal'
             CHECK(priority IN ('low', 'normal', 'high', 'urgent')),
           assigned_to TEXT DEFAULT NULL,
@@ -119,16 +120,57 @@ const TASKS_COLUMNS: &str = "
           tags TEXT NOT NULL DEFAULT '[]',
           branch TEXT DEFAULT NULL,
           pr_url TEXT DEFAULT NULL,
+          pending TEXT DEFAULT NULL,
+          last_worktree TEXT DEFAULT NULL,
           created_at TEXT NOT NULL DEFAULT (datetime('now')),
           updated_at TEXT NOT NULL DEFAULT (datetime('now'))
 ";
 
 /// The columns [`upgrade_tasks_status_check`] copies.
 const TASKS_COLUMN_NAMES: &str = "id, title, description, status, priority, assigned_to, \
-     created_by, tags, branch, pr_url, created_at, updated_at";
+     created_by, tags, branch, pr_url, pending, last_worktree, created_at, updated_at";
 
-/// Rebuild a `tasks` table created before the `review` status existed: its
-/// `CHECK(status IN …)` rejects `review`, and SQLite can't alter a CHECK. The rows are
+/// Columns added to `tasks` after its first release, with their DDL: an older table
+/// gains them through [`add_tasks_columns`] before anything reads or copies them.
+const ADDED_TASKS_COLUMNS: [(&str, &str); 2] = [
+    ("pending", "pending TEXT DEFAULT NULL"),
+    ("last_worktree", "last_worktree TEXT DEFAULT NULL"),
+];
+
+/// Add any of [`ADDED_TASKS_COLUMNS`] an existing `tasks` table lacks. Several
+/// processes open the same DB, so the check is repeated under the write lock.
+fn add_tasks_columns(conn: &Connection) -> rusqlite::Result<()> {
+    fn missing(conn: &Connection) -> rusqlite::Result<Vec<&'static str>> {
+        let mut have = std::collections::HashSet::new();
+        let mut stmt = conn.prepare("SELECT name FROM pragma_table_info('tasks')")?;
+        for name in stmt.query_map([], |r| r.get::<_, String>(0))? {
+            have.insert(name?);
+        }
+        Ok(ADDED_TASKS_COLUMNS
+            .iter()
+            .filter(|(name, _)| !have.contains(*name))
+            .map(|(_, ddl)| *ddl)
+            .collect())
+    }
+    if missing(conn)?.is_empty() {
+        return Ok(());
+    }
+    conn.execute_batch("BEGIN IMMEDIATE;")?;
+    let add = || -> rusqlite::Result<()> {
+        for ddl in missing(conn)? {
+            conn.execute_batch(&format!("ALTER TABLE tasks ADD COLUMN {ddl};"))?;
+        }
+        conn.execute_batch("COMMIT;")
+    };
+    let result = add();
+    if result.is_err() {
+        let _ = conn.execute_batch("ROLLBACK;");
+    }
+    result
+}
+
+/// Rebuild a `tasks` table created before the `ready` status existed (or `review`):
+/// its `CHECK(status IN …)` rejects it, and SQLite can't alter a CHECK. The rows are
 /// copied into a table with the current columns, which replaces the old one; the
 /// indexes and the `updated_at` trigger dropped with it are recreated by the
 /// `IF NOT EXISTS` DDL that follows in [`init_schema`]. Foreign keys are off for the
@@ -144,7 +186,7 @@ fn upgrade_tasks_status_check(conn: &Connection) -> rusqlite::Result<()> {
                 |r| r.get(0),
             )
             .optional()?;
-        Ok(sql.is_some_and(|s| !s.contains("'review'")))
+        Ok(sql.is_some_and(|s| !s.contains("'ready'")))
     }
     if !needed(conn)? {
         return Ok(());
@@ -192,6 +234,7 @@ pub(crate) fn init_schema(conn: &Connection) -> rusqlite::Result<()> {
     conn.execute_batch(&format!(
         "CREATE TABLE IF NOT EXISTS tasks ({TASKS_COLUMNS});"
     ))?;
+    add_tasks_columns(conn)?;
     upgrade_tasks_status_check(conn)?;
     conn.execute_batch(
         r#"
@@ -1017,6 +1060,39 @@ impl SqliteBackend {
         Ok(())
     }
 
+    pub(crate) fn ready_blocking(
+        &self,
+        id: i64,
+        actor: &str,
+        pending: Option<&str>,
+    ) -> BackendResult<()> {
+        if let Some(p) = pending {
+            check_pending(p)?;
+        }
+        let conn = self.lock()?;
+        let task = Self::require_locked(&conn, id)?; // NotFound if missing
+        if !matches!(task.status.as_str(), "open" | "active" | "review" | "ready") {
+            return Err(BackendError::Conflict(format!(
+                "task #{id} cannot be moved to Ready (it is {})",
+                task.status
+            )));
+        }
+        conn.execute(
+            "UPDATE tasks SET status = 'ready', \
+               last_worktree = COALESCE(assigned_to, last_worktree), \
+               assigned_to = NULL, pending = COALESCE(?2, pending) \
+             WHERE id = ?1",
+            params![id, pending],
+        )
+        .map_err(map_sqlite)?;
+        let detail = match &task.assigned_to {
+            Some(wt) => format!("ready (from @{wt})"),
+            None => "ready".to_string(),
+        };
+        Self::log_locked(&conn, id, actor, "status_changed", &detail)?;
+        Ok(())
+    }
+
     pub(crate) fn update_blocking(
         &self,
         id: i64,
@@ -1088,6 +1164,17 @@ impl SqliteBackend {
             "pr_url",
             "pr_url = ?",
             &upd.pr_url,
+            &mut sets,
+            &mut vals,
+            &mut fields,
+        );
+        if let Some(p) = &upd.pending {
+            check_pending(p)?;
+        }
+        push(
+            "pending",
+            "pending = ?",
+            &upd.pending,
             &mut sets,
             &mut vals,
             &mut fields,
@@ -1200,10 +1287,10 @@ impl SqliteBackend {
         let conn = self.lock()?;
         let changed = conn
             .execute(
-                "UPDATE tasks SET assigned_to = ?1 \
+                "UPDATE tasks SET assigned_to = ?1, status = 'open' \
                  WHERE id = ?2 \
                    AND (assigned_to IS NULL OR assigned_to = ?1) \
-                   AND status = 'open' \
+                   AND status IN ('open', 'ready') \
                    AND NOT EXISTS ( \
                      SELECT 1 FROM task_deps d JOIN tasks t ON d.depends_on = t.id \
                      WHERE d.task_id = ?2 AND t.status != 'done' \
@@ -1231,8 +1318,9 @@ impl SqliteBackend {
                     "task #{id} is blocked by: {list}"
                 )));
             }
-            // Anything not `open` (active/backlog/done/cancelled) can't be reserved.
-            if task.status != "open" {
+            // Anything not `open` or `ready` (active/backlog/done/cancelled) can't be
+            // reserved.
+            if task.status != "open" && task.status != "ready" {
                 return Err(BackendError::Conflict(format!(
                     "task #{id} is not open (it is {})",
                     task.status
@@ -1467,6 +1555,10 @@ impl TaskBackend for SqliteBackend {
 
     async fn backlog(&self, id: i64, actor: &str) -> BackendResult<()> {
         self.backlog_blocking(id, actor)
+    }
+
+    async fn ready(&self, id: i64, actor: &str, pending: Option<&str>) -> BackendResult<()> {
+        self.ready_blocking(id, actor, pending)
     }
 
     async fn update(&self, id: i64, actor: &str, upd: &TaskUpdate) -> BackendResult<()> {
@@ -1977,7 +2069,8 @@ mod tests {
     }
 
     /// A DB created before `review` existed is rebuilt on open: rows, ids, deps, logs
-    /// and the id counter survive, and `review` is then accepted.
+    /// and the id counter survive, `review` and `ready` are then accepted, and the
+    /// columns added since (`pending`, `last_worktree`) exist.
     #[tokio::test]
     async fn opening_an_old_db_upgrades_its_status_check() {
         let db = TempDb::new();
@@ -2045,6 +2138,139 @@ mod tests {
         drop(b);
         let b = db.open();
         assert_eq!(b.require(1).await.unwrap().status, "review");
+        b.ready(1, "alpha", Some("merge")).await.unwrap();
+        let a = b.require(1).await.unwrap();
+        assert_eq!(
+            (
+                a.status.as_str(),
+                a.pending.as_deref(),
+                a.last_worktree.as_deref()
+            ),
+            ("ready", Some("merge"), Some("alpha"))
+        );
+    }
+
+    /// A DB from just before `ready` (it has `review`, not the new columns) gains the
+    /// columns and the status on open, keeping its rows.
+    #[tokio::test]
+    async fn opening_a_db_from_before_ready_adds_its_columns() {
+        let db = TempDb::new();
+        {
+            let conn = Connection::open(&db.path).unwrap();
+            conn.execute_batch(
+                "CREATE TABLE tasks (
+                   id INTEGER PRIMARY KEY AUTOINCREMENT,
+                   title TEXT NOT NULL,
+                   description TEXT NOT NULL DEFAULT '',
+                   status TEXT NOT NULL DEFAULT 'open'
+                     CHECK(status IN ('open', 'active', 'review', 'backlog', 'done', 'cancelled')),
+                   priority TEXT NOT NULL DEFAULT 'normal'
+                     CHECK(priority IN ('low', 'normal', 'high', 'urgent')),
+                   assigned_to TEXT DEFAULT NULL,
+                   created_by TEXT DEFAULT NULL,
+                   tags TEXT NOT NULL DEFAULT '[]',
+                   branch TEXT DEFAULT NULL,
+                   pr_url TEXT DEFAULT NULL,
+                   created_at TEXT NOT NULL DEFAULT (datetime('now')),
+                   updated_at TEXT NOT NULL DEFAULT (datetime('now'))
+                 );
+                 INSERT INTO tasks (title, status, assigned_to, pr_url) VALUES
+                   ('a', 'review', 'alpha', 'https://github.com/me/proj/pull/1');",
+            )
+            .unwrap();
+        }
+        let b = db.open();
+        let a = b.require(1).await.unwrap();
+        assert_eq!(a.status, "review");
+        assert_eq!(a.pending, None);
+        assert_eq!(a.last_worktree, None);
+        b.ready(1, "alpha", Some("ci_playtest")).await.unwrap();
+        let a = b.require(1).await.unwrap();
+        assert_eq!(a.status, "ready");
+        assert_eq!(
+            a.pr_url.as_deref(),
+            Some("https://github.com/me/proj/pull/1")
+        );
+    }
+
+    /// Ready takes a task out of its lane, remembering the worktree, and a dispatch
+    /// reserves it again as `open`.
+    #[tokio::test]
+    async fn ready_remembers_the_worktree_and_dispatch_reopens_it() {
+        let db = TempDb::new();
+        let b = db.open();
+        let t = b
+            .create("alice", "w", "", "normal", &[], None)
+            .await
+            .unwrap();
+        b.claim(t.id, "alpha").await.unwrap();
+        b.ready(t.id, "alpha", Some("editor_playtest"))
+            .await
+            .unwrap();
+        let r = b.require(t.id).await.unwrap();
+        assert_eq!(r.status, "ready");
+        assert_eq!(r.assigned_to, None);
+        assert_eq!(r.last_worktree.as_deref(), Some("alpha"));
+        assert_eq!(r.pending.as_deref(), Some("editor_playtest"));
+
+        // Moving it again keeps the worktree and, without a new one, the pending.
+        b.ready(t.id, "app", None).await.unwrap();
+        let r = b.require(t.id).await.unwrap();
+        assert_eq!(r.last_worktree.as_deref(), Some("alpha"));
+        assert_eq!(r.pending.as_deref(), Some("editor_playtest"));
+
+        let reserved = b.assign(t.id, "app", "bravo").await.unwrap();
+        assert_eq!(reserved.status, "open");
+        assert_eq!(reserved.assigned_to.as_deref(), Some("bravo"));
+        assert_eq!(reserved.last_worktree.as_deref(), Some("alpha"));
+    }
+
+    #[tokio::test]
+    async fn ready_refuses_finished_tasks_and_unknown_pending() {
+        let db = TempDb::new();
+        let b = db.open();
+        let t = b
+            .create("alice", "w", "", "normal", &[], None)
+            .await
+            .unwrap();
+        assert!(matches!(
+            b.ready(t.id, "app", Some("lunch")).await,
+            Err(BackendError::Conflict(_))
+        ));
+        b.backlog(t.id, "app").await.unwrap();
+        assert!(matches!(
+            b.ready(t.id, "app", None).await,
+            Err(BackendError::Conflict(_))
+        ));
+        assert!(matches!(
+            b.ready(999, "app", None).await,
+            Err(BackendError::NotFound(999))
+        ));
+    }
+
+    #[tokio::test]
+    async fn update_sets_and_clears_pending() {
+        let db = TempDb::new();
+        let b = db.open();
+        let t = b
+            .create("alice", "w", "", "normal", &[], None)
+            .await
+            .unwrap();
+        let set = |p: &str| TaskUpdate {
+            pending: Some(p.to_string()),
+            ..TaskUpdate::default()
+        };
+        b.update(t.id, "app", &set("merge")).await.unwrap();
+        assert_eq!(
+            b.require(t.id).await.unwrap().pending.as_deref(),
+            Some("merge")
+        );
+        assert!(matches!(
+            b.update(t.id, "app", &set("soon")).await,
+            Err(BackendError::Conflict(_))
+        ));
+        b.update(t.id, "app", &set("")).await.unwrap();
+        assert_eq!(b.require(t.id).await.unwrap().pending, None);
     }
 
     #[tokio::test]

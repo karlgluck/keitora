@@ -26,6 +26,7 @@ export type CardState =
   | { kind: "sent"; worktree: string }
   | { kind: "active"; worktree: string | null }
   | { kind: "review"; worktree: string | null }
+  | { kind: "ready"; from: string | null; pending: string | null }
   | { kind: "blocked"; by: number[] }
   | { kind: "done" };
 
@@ -124,6 +125,8 @@ export function cardStates(
       out.set(t.id, { kind: "active", worktree: t.assigned_to });
     } else if (t.status === "review") {
       out.set(t.id, { kind: "review", worktree: t.assigned_to });
+    } else if (t.status === "ready") {
+      out.set(t.id, { kind: "ready", from: t.last_worktree ?? null, pending: t.pending ?? null });
     } else if (t.blocked_by.length > 0) {
       out.set(t.id, { kind: "blocked", by: t.blocked_by });
     } else if (t.assigned_to && lanes.has(t.assigned_to)) {

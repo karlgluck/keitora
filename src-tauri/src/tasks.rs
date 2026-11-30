@@ -459,6 +459,36 @@ pub async fn task_release(id: i64) -> Result<(), IpcError> {
         .map_err(|e| to_ipc_error(&e))
 }
 
+/// Move a task to Ready: out of its worktree's lane (remembered as `last_worktree`)
+/// while it waits on `pending`, or on what it already waited on when `None`.
+#[tauri::command]
+pub async fn task_ready(id: i64, pending: Option<String>) -> Result<(), IpcError> {
+    let (backend, _) = open_backend().map_err(IpcError::internal)?;
+    backend
+        .ready(id, &keitora_tasks::current_worktree(), pending.as_deref())
+        .await
+        .map_err(|e| to_ipc_error(&e))
+}
+
+/// The live state of each pull request in `urls` (merge and `[ci]` build), read with
+/// `gh`. A PR that can't be read is left out, so one bad link doesn't hide the rest.
+#[tauri::command]
+pub async fn pr_statuses(urls: Vec<String>) -> Vec<keitora_tasks::pr_status::PrStatus> {
+    let lookups: Vec<_> = urls
+        .into_iter()
+        .map(|u| {
+            tauri::async_runtime::spawn(async move { keitora_tasks::pr_status::fetch(&u).await })
+        })
+        .collect();
+    let mut out = Vec::new();
+    for lookup in lookups {
+        if let Ok(Ok(status)) = lookup.await {
+            out.push(status);
+        }
+    }
+    out
+}
+
 /// Move a task to the backlog: hidden from the board (unless its backlog toggle is
 /// on) and never dispatched. Clears any lane assignment.
 #[tauri::command]
@@ -599,6 +629,8 @@ mod tests {
                 tags: vec![],
                 branch: None,
                 pr_url: None,
+                pending: None,
+                last_worktree: None,
                 created_at: String::new(),
                 updated_at: String::new(),
             },

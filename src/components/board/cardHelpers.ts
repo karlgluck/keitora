@@ -3,6 +3,7 @@
 // defined in exactly one place.
 
 import type { CardState } from "../../lib/cardState";
+import type { PrStatus } from "../../lib/pending";
 import type { WorktreeSession } from "../../lib/sessions";
 import type { TaskWithDeps } from "../../lib/tasks";
 import type { Decision, LaneContext } from "../../lib/useDispatchTargets";
@@ -17,6 +18,7 @@ export function decisionClasses(decision: Decision | undefined, isOver: boolean)
         ? "border-dashed border-accent/60 bg-bg-2"
         : "border-dashed border-accent/35 bg-bg-2";
     case "release":
+    case "ready":
       return isOver ? "border-dashed border-line bg-bg-2" : "border-dashed border-line";
     case "invalid":
       return "border-transparent opacity-90";
@@ -45,6 +47,12 @@ export interface CardEnv {
   onRelease: (taskId: number) => void;
   onBacklog: (taskId: number) => void;
   onReopen: (taskId: number) => void;
+  /** Move a card to Ready (keeping what it waits on). */
+  onReady: (taskId: number) => void;
+  /** Set what a card waits on (`""` clears it). */
+  onSetPending: (taskId: number, pending: string) => void;
+  /** Live PR states by URL, for Ready cards waiting on Merge or CI Playtest. */
+  prStatuses: Map<string, PrStatus>;
 }
 
 /** A card's state, falling back to `open` for a card the board hasn't judged. */

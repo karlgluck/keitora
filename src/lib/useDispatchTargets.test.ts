@@ -1,7 +1,7 @@
 import { describe, expect, it } from "vitest";
 import type { WorktreeSession } from "./sessions";
 import type { TaskWithDeps } from "./tasks";
-import { decideLane, judgeLane, type LaneContext } from "./useDispatchTargets";
+import { decideLane, judgeLane, type LaneContext, READY_LANE } from "./useDispatchTargets";
 
 function task(
   id: number,
@@ -104,6 +104,46 @@ describe("judgeLane refusals carry a reason", () => {
     );
     expect(reason(sent, wt("b"), ctx({ b: "idle" }, [sent], [5])).reason).toBe(
       "#5 was already sent to @a; release it first",
+    );
+  });
+});
+
+describe("the Ready lane", () => {
+  const readyLane = { key: READY_LANE, isWorktree: false };
+
+  it("takes active, review, pending and open cards", () => {
+    const c = ctx({ a: "idle" });
+    for (const card of [
+      task(1, "active", "a"),
+      task(2, "review", "a"),
+      task(3, "open", "a"),
+      task(4, "open"),
+    ]) {
+      expect(judgeLane(card, readyLane, c)).toEqual({ decision: "ready", reason: null });
+    }
+  });
+
+  it("refuses backlog cards and is a no-op for cards already there", () => {
+    const c = ctx({});
+    expect(judgeLane(task(5, "backlog"), readyLane, c).reason).toBe(
+      "#5 is in the backlog; reopen it first",
+    );
+    expect(judgeLane(task(6, "ready"), readyLane, c)).toEqual({
+      decision: "invalid",
+      reason: null,
+    });
+  });
+
+  it("sends a Ready card back out to a worktree or releases it to Open", () => {
+    const card = task(7, "ready");
+    const c = ctx({ a: "idle" }, [card]);
+    expect(decideLane(card, wt("a"), c)).toBe("dispatch");
+    expect(decideLane(card, open, c)).toBe("release");
+  });
+
+  it("keeps a card in review out of Open", () => {
+    expect(judgeLane(task(8, "review", "a"), open, ctx({})).reason).toBe(
+      "#8 is in review; move it to Ready or mark it done",
     );
   });
 });

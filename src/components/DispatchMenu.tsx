@@ -3,9 +3,10 @@
 // header (hover/focus-visible) or by `d` when the card is selected (the parent
 // drives `open`). Order: Dispatch (auto-pick) first (`d` again in the open menu, so `d, d`);
 // then the pool worktrees (→ send now, accent; → pending, dim) — worktrees outside
-// the dispatch pool never appear; then Release, and Move to backlog / Reopen (`b`, so
-// `d, b`; active and review cards offer neither: Mark done lives in the Inspector). A
-// done or cancelled card's menu offers only Reopen.
+// the dispatch pool never appear; then Release, Move to Ready (any live card not
+// already there), and Move to backlog / Reopen (`b`, so `d, b`; active and review
+// cards offer neither: Mark done lives in the Inspector). A done or cancelled card's
+// menu offers only Reopen.
 
 import * as DropdownMenu from "@radix-ui/react-dropdown-menu";
 import { ChevronDown } from "lucide-react";
@@ -57,6 +58,7 @@ export function DispatchMenu({
   onRelease,
   onBacklog,
   onReopen,
+  onReady,
 }: {
   card: TaskWithDeps;
   state: CardState;
@@ -70,13 +72,19 @@ export function DispatchMenu({
   onRelease: () => void;
   onBacklog: () => void;
   onReopen: () => void;
+  onReady: () => void;
 }) {
   const backlog = state.kind === "backlog";
   // Active and review cards belong to their worktree's lane, so they can't go to the
   // backlog. Finished cards offer only Reopen.
-  const { markDone: inLane, reopen: finished } = finishActions(card.status);
+  const { reopen: finished } = finishActions(card.status);
+  const inLane = card.status === "active" || card.status === "review";
+  const ready = state.kind === "ready";
   const blocked = card.blocked_by.length > 0;
-  const dispatchable = !backlog && !blocked && (state.kind === "open" || state.kind === "pending");
+  const dispatchable =
+    !backlog &&
+    !blocked &&
+    (state.kind === "open" || state.kind === "pending" || state.kind === "ready");
 
   // Candidate worktrees = pool lanes, sorted idle → busy → waiting → offline. The
   // card's own lane stays in (a drop there retries a pending card).
@@ -190,8 +198,12 @@ export function DispatchMenu({
                 );
               })}
 
-              {(card.assigned_to || !inLane) && (
-                <DropdownMenu.Separator className="my-1 h-px bg-line" />
+              <DropdownMenu.Separator className="my-1 h-px bg-line" />
+              {!ready && !backlog && (
+                <DropdownMenu.Item onSelect={() => onReady()} className={`${itemCls} text-tx-2`}>
+                  <span className="h-1.5 w-1.5 flex-none rounded-full bg-normal" />
+                  <span>Move to Ready</span>
+                </DropdownMenu.Item>
               )}
               {card.assigned_to && (
                 <DropdownMenu.Item onSelect={() => onRelease()} className={`${itemCls} text-tx-2`}>
