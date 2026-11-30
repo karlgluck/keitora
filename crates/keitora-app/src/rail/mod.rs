@@ -432,6 +432,9 @@ pub enum RailEvent {
     /// A project menu's "New task…": open the New task form on project `key` (registry
     /// key), without switching to it.
     NewTask { key: String },
+    /// A project header was clicked, and project `key` (registry key) is now the active,
+    /// ready one: show its board.
+    ShowBoard { key: String },
 }
 
 impl gpui_kit::EventEmitter<RailEvent> for RailView {}
@@ -983,7 +986,13 @@ impl RailView {
 
     // ── Groups ───────────────────────────────────────────────────────────────
 
-    /// Open or close a group (its header or tile).
+    /// A project header click: show the project's board, switching to it first (quietly)
+    /// when it isn't the active one.
+    pub fn show_board(&mut self, key: &str, cx: &mut Context<Self>) {
+        self.lane_action(key, None, PendingAction::Board, cx);
+    }
+
+    /// Open or close a group (its project menu's Collapse or Expand).
     pub fn toggle_group(&mut self, key: &str, cx: &mut Context<Self>) {
         let ch = self.store.update_expanded(|s| toggle(s, key));
         self.sync(ch, cx);
@@ -1522,6 +1531,7 @@ impl RailView {
         let (p, w) = (a.resolved.as_str(), a.worktree.clone().unwrap_or_default());
         match a.action {
             PendingAction::NewWorktree => self.create_worktree(a.key, cx),
+            PendingAction::Board => cx.emit(RailEvent::ShowBoard { key: a.key }),
             _ if a.worktree.is_none() => {}
             PendingAction::Restart { fresh } => {
                 let kill = if fresh {
@@ -1840,6 +1850,7 @@ impl RailView {
                 let key = key.to_string();
                 self.dispatch(RailIntent::RevealProject { key }, cx)
             }
+            ProjectMenuItem::ToggleOpen => self.toggle_group(key, cx),
             ProjectMenuItem::CollapseOthers => self.collapse_others(key, cx),
             ProjectMenuItem::ExpandAll => self.expand_all(cx),
             ProjectMenuItem::Remove if active => {}

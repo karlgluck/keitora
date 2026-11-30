@@ -101,6 +101,14 @@ impl Rig {
         self.act(cx, |w, cx| w.click(id, cx));
     }
 
+    /// Open or close a group, as its project menu's Collapse or Expand does (a header
+    /// click shows the board instead).
+    fn toggle(&self, cx: &mut TestAppContext, key: &str) {
+        self.rail.update(cx, |v, cx| v.toggle_group(key, cx));
+        cx.run_until_parked();
+        self.win(cx, |_, _| ());
+    }
+
     fn right_click(&self, cx: &mut TestAppContext, id: impl Into<gpui::ElementId>) {
         let id = id.into();
         self.act(cx, |w, cx| w.right_click(id, cx));
@@ -909,8 +917,8 @@ fn collapse_toggles_and_persists_to_the_state_file(cx: &mut TestAppContext) {
         Some(vec!["my-game".into()])
     );
 
-    // Open another group from its header.
-    r.click(cx, ids::group_head("shared-tools"));
+    // Open another group (its menu's Expand).
+    r.toggle(cx, "shared-tools");
     assert_eq!(r.expanded(cx), ["my-game", "shared-tools"]);
     assert!(r.exists(cx, ids::lane("shared-tools", "main")));
     let p = r.props_of(cx, "shared-tools");
@@ -924,7 +932,7 @@ fn collapse_toggles_and_persists_to_the_state_file(cx: &mut TestAppContext) {
     );
 
     // Close the active one: its lanes go, and only the other stays stored.
-    r.click(cx, ids::group_head("my-game"));
+    r.toggle(cx, "my-game");
     assert!(!r.exists(cx, ids::lane("my-game", "main")));
     assert_eq!(
         StateFile::at(dir.file()).load(),
@@ -941,7 +949,7 @@ fn collapse_toggles_and_persists_to_the_state_file(cx: &mut TestAppContext) {
 fn an_active_project_change_opens_its_group(cx: &mut TestAppContext) {
     let r = open(cx, "normal");
     // Collapse everything, then switch project from a lane of a collapsed group.
-    r.click(cx, ids::group_head("my-game"));
+    r.toggle(cx, "my-game");
     assert!(r.expanded(cx).is_empty());
     r.mock.clear_log();
     r.rail.update(cx, |v, cx| {
@@ -1383,7 +1391,7 @@ fn the_worktree_menu_lists_each_lane_states_entries(cx: &mut TestAppContext) {
     r.press(cx, "escape");
 
     // An inactive project's lane leads with a heading and Focus.
-    r.click(cx, ids::group_head("proj"));
+    r.toggle(cx, "proj");
     r.right_click(cx, ids::lane("proj", "bravo"));
     let rows = r.menu_rows(cx);
     assert_eq!(
@@ -1893,6 +1901,7 @@ fn the_project_menu_opens_from_the_more_button_and_returns_focus(cx: &mut TestAp
             ("New task…", true),
             ("New worktree…", true),
             (reveal, true),
+            ("Expand", true),
             ("Collapse others", true),
             ("Expand all", true),
             ("Remove project…", true),
@@ -1912,6 +1921,14 @@ fn the_project_menu_opens_from_the_more_button_and_returns_focus(cx: &mut TestAp
     assert!(!cx.read(|cx| group.read(cx).more_menu_open()));
     let focus = cx.read(|cx| group.read(cx).more_focus().clone());
     r.win(cx, |w, _| assert!(focus.is_focused(w)));
+
+    // Expand, then Collapse, from the button.
+    r.click(cx, ids::group_more("shared-tools"));
+    r.click(cx, crate::menu::item_id("Expand"));
+    assert_eq!(r.expanded(cx), ["my-game", "shared-tools"]);
+    r.click(cx, ids::group_more("shared-tools"));
+    r.click(cx, crate::menu::item_id("Collapse"));
+    assert_eq!(r.expanded(cx), ["my-game"]);
 
     // Collapse others, from the button.
     r.click(cx, ids::group_more("shared-tools"));
@@ -1939,7 +1956,7 @@ fn the_project_menu_opens_from_the_more_button_and_returns_focus(cx: &mut TestAp
 #[gpui::test]
 fn project_menu_actions_reach_the_mock(cx: &mut TestAppContext) {
     let r = open(cx, "normal");
-    r.click(cx, ids::group_head("proj"));
+    r.toggle(cx, "proj");
     r.mock.clear_log();
 
     r.click(cx, ids::group_more("proj"));
@@ -1990,7 +2007,7 @@ fn project_menu_actions_reach_the_mock(cx: &mut TestAppContext) {
 #[gpui::test]
 fn a_declined_removal_removes_nothing(cx: &mut TestAppContext) {
     let r = open(cx, "normal");
-    r.click(cx, ids::group_head("proj"));
+    r.toggle(cx, "proj");
     r.mock.clear_log();
     for decline in [
         |r: &Rig, cx: &mut TestAppContext| r.click(cx, ids::CONFIRM_CANCEL),
@@ -2068,7 +2085,7 @@ fn lane_clicks_select_and_lane_buttons_reach_the_mock(cx: &mut TestAppContext) {
 fn selecting_another_projects_lane_switches_then_selects_once_ready(cx: &mut TestAppContext) {
     let r = open(cx, "normal");
     r.mock.set_cold_ticks(2);
-    r.click(cx, ids::group_head("shared-tools"));
+    r.toggle(cx, "shared-tools");
     r.mock.clear_log();
 
     r.click(cx, ids::lane("shared-tools", "alpha"));
@@ -2098,7 +2115,7 @@ fn selecting_another_projects_lane_switches_then_selects_once_ready(cx: &mut Tes
 fn an_inactive_lanes_menu_action_runs_after_the_switch(cx: &mut TestAppContext) {
     let r = open(cx, "normal");
     r.mock.set_cold_ticks(2);
-    r.click(cx, ids::group_head("proj"));
+    r.toggle(cx, "proj");
     r.mock.clear_log();
 
     // Heading, Focus, then Restart session: two downs.
@@ -2134,7 +2151,7 @@ fn an_inactive_lanes_menu_action_runs_after_the_switch(cx: &mut TestAppContext) 
 
     // A failed switch drops the pending focus.
     r.mock.fail_next(keitora_demo::ActionKind::SetActiveProject);
-    r.click(cx, ids::group_head("other-proj"));
+    r.toggle(cx, "other-proj");
     r.click(cx, ids::lane("other-proj", "main"));
     assert!(r.read(cx, |v| v.store().ui.pending.is_none()));
     assert!(notice(cx).is_some_and(|t| t.kind == ToastKind::Error));
@@ -2163,7 +2180,7 @@ fn holding_ctrl_shows_lane_numbers_and_ctrl_n_selects(cx: &mut TestAppContext) {
     for lane in ["main", "alpha", "bravo", "charlie"] {
         assert!(r.exists(cx, hint(lane)), "{lane}");
     }
-    r.click(cx, ids::group_head("proj"));
+    r.toggle(cx, "proj");
     assert!(!r.exists(cx, ids::lane_hint("proj", "main")));
     let badge = r.win(cx, |w, _| w.find(hint("alpha")).bounds());
     let block = r.win(cx, |w, _| w.find(ids::lane("my-game", "alpha")).bounds());
@@ -2967,8 +2984,8 @@ fn the_open_group_under_the_top_pins_its_header_there(cx: &mut TestAppContext) {
         "{head:?} at {view_top:?}"
     );
     assert!(keys[1..].iter().all(|k| r.pin(cx, k).is_none()));
-    // A click on the pinned header still toggles its group, which unpins it.
-    r.click(cx, ids::group_head(&first));
+    // Collapsing the pinned header's group unpins it.
+    r.toggle(cx, &first);
     assert!(!r.expanded(cx).contains(&first));
     assert_eq!(r.pin(cx, &first), None);
 }
@@ -3028,17 +3045,45 @@ fn scrolling_past_the_bottom_holds_a_pinned_header_still(cx: &mut TestAppContext
 }
 
 #[gpui::test]
-fn every_header_tile_carries_its_chevron(cx: &mut TestAppContext) {
+fn a_header_click_shows_the_projects_board_switching_first(cx: &mut TestAppContext) {
     let r = open(cx, "normal");
-    for key in r.keys(cx) {
-        assert!(r.exists(cx, ids::group_chevron(&key)), "{key}");
+    let shown = Rc::new(RefCell::new(Vec::new()));
+    let sink = shown.clone();
+    let _sub = cx.update(|cx| {
+        cx.subscribe(&r.rail, move |_, ev: &RailEvent, _| {
+            if let RailEvent::ShowBoard { key } = ev {
+                sink.borrow_mut().push(key.clone());
+            }
+        })
+    });
+    // Another project: a quiet switch, then its board once the switch lands.
+    r.mock.set_cold_ticks(2);
+    r.mock.clear_log();
+    let before = r.expanded(cx);
+    r.click(cx, ids::group_head("proj"));
+    assert_eq!(
+        r.actions(),
+        [Action::SetActiveProject { key: "proj".into() }]
+    );
+    assert!(
+        shown.borrow().is_empty(),
+        "nothing until the project is ready"
+    );
+    for _ in 0..2 {
+        r.mock.tick();
+        cx.run_until_parked();
     }
-    // Closing a group keeps its chevron (it turns back to pointing right).
-    let first = r.keys(cx)[0].clone();
-    let open_before = r.expanded(cx).contains(&first);
-    r.click(cx, ids::group_head(&first));
-    assert_ne!(r.expanded(cx).contains(&first), open_before);
-    assert!(r.exists(cx, ids::group_chevron(&first)));
+    assert_eq!(*shown.borrow(), ["proj"]);
+    assert!(r.props_of(cx, "proj").group.is_active);
+    assert!(notice(cx).is_none(), "the switch is quiet");
+    // The click itself never closes a group.
+    assert!(before.iter().all(|k| r.expanded(cx).contains(k)));
+
+    // The active project: its board, with no switch.
+    r.mock.clear_log();
+    r.click(cx, ids::group_head("proj"));
+    assert!(r.actions().is_empty());
+    assert_eq!(*shown.borrow(), ["proj", "proj"]);
 }
 
 // ── Revealing the selected lane ──────────────────────────────────────────────
@@ -3506,6 +3551,7 @@ fn menu_items_are_named(cx: &mut TestAppContext) {
             item("New worktree…"),
             item(reveal),
             (Role::Splitter, String::new()),
+            item("Expand"),
             item("Collapse others"),
             item("Expand all"),
             (Role::Splitter, String::new()),
@@ -3564,7 +3610,8 @@ fn rail_controls_have_roles_names_and_states(cx: &mut TestAppContext) {
         toggle.label(),
         Some(group_aria_label(k, &p.group.summary_stats).as_str())
     );
-    assert_eq!(toggle.expanded(), Some(true));
+    // It shows the board rather than opening the group, so it states no expanded state.
+    assert_eq!(toggle.expanded(), None);
     assert_eq!(toggle.selected(), Some(p.group.is_active));
     for (id, name) in [
         (ids::group_grip(k), labels::reorder(k)),
@@ -3820,7 +3867,7 @@ fn a_vanished_lane_button_hands_the_keyboard_to_its_toggle(cx: &mut TestAppConte
     });
     r.act(cx, |w, cx| w.focus(&folder, cx));
     assert!(r.win(cx, |w, _| folder.is_focused(w)));
-    r.click(cx, ids::group_toggle(&k)); // collapses it: the lane buttons go
+    r.toggle(cx, &k); // collapses it: the lane buttons go
     assert!(!r.props_of(cx, &k).expanded);
     assert!(
         r.win(cx, |w, _| toggle.is_focused(w)),

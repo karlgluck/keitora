@@ -541,6 +541,8 @@ impl FocusShell {
                     let board = this.ensure_board(cx);
                     board.update(cx, |b, cx| b.new_task_on(Some(key), window, cx));
                 }
+                // The rail has already switched to the project and waited for it.
+                RailEvent::ShowBoard { .. } => this.set_view(View::Board, window, cx),
                 // The drawer's Health section and the deps controller follow the rail
                 // themselves.
                 RailEvent::Health

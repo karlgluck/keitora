@@ -22,10 +22,9 @@ id_fns! {
     group(key) => "group";
     /// A project group's header (the observed wrapper).
     group_head(key) => "group-head";
-    /// The header's clickable toggle, which also carries the project's context menu.
+    /// The header's clickable button (it shows the project's board), which also carries
+    /// the project's context menu.
     group_toggle(key) => "group-toggle";
-    /// The chevron the header's tile turns into on hover (open: pointing down).
-    group_chevron(key) => "group-chevron";
     /// The header's drag grip (the header itself is the drag handle; the grip marks it).
     group_grip(key) => "group-grip";
     /// The header's name, needs-input ring, driven count, work dot, live count, path and

@@ -1284,6 +1284,7 @@ impl RailStore {
             &g.key,
             &g.summary.root,
             g.is_active,
+            self.ui.expanded.contains(key),
             std::env::consts::OS,
         ))
     }

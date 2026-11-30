@@ -54,8 +54,7 @@ use gpui_kit::{
     anchored, deferred, div, linear_color_stop, linear_gradient, point, px, relative, svg,
     AnyElement, App, Background, BoxShadow, Context, DismissEvent, Div, ElementId, Entity,
     FocusHandle, Focusable, FontWeight, Hsla, IntoElement, MouseButton, Render, Role, SharedString,
-    Stateful, Subscription, Svg, TestSupportExt, TimedTransformation, Transformation, WeakEntity,
-    Window,
+    Stateful, Subscription, Svg, TestSupportExt, TimedTransformation, WeakEntity, Window,
 };
 use keitora_surfaces::{BuildProgress, BuildState, CliKind, WorkflowState, WorktreeStatus};
 use keitora_terminal::themes::ThemeKey;
@@ -1182,62 +1181,6 @@ fn monogram_tile(monogram: SharedString, fill: Rgba, pal: &ProjectPalette, m: &R
         .child(monogram)
 }
 
-/// The header's tile (`.rail-group-tile`): the monogram, which turns into the open/close
-/// chevron while the header is hovered (`ChevronRight`, turned down while the group is
-/// open). Both share the tile; the swap is by opacity, so nothing moves.
-fn head_tile(
-    id: SharedString,
-    monogram: SharedString,
-    fill: Rgba,
-    pal: &ProjectPalette,
-    m: &RailMetrics,
-    open: bool,
-) -> Div {
-    let chevron = svg()
-        .path(icon("chevron-right"))
-        .size(px(13.))
-        .text_color(hsla(pal.proj))
-        .when(open, |s| {
-            s.with_transformation(Transformation::rotate(gpui_kit::radians(
-                std::f32::consts::FRAC_PI_2,
-            )))
-        });
-    div()
-        .relative()
-        .flex_none()
-        .size(px(m.head_row))
-        .rounded(px(6.))
-        .bg(hsla(fill))
-        .shadow(vec![inset_ring(pal.tile_ring, 1.0)])
-        .text_color(hsla(pal.proj))
-        .text_size(px(11.5))
-        .line_height(px(11.5))
-        .font_weight(FontWeight::BOLD)
-        .child(
-            div()
-                .absolute()
-                .inset_0()
-                .flex()
-                .items_center()
-                .justify_center()
-                .group_hover(HEAD_GROUP, |s| s.opacity(0.))
-                .child(monogram),
-        )
-        .child(
-            div()
-                .id(id)
-                .absolute()
-                .inset_0()
-                .flex()
-                .items_center()
-                .justify_center()
-                .opacity(0.)
-                .group_hover(HEAD_GROUP, |s| s.opacity(1.))
-                .child(chevron)
-                .test_support(),
-        )
-}
-
 /// `d` with React's `title` tooltip `text`, hovered by `id` (the tip's text is test-visible).
 fn titled(d: Div, id: impl Into<ElementId>, text: impl Into<SharedString>) -> impl IntoElement {
     d.id(id)
@@ -1295,7 +1238,8 @@ struct Focus<'a> {
     header_focused: bool,
 }
 
-/// The header: the clickable, draggable toggle, its hover actions, and the ⋯ menu.
+/// The header: the clickable, draggable toggle (a click shows the project's board), its
+/// hover actions, and the ⋯ menu.
 fn header(
     p: &GroupProps,
     c: &Ctx<'_>,
@@ -1353,9 +1297,9 @@ fn header(
         .test_support()
 }
 
-/// The header's toggle: tile, text, the active pill and the open hairline. A click
-/// toggles the group, a drag past the threshold reorders it, a right-click opens the
-/// project menu.
+/// The header's toggle: tile, text, the active pill and the open hairline. A click shows
+/// the project's board (switching to it first when needed), a drag past the threshold
+/// reorders it, a right-click opens the project menu (where the group opens and closes).
 fn head_toggle(
     p: &GroupProps,
     c: &Ctx<'_>,
@@ -1374,20 +1318,12 @@ fn head_toggle(
     } else {
         Vec::new()
     };
-    let tile = head_tile(
-        ids::group_chevron(&c.c.key),
-        c.c.monogram.clone(),
-        tile_bg,
-        pal,
-        m,
-        p.expanded,
-    );
+    let tile = monogram_tile(c.c.monogram.clone(), tile_bg, pal, m);
     let key = c.c.key.clone();
     let toggle = div()
         .id(c.c.ids.toggle.clone())
         .role(Role::Button)
         .aria_label(c.c.names.toggle.clone())
-        .aria_expanded(p.expanded)
         // React's `aria-current`: AccessKit has no "current"; readers speak Selected.
         .aria_selected(g.is_active)
         .relative()
@@ -1406,10 +1342,10 @@ fn head_toggle(
         .cursor_pointer()
         .on_click(h.click({
             let key = key.clone();
-            move |r, cx| r.toggle_group(&key, cx)
+            move |r, cx| r.show_board(&key, cx)
         }))
         // Past GPUI's drag threshold the press becomes a reorder drag, and the click
-        // (the toggle) never fires.
+        // (showing the board) never fires.
         .on_drag(
             GroupDrag {
                 key: key.to_string(),

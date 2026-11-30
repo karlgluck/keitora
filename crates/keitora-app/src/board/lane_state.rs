@@ -196,13 +196,23 @@ pub fn worktree_menu_items(
 /// The lane action a menu entry (or another surface) asks for.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 pub enum PendingAction {
-    Restart { fresh: bool },
-    Transfer { to: CliKind },
-    Switch { to: CliKind },
+    Restart {
+        fresh: bool,
+    },
+    Transfer {
+        to: CliKind,
+    },
+    Switch {
+        to: CliKind,
+    },
     Terminate,
-    Launch { fresh: bool },
+    Launch {
+        fresh: bool,
+    },
     Diff,
     NewWorktree,
+    /// Show the project's board (a project header click); it names no worktree.
+    Board,
 }
 
 impl PendingAction {
@@ -217,6 +227,7 @@ impl PendingAction {
             PendingAction::Launch { .. } => "launch",
             PendingAction::Diff => "diff",
             PendingAction::NewWorktree => "new-worktree",
+            PendingAction::Board => "board",
         }
     }
 }

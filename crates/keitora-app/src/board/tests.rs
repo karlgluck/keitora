@@ -664,6 +664,23 @@ fn new_opens_the_task_form(cx: &mut TestAppContext) {
 }
 
 #[gpui::test]
+fn a_project_header_click_shows_that_projects_board(cx: &mut TestAppContext) {
+    let r = open(cx, View::Focus);
+    r.click(cx, ids::group_head("shared-tools"));
+    assert_eq!(r.view(cx), View::Board);
+    let active = cx.read(|cx| {
+        r.rail
+            .read(cx)
+            .store()
+            .props()
+            .iter()
+            .find(|p| p.group.is_active)
+            .map(|p| p.group.key.clone())
+    });
+    assert_eq!(active.as_deref(), Some("shared-tools"));
+}
+
+#[gpui::test]
 fn a_rail_click_in_board_view_goes_to_focus(cx: &mut TestAppContext) {
     let r = open(cx, View::Board);
     r.click(cx, ids::lane("my-game", "alpha"));

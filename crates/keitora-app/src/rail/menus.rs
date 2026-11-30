@@ -260,6 +260,8 @@ pub enum ProjectMenuItem {
     NewTask,
     NewWorktree,
     Reveal,
+    /// Collapse the project's group, or expand it when collapsed.
+    ToggleOpen,
     CollapseOthers,
     ExpandAll,
     Remove,
@@ -275,12 +277,14 @@ pub fn reveal_label(os: &str) -> &'static str {
 }
 
 /// The project menu's rows: the project's key as a heading (its root as the tooltip),
-/// New task… (on that project, without switching to it), New worktree… and reveal, then Collapse others and Expand all, then Remove project…,
-/// which the active project can't do.
+/// New task… (on that project, without switching to it), New worktree… and reveal, then
+/// Collapse (Expand while `open` is false), Collapse others and Expand all, then Remove
+/// project…, which the active project can't do.
 pub fn project_menu_rows(
     key: &str,
     root: &str,
     is_active: bool,
+    open: bool,
     os: &str,
 ) -> Vec<MenuRow<ProjectMenuItem>> {
     let entry = |item, label: &str| MenuRow::Entry {
@@ -298,6 +302,10 @@ pub fn project_menu_rows(
         entry(ProjectMenuItem::NewWorktree, "New worktree…"),
         entry(ProjectMenuItem::Reveal, reveal_label(os)),
         MenuRow::Separator,
+        entry(
+            ProjectMenuItem::ToggleOpen,
+            if open { "Collapse" } else { "Expand" },
+        ),
         entry(ProjectMenuItem::CollapseOthers, "Collapse others"),
         entry(ProjectMenuItem::ExpandAll, "Expand all"),
         MenuRow::Separator,
@@ -633,7 +641,7 @@ mod tests {
 
     #[test]
     fn the_project_menu_lists_every_entry_in_order() {
-        let rows = project_menu_rows("proj", "D:/repos/proj", false, "windows");
+        let rows = project_menu_rows("proj", "D:/repos/proj", false, true, "windows");
         assert_eq!(
             flat(&rows),
             s(&[
@@ -642,6 +650,7 @@ mod tests {
                 ("New worktree…", true),
                 ("Show in Explorer", true),
                 ("---", false),
+                ("Collapse", true),
                 ("Collapse others", true),
                 ("Expand all", true),
                 ("---", false),
@@ -656,7 +665,7 @@ mod tests {
 
     #[test]
     fn the_active_project_cannot_be_removed() {
-        let rows = project_menu_rows("my-game", "D:/repos/my-game", true, "linux");
+        let rows = project_menu_rows("my-game", "D:/repos/my-game", true, false, "linux");
         match rows.last() {
             Some(MenuRow::Entry {
                 disabled, emphasis, ..
@@ -669,6 +678,24 @@ mod tests {
         assert!(
             matches!(&rows[3], MenuRow::Entry { label, .. } if label == "Reveal in file manager")
         );
+    }
+
+    #[test]
+    fn a_collapsed_project_offers_expand() {
+        let label = |open| {
+            project_menu_rows("proj", "D:/repos/proj", false, open, "linux")
+                .into_iter()
+                .find_map(|r| match r {
+                    MenuRow::Entry {
+                        item: ProjectMenuItem::ToggleOpen,
+                        label,
+                        ..
+                    } => Some(label),
+                    _ => None,
+                })
+        };
+        assert_eq!(label(true).as_deref(), Some("Collapse"));
+        assert_eq!(label(false).as_deref(), Some("Expand"));
     }
 
     #[test]
