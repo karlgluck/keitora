@@ -200,9 +200,13 @@ fn driven_visual(l: &LaneModel) -> DrivenVisual {
     DrivenVisual::Idle
 }
 
-/// Fill each driver lane's `drive.drives` from the same-named sibling lanes of its group
-/// (a drive never crosses projects). A name with no sibling lane shows as offline.
-pub fn attach_driven_summaries(lanes: Vec<LaneModel>) -> Vec<LaneModel> {
+/// Fill each driver lane's `drive.drives` from the same-named sibling lanes of its group,
+/// and a worktree of another project (`other-proj/bravo`, by registry key) from
+/// `elsewhere`. A name with no lane shows as offline.
+pub fn attach_driven_summaries<'a>(
+    lanes: Vec<LaneModel>,
+    elsewhere: impl Fn(&str) -> Option<&'a LaneModel>,
+) -> Vec<LaneModel> {
     let filled: Vec<Option<Vec<DrivenSummary>>> = lanes
         .iter()
         .map(|l| {
@@ -210,7 +214,11 @@ pub fn attach_driven_summaries(lanes: Vec<LaneModel>) -> Vec<LaneModel> {
             Some(
                 d.drives
                     .iter()
-                    .map(|s| match lanes.iter().find(|sib| sib.name == s.name) {
+                    .map(|s| {
+                        let sib = lanes.iter().find(|sib| sib.name == s.name);
+                        (s, sib.or_else(|| elsewhere(&s.name)))
+                    })
+                    .map(|(s, sib)| match sib {
                         Some(sib) => DrivenSummary {
                             name: s.name.clone(),
                             visual: driven_visual(sib),
@@ -317,7 +325,9 @@ pub fn active_registry_key(
 /// One `GroupModel` per project, in `projects` order.
 pub fn build_groups(i: &BuildGroupsInput) -> Vec<GroupModel> {
     let view = i.view.effective();
-    i.projects
+    // Every project's lanes first: a driver lane can drive a worktree of another project.
+    let built: Vec<(Vec<LaneModel>, bool)> = i
+        .projects
         .iter()
         .map(|p| {
             let key = &p.name;
@@ -380,7 +390,22 @@ pub fn build_groups(i: &BuildGroupsInput) -> Vec<GroupModel> {
                         .collect(),
                 }
             };
-            let lanes = attach_driven_summaries(lanes);
+            (lanes, rich)
+        })
+        .collect();
+    let in_project = |name: &str| -> Option<&LaneModel> {
+        // `project/worktree`, split at the last `/` (worktree names never contain one).
+        let (key, worktree) = name.rsplit_once('/')?;
+        let at = i.projects.iter().position(|p| p.name == key)?;
+        built[at].0.iter().find(|l| l.name == worktree)
+    };
+    i.projects
+        .iter()
+        .zip(&built)
+        .map(|(p, (own, rich))| {
+            let (key, resolved_name, rich) = (&p.name, &p.resolved_name, *rich);
+            let is_active = i.active_resolved_name.as_deref() == Some(resolved_name.as_str());
+            let lanes = attach_driven_summaries(own.clone(), in_project);
             let emoji_of = |name: &str| {
                 view.emoji
                     .then(|| p.worktree_emoji.get(name).cloned())
@@ -1402,6 +1427,56 @@ mod tests {
     }
 
     #[test]
+    fn summarizes_a_driven_worktree_of_another_project_from_that_projects_lane() {
+        let g = build_groups(&BuildGroupsInput {
+            activity: acts([activity(
+                "alpha-res",
+                "a1",
+                Act {
+                    drives: &["beta/b1", "beta/b2", "gone-proj/x"],
+                    ..Act::default()
+                },
+            )]),
+            overview: Some(vec![
+                alpha_overview(),
+                ProjectOverview {
+                    sessions: vec![
+                        WorktreeSession {
+                            driven_by: Some("alpha/a1".into()),
+                            brokered: true,
+                            ..session("beta-res", "b1", SessionState::Waiting)
+                        },
+                        WorktreeSession {
+                            driven_by: Some("alpha/a1".into()),
+                            ..session("beta-res", "b2", SessionState::Busy)
+                        },
+                    ],
+                    ..beta_overview()
+                },
+            ]),
+            ..input()
+        });
+        let s = |name: &str, visual| DrivenSummary {
+            name: name.into(),
+            visual,
+            pending: 0,
+        };
+        // Registry keys, not resolved names, name the other project.
+        assert_eq!(
+            g[0].lanes[0].drive.as_ref().unwrap().drives,
+            [
+                s("beta/b1", DrivenVisual::Deciding),
+                s("beta/b2", DrivenVisual::Busy),
+                s("gone-proj/x", DrivenVisual::Offline),
+            ]
+        );
+        assert_eq!(
+            g[1].lanes[0].drive.as_ref().unwrap().driven_by.as_deref(),
+            Some("alpha/a1")
+        );
+    }
+
+    #[test]
     fn fills_a_drivers_summaries_from_its_sibling_lanes() {
         let g = build_groups(&BuildGroupsInput {
             active_worktrees: ["a1", "d1", "d2", "d3", "d4", "d5", "d6"].map(wt).to_vec(),
@@ -1506,7 +1581,7 @@ mod tests {
             ),
             build_lane(&wt("c"), "r", None, None, None, &HashMap::new()),
         ];
-        let out = attach_driven_summaries(lanes.clone());
+        let out = attach_driven_summaries(lanes.clone(), |_| None);
         let visuals: Vec<_> = out[0]
             .drive
             .as_ref()

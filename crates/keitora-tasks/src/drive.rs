@@ -472,9 +472,40 @@ pub fn truncate_bytes(s: &str, max: usize) -> String {
     s[..end].to_string()
 }
 
+/// A worktree named across projects: `project/worktree`, by the project's registry
+/// name. A drive's `driver` takes this form when the driver is in another project than
+/// the driven worktree (whose `tasks.db` holds the binding); worktree names never
+/// contain `/`.
+pub fn qualify_worktree(project: &str, worktree: &str) -> String {
+    format!("{project}/{worktree}")
+}
+
+/// `(project, worktree)` for a qualified name, split at its last `/`; `None` for a bare
+/// worktree name or a malformed one (an empty side).
+pub fn split_qualified(name: &str) -> Option<(&str, &str)> {
+    let (project, worktree) = name.rsplit_once('/')?;
+    (!project.is_empty() && !worktree.is_empty()).then_some((project, worktree))
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn qualified_names_round_trip_and_split_at_the_last_slash() {
+        assert_eq!(qualify_worktree("other-proj", "bravo"), "other-proj/bravo");
+        assert_eq!(
+            split_qualified("other-proj/bravo"),
+            Some(("other-proj", "bravo"))
+        );
+        assert_eq!(
+            split_qualified("team/proj/alpha"),
+            Some(("team/proj", "alpha"))
+        );
+        assert_eq!(split_qualified("bravo"), None);
+        assert_eq!(split_qualified("/bravo"), None);
+        assert_eq!(split_qualified("proj/"), None);
+    }
 
     #[test]
     fn truncate_helpers_respect_char_boundaries() {

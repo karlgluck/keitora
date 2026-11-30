@@ -80,9 +80,9 @@ pub use discovery::{
     set_project_worktrees_at, set_registered_worktrees_at,
 };
 pub use drive::{
-    truncate_bytes, truncate_chars, Baseline, Delivery, Drive, DriveBind, DrivePrompt,
-    DriveRequest, DriveTurn, NewDrivePrompt, NewDriveTurn, PromptDecision, SessionReply,
-    DRIVE_CONFIRM_MAX_AGE_SECS, DRIVE_DDL, DRIVE_DEFAULT_ESCALATE_AFTER_S,
+    qualify_worktree, split_qualified, truncate_bytes, truncate_chars, Baseline, Delivery, Drive,
+    DriveBind, DrivePrompt, DriveRequest, DriveTurn, NewDrivePrompt, NewDriveTurn, PromptDecision,
+    SessionReply, DRIVE_CONFIRM_MAX_AGE_SECS, DRIVE_DDL, DRIVE_DEFAULT_ESCALATE_AFTER_S,
     DRIVE_ESCALATE_AFTER_MAX_S, DRIVE_ESCALATE_AFTER_MIN_S, DRIVE_HOOK_TIMEOUT_S,
     DRIVE_PERMISSION_INPUT_MAX, DRIVE_PROMPT_KINDS, DRIVE_PROMPT_STALE_SLACK_S,
     DRIVE_PROMPT_STATUSES, DRIVE_QUESTION_INPUT_MAX, DRIVE_READ_LINES_DEFAULT,

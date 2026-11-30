@@ -20,10 +20,10 @@ use std::time::Duration;
 use clap::{Args, ValueEnum};
 pub use keitora_tasks::EngineRead;
 use keitora_tasks::{
-    age_text, clock_text, freshness, overlay_sessions, sqlite_utc_to_ms, AppProject, Delivery,
-    Drive, DrivePrompt, DriveRequest, DriveTurn, Freshness, LocalStore, PromptDecision,
-    SessionReply, StatusReader, StatusSession, DRIVE_READ_LINES_MAX, DRIVE_READ_RESULT_MAX,
-    DRIVE_SEND_TEXT_MAX, PRESENCE_TOUCH_LAG_MS, SESSION_REPLY_MAX,
+    age_text, clock_text, freshness, overlay_sessions, qualify_worktree, split_qualified,
+    sqlite_utc_to_ms, AppProject, Delivery, Drive, DrivePrompt, DriveRequest, DriveTurn, Freshness,
+    LocalStore, PromptDecision, SessionReply, StatusReader, StatusSession, DRIVE_READ_LINES_MAX,
+    DRIVE_READ_RESULT_MAX, DRIVE_SEND_TEXT_MAX, PRESENCE_TOUCH_LAG_MS, SESSION_REPLY_MAX,
 };
 use serde_json::{json, Value};
 
@@ -222,6 +222,13 @@ send wakes it first (resuming its conversation) and delivers the prompt once the
 idle, as if --queue were given. Pass --no-wake to refuse instead. wake on a running agent \
 is a no-op (already awake); use reset for a fresh conversation there.
 
+DRIVING ANOTHER PROJECT'S WORKTREE
+  keitora drive other-proj/bravo   name it project/worktree, by the project's name in
+                                   keitora config projects; every verb takes that form
+Both projects must be registered with the app. One call names one project: wait on \
+worktrees of two projects in two calls. Events and prompts name such a worktree the same \
+way; release --all, prompts and drives also cover the drives held in other projects.
+
 ESCALATION CONTRACT
 Escalate (keitora answer <wt> <id> escalate --reason \"...\") every destructive, \
 credential, external-side-effect, scope-changing or ambiguous prompt, and always give \
@@ -236,7 +243,7 @@ codex; to or from antigravity, use reset --to.
 
 HUMAN OVERRIDE AND LIMITS
 The human can Take over, Release or Pause a drive from the lane menu; a paused drive refuses \
-every request except `read`. Driving is one level deep and stays within one project. send, read, \
+every request except `read`. Driving is one level deep, across projects too. send, read, \
 reset, swap and wake are carried out by the app, so the project must be open in its window \
 (the driven worktree needn't be selected). Codex's \
 request_user_input questions are not brokered and reach the human directly. Antigravity has no \
@@ -359,6 +366,23 @@ pub struct Ctx<'a> {
     pub project: String,
     /// The app's `status.db`; `None` reads as "no app".
     pub status_db: Option<PathBuf>,
+    /// The project's registry name (`None` when it isn't registered). When the caller is
+    /// in another project, `me` is `proj/alpha` and the verbs show this project's
+    /// worktrees as `key/worktree`.
+    pub key: Option<String>,
+    /// The drive bindings in the other registered projects, by registry name: the
+    /// cross-project half of the one-level rule.
+    pub elsewhere: &'a dyn Fn() -> Vec<(String, Drive)>,
+}
+
+impl Ctx<'_> {
+    /// `wt` as the caller names it: `key/wt` when the caller is in another project.
+    pub fn shown(&self, wt: &str) -> String {
+        match (&self.key, split_qualified(&self.me)) {
+            (Some(key), Some(_)) => qualify_worktree(key, wt),
+            _ => wt.to_string(),
+        }
+    }
 }
 
 /// Run one verb.
@@ -426,6 +450,129 @@ fn authorize(ctx: &Ctx, wt: &str) -> R<Drive> {
     }
 }
 
+/// Drives are one level deep across projects as well: `wt` may not drive in another
+/// project, and a caller from another project may not be driven there. (Within one
+/// project's DB the store checks both.)
+fn one_level_across(ctx: &Ctx, wt: &str) -> R<()> {
+    let elsewhere = (ctx.elsewhere)();
+    if let Some(key) = &ctx.key {
+        let target = qualify_worktree(key, wt);
+        if let Some((p, d)) = elsewhere.iter().find(|(_, d)| d.driver == target) {
+            return Err(ExitError::new(
+                4,
+                format!(
+                    "@{} drives @{}; drives are one level only",
+                    ctx.shown(wt),
+                    qualify_worktree(p, &d.driven)
+                ),
+            ));
+        }
+    }
+    if let Some((home, me)) = split_qualified(&ctx.me) {
+        if let Some((_, d)) = elsewhere.iter().find(|(p, d)| p == home && d.driven == me) {
+            return Err(ExitError::new(
+                4,
+                format!(
+                    "@{} is driven by @{}; drives are one level only",
+                    ctx.me, d.driver
+                ),
+            ));
+        }
+    }
+    Ok(())
+}
+
+/// The worktree arguments of `verb`, for [`localize`].
+fn targets_mut(verb: &mut Verb) -> Vec<&mut String> {
+    match verb {
+        Verb::Drive(a) => vec![&mut a.worktree],
+        Verb::Release(a) => a.worktree.iter_mut().collect(),
+        Verb::Drives => vec![],
+        Verb::Send(a) => vec![&mut a.worktree],
+        Verb::Wait(a) => a.worktrees.iter_mut().collect(),
+        Verb::Read(a) => vec![&mut a.worktree],
+        Verb::Prompts(a) => a.worktree.iter_mut().collect(),
+        Verb::Answer(a) => vec![&mut a.worktree],
+        Verb::Reset(a) => vec![&mut a.worktree],
+        Verb::Swap(a) => vec![&mut a.worktree],
+        Verb::Wake(a) => vec![&mut a.worktree],
+    }
+}
+
+/// Strip `project/` from `verb`'s worktree arguments and return the project they name:
+/// `None` for the caller's own project (`own`, its registry name) or bare names. One
+/// call names one project (exit 4).
+pub fn localize(verb: &mut Verb, own: Option<&str>) -> R<Option<String>> {
+    let mut target: Option<Option<String>> = None;
+    for wt in targets_mut(verb) {
+        let project = match split_qualified(wt) {
+            Some((p, w)) => {
+                let p = (own != Some(p)).then(|| p.to_string());
+                *wt = w.to_string();
+                p
+            }
+            None => None,
+        };
+        match &target {
+            Some(t) if *t != project => {
+                return Err(ExitError::new(
+                    4,
+                    "one call names worktrees of one project: wait on each project's \
+                     worktrees in its own call",
+                ));
+            }
+            _ => target = Some(project),
+        }
+    }
+    Ok(target.flatten())
+}
+
+/// Whether `verb` also covers the caller's drives in other projects (`release --all`,
+/// and `prompts` and `drives` without a worktree).
+pub fn spans_projects(verb: &Verb) -> bool {
+    match verb {
+        Verb::Release(a) => a.all,
+        Verb::Prompts(a) => a.worktree.is_none(),
+        Verb::Drives => true,
+        _ => false,
+    }
+}
+
+/// The list a [`spans_projects`] verb prints, for [`combine`].
+pub fn list_key(verb: &Verb) -> &'static str {
+    match verb {
+        Verb::Release(_) => "released",
+        Verb::Prompts(_) => "prompts",
+        _ => "drives",
+    }
+}
+
+/// One output from a list verb's per-project outputs: their `key` lists joined, and the
+/// human text of the projects that listed something (the first output's text, such as
+/// "No drives", when none did). The first non-zero exit code wins.
+pub fn combine(key: &str, outs: Vec<Output>) -> Output {
+    let listed = |o: &Output| o.value[key].as_array().is_some_and(|a| !a.is_empty());
+    let human = outs
+        .iter()
+        .filter(|o| listed(o))
+        .map(|o| o.human.clone())
+        .collect::<Vec<_>>();
+    let human = if human.is_empty() {
+        outs.first().map(|o| o.human.clone()).unwrap_or_default()
+    } else {
+        human.join("\n")
+    };
+    let items: Vec<Value> = outs
+        .iter()
+        .flat_map(|o| o.value[key].as_array().cloned().unwrap_or_default())
+        .collect();
+    Output {
+        value: json!({ key: items }),
+        human,
+        code: outs.iter().map(|o| o.code).find(|c| *c != 0).unwrap_or(0),
+    }
+}
+
 fn require_registered(ctx: &Ctx) -> R<()> {
     (ctx.registered)().map_err(|m| ExitError::new(6, m))
 }
@@ -470,17 +617,18 @@ pub fn hook_gate_installed(dir: &Path) -> Option<bool> {
 
 fn cmd_drive(ctx: &Ctx, a: &DriveArgs) -> R<Output> {
     validate_name(ctx, &a.worktree)?;
+    one_level_across(ctx, &a.worktree)?;
     let bind = ctx
         .local
         .drive_bind(&ctx.me, &a.worktree, a.escalate_after, a.force)?;
-    let wt = &a.worktree;
+    let wt = &ctx.shown(&a.worktree);
     // Antigravity has no permission hook to broker, so its worktree is never gated
     // (a hook file left over from another provider doesn't count).
-    let unbrokered = (ctx.worktree_cli)(wt) == Some(keitora_tasks::CliKind::Antigravity);
+    let unbrokered = (ctx.worktree_cli)(&a.worktree) == Some(keitora_tasks::CliKind::Antigravity);
     let gate = if unbrokered {
         Some(false)
     } else {
-        hook_gate_installed(&(ctx.worktree_path)(wt))
+        hook_gate_installed(&(ctx.worktree_path)(&a.worktree))
     };
     let mut warnings = Vec::new();
     if unbrokered {
@@ -499,7 +647,7 @@ fn cmd_drive(ctx: &Ctx, a: &DriveArgs) -> R<Output> {
     let d = &bind.drive;
     let value = json!({
         "driver": d.driver,
-        "driven": d.driven,
+        "driven": wt,
         "since": d.since,
         "escalate_after_s": d.escalate_after_s,
         "paused": d.paused,
@@ -532,6 +680,10 @@ fn cmd_release(ctx: &Ctx, a: &ReleaseArgs) -> R<Output> {
         authorize(ctx, wt)?;
         vec![(wt.to_string(), ctx.local.drive_release(&ctx.me, wt)?)]
     };
+    let released: Vec<(String, usize)> = released
+        .into_iter()
+        .map(|(w, n)| (ctx.shown(&w), n))
+        .collect();
     let value = json!({
         "released": released
             .iter()
@@ -560,7 +712,11 @@ fn cmd_release(ctx: &Ctx, a: &ReleaseArgs) -> R<Output> {
 }
 
 fn cmd_drives(ctx: &Ctx) -> R<Output> {
-    let drives = ctx.local.drives_list()?;
+    let mut drives = ctx.local.drives_list()?;
+    // Seen from another project: only the drives held by the caller's project.
+    if let Some((home, _)) = split_qualified(&ctx.me) {
+        drives.retain(|d| split_qualified(&d.driver).is_some_and(|(p, _)| p == home));
+    }
     let drivers: HashMap<String, String> = drives
         .iter()
         .map(|d| (d.driven.clone(), d.driver.clone()))
@@ -593,7 +749,7 @@ fn cmd_drives(ctx: &Ctx) -> R<Output> {
         let mut line = format!(
             "  {} -> {}  {}  prompts:{pending}  turn:{}",
             d.driver,
-            d.driven,
+            ctx.shown(&d.driven),
             state.as_deref().unwrap_or("-"),
             turn.unwrap_or(0)
         );
@@ -609,7 +765,7 @@ fn cmd_drives(ctx: &Ctx) -> R<Output> {
         lines.push(line);
         rows.push(json!({
             "driver": d.driver,
-            "driven": d.driven,
+            "driven": ctx.shown(&d.driven),
             "since": d.since,
             "paused": d.paused,
             "escalate_after_s": d.escalate_after_s,
@@ -1022,7 +1178,7 @@ fn cmd_send(ctx: &Ctx, a: &SendArgs) -> R<Output> {
         ctx,
         wt,
         &p,
-        send_output(wt, &p, a.wait, a.timeout),
+        send_output(&ctx.shown(wt), &p, a.wait, a.timeout),
     ))
 }
 
@@ -1075,7 +1231,7 @@ fn cmd_read(ctx: &Ctx, a: &ReadArgs) -> R<Output> {
                 format!("no finished turn recorded for @{wt}"),
             )),
             (Some(t), Some(r)) if newer_reply(&t, &r) => Ok(read_last_output(&r)),
-            (Some(t), r) => Ok(read_turn_output(wt, &t, r.map(|r| r.turn))),
+            (Some(t), r) => Ok(read_turn_output(&ctx.shown(wt), &t, r.map(|r| r.turn))),
             (None, Some(r)) => Ok(read_last_output(&r)),
         };
     }
@@ -1094,7 +1250,7 @@ fn cmd_read(ctx: &Ctx, a: &ReadArgs) -> R<Output> {
         ctx,
         wt,
         &p,
-        read_pane_output(wt, a.lines, &p, a.timeout),
+        read_pane_output(&ctx.shown(wt), a.lines, &p, a.timeout),
     ))
 }
 
@@ -1221,7 +1377,7 @@ fn cmd_reset_swap(
         .local
         .drive_request_add(kind, wt, &ctx.me, &payload, false)?;
     let p = settle(ctx, req, wait, timeout_s)?;
-    let out = provider_output(kind, wt, to, &p, wait, timeout_s);
+    let out = provider_output(kind, &ctx.shown(wt), to, &p, wait, timeout_s);
     Ok(with_health(ctx, wt, &p, out))
 }
 
@@ -1249,7 +1405,14 @@ fn cmd_wake(ctx: &Ctx, a: &WakeArgs) -> R<Output> {
         .local
         .drive_request_add("wake", wt, &ctx.me, &payload, false)?;
     let p = settle(ctx, req, a.wait, a.timeout)?;
-    let out = provider_output("wake", wt, a.to.as_deref(), &p, a.wait, a.timeout);
+    let out = provider_output(
+        "wake",
+        &ctx.shown(wt),
+        a.to.as_deref(),
+        &p,
+        a.wait,
+        a.timeout,
+    );
     Ok(with_health(ctx, wt, &p, out))
 }
 
@@ -1468,9 +1631,15 @@ fn cmd_prompts(ctx: &Ctx, a: &PromptsArgs) -> R<Output> {
     if let Some(wt) = &a.worktree {
         authorize(ctx, wt)?;
     }
-    let prompts = ctx
+    let prompts: Vec<DrivePrompt> = ctx
         .local
-        .drive_prompts_pending(Some(&ctx.me), a.worktree.as_deref())?;
+        .drive_prompts_pending(Some(&ctx.me), a.worktree.as_deref())?
+        .into_iter()
+        .map(|p| DrivePrompt {
+            driven: ctx.shown(&p.driven),
+            ..p
+        })
+        .collect();
     let value = json!({
         "prompts": prompts.iter().map(prompt_object).collect::<Vec<_>>(),
     });
@@ -2094,7 +2263,7 @@ fn wait_with(ctx: &Ctx, a: &WaitArgs, select: &mut Selector) -> R<Output> {
             if let Some(r) = ctx.local.drive_request_latest("send", w, &ctx.me)? {
                 if r.status == "refused" {
                     return Ok(event_output(&WaitEvent::SendRefused {
-                        worktree: w.clone(),
+                        worktree: ctx.shown(w),
                         send: RefusedSend {
                             request_id: r.id,
                             reason: r.reason,
@@ -2142,12 +2311,16 @@ fn wait_with(ctx: &Ctx, a: &WaitArgs, select: &mut Selector) -> R<Output> {
     let Some(event) = event else {
         let waited = ctx.clock.now().saturating_duration_since(start).as_secs();
         return Ok(Output {
-            value: json!({"event": "timeout", "waited_s": waited, "worktrees": worktrees}),
+            value: json!({
+                "event": "timeout",
+                "waited_s": waited,
+                "worktrees": worktrees.iter().map(|w| ctx.shown(w)).collect::<Vec<_>>(),
+            }),
             human: format!("  timed out after {waited}s"),
             code: 2,
         });
     };
-    let mut out = event_output(&event);
+    let mut out = event_output(&shown_event(ctx, event.clone()));
     if let WaitEvent::Stalled { worktree, .. } = &event {
         let notes = crate::status::health_notes(
             ctx.status_db.as_deref(),
@@ -2158,6 +2331,20 @@ fn wait_with(ctx: &Ctx, a: &WaitArgs, select: &mut Selector) -> R<Output> {
         crate::status::attach_health(&mut out, notes);
     }
     Ok(out)
+}
+
+/// `e` with its worktree as the caller names it ([`Ctx::shown`]).
+fn shown_event(ctx: &Ctx, mut e: WaitEvent) -> WaitEvent {
+    let (WaitEvent::Prompt { worktree, .. }
+    | WaitEvent::TurnFinished { worktree, .. }
+    | WaitEvent::HumanTurn { worktree, .. }
+    | WaitEvent::Stalled { worktree, .. }
+    | WaitEvent::SendRefused { worktree, .. }) = &mut e;
+    *worktree = ctx.shown(worktree);
+    if let WaitEvent::Prompt { prompt, .. } = &mut e {
+        prompt.driven = ctx.shown(&prompt.driven);
+    }
+    e
 }
 
 /// The human body of a finished turn: its reply, or a hint when none was captured,
