@@ -14,7 +14,10 @@ export const DEFAULT_RAIL_VIEW: RailView = {
   hidden_emoji: [],
 };
 
-/** The emoji the picker offers, in the order "sort by emoji" groups them. */
+/**
+ * The emoji the picker offers, in the order "sort by emoji" groups them. Kept to full
+ * rows of the picker's six-wide grid.
+ */
 export const EMOJI_PALETTE: readonly string[] = [
   // Priority and ideas
   "🔥",
@@ -36,6 +39,7 @@ export const EMOJI_PALETTE: readonly string[] = [
   "🔒",
   "🧹",
   "🗺️",
+  "🔭",
   // Warnings
   "⚠️",
   "☢️",
