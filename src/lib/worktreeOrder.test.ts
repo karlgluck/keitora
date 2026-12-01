@@ -2,6 +2,11 @@ import { describe, expect, it } from "vitest";
 import type { ProjectSummary } from "./ipc";
 import {
   boardWorktreeOrder,
+  DEFAULT_RAIL_VIEW,
+  EMOJI_PALETTE,
+  effectiveView,
+  emojiChoices,
+  isHidden,
   moveWorktree,
   settleWorktreeOrders,
   sortWorktrees,
@@ -9,18 +14,22 @@ import {
 
 const items = (...names: string[]) => names.map((name) => ({ name }));
 const names = (xs: { name: string }[]) => xs.map((x) => x.name);
+const emojiOf = (m: Record<string, string>) => (n: string) => m[n] ?? null;
+const none = emojiOf({});
 
 describe("sortWorktrees", () => {
   it("custom: follows the order, the rest after in incoming order", () => {
-    const out = sortWorktrees(items("main", "alpha", "bravo", "charlie"), "custom", [
-      "bravo",
-      "main",
-    ]);
+    const out = sortWorktrees(
+      items("main", "alpha", "bravo", "charlie"),
+      "custom",
+      ["bravo", "main"],
+      none,
+    );
     expect(names(out)).toEqual(["bravo", "main", "alpha", "charlie"]);
   });
 
   it("custom with no order keeps the incoming order", () => {
-    expect(names(sortWorktrees(items("main", "bravo", "alpha"), "custom", []))).toEqual([
+    expect(names(sortWorktrees(items("main", "bravo", "alpha"), "custom", [], none))).toEqual([
       "main",
       "bravo",
       "alpha",
@@ -28,14 +37,57 @@ describe("sortWorktrees", () => {
   });
 
   it("alpha: by name, case-insensitive, numbers in natural order", () => {
-    const out = sortWorktrees(items("wt10", "Bravo", "wt2", "alpha"), "alpha", ["wt10"]);
+    const out = sortWorktrees(items("wt10", "Bravo", "wt2", "alpha"), "alpha", ["wt10"], none);
     expect(names(out)).toEqual(["alpha", "Bravo", "wt2", "wt10"]);
+  });
+
+  it("emoji: palette order, other emoji after, none last, custom order within a group", () => {
+    const e = emojiOf({ alpha: "💤", bravo: "🔥", charlie: "🦄", main: "🔥" });
+    const out = sortWorktrees(
+      items("main", "alpha", "bravo", "charlie", "wt"),
+      "emoji",
+      ["wt", "bravo", "alpha", "charlie", "main"],
+      e,
+    );
+    expect(names(out)).toEqual(["bravo", "main", "alpha", "charlie", "wt"]);
   });
 
   it("does not mutate its input", () => {
     const input = items("b", "a");
-    sortWorktrees(input, "alpha", []);
+    sortWorktrees(input, "alpha", [], none);
     expect(names(input)).toEqual(["b", "a"]);
+  });
+});
+
+describe("effectiveView", () => {
+  it("with emoji off, drops the emoji sort and the filter", () => {
+    expect(effectiveView({ emoji: false, worktree_sort: "emoji", hidden_emoji: ["💤"] })).toEqual(
+      DEFAULT_RAIL_VIEW,
+    );
+    expect(
+      effectiveView({ emoji: false, worktree_sort: "alpha", hidden_emoji: [] }).worktree_sort,
+    ).toBe("alpha");
+  });
+
+  it("with emoji on, is the view itself", () => {
+    const v = { emoji: true, worktree_sort: "emoji" as const, hidden_emoji: ["💤"] };
+    expect(effectiveView(v)).toBe(v);
+  });
+});
+
+describe("isHidden / emojiChoices", () => {
+  it("hides only worktrees whose emoji is toggled off", () => {
+    expect(isHidden("💤", ["💤"])).toBe(true);
+    expect(isHidden("🔥", ["💤"])).toBe(false);
+    expect(isHidden(null, ["💤"])).toBe(false);
+  });
+
+  it("lists used and hidden emoji once, in sort order", () => {
+    expect(emojiChoices(["🦄", "💤", "🔥", "💤"], ["⭐"])).toEqual(["🔥", "⭐", "💤", "🦄"]);
+  });
+
+  it("palette has no repeats", () => {
+    expect(new Set(EMOJI_PALETTE).size).toBe(EMOJI_PALETTE.length);
   });
 });
 

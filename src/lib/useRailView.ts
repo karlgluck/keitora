@@ -1,6 +1,6 @@
-// The user registry's `[rail]` view (worktree sort), live on `rail://changed`. An update
-// shows at once and holds until the registry reports back; a failed save drops it again
-// and rethrows.
+// The user registry's `[rail]` view (worktree sort, emoji filter, the emoji switch), live
+// on `rail://changed`. An update shows at once and holds until the registry reports
+// back; a failed save drops it again and rethrows.
 
 import { useCallback, useEffect, useMemo, useState } from "react";
 import { getRailView, type RailView, setRailView } from "./ipc";
