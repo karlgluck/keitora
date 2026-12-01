@@ -9,6 +9,7 @@ import { AlertTriangle, Loader2, X } from "lucide-react";
 import { useEffect, useRef, useState } from "react";
 import { entryStatusLine, installKindLabel, parseCheckHours } from "../lib/agentUpdates";
 import { btnGhost, btnPrimary } from "../lib/buttonStyles";
+import { setDispatchWorkflow } from "../lib/dispatchWorkflow";
 import type { CliKind, DiffBase, ProjectSummary } from "../lib/ipc";
 import { daemonRestart, daemonShutdown } from "../lib/ipc";
 import { LAYER_MODAL, MODAL_OVERLAY_CLS } from "../lib/layers";
@@ -294,6 +295,45 @@ function StickyNotesSection({ enabled: initialEnabled }: { enabled: boolean }) {
       <p className="text-[11px] text-tx-3">
         Toggle a worktree's note from the top bar or with {modKeyLabel}+Shift+N. Notes are kept per
         project, apart from tasks.
+      </p>
+    </section>
+  );
+}
+
+/**
+ * This fork's dispatch workflow (`[fork] dispatch_workflow`): on, the board's pool,
+ * pending cards that send themselves, one-click Dispatch, the review hand-off and the
+ * Ready column; off, dispatch runs the way upstream Keitora's does.
+ */
+function DispatchWorkflowSection({ enabled: initialEnabled }: { enabled: boolean }) {
+  const { showToast } = useToast();
+  const [enabled, setEnabled] = useState(initialEnabled);
+  useEffect(() => setEnabled(initialEnabled), [initialEnabled]);
+
+  // Optimistic: flip now, put it back if the backend refuses.
+  const toggle = () => {
+    const next = !enabled;
+    setEnabled(next);
+    void setDispatchWorkflow(next).catch((err: unknown) => {
+      setEnabled(!next);
+      showToast(`Could not save setting: ${errorText(err)}`);
+    });
+  };
+
+  return (
+    <section className="flex flex-col gap-3 border-t border-line pt-6">
+      <div className={sectionTitle}>Dispatch workflow (this fork)</div>
+      <div className="flex items-center justify-between gap-3">
+        <span className={label}>Pool, pending lanes, review and Ready</span>
+        <button className={enabled ? btnPrimary : btnGhost} aria-pressed={enabled} onClick={toggle}>
+          {enabled ? "Enabled" : "Disabled"}
+        </button>
+      </div>
+      <p className="text-[11px] text-tx-3">
+        On: a dropped card waits on its lane and sends itself when the lane frees up, cards dispatch
+        in one click to the pool, agents finish with task review, and paused tasks wait in Ready.
+        Off: dispatch works as in upstream Keitora: a card is sent only to an idle session and
+        otherwise stays queued until you dispatch it again, and agents finish with task done.
       </p>
     </section>
   );
@@ -1110,6 +1150,9 @@ export function SettingsDrawer({
 
                 {/* ── Sticky notes ────────────────────────────────────────── */}
                 <StickyNotesSection enabled={snap?.user.sticky_notes_enabled ?? false} />
+
+                {/* ── Dispatch workflow (this fork) ───────────────────────── */}
+                <DispatchWorkflowSection enabled={snap?.user.dispatch_workflow ?? true} />
 
                 {/* ── Updates ─────────────────────────────────────────────── */}
                 <UpdatesSection autoCheck={snap?.user.auto_check_updates ?? true} />

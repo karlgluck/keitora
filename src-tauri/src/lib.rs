@@ -20,6 +20,7 @@ mod db_watch;
 mod deps;
 mod diff;
 mod dispatch;
+mod dispatch_upstream;
 mod drive;
 mod engine;
 mod global_writes;

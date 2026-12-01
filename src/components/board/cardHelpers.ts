@@ -53,6 +53,9 @@ export interface CardEnv {
   onSetPending: (taskId: number, pending: string) => void;
   /** Live PR states by URL, for Ready cards waiting on Merge or CI Playtest. */
   prStatuses: Map<string, PrStatus>;
+  /** The fork's dispatch workflow is on: cards offer one-click Dispatch and Move to
+   *  Ready. */
+  workflow: boolean;
 }
 
 /** A card's state, falling back to `open` for a card the board hasn't judged. */

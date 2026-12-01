@@ -57,7 +57,7 @@ pub use config::{
     resolve_cli, resolve_keitora_path, resolve_provider_path, resolve_skip_permissions,
     same_file_name, short_path, sort_versions_desc, stamp_from_registry, strip_extended_prefix_str,
     unreserved_project_name, user_config_path, user_provider, user_provider_mut, write_atomic,
-    CliConfig, CliKind, Config, DiffBase, DispatchConfig, FieldIntent, HerdrPtyConfig,
+    CliConfig, CliKind, Config, DiffBase, DispatchConfig, FieldIntent, ForkConfig, HerdrPtyConfig,
     ProjectConfig, ProjectMeta, ProjectRef, ProjectSettingsPatch, ProviderConfig, ProviderIds,
     ProviderSpec, PtyConfig, RailConfig, RecoveryConfig, ResolveError, StickyNotesConfig,
     TaskConfig, UpdatesConfig, UserConfig, WorktreeEntry, WorktreeSort, AGENT_ENV, CLI_COUNT,

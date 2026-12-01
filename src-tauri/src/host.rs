@@ -738,6 +738,9 @@ pub struct SettingsUser {
     /// Whether per-worktree sticky notes are available (`[sticky_notes] enabled`;
     /// off unless explicitly enabled).
     pub sticky_notes_enabled: bool,
+    /// Whether the fork's dispatch workflow is on (`[fork] dispatch_workflow`; on
+    /// unless explicitly turned off).
+    pub dispatch_workflow: bool,
     /// Effective agent CLI update-check interval in hours
     /// (`[updates] agent_check_hours`: unset → 6, `0` = app start only).
     pub agent_update_check_hours: u32,
@@ -861,6 +864,7 @@ fn build_settings_snapshot(
             available,
             auto_check_updates: user_cfg.updates.auto_check(),
             sticky_notes_enabled: user_cfg.sticky_notes.enabled(),
+            dispatch_workflow: user_cfg.fork.dispatch_workflow(),
             agent_update_check_hours: user_cfg.updates.agent_check_hours(),
         },
     }
@@ -1247,6 +1251,22 @@ fn set_sticky_notes_enabled(app: AppHandle, enabled: bool) -> Result<(), String>
         user_cfg.save().map_err(|e| e.to_string())?;
     }
     let _ = app.emit("sticky-notes://enabled", enabled);
+    Ok(())
+}
+
+/// Persist the user-level `[fork] dispatch_workflow` flag, apply it at once, and tell
+/// the UI, which shows or hides the workflow's board and rail controls. Turned back
+/// on, pending cards go out on the lanes' next pass (within the 10 s tick).
+#[tauri::command(async)]
+fn set_dispatch_workflow(app: AppHandle, enabled: bool) -> Result<(), String> {
+    {
+        let _registry = keitora_tasks::UserConfig::write_lock();
+        let mut user_cfg = keitora_tasks::UserConfig::load().map_err(|e| e.to_string())?;
+        user_cfg.fork.dispatch_workflow = Some(enabled);
+        user_cfg.save().map_err(|e| e.to_string())?;
+    }
+    crate::dispatch::set_workflow(enabled);
+    let _ = app.emit("dispatch-workflow://changed", enabled);
     Ok(())
 }
 
@@ -2887,6 +2907,12 @@ pub fn run() {
             let backend: SharedBackend = select_pty_backend(app.handle().clone(), &engine);
             engine.attach_backend(&backend);
             backend.start();
+            // The fork's dispatch workflow (on unless `[fork] dispatch_workflow = false`).
+            crate::dispatch::set_workflow(
+                keitora_tasks::UserConfig::load()
+                    .map(|u| u.fork.dispatch_workflow())
+                    .unwrap_or(true),
+            );
             // Lane auto-send on a slow tick too: a pane coming up or an agent dialog
             // closing writes nothing to tasks.db, so the DB watchers can't see it.
             tauri::async_runtime::spawn(crate::dispatch::pump_tick(app.handle().clone()));
@@ -3056,6 +3082,7 @@ pub fn run() {
             set_skip_permissions,
             set_update_auto_check,
             set_sticky_notes_enabled,
+            set_dispatch_workflow,
             get_sticky_note,
             save_sticky_note,
             set_agent_update_check_hours,

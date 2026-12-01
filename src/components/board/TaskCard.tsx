@@ -128,7 +128,9 @@ export function TaskCard({
   const chip = stateChip(state);
   const pendingNote =
     state.kind === "pending" ? (state.failure ?? state.reason.replace(/^pending: /, "")) : null;
+  // One-click Dispatch (to the pool, or back to a Ready card's worktree) is the fork's.
   const canDispatch =
+    env.workflow &&
     (ready !== null || (state.kind === "open" && task.status === "open")) &&
     blocked_by.length === 0 &&
     env.pool.size > 0;
@@ -187,6 +189,7 @@ export function TaskCard({
           onBacklog={() => env.onBacklog(t.id)}
           onReopen={() => env.onReopen(t.id)}
           onReady={() => env.onReady(t.id)}
+          workflow={env.workflow}
         />
 
         {/* Right-side badge slot: one state chip. */}

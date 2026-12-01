@@ -18,8 +18,14 @@
 //! `render_steps` (the ritual lines), `injection_outcome` (the write result → audit
 //! decision), `board_refusal` / `request_refusal` (the up-front checks) and the lane
 //! rules in `keitora_tasks::dispatch` (`lane_queue`, `lane_hold`, `pick_worktree`).
+//!
+//! All of this is the fork's dispatch workflow. With it turned off (`[fork]
+//! dispatch_workflow = false`, see [`workflow_on`]) the board's drops and the CLI's
+//! requests go through upstream's path instead (`crate::dispatch_upstream`), and
+//! nothing sends by itself.
 
 use std::collections::{HashMap, HashSet};
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::Duration;
 
 use serde::Serialize;
@@ -51,6 +57,33 @@ use crate::transfer_registry::TransferRegistry;
 /// `std::sync::Mutex` guard is `!Send` across await boundaries).
 #[derive(Default)]
 pub struct DispatchGate(pub(crate) tokio::sync::Mutex<SendMemo>);
+
+/// Whether the fork's dispatch workflow is on: the user registry's `[fork]
+/// dispatch_workflow`, loaded at startup and updated when Settings changes it.
+static WORKFLOW: AtomicBool = AtomicBool::new(true);
+
+/// Whether the fork's dispatch workflow is on. Off, [`dispatch_apply`] and
+/// [`run_dispatch_requests`] hand over to `crate::dispatch_upstream`, one-click
+/// Dispatch is refused, and the lanes don't send by themselves.
+pub(crate) fn workflow_on() -> bool {
+    WORKFLOW.load(Ordering::Relaxed)
+}
+
+/// Turn the fork's dispatch workflow on or off for this run (Settings persists it).
+pub(crate) fn set_workflow(on: bool) {
+    WORKFLOW.store(on, Ordering::Relaxed);
+}
+
+/// Pure: upstream's outcome in the shape the board reads. Upstream reserves a card it
+/// couldn't send, so it shows on its lane as pending, with upstream's reason.
+fn from_upstream(worktree: &str, o: crate::dispatch_upstream::DispatchOutcome) -> DispatchOutcome {
+    DispatchOutcome {
+        dispatched: o.dispatched,
+        state: if o.dispatched { "sent" } else { "pending" },
+        worktree: worktree.to_string(),
+        reason: o.reason,
+    }
+}
 
 /// What the automatic send remembers between watcher passes: per `(project,
 /// worktree)`, the card whose send last failed and the session heartbeat at the time.
@@ -556,6 +589,19 @@ pub async fn dispatch_apply(
     registry: State<'_, TransferRegistry>,
     drive: State<'_, DriveRuntime>,
 ) -> Result<DispatchOutcome, String> {
+    if !workflow_on() {
+        return crate::dispatch_upstream::dispatch_apply(
+            worktree.clone(),
+            task_id,
+            client,
+            engine,
+            gate,
+            registry,
+            drive,
+        )
+        .await
+        .map(|o| from_upstream(&worktree, o));
+    }
     apply(
         Some(&worktree),
         task_id,
@@ -581,6 +627,9 @@ pub async fn dispatch_auto(
     registry: State<'_, TransferRegistry>,
     drive: State<'_, DriveRuntime>,
 ) -> Result<DispatchOutcome, String> {
+    if !workflow_on() {
+        return Err(WORKFLOW_OFF_AUTO.to_string());
+    }
     apply(
         None,
         task_id,
@@ -810,6 +859,10 @@ async fn auto_pick(
         .ok_or_else(|| "no worktree is in the dispatch pool".to_string())
 }
 
+/// Why one-click Dispatch is refused while the fork's dispatch workflow is off.
+const WORKFLOW_OFF_AUTO: &str =
+    "one-click Dispatch is part of the fork's dispatch workflow, which is off in Settings;      drop the card on a worktree instead";
+
 /// The refusal for a worktree outside the dispatch pool.
 fn pool_refusal(worktree: &str) -> String {
     format!(
@@ -919,7 +972,7 @@ pub(crate) fn spawn_lane_pump<R: tauri::Runtime>(
     local: &keitora_tasks::LocalStore,
     project: &str,
 ) {
-    if local.has_reserved_tasks() {
+    if workflow_on() && local.has_reserved_tasks() {
         tauri::async_runtime::spawn(pump_lanes(app.clone(), project.to_string()));
     }
 }
@@ -963,6 +1016,10 @@ pub(crate) fn watch_engine<R: tauri::Runtime>(app: &tauri::AppHandle<R>, engine:
 /// ahead of it is claimed.
 pub(crate) async fn pump_lanes<R: tauri::Runtime>(app: tauri::AppHandle<R>, project: String) {
     use tauri::Manager;
+
+    if !workflow_on() {
+        return; // upstream's lanes don't send by themselves
+    }
 
     let (Some(client), Some(engine), Some(gate), Some(registry)) = (
         app.try_state::<SharedBackend>(),
@@ -1030,6 +1087,9 @@ const PUMP_TICK: Duration = Duration::from_secs(10);
 pub(crate) async fn pump_tick<R: tauri::Runtime>(app: tauri::AppHandle<R>) {
     loop {
         tokio::time::sleep(PUMP_TICK).await;
+        if !workflow_on() {
+            continue;
+        }
         let Ok(user) = keitora_tasks::UserConfig::load() else {
             continue;
         };
@@ -1062,6 +1122,10 @@ pub(crate) async fn run_dispatch_requests<R: tauri::Runtime>(
     project: String,
 ) {
     use tauri::Manager;
+
+    if !workflow_on() {
+        return crate::dispatch_upstream::run_dispatch_requests(app, project).await;
+    }
 
     let (Some(client), Some(engine), Some(gate), Some(registry)) = (
         app.try_state::<SharedBackend>(),
@@ -1161,6 +1225,28 @@ pub(crate) fn transfer_refusal(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn upstream_outcomes_show_sent_or_pending_on_their_lane() {
+        let sent = from_upstream(
+            "alpha",
+            crate::dispatch_upstream::DispatchOutcome {
+                dispatched: true,
+                reason: None,
+            },
+        );
+        assert_eq!((sent.dispatched, sent.state), (true, "sent"));
+        assert_eq!(sent.worktree, "alpha");
+        let queued = from_upstream(
+            "bravo",
+            crate::dispatch_upstream::DispatchOutcome {
+                dispatched: false,
+                reason: Some("@bravo is busy".into()),
+            },
+        );
+        assert_eq!((queued.dispatched, queued.state), (false, "pending"));
+        assert_eq!(queued.reason.as_deref(), Some("@bravo is busy"));
+    }
 
     #[test]
     fn transfer_refusal_blocks_only_the_transferring_worktree() {

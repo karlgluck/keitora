@@ -378,6 +378,10 @@ pub struct UserConfig {
     /// How the rail lists worktrees (sort, emoji). Omitted from TOML when unset.
     #[serde(default, skip_serializing_if = "RailConfig::is_empty")]
     pub rail: RailConfig,
+    /// Switches for behaviour this fork adds on top of upstream Keitora. Omitted from
+    /// TOML when unset.
+    #[serde(default, skip_serializing_if = "ForkConfig::is_empty")]
+    pub fork: ForkConfig,
     /// Registered projects, keyed by name.
     #[serde(default)]
     pub projects: BTreeMap<String, ProjectRef>,
@@ -564,6 +568,36 @@ impl StickyNotesConfig {
     /// Whether sticky notes are enabled (unset → false).
     pub fn enabled(&self) -> bool {
         self.enabled.unwrap_or(false)
+    }
+}
+
+/// The optional `[fork]` table in the user registry: switches for behaviour this fork
+/// adds on top of upstream Keitora, so it can be turned off to run as upstream does.
+///
+/// Example (user config `keitora.toml`):
+/// ```toml
+/// [fork]
+/// dispatch_workflow = false
+/// ```
+#[derive(Debug, Clone, Serialize, Deserialize, Default, PartialEq)]
+pub struct ForkConfig {
+    /// The fork's dispatch workflow: the dispatch pool, pending cards that send
+    /// themselves when their lane frees up, one-click Dispatch, the `review` hand-off
+    /// (agents can't `task done`), and the Ready column. `None` (unset) means on;
+    /// `false` dispatches the way upstream does.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub dispatch_workflow: Option<bool>,
+}
+
+impl ForkConfig {
+    /// True when nothing is configured, so the whole `[fork]` table can be omitted.
+    pub fn is_empty(&self) -> bool {
+        self.dispatch_workflow.is_none()
+    }
+
+    /// Whether the fork's dispatch workflow is on (unset → on).
+    pub fn dispatch_workflow(&self) -> bool {
+        self.dispatch_workflow.unwrap_or(true)
     }
 }
 
@@ -5241,6 +5275,31 @@ backoff_secs = [0, 10]
         let got = normalize_db_path(&abs, &root);
         assert!(got.is_absolute());
         assert!(got.ends_with("elsewhere/tasks.db"));
+    }
+
+    // --- fork.dispatch_workflow ---
+
+    #[test]
+    fn fork_dispatch_workflow_defaults_on_and_is_omitted() {
+        let cfg = UserConfig::default();
+        assert!(cfg.fork.dispatch_workflow());
+        let text = toml::to_string(&cfg).unwrap();
+        assert!(!text.contains("[fork]"), "got: {text}");
+    }
+
+    #[test]
+    fn fork_dispatch_workflow_off_round_trips() {
+        let tmp = TempDir::new().unwrap();
+        let path = tmp.path().join("keitora/keitora.toml");
+        let mut cfg = UserConfig::default();
+        cfg.fork.dispatch_workflow = Some(false);
+        cfg.save_to(&path).unwrap();
+        let text = std::fs::read_to_string(&path).unwrap();
+        assert!(text.contains("dispatch_workflow = false"), "got: {text}");
+        assert!(!UserConfig::load_from(&path)
+            .unwrap()
+            .fork
+            .dispatch_workflow());
     }
 
     // --- sticky_notes.enabled ---

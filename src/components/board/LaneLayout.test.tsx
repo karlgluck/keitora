@@ -31,6 +31,7 @@ const env: CardEnv = {
   onReady: noop,
   onSetPending: noop,
   prStatuses: new Map(),
+  workflow: true,
 };
 
 /** Names of the worktree rows marked current, in render order. */

@@ -1,7 +1,7 @@
 import { describe, expect, it } from "vitest";
 import type { WorktreeSession } from "../../lib/sessions";
 import type { TaskWithDeps } from "../../lib/tasks";
-import { buildLanes } from "./useBoardLanes";
+import { buildLanes, shownLanes } from "./useBoardLanes";
 
 // ── Helpers ───────────────────────────────────────────────────────────────────
 
@@ -249,5 +249,19 @@ describe("buildLanes", () => {
       const wta = lanes.find((l) => l.key === "wt-a")!;
       expect(wta.tasks[0].id).toBe(1);
     });
+  });
+});
+
+describe("shownLanes", () => {
+  const kinds = (tasks: TaskWithDeps[], workflow: boolean) =>
+    shownLanes(buildLanes(tasks, ["alpha"], new Map()), workflow).map((l) => l.kind);
+
+  it("keeps every lane while the fork's dispatch workflow is on", () => {
+    expect(kinds([], true)).toEqual(["unassigned", "ready", "worktree", "done"]);
+  });
+
+  it("drops an empty Ready column while the workflow is off, but not one with cards", () => {
+    expect(kinds([], false)).toEqual(["unassigned", "worktree", "done"]);
+    expect(kinds([task(1, "ready")], false)).toContain("ready");
   });
 });

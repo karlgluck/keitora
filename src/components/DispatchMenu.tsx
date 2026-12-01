@@ -59,6 +59,7 @@ export function DispatchMenu({
   onBacklog,
   onReopen,
   onReady,
+  workflow,
 }: {
   card: TaskWithDeps;
   state: CardState;
@@ -73,6 +74,8 @@ export function DispatchMenu({
   onBacklog: () => void;
   onReopen: () => void;
   onReady: () => void;
+  /** The fork's dispatch workflow is on: offer auto-pick Dispatch and Move to Ready. */
+  workflow: boolean;
 }) {
   const backlog = state.kind === "backlog";
   // Active and review cards belong to their worktree's lane, so they can't go to the
@@ -100,7 +103,7 @@ export function DispatchMenu({
         .sort((a, b) => STATE_ORDER[a.state] - STATE_ORDER[b.state])
     : [];
 
-  const offersAutoDispatch = !finished && dispatchable && pool.size > 0;
+  const offersAutoDispatch = workflow && !finished && dispatchable && pool.size > 0;
   const offersBacklog = !finished && (backlog || !inLane);
   const onContentKeyDown = (e: React.KeyboardEvent) => {
     isolateFromCard.onKeyDown(e);
@@ -199,7 +202,7 @@ export function DispatchMenu({
               })}
 
               <DropdownMenu.Separator className="my-1 h-px bg-line" />
-              {!ready && !backlog && (
+              {workflow && !ready && !backlog && (
                 <DropdownMenu.Item onSelect={() => onReady()} className={`${itemCls} text-tx-2`}>
                   <span className="h-1.5 w-1.5 flex-none rounded-full bg-normal" />
                   <span>Move to Ready</span>
