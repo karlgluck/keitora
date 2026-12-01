@@ -110,6 +110,7 @@ export function TaskCard({
   const cardBody = (
     <div
       ref={setNodeRef}
+      data-task-card
       onClick={onSelect}
       {...(terminal ? {} : listeners)}
       {...attributes}

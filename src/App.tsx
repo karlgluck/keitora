@@ -12,6 +12,7 @@ import { AgentUpdateDialogHost } from "./components/AgentUpdateDialog";
 import { AgentUpdatesProvider } from "./components/AgentUpdatesProvider";
 import { AttentionBannersProvider, useAttentionBanners } from "./components/AttentionBanners";
 import { Board } from "./components/Board";
+import { cardForWorktree, cardWorktree } from "./components/board/selectionSync";
 import { availableTags } from "./components/board/tagFilter";
 import { ConfirmDialogProvider, useConfirmDialog } from "./components/ConfirmDialog";
 import { CreateWorktreeDialog } from "./components/CreateWorktreeDialog";
@@ -30,6 +31,7 @@ import { QuitConfirmModal } from "./components/QuitConfirmModal";
 import { Rail } from "./components/Rail";
 import { RecoveryBanner } from "./components/RecoveryBanner";
 import { SettingsDrawer } from "./components/SettingsDrawer";
+import { StickyNote } from "./components/StickyNote";
 import { TerminalPane } from "./components/TerminalPane";
 import { ToastProvider, useToast } from "./components/Toast";
 import { TopBar, type View } from "./components/TopBar";
@@ -78,6 +80,7 @@ import {
   type ProjectSummary,
   previewClaudeTransfer,
   reorderProjects,
+  setWorktreeOrder,
   switchWorktreeCli,
   takeXdgLeakNotice,
   transferDiagnostics,
@@ -108,6 +111,8 @@ import {
   useSessions,
   useWorktreeActivity,
 } from "./lib/sessions";
+import { getSettings } from "./lib/settings";
+import { onStickyNotesEnabled } from "./lib/stickyNotes";
 import { switchProject, switchTarget } from "./lib/switchProject";
 import { useTasks } from "./lib/tasks";
 import {
@@ -135,6 +140,8 @@ import { newestSettledGate, useLiveResource } from "./lib/useLiveResource";
 import { useLocalStorageState } from "./lib/useLocalStorageState";
 import { useModifierHint } from "./lib/useModifierHint";
 import { useProjectList } from "./lib/useProjectList";
+import { useRailView } from "./lib/useRailView";
+import { useStickyNote } from "./lib/useStickyNote";
 import {
   activeProject,
   emptyWarmState,
@@ -147,6 +154,7 @@ import {
   warmProject,
   worktreesFor,
 } from "./lib/warmProjects";
+import { boardWorktreeOrder, settleWorktreeOrders } from "./lib/worktreeOrder";
 import { xdgLeakNoticeBody } from "./lib/xdgNotice";
 import "./App.css";
 import "./themes.css";
@@ -154,6 +162,16 @@ import "./themes.css";
 // Inner component so useToast() can access the ToastProvider above it.
 // Drops persist one at a time and in order, so a slow save can't land after a later one.
 const persistProjectOrder = latestWins(reorderProjects);
+// The same per project, for worktree orders.
+const worktreeOrderSavers = new Map<string, (order: string[]) => Promise<void>>();
+function persistWorktreeOrder(key: string, order: string[]): Promise<void> {
+  let save = worktreeOrderSavers.get(key);
+  if (save === undefined) {
+    save = latestWins((o: string[]) => setWorktreeOrder(key, o));
+    worktreeOrderSavers.set(key, save);
+  }
+  return save(order);
+}
 
 const renderDispatchEditor = (steps: string[], onChange: (steps: string[]) => void) => (
   <DispatchStepsEditor steps={steps} onChange={onChange} />
@@ -233,6 +251,16 @@ function AppInner() {
   const registryProjects = useProjectList();
   const registryKeys = useMemo(() => registryProjects.map((p) => p.name), [registryProjects]);
   const activeKey = registryProjects.find((p) => p.active)?.name ?? null;
+  // How the rail sorts worktrees.
+  const { view: railView, update: updateRailView } = useRailView();
+  // Dropped worktree orders by project key, shown until the project list reports them.
+  const [worktreeOrders, setWorktreeOrders] = useState<Readonly<Record<string, readonly string[]>>>(
+    {},
+  );
+  useEffect(
+    () => setWorktreeOrders((cur) => settleWorktreeOrders(cur, registryProjects)),
+    [registryProjects],
+  );
   // Worktrees + session states of every registered project, for the rail's groups of
   // projects other than the active one (null until the first load).
   const projectsOverview = useProjectsOverview();
@@ -435,6 +463,26 @@ function AppInner() {
     },
     [refreshAvailability],
   );
+  // Whether sticky notes are on (user-level `[sticky_notes] enabled`). Seeded below and
+  // kept live by the settings toggle's event.
+  const [stickyNotesEnabled, setStickyNotesEnabled] = useState(false);
+  useEffect(() => {
+    void getSettings()
+      .then((s) => setStickyNotesEnabled(s.user.sticky_notes_enabled))
+      .catch(() => {}); // non-fatal — notes just stay off
+  }, []);
+  useEffect(() => {
+    let cancelled = false;
+    let un: (() => void) | undefined;
+    void onStickyNotesEnabled(setStickyNotesEnabled).then((u) => {
+      if (cancelled) u();
+      else un = u;
+    });
+    return () => {
+      cancelled = true;
+      un?.();
+    };
+  }, []);
   // Shared task data for the Board + Inspector (one list, one live subscription),
   // scoped to the active project.
   const {
@@ -983,6 +1031,8 @@ function AppInner() {
         liveCounts: projectSessionCounts,
         selected,
         maxDots: 8,
+        view: railView,
+        worktreeOrders,
       }),
     );
     prevRailGroups.current = next;
@@ -1000,7 +1050,31 @@ function AppInner() {
     worktreeActivity,
     projectSessionCounts,
     selected,
+    railView,
+    worktreeOrders,
   ]);
+
+  // A worktree dropped in a new place: show the order at once, switch to custom order
+  // (a drag means "keep them like this"), and persist both.
+  const reorderWorktrees = useCallback(
+    (g: GroupModel, order: string[]) => {
+      setWorktreeOrders((cur) => ({ ...cur, [g.key]: order }));
+      const failed = (e: unknown) => {
+        // Revert only if no later drop has replaced this one.
+        setWorktreeOrders((cur) => {
+          if (cur[g.key] !== order) return cur;
+          const { [g.key]: _, ...rest } = cur;
+          return rest;
+        });
+        showToast(String(e));
+      };
+      persistWorktreeOrder(g.key, order).catch(failed);
+      if (railView.worktree_sort !== "custom") {
+        updateRailView({ worktree_sort: "custom" }).catch((e: unknown) => showToast(String(e)));
+      }
+    },
+    [railView.worktree_sort, updateRailView, showToast],
+  );
 
   // Run a lane action in the active project, through the same handlers as the rail's
   // worktree menu. Lane actions need a worktree; "new-worktree" is project-level.
@@ -1155,6 +1229,12 @@ function AppInner() {
       void handleSwitchProjectRef.current(g.key, g.summary, { select: w, silent: true });
     }
   }, []);
+  // A worktree row clicked on the board becomes the current worktree; the board stays
+  // up. Only worktrees Cmd+Up/Down can reach (directory present) are taken.
+  const availableRef = useRef<string[]>([]);
+  const selectBoardWorktree = useCallback((w: string) => {
+    if (availableRef.current.includes(w)) setSelected(w);
+  }, []);
   // Focus a worktree picked in the performance overlay, switching project when needed.
   const focusPerfSession = useCallback(
     (project: string, worktree: string) => {
@@ -1182,6 +1262,16 @@ function AppInner() {
   }, []);
   const closePerf = useCallback(() => setPerfOpen(false), []);
   const togglePerf = useCallback(() => setPerfOpen((v) => !v), []);
+  // The selected worktree's sticky note (null while loading or with the feature off).
+  const { note: stickyNote, update: updateStickyNote } = useStickyNote(
+    activeReady ? activeProjectKey : null,
+    activeReady ? selected : null,
+    stickyNotesEnabled,
+    showToast,
+  );
+  const toggleStickyNote = useCallback(() => {
+    if (stickyNote) updateStickyNote({ visible: !stickyNote.visible }, true);
+  }, [stickyNote, updateStickyNote]);
   const openLaneDiff = useCallback((g: GroupModel, w: string) => {
     if (g.isActive && activeReadyRef.current) setDiffTarget(w);
     else
@@ -1215,11 +1305,52 @@ function AppInner() {
   );
 
   // ── Central keymap ──────────────────────────────────────────────────────────
-  // Ordered list of available worktree names; drives Cmd+Left/Right cycling.
+  // Ordered list of available worktree names; drives Cmd+Up/Down cycling.
+  // Follows the active group's lanes once they are its own, so the keys walk the rail's
+  // order.
+  const activeGroupLanes = activeReady ? railGroups.find((g) => g.isActive)?.lanes : undefined;
   const availableWorktrees = useMemo(
-    () => activeWorktrees.filter((w) => w.status === "available").map((w) => w.name),
-    [activeWorktrees],
+    () =>
+      (activeGroupLanes ?? activeWorktrees)
+        .filter((w) => w.status === "available")
+        .map((w) => w.name),
+    [activeGroupLanes, activeWorktrees],
   );
+  availableRef.current = availableWorktrees;
+  // The board's rows follow the rail: its sort and custom order.
+  const activeGroupOrder = activeReady ? railGroups.find((g) => g.isActive)?.order : undefined;
+  const worktreeNames = useMemo(
+    () =>
+      boardWorktreeOrder(
+        activeWorktrees.map((w) => w.name),
+        activeGroupOrder,
+      ),
+    [activeWorktrees, activeGroupOrder],
+  );
+  // The selected card and the current worktree follow each other: picking a card in a
+  // worktree's row makes that worktree current, and moving to a worktree selects the
+  // first card in its row (or none when the row is empty).
+  const selectCard = useCallback(
+    (id: number) => {
+      setSelectedTaskId(id);
+      const card = tasks?.find((t) => t.id === id);
+      const worktree = card ? cardWorktree(card, worktreeNames) : null;
+      if (worktree) selectBoardWorktree(worktree);
+    },
+    [tasks, worktreeNames, selectBoardWorktree],
+  );
+  // Read through refs so only a worktree change reselects, not every task reload
+  // (which would undo a card the user just closed).
+  const boardTasksRef = useRef(tasks);
+  boardTasksRef.current = tasks;
+  const worktreeNamesRef = useRef(worktreeNames);
+  worktreeNamesRef.current = worktreeNames;
+  useEffect(() => {
+    if (selected === null) return;
+    setSelectedTaskId((cur) =>
+      cardForWorktree(boardTasksRef.current ?? [], worktreeNamesRef.current, selected, cur),
+    );
+  }, [selected]);
   // Ordered project names for the cycle chords. Memoized so the keymap ctx stays
   // stable across project-list refreshes that don't change the names.
   const projectNames = useMemo(() => registryProjects.map((p) => p.name), [registryProjects]);
@@ -1231,6 +1362,8 @@ function AppInner() {
       hasSelectedCard: selectedTaskId !== null,
       toggleHelp: () => setHelpOpen((o) => !o),
       togglePerf,
+      stickyNotes: stickyNotesEnabled,
+      toggleStickyNote,
       openDiff: (name: string) => setDiffTarget(name),
       setView,
       setSelected,
@@ -1252,6 +1385,8 @@ function AppInner() {
       activeProjectKey,
       switchToProject,
       togglePerf,
+      stickyNotesEnabled,
+      toggleStickyNote,
     ],
   );
   useKeybindings(keyCtx);
@@ -1466,8 +1601,6 @@ function AppInner() {
   // Done/Unclaim buttons won't appear until the user picks a lane.
   const actor = selected;
 
-  const worktreeNames = activeWorktrees.map((w) => w.name);
-
   return (
     <div className="keitora">
       <TopBar
@@ -1475,6 +1608,8 @@ function AppInner() {
         onView={setView}
         projectLabel={activeProjectKey}
         worktreeLabel={activeReady ? selected : undefined}
+        noteVisible={view === "focus" ? stickyNote?.visible : null}
+        onToggleNote={toggleStickyNote}
       />
       <RecoveryBanner info={recovery} />
       <UpdateBanner />
@@ -1492,6 +1627,9 @@ function AppInner() {
           onNewWorktree={newWorktreeIn}
           onNewTask={(g) => setNewTaskProject(g.key)}
           onReorder={persistProjectOrder}
+          railView={railView}
+          onRailView={updateRailView}
+          onReorderWorktrees={reorderWorktrees}
           onAddProject={() => setAddProjectOpen(true)}
           onOpenSettings={() => setSettingsOpen(true)}
           onOpenHelp={() => setHelpOpen(true)}
@@ -1540,10 +1678,12 @@ function AppInner() {
               <Board
                 tasks={tasks ?? []}
                 worktreeNames={worktreeNames}
+                currentWorktree={selected}
+                onSelectWorktree={selectBoardWorktree}
                 sessions={sessions}
                 actor={actor}
                 selectedId={selectedTaskId}
-                onSelect={setSelectedTaskId}
+                onSelect={selectCard}
                 reload={reloadTasks}
                 registerOpenCardMenu={registerOpenCardMenu}
                 dispatched={dispatched ?? []}
@@ -1626,6 +1766,15 @@ function AppInner() {
                   launchFresh={launchNonces.get(`${wp.summary.name}/${w.name}`)?.fresh ?? false}
                 />
               )),
+          )}
+          {view === "focus" && selected && stickyNote?.visible && (
+            <StickyNote
+              key={`${activeProjectKey}/${selected}`}
+              note={stickyNote}
+              worktree={selected}
+              onChange={updateStickyNote}
+              onHide={() => updateStickyNote({ visible: false }, true)}
+            />
           )}
         </div>
         {/* Diff view — full-window overlay inside .body (covers the stage, TopBar stays).

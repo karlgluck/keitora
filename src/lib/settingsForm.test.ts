@@ -39,6 +39,7 @@ function snapshot(): SettingsSnapshot {
       available: { claude: true, codex: true, antigravity: true },
       auto_check_updates: true,
       agent_update_check_hours: 6,
+      sticky_notes_enabled: false,
     },
   };
 }

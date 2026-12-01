@@ -372,9 +372,52 @@ pub struct UserConfig {
     /// Update-check settings. Omitted from TOML when unset.
     #[serde(default, skip_serializing_if = "UpdatesConfig::is_empty")]
     pub updates: UpdatesConfig,
+    /// Sticky-note settings. Omitted from TOML when unset.
+    #[serde(default, skip_serializing_if = "StickyNotesConfig::is_empty")]
+    pub sticky_notes: StickyNotesConfig,
+    /// How the rail sorts worktrees. Omitted from TOML when unset.
+    #[serde(default, skip_serializing_if = "RailConfig::is_empty")]
+    pub rail: RailConfig,
     /// Registered projects, keyed by name.
     #[serde(default)]
     pub projects: BTreeMap<String, ProjectRef>,
+}
+
+/// How the rail sorts each project's worktrees.
+#[derive(Debug, Clone, Copy, Serialize, Deserialize, Default, PartialEq, Eq)]
+#[serde(rename_all = "lowercase")]
+pub enum WorktreeSort {
+    /// The project's `worktree_order` (what a drag sets), then registry order.
+    #[default]
+    Custom,
+    /// By worktree name.
+    Alpha,
+}
+
+/// The optional `[rail]` table in the user registry.
+///
+/// Example (user config `keitora.toml`):
+/// ```toml
+/// [rail]
+/// worktree_sort = "alpha"
+/// ```
+#[derive(Debug, Clone, Serialize, Deserialize, Default, PartialEq)]
+pub struct RailConfig {
+    /// How worktrees are sorted. `None` (unset) means custom order.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub worktree_sort: Option<WorktreeSort>,
+}
+
+impl RailConfig {
+    /// True when nothing is configured, so the whole `[rail]` table can be omitted.
+    pub fn is_empty(&self) -> bool {
+        self.worktree_sort.is_none()
+    }
+
+    /// The worktree sort (unset → custom).
+    pub fn worktree_sort(&self) -> WorktreeSort {
+        self.worktree_sort.unwrap_or_default()
+    }
 }
 
 /// The optional `[updates]` table in the user registry: how the app checks for
@@ -458,6 +501,35 @@ impl UpdatesConfig {
             CliKind::Codex => &mut self.agent_skip_codex,
             CliKind::Antigravity => &mut self.agent_skip_antigravity,
         }
+    }
+}
+
+/// The optional `[sticky_notes]` table in the user registry: whether the per-worktree
+/// sticky note can be shown over the terminal.
+#[derive(Debug, Clone, Serialize, Deserialize, Default, PartialEq)]
+pub struct StickyNotesConfig {
+    /// Whether sticky notes are available. `None` (unset) means off; only an explicit
+    /// `true` turns them on. Omitted from TOML when unset.
+    ///
+    /// Example (user config `keitora.toml`):
+    /// ```toml
+    /// [sticky_notes]
+    /// enabled = true
+    /// ```
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub enabled: Option<bool>,
+}
+
+impl StickyNotesConfig {
+    /// True when nothing is configured, so the whole `[sticky_notes]` table can be
+    /// omitted from serialized TOML.
+    pub fn is_empty(&self) -> bool {
+        self.enabled.is_none()
+    }
+
+    /// Whether sticky notes are enabled (unset → false).
+    pub fn enabled(&self) -> bool {
+        self.enabled.unwrap_or(false)
     }
 }
 
@@ -960,6 +1032,10 @@ pub struct ProjectRef {
     /// Per-machine `[project].diff_base` override (diff-view comparison base).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub diff_base: Option<DiffBase>,
+    /// The rail's custom worktree order (names). Worktrees missing from it follow in
+    /// registry order. Omitted from TOML when empty.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub worktree_order: Vec<String>,
 }
 
 impl ProjectRef {
@@ -967,6 +1043,7 @@ impl ProjectRef {
     /// committed file / scaffold defaults).
     pub fn new(path: PathBuf) -> Self {
         ProjectRef {
+            worktree_order: Vec::new(),
             path,
             worktrees: None,
             db_path: None,
@@ -1103,6 +1180,7 @@ impl UserConfig {
                     entry.codex_dispatch_steps = None;
                     entry.antigravity_dispatch_steps = None;
                     entry.diff_base = None;
+                    entry.worktree_order.clear();
                 }
                 entry.path = path;
             }
@@ -1315,6 +1393,21 @@ impl UserConfig {
             .collect();
         next.extend(rest);
         self.project_order = next;
+    }
+
+    /// Replace the custom worktree order of the project registered as `key`. Blank
+    /// names and repeats are dropped (first occurrence wins). Returns `false` when no
+    /// project has that key.
+    pub fn set_worktree_order(&mut self, key: &str, order: Vec<String>) -> bool {
+        let Some(pref) = self.projects.get_mut(key) else {
+            return false;
+        };
+        let mut seen = std::collections::HashSet::new();
+        pref.worktree_order = order
+            .into_iter()
+            .filter(|w| !w.is_empty() && seen.insert(w.clone()))
+            .collect();
+        true
     }
 
     /// Record the user-level `claude` path (from discovery or an explicit set).
@@ -4396,6 +4489,58 @@ mod tests {
         assert_eq!(loaded.projects.len(), 3);
     }
 
+    // --- rail: worktree order, [rail] table ---
+
+    #[test]
+    fn set_worktree_order_drops_blanks_and_repeats() {
+        let mut cfg = registry_of(&["proj"]);
+        assert!(cfg.set_worktree_order("proj", strings(&["bravo", "", "alpha", "bravo"])));
+        assert_eq!(
+            cfg.projects["proj"].worktree_order,
+            strings(&["bravo", "alpha"])
+        );
+        assert!(!cfg.set_worktree_order("gone", strings(&["alpha"])));
+    }
+
+    #[test]
+    fn reregistering_a_name_at_a_new_path_drops_worktree_order() {
+        let mut cfg = registry_of(&["proj"]);
+        cfg.set_worktree_order("proj", strings(&["alpha"]));
+        cfg.register("proj", PathBuf::from("/code/proj"));
+        assert_eq!(cfg.projects["proj"].worktree_order, strings(&["alpha"]));
+        cfg.register("proj", PathBuf::from("/code/other-proj"));
+        assert!(cfg.projects["proj"].worktree_order.is_empty());
+    }
+
+    #[test]
+    fn rail_config_defaults_to_custom_and_is_omitted() {
+        let cfg = UserConfig::default();
+        assert_eq!(cfg.rail.worktree_sort(), WorktreeSort::Custom);
+        let text = toml::to_string(&cfg).unwrap();
+        assert!(!text.contains("[rail]"), "got: {text}");
+    }
+
+    #[test]
+    fn rail_settings_round_trip_through_toml() {
+        let tmp = TempDir::new().unwrap();
+        let path = tmp.path().join("keitora/keitora.toml");
+        let mut cfg = registry_of(&["proj", "other-proj"]);
+        cfg.rail.worktree_sort = Some(WorktreeSort::Alpha);
+        cfg.set_worktree_order("proj", strings(&["bravo", "alpha"]));
+        cfg.save_to(&path).unwrap();
+
+        let text = std::fs::read_to_string(&path).unwrap();
+        assert!(text.contains("worktree_sort = \"alpha\""), "got: {text}");
+
+        let loaded = UserConfig::load_from(&path).unwrap();
+        assert_eq!(loaded.rail, cfg.rail);
+        assert_eq!(
+            loaded.projects["proj"].worktree_order,
+            strings(&["bravo", "alpha"])
+        );
+        assert!(loaded.projects["other-proj"].worktree_order.is_empty());
+    }
+
     #[test]
     fn registry_write_lock_survives_a_panicking_holder() {
         let poisoned = std::thread::spawn(|| {
@@ -4770,6 +4915,34 @@ backoff_secs = [0, 10]
         let got = normalize_db_path(&abs, &root);
         assert!(got.is_absolute());
         assert!(got.ends_with("elsewhere/tasks.db"));
+    }
+
+    // --- sticky_notes.enabled ---
+
+    #[test]
+    fn sticky_notes_default_off_and_omitted() {
+        let cfg = UserConfig::default();
+        assert!(!cfg.sticky_notes.enabled());
+        assert!(cfg.sticky_notes.is_empty());
+        let toml = toml::to_string(&cfg).unwrap();
+        assert!(!toml.contains("[sticky_notes]"), "got: {toml}");
+    }
+
+    #[test]
+    fn sticky_notes_enabled_round_trips() {
+        let tmp = TempDir::new().unwrap();
+        let path = tmp.path().join("keitora/keitora.toml");
+
+        let mut cfg = UserConfig::default();
+        cfg.sticky_notes.enabled = Some(true);
+        cfg.save_to(&path).unwrap();
+
+        let text = std::fs::read_to_string(&path).unwrap();
+        assert!(text.contains("[sticky_notes]"), "got: {text}");
+        assert!(text.contains("enabled = true"), "got: {text}");
+
+        let loaded = UserConfig::load_from(&path).unwrap();
+        assert!(loaded.sticky_notes.enabled());
     }
 
     // --- updates.auto_check ---

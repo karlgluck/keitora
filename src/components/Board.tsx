@@ -56,6 +56,8 @@ function frontReservedByWorktree(lanes: ReturnType<typeof useBoardLanes>): Map<s
 export function Board({
   tasks,
   worktreeNames,
+  currentWorktree,
+  onSelectWorktree,
   sessions,
   actor,
   selectedId,
@@ -67,6 +69,11 @@ export function Board({
 }: {
   tasks: TaskWithDeps[];
   worktreeNames: string[];
+  /** The worktree the rail and terminal views are on; its row is marked and scrolled
+   *  into view when the board opens. */
+  currentWorktree: string | null;
+  /** Make a worktree current (a click on its row). */
+  onSelectWorktree: (worktree: string) => void;
   sessions: Map<string, WorktreeSession>;
   actor: string | null;
   selectedId: number | null;
@@ -195,6 +202,8 @@ export function Board({
       lanes={boardLanes}
       decisions={decisions}
       dragging={activeId !== null}
+      currentWorktree={currentWorktree}
+      onSelectWorktree={onSelectWorktree}
       flyIn={flyIn}
       sessions={sessions}
       actor={actor}

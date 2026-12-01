@@ -24,6 +24,7 @@ mod model;
 pub mod path_key;
 mod sqlite_backend;
 pub mod status_store;
+pub mod sticky_notes;
 pub mod transcript;
 
 #[cfg(test)]
@@ -56,8 +57,9 @@ pub use config::{
     strip_extended_prefix_str, unreserved_project_name, user_config_path, user_provider,
     user_provider_mut, write_atomic, CliConfig, CliKind, Config, DiffBase, DispatchConfig,
     FieldIntent, HerdrPtyConfig, ProjectConfig, ProjectMeta, ProjectRef, ProjectSettingsPatch,
-    ProviderConfig, ProviderIds, ProviderSpec, PtyConfig, RecoveryConfig, ResolveError, TaskConfig,
-    UpdatesConfig, UserConfig, WorktreeEntry, CLI_COUNT, DISCOVER_NONE_TTL, RESERVED_PROJECT_NAME,
+    ProviderConfig, ProviderIds, ProviderSpec, PtyConfig, RailConfig, RecoveryConfig, ResolveError,
+    StickyNotesConfig, TaskConfig, UpdatesConfig, UserConfig, WorktreeEntry, WorktreeSort,
+    CLI_COUNT, DISCOVER_NONE_TTL, RESERVED_PROJECT_NAME,
 };
 // Windows-only: expose the bundled `keitora` CLI on spawned terminals' PATH.
 #[cfg(unix)]

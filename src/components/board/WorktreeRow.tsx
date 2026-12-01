@@ -2,14 +2,28 @@
 // Replaces WorktreeCell. Each row is a droppable target (useDroppable id = lane.key)
 // with the same decisionClasses affordance. Layout: left name column (eyebrow +
 // bold name) | right: flex-wrap of compact TaskCards for all lane.tasks.
-// Rows are separated by hairlines; empty+offline rows are dimmed.
+// Rows are separated by hairlines; empty+offline rows are dimmed. The current
+// worktree's row carries an accent bar and scrolls into view when the board opens
+// (the board mounts on entry) or the current worktree changes while it is showing.
+// Clicking a row outside its cards makes that worktree current.
 
 import { useDroppable } from "@dnd-kit/core";
+import { useCallback, useEffect, useRef } from "react";
 import type { WorktreeSession } from "../../lib/sessions";
 import type { Decision } from "../../lib/useDispatchTargets";
 import { cardDecorators, decisionClasses } from "./cardHelpers";
 import { TaskCard } from "./TaskCard";
 import type { Lane as LaneData } from "./useBoardLanes";
+
+/** Whether a click on `target` selects the row: not inside a card (that selects the
+ *  card), and not from a card's menu, which is portaled out of the row's DOM but still
+ *  bubbles to it through React. */
+export function selectsRow(
+  row: Pick<Node, "contains">,
+  target: Pick<Element, "closest"> & Node,
+): boolean {
+  return row.contains(target) && target.closest("[data-task-card]") === null;
+}
 
 // ── Props ─────────────────────────────────────────────────────────────────────
 
@@ -32,6 +46,10 @@ interface WorktreeRowProps {
   onRelease: (taskId: number) => void;
   /** One-shot flash on the name column after a successful dispatch to this worktree. */
   headerFlash?: boolean;
+  /** The worktree the rail and terminal views are on. */
+  current?: boolean;
+  /** Make this row's worktree current. */
+  onSelectWorktree?: (worktree: string) => void;
 }
 
 // ── Component ─────────────────────────────────────────────────────────────────
@@ -54,8 +72,21 @@ export function WorktreeRow({
   onDispatch,
   onRelease,
   headerFlash = false,
+  current = false,
+  onSelectWorktree,
 }: WorktreeRowProps) {
   const { setNodeRef, isOver } = useDroppable({ id: lane.key });
+  const rowRef = useRef<HTMLDivElement | null>(null);
+  const setRef = useCallback(
+    (el: HTMLDivElement | null) => {
+      rowRef.current = el;
+      setNodeRef(el);
+    },
+    [setNodeRef],
+  );
+  useEffect(() => {
+    if (current) rowRef.current?.scrollIntoView({ block: "nearest" });
+  }, [current]);
   const showAffordance = dragging && decision !== undefined;
 
   // Dim empty+offline rows
@@ -66,6 +97,11 @@ export function WorktreeRow({
   const stateCls = showAffordance
     ? `rounded-chip border ${decisionClasses(decision, isOver)}`
     : "border-b border-line last:border-b-0";
+
+  const currentCls = current ? "shadow-[inset_3px_0_0_var(--color-accent)]" : "";
+  const handleClick = (e: React.MouseEvent<HTMLDivElement>) => {
+    if (selectsRow(e.currentTarget, e.target as Element)) onSelectWorktree?.(lane.key);
+  };
 
   function renderCard(t: LaneData["tasks"][0], fill = false) {
     const { isFrontReserved, alreadyDispatched } = cardDecorators(
@@ -105,8 +141,10 @@ export function WorktreeRow({
   // uniform min-height so empty ("no task") worktrees line up with task rows.
   return (
     <div
-      ref={setNodeRef}
-      className={`flex h-[128px] shrink-0 items-stretch px-3.5 py-1.5 transition-colors ${stateCls} ${dimCls}`}
+      ref={setRef}
+      aria-current={current ? "true" : undefined}
+      onClick={handleClick}
+      className={`flex h-[128px] shrink-0 items-stretch px-3.5 py-1.5 transition-colors ${stateCls} ${dimCls} ${currentCls} ${onSelectWorktree && !current ? "cursor-pointer" : ""}`}
     >
       {/* Left: name column */}
       <div

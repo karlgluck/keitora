@@ -63,6 +63,8 @@ export interface SettingsUser {
   available: Record<CliKind, boolean>;
   /** Whether the app checks for updates by itself (`[updates] auto_check`). */
   auto_check_updates: boolean;
+  /** Whether per-worktree sticky notes are available (`[sticky_notes] enabled`). */
+  sticky_notes_enabled: boolean;
   /** Hours between agent CLI update checks (`[updates] agent_check_hours`); 0 = app start only. */
   agent_update_check_hours: number;
 }
