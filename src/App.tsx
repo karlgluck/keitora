@@ -40,6 +40,7 @@ import { UpdatesProvider } from "./components/UpdatesProvider";
 import { WorktreePicker } from "./components/WorktreePicker";
 import { switchConfirmCopy } from "./lib/agentSwitch";
 import { useAttention } from "./lib/attention";
+import { useDispatchWorkflow } from "./lib/dispatchWorkflow";
 import type { DriveMenuItem } from "./lib/drive";
 import {
   createDriveEventHandlers,
@@ -468,6 +469,8 @@ function AppInner() {
   // Whether sticky notes are on (user-level `[sticky_notes] enabled`). Seeded below and
   // kept live by the settings toggle's event.
   const [stickyNotesEnabled, setStickyNotesEnabled] = useState(false);
+  // Whether the fork's dispatch workflow is on (`[fork] dispatch_workflow`).
+  const dispatchWorkflow = useDispatchWorkflow();
   useEffect(() => {
     void getSettings()
       .then((s) => setStickyNotesEnabled(s.user.sticky_notes_enabled))
@@ -1636,8 +1639,11 @@ function AppInner() {
   const actor = selected;
 
   // The dispatch pool: worktrees that may receive tasks (every worktree is in by
-  // default). A missing flag (an older backend) counts as in.
-  const dispatchPool = activeWorktrees.filter((w) => w.dispatch !== false).map((w) => w.name);
+  // default). A missing flag (an older backend) counts as in. With the fork's dispatch
+  // workflow off there is no pool, as upstream: every worktree takes dispatches.
+  const dispatchPool = activeWorktrees
+    .filter((w) => !dispatchWorkflow || w.dispatch !== false)
+    .map((w) => w.name);
 
   return (
     <div className="keitora">
@@ -1670,6 +1676,7 @@ function AppInner() {
           onRailView={updateRailView}
           onReorderWorktrees={reorderWorktrees}
           onSetEmoji={setLaneEmoji}
+          dispatchWorkflow={dispatchWorkflow}
           onAddProject={() => setAddProjectOpen(true)}
           onOpenSettings={() => setSettingsOpen(true)}
           onOpenHelp={() => setHelpOpen(true)}
@@ -1721,6 +1728,7 @@ function AppInner() {
                 failures={dispatchFailures}
                 worktreeNames={worktreeNames}
                 pool={dispatchPool}
+                workflow={dispatchWorkflow}
                 currentWorktree={selected}
                 onSelectWorktree={selectBoardWorktree}
                 sessions={sessions}

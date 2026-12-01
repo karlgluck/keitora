@@ -982,7 +982,8 @@ async fn run_task(
             emit_ok(json, &format!("  Released task #{id}"))?;
         }
         TaskCmd::Done { id, force } => {
-            if !force && keitora_tasks::in_agent_session(|k| std::env::var(k).ok()) {
+            let agent = keitora_tasks::in_agent_session(|k| std::env::var(k).ok());
+            if done_refused(force, fork_dispatch_workflow(), agent) {
                 return Err(agent_done_refusal(id).into());
             }
             let outcome = backend.set_done(id, &me).await?;
@@ -1270,6 +1271,7 @@ async fn cmd_task_dispatch(
         return Err("--until-claimed needs --wait <secs> to bound how long it waits".into());
     }
     require_registered(config)?;
+    let workflow = fork_dispatch_workflow();
     if let Some(worktree) = worktree {
         if !config.worktrees.is_empty() && !config.worktrees.iter().any(|w| w == worktree) {
             return Err(format!(
@@ -1278,9 +1280,11 @@ async fn cmd_task_dispatch(
             )
             .into());
         }
-        if !config.project_config().in_dispatch_pool(worktree) {
+        if workflow && !config.project_config().in_dispatch_pool(worktree) {
             return Err(pool_refusal_message(worktree).into());
         }
+    } else if !workflow {
+        return Err(AUTO_PICK_OFF.into());
     } else if config.project_config().dispatch_pool().is_empty() {
         return Err(
             "no worktree is in the dispatch pool; add one in the app's worktree menu \
@@ -1467,6 +1471,25 @@ fn current_branch() -> Option<String> {
     let name = String::from_utf8_lossy(&out.stdout).trim().to_string();
     (out.status.success() && !name.is_empty()).then_some(name)
 }
+
+/// Whether the fork's dispatch workflow is on (`[fork] dispatch_workflow` in the user
+/// registry; on when unset or unreadable). Off, the CLI behaves as upstream's: agents
+/// may `task done`, and `task dispatch` needs `--worktree` and ignores the pool.
+fn fork_dispatch_workflow() -> bool {
+    UserConfig::load()
+        .map(|u| u.fork.dispatch_workflow())
+        .unwrap_or(true)
+}
+
+/// Pure: whether `task done` is refused: only inside an agent session without
+/// `--force`, and only while the fork's dispatch workflow (its review hand-off) is on.
+fn done_refused(force: bool, workflow: bool, agent: bool) -> bool {
+    !force && workflow && agent
+}
+
+/// Why `task dispatch` without `--worktree` is refused while the fork's dispatch
+/// workflow is off.
+const AUTO_PICK_OFF: &str = "pass --worktree: picking one for you is part of the fork's      dispatch workflow, which is off (`[fork] dispatch_workflow = false`)";
 
 /// Why `task done` refuses inside an agent session: the agent's work goes to review,
 /// and a human marks it done.
@@ -1882,6 +1905,17 @@ fn emit_task_msg(json: bool, task: &Task, msg: &str) -> Result<(), Box<dyn Error
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn done_is_refused_only_to_agents_while_the_fork_workflow_is_on() {
+        assert!(done_refused(false, true, true));
+        assert!(!done_refused(true, true, true), "--force");
+        assert!(
+            !done_refused(false, false, true),
+            "workflow off: upstream's done"
+        );
+        assert!(!done_refused(false, true, false), "a human");
+    }
 
     #[test]
     fn parse_tags_trims_and_drops_empties_and_repeats() {

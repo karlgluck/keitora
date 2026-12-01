@@ -123,6 +123,12 @@ export function buildLanes(
   ];
 }
 
+/** The lanes the board shows. Ready belongs to the fork's dispatch workflow: with it
+ *  off, the column shows only while it still holds cards, so they can be moved out. */
+export function shownLanes(lanes: Lane[], workflow: boolean): Lane[] {
+  return workflow ? lanes : lanes.filter((l) => l.kind !== "ready" || l.count > 0);
+}
+
 /** Hook wrapper for ergonomic use in Board components. */
 export function useBoardLanes(
   tasks: TaskWithDeps[],

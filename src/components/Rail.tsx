@@ -414,8 +414,9 @@ function WorktreeMenu({
   state: WorktreeMenuState | null;
   onOpenChange: (open: boolean) => void;
   onPick: (state: WorktreeMenuState, item: WorktreeMenuItem) => void;
-  /** Put the worktree in or out of the dispatch pool (active project only). */
-  onToggleDispatch: (state: WorktreeMenuState) => void;
+  /** Put the worktree in or out of the dispatch pool (active project only); absent
+   *  while the fork's dispatch workflow is off (every worktree takes dispatches). */
+  onToggleDispatch?: (state: WorktreeMenuState) => void;
   /** Open the emoji picker for the worktree; absent while emoji are off. */
   onSetEmoji?: (state: WorktreeMenuState) => void;
   /** Which providers were found on this machine. */
@@ -483,7 +484,7 @@ function WorktreeMenu({
               </DropdownMenu.Item>
             </>
           )}
-          {state && !state.inactive && (
+          {state && !state.inactive && onToggleDispatch && (
             <>
               <DropdownMenu.Separator className={menuSepCls} />
               <DropdownMenu.CheckboxItem
@@ -813,6 +814,7 @@ export function Rail({
   onRailView,
   onReorderWorktrees,
   onSetEmoji,
+  dispatchWorkflow,
   onAddProject,
   onOpenSettings,
   onOpenHelp,
@@ -845,6 +847,8 @@ export function Rail({
   /** A worktree was dropped in a new place: the project's new worktree order. */
   onReorderWorktrees: (g: GroupModel, order: string[]) => void;
   onSetEmoji: (g: GroupModel, worktree: string, emoji: string | null) => void;
+  /** The fork's dispatch workflow is on: worktrees offer "Accept dispatched tasks". */
+  dispatchWorkflow: boolean;
   onAddProject: () => void;
   onOpenSettings: () => void;
   onOpenHelp: () => void;
@@ -1146,7 +1150,7 @@ export function Rail({
           if (!open) setMenu(null);
         }}
         onPick={pickLaneItem}
-        onToggleDispatch={toggleDispatch}
+        onToggleDispatch={dispatchWorkflow ? toggleDispatch : undefined}
         onSetEmoji={
           railView.emoji
             ? (m) => {

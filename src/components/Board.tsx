@@ -37,7 +37,7 @@ import { useLocalStorageState } from "../lib/useLocalStorageState";
 import { usePrStatuses } from "../lib/usePrStatuses";
 import type { CardEnv } from "./board/cardHelpers";
 import { LaneLayout } from "./board/LaneLayout";
-import { useBoardLanes } from "./board/useBoardLanes";
+import { shownLanes, useBoardLanes } from "./board/useBoardLanes";
 import { useToast } from "./Toast";
 
 /** Pure: failures in `now` not in `seen` (keyed by task, lane and time), so the
@@ -54,6 +54,7 @@ export function Board({
   failures,
   worktreeNames,
   pool,
+  workflow,
   currentWorktree,
   onSelectWorktree,
   sessions,
@@ -73,6 +74,9 @@ export function Board({
   worktreeNames: string[];
   /** Worktrees in the dispatch pool (may receive tasks). */
   pool: string[];
+  /** The fork's dispatch workflow is on: one-click Dispatch, Move to Ready, the backlog
+   *  toggle. Off, the board offers only what upstream's does. */
+  workflow: boolean;
   /** The worktree the rail and terminal views are on; its row is marked and scrolled
    *  into view when the board opens. */
   currentWorktree: string | null;
@@ -99,14 +103,16 @@ export function Board({
   // Show-done toggle: persisted in localStorage (guarded helper); default OFF.
   const [showDone, setShowDone] = useLocalStorageState("keitora.board.showDone", false);
   // The Open lane's backlog toggle, persisted the same way; default OFF.
-  const [showBacklog, setShowBacklog] = useLocalStorageState("keitora.board.showBacklog", false);
+  const [backlogPref, setShowBacklog] = useLocalStorageState("keitora.board.showBacklog", false);
+  const showBacklog = workflow && backlogPref;
   const { showToast } = useToast();
 
   const allTasks = useMemo(
     () => (showBacklog ? [...tasks, ...backlog] : tasks),
     [tasks, backlog, showBacklog],
   );
-  const boardLanes = useBoardLanes(allTasks, worktreeNames, sessions, showBacklog);
+  const builtLanes = useBoardLanes(allTasks, worktreeNames, sessions, showBacklog);
+  const boardLanes = useMemo(() => shownLanes(builtLanes, workflow), [builtLanes, workflow]);
   const byId = useMemo(
     () => new Map([...tasks, ...backlog].map((t) => [t.id, t])),
     [tasks, backlog],
@@ -303,6 +309,7 @@ export function Board({
     onReady: runReady,
     onSetPending: runSetPending,
     prStatuses,
+    workflow,
   };
 
   const board = (
@@ -314,11 +321,15 @@ export function Board({
       currentWorktree={currentWorktree}
       onSelectWorktree={onSelectWorktree}
       showDone={showDone}
-      backlog={{
-        shown: showBacklog,
-        count: backlog.length,
-        onToggle: () => setShowBacklog(!showBacklog),
-      }}
+      backlog={
+        workflow
+          ? {
+              shown: showBacklog,
+              count: backlog.length,
+              onToggle: () => setShowBacklog(!showBacklog),
+            }
+          : undefined
+      }
     />
   );
 

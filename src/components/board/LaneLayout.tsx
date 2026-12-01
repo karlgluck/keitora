@@ -20,8 +20,8 @@ interface LaneLayoutProps {
   onSelectWorktree: (worktree: string) => void;
   /** When false (default), the Done column is not rendered. */
   showDone: boolean;
-  /** The Open lane's backlog toggle. */
-  backlog: { shown: boolean; count: number; onToggle: () => void };
+  /** The Open lane's backlog toggle; absent while the fork's dispatch workflow is off. */
+  backlog?: { shown: boolean; count: number; onToggle: () => void };
 }
 
 export function LaneLayout({

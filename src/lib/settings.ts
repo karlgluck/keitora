@@ -65,6 +65,8 @@ export interface SettingsUser {
   auto_check_updates: boolean;
   /** Whether per-worktree sticky notes are available (`[sticky_notes] enabled`). */
   sticky_notes_enabled: boolean;
+  /** Whether the fork's dispatch workflow is on (`[fork] dispatch_workflow`). */
+  dispatch_workflow: boolean;
   /** Hours between agent CLI update checks (`[updates] agent_check_hours`); 0 = app start only. */
   agent_update_check_hours: number;
 }
