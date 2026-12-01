@@ -15,8 +15,8 @@ use std::sync::{mpsc, Arc, Mutex};
 use std::time::{Duration, Instant};
 
 use keitora_tasks::{
-    current_worktree, resolve, status_db_path, truncate_bytes, Config, LocalStore, NewDrivePrompt,
-    Result, StatusReader, DRIVE_ESCALATE_AFTER_MAX_S, DRIVE_PERMISSION_INPUT_MAX,
+    current_worktree, resolve, split_qualified, status_db_path, truncate_bytes, Config, LocalStore,
+    NewDrivePrompt, Result, StatusReader, DRIVE_ESCALATE_AFTER_MAX_S, DRIVE_PERMISSION_INPUT_MAX,
     DRIVE_QUESTION_INPUT_MAX,
 };
 use serde_json::{Map, Value};
@@ -177,8 +177,13 @@ impl Clock for RealClock {
     }
 }
 
+/// Another registered project by its registry name: its store and `[project].name`,
+/// or `None` when it isn't registered or can't be opened.
+pub type ForeignProject = Box<dyn Fn(&str) -> Option<(LocalStore, String)>>;
+
 /// The gate's store in production: the project's `tasks.db`, except that a worktree's
-/// session state comes from the app's engine view while `status.db` is fresh.
+/// session state comes from the app's engine view while `status.db` is fresh. A driver
+/// from another project (`proj/alpha`) has its session state read from that project.
 pub struct GateDb {
     pub local: LocalStore,
     pub project: String,
@@ -186,6 +191,7 @@ pub struct GateDb {
     pub status: Option<StatusReader>,
     /// Read on every session-state call, so a long poll sees `status.db` go stale.
     pub clock: Box<dyn Clock>,
+    pub foreign: ForeignProject,
 }
 
 impl GateDb {
@@ -196,6 +202,26 @@ impl GateDb {
             project: String::new(),
             status: None,
             clock: Box::new(RealClock),
+            foreign: Box::new(|_| None),
+        }
+    }
+
+    /// Fresh: the engine's view of `project`'s `worktree` (`offline` for an absent
+    /// agent or no row); else the hook-written row in `local`.
+    fn state_in(
+        &self,
+        local: &LocalStore,
+        project: &str,
+        worktree: &str,
+    ) -> Result<Option<String>> {
+        let now_ms = self.clock.wall_ms();
+        match EngineRead::of(self.status.as_ref(), project, worktree, now_ms) {
+            // The engine reads an absent agent as `offline`.
+            EngineRead::Fresh { view: Some(v), .. } => Ok(Some(v.state)),
+            EngineRead::Fresh { view: None, .. } => Ok(Some("offline".to_string())),
+            EngineRead::NotReady { .. } | EngineRead::Stale { .. } => {
+                local.session_state_get(worktree)
+            }
         }
     }
 }
@@ -209,17 +235,15 @@ impl GateStore for GateDb {
         }))
     }
 
-    /// Fresh: the engine's view (`offline` for an absent agent or no row); else the
-    /// hook-written row.
+    /// [`GateDb::state_in`] this project, or for `proj/alpha` that project; `None`
+    /// (offline) when that project can't be found.
     fn session_state(&self, worktree: &str) -> Result<Option<String>> {
-        let now_ms = self.clock.wall_ms();
-        match EngineRead::of(self.status.as_ref(), &self.project, worktree, now_ms) {
-            // The engine reads an absent agent as `offline`.
-            EngineRead::Fresh { view: Some(v), .. } => Ok(Some(v.state)),
-            EngineRead::Fresh { view: None, .. } => Ok(Some("offline".to_string())),
-            EngineRead::NotReady { .. } | EngineRead::Stale { .. } => {
-                self.local.session_state_get(worktree)
-            }
+        match split_qualified(worktree) {
+            None => self.state_in(&self.local, &self.project, worktree),
+            Some((key, wt)) => match (self.foreign)(key) {
+                Some((local, project)) => self.state_in(&local, &project, wt),
+                None => Ok(None),
+            },
         }
     }
 
@@ -793,6 +817,11 @@ fn gate_output(provider: Option<&str>) -> Option<String> {
             project: config.project_config().project.name.clone(),
             status: StatusReader::open(&status_db_path()).ok().flatten(),
             clock: Box::new(RealClock),
+            foreign: Box::new(|key| {
+                let config = crate::registry::project(key)?;
+                let name = config.project_config().project.name.clone();
+                Some((LocalStore::open_read_only(&config.db_path).ok()?, name))
+            }),
         })
     };
     let me = current_worktree();
