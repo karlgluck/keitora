@@ -647,11 +647,13 @@ const REVEAL_LABEL = isMac
 function ProjectMenu({
   state,
   group,
+  open,
   onOpenChange,
   onCloseAutoFocus,
   onNewTask,
   onNewWorktree,
   onReveal,
+  onToggleOpen,
   onCollapseOthers,
   onExpandAll,
   onRemove,
@@ -659,11 +661,15 @@ function ProjectMenu({
   state: ProjectMenuState | null;
   /** The menu's project; null while closed or once the project is gone. */
   group: GroupModel | null;
+  /** Whether the menu's project group is expanded. */
+  open: boolean;
   onOpenChange: (open: boolean) => void;
   onCloseAutoFocus: (e: Event) => void;
   onNewTask: (g: GroupModel) => void;
   onNewWorktree: (g: GroupModel) => void;
   onReveal: (g: GroupModel) => void;
+  /** Collapse the project's group, or expand it when collapsed. */
+  onToggleOpen: (g: GroupModel) => void;
   onCollapseOthers: (g: GroupModel) => void;
   onExpandAll: () => void;
   onRemove: (g: GroupModel) => void;
@@ -699,6 +705,12 @@ function ProjectMenu({
                 {REVEAL_LABEL}
               </DropdownMenu.Item>
               <DropdownMenu.Separator className={menuSepCls} />
+              <DropdownMenu.Item
+                onSelect={run(onToggleOpen)}
+                className={`${menuItemCls} text-tx-2`}
+              >
+                {open ? "Collapse" : "Expand"}
+              </DropdownMenu.Item>
               <DropdownMenu.Item
                 onSelect={run(onCollapseOthers)}
                 className={`${menuItemCls} text-tx-2`}
@@ -775,6 +787,7 @@ export function Rail({
   onLaneAction,
   onNewTask,
   onNewWorktree,
+  onShowBoard,
   onReorder,
   railView,
   onRailView,
@@ -802,6 +815,8 @@ export function Rail({
   /** Open the New task form on a project without switching to it. */
   onNewTask: (g: GroupModel) => void;
   onNewWorktree: (g: GroupModel) => void;
+  /** A project header was clicked: show that project's board, switching to it if needed. */
+  onShowBoard: (g: GroupModel) => void;
   /** Persist a new project order (registry keys). */
   onReorder: (keys: string[]) => Promise<void>;
   /** How worktrees are sorted and filtered, and whether they carry emoji. */
@@ -973,7 +988,7 @@ export function Rail({
 
   // Stable, so the memoized groups and lanes skip re-rendering when nothing they show changed.
   const toggleGroup = useCallback(
-    (key: string) => updateExpanded((s) => toggle(s, key)),
+    (g: GroupModel) => updateExpanded((s) => toggle(s, g.key)),
     [updateExpanded],
   );
   const openLaneMenu = useCallback(
@@ -1053,7 +1068,7 @@ export function Rail({
           hintVisible={hintVisible}
           reduceMotion={reduceMotion}
           emojiOn={railView.emoji}
-          onToggle={toggleGroup}
+          onShowBoard={onShowBoard}
           onSelectLane={onSelectLane}
           onOpenDiff={onOpenDiff}
           onOpenLane={openLane}
@@ -1115,6 +1130,7 @@ export function Rail({
       <ProjectMenu
         state={projectMenu}
         group={menuGroup}
+        open={menuGroup !== null && expanded.has(menuGroup.key)}
         onOpenChange={(open) => {
           if (!open) setProjectMenu(null);
         }}
@@ -1130,6 +1146,7 @@ export function Rail({
         onNewTask={onNewTask}
         onNewWorktree={onNewWorktree}
         onReveal={(g) => void reveal(g)}
+        onToggleOpen={toggleGroup}
         onCollapseOthers={(g) => updateExpanded(() => collapseOthers(g.key))}
         onExpandAll={() =>
           updateExpanded((s) =>

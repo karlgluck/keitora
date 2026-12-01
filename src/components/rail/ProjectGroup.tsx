@@ -1,11 +1,11 @@
-// One project in the rail: a sticky header that toggles the group open/closed, and a
-// collapsible body with the project's worktree lanes. Collapsed, the header still
-// summarises the lanes (a dot per worktree, a needs-input ring, a work dot, the live
-// session count). The active project's header keeps a "selected" look whether or not it
-// is open. Opening a group is only a peek; a lane click is what switches project.
+// One project in the rail: a sticky header that shows the project's board (switching to
+// it if needed), and a collapsible body with the project's worktree lanes, opened and
+// closed from the project menu. Collapsed, the header still summarises the lanes (a dot
+// per worktree, a needs-input ring, a work dot, the live session count). The active
+// project's header keeps a "selected" look whether or not it is open.
 //
 // Groups are draggable: the whole header is the pointer drag handle (past a small
-// threshold, so a click still toggles), and the grip button is the keyboard one (Space
+// threshold, so a click still shows the board), and the grip button is the keyboard one (Space
 // picks up, arrows move, Space drops, Escape cancels). While a drag runs, the group stays
 // in place, dimmed, and a lifted copy of its header (ProjectGroupOverlay) follows the
 // pointer; RailProjects draws the line where it will land.
@@ -26,7 +26,7 @@ import {
 } from "@dnd-kit/core";
 import { SortableContext, useSortable, verticalListSortingStrategy } from "@dnd-kit/sortable";
 import { CSS } from "@dnd-kit/utilities";
-import { ChevronRight, Ellipsis, GripVertical, Plus } from "lucide-react";
+import { Ellipsis, GripVertical, Plus } from "lucide-react";
 import {
   type ComponentProps,
   type CSSProperties,
@@ -34,7 +34,6 @@ import {
   type Ref,
   useCallback,
   useEffect,
-  useId,
   useRef,
   useState,
 } from "react";
@@ -70,10 +69,9 @@ function hueStyle(key: string): CSSProperties {
 }
 
 /**
- * The header's content: the monogram tile (which turns into the chevron on hover or
- * focus) beside up to three rows: the name with its needs-input ring, then the work dot
+ * The header's content: the monogram tile beside up to three rows: the name with its needs-input ring, then the work dot
  * and live count at the far end; the subtitle (the project's path and last activity); and,
- * collapsed, the dot strip. Shared by the header's toggle and the drag overlay, which
+ * collapsed, the dot strip. Shared by the header's button and the drag overlay, which
  * passes no subtitle (and whose CSS drops the dot row), so it is a one-row chip.
  */
 function HeaderSummary({
@@ -97,7 +95,6 @@ function HeaderSummary({
     <>
       <span className="rail-group-tile" aria-hidden="true">
         <span className="rail-group-mono">{projectMonogram(key)}</span>
-        <ChevronRight className="rail-group-chev" size={13} strokeWidth={2.5} />
       </span>
       <span className="rail-group-text">
         <span className="rail-group-title">
@@ -285,7 +282,7 @@ export const ProjectGroup = memo(function ProjectGroup({
   emojiOn,
   home,
   now,
-  onToggle,
+  onShowBoard,
   onSelectLane,
   onOpenDiff,
   onOpenLane,
@@ -309,7 +306,8 @@ export const ProjectGroup = memo(function ProjectGroup({
   home: string | null;
   /** The minute clock that ages the last-activity label. */
   now: number;
-  onToggle: (key: string) => void;
+  /** The header was clicked: show this project's board. */
+  onShowBoard: (g: GroupModel) => void;
   onSelectLane: (g: GroupModel, worktree: string) => void;
   onOpenDiff: (g: GroupModel, worktree: string) => void;
   onOpenLane: (g: GroupModel, worktree: string, target: LaneOpenTarget) => void;
@@ -322,7 +320,6 @@ export const ProjectGroup = memo(function ProjectGroup({
   /** Open the project menu at viewport coordinates; `from` gets focus back on close. */
   onOpenMenu: (g: GroupModel, x: number, y: number, from: HTMLElement | null) => void;
 }) {
-  const bodyId = useId();
   // The header is the draggable node, so the lifted copy starts from it. Nothing gets a
   // transform: the group never moves mid-drag (and a transform would break sticky).
   const { attributes, listeners, setNodeRef, setActivatorNodeRef, isDragging } = useDraggable({
@@ -402,11 +399,10 @@ export const ProjectGroup = memo(function ProjectGroup({
         <button
           type="button"
           className="rail-group-toggle"
-          aria-expanded={open}
-          aria-controls={bodyId}
           aria-current={isActive ? "true" : undefined}
           aria-label={groupAriaLabel(key, stats)}
-          onClick={() => onToggle(key)}
+          title={`Show ${key}'s board`}
+          onClick={() => onShowBoard(group)}
         >
           <HeaderSummary
             group={group}
@@ -451,7 +447,7 @@ export const ProjectGroup = memo(function ProjectGroup({
           </button>
         </span>
       </div>
-      <div className="rail-group-body" id={bodyId} role="group" aria-label={`${key} worktrees`}>
+      <div className="rail-group-body" role="group" aria-label={`${key} worktrees`}>
         <div className="rail-group-body-inner">
           <div className="rail-group-lanes">
             {lanes.length === 0 && group.hiddenLanes === 0 ? (
