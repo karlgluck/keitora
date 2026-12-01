@@ -125,6 +125,13 @@ export function parseTags(raw: string): string[] {
   return out;
 }
 
+/** The patch that sets a task's PR from the form field: nothing when unchanged,
+ *  `""` to clear it. */
+export function prUrlPatch(current: string | null, raw: string): { pr_url?: string } {
+  const next = raw.trim();
+  return next === (current ?? "") ? {} : { pr_url: next };
+}
+
 /** Whether two tag lists hold the same tags, ignoring order. */
 export function sameTags(a: readonly string[], b: readonly string[]): boolean {
   if (a.length !== b.length) return false;

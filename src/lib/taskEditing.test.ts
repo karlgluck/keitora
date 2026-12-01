@@ -1,5 +1,13 @@
 import { describe, expect, it } from "vitest";
-import { type DepNode, depChanges, directDeps, parseTags, parseTaskIds, sameTags } from "./tasks";
+import {
+  type DepNode,
+  depChanges,
+  directDeps,
+  parseTags,
+  parseTaskIds,
+  prUrlPatch,
+  sameTags,
+} from "./tasks";
 
 describe("parseTags", () => {
   it("trims, drops empties and repeats, keeps first-seen order", () => {
@@ -59,5 +67,22 @@ describe("depChanges", () => {
 
   it("is a no-op when nothing changed", () => {
     expect(depChanges([1, 2], [2, 1])).toEqual({ add: [], remove: [] });
+  });
+});
+
+describe("prUrlPatch", () => {
+  it("sets a new PR, trimmed", () => {
+    expect(prUrlPatch(null, " https://example.com/pr/1 ")).toEqual({
+      pr_url: "https://example.com/pr/1",
+    });
+  });
+
+  it("clears a PR emptied in the form", () => {
+    expect(prUrlPatch("https://example.com/pr/1", "  ")).toEqual({ pr_url: "" });
+  });
+
+  it("is a no-op when the PR didn't change", () => {
+    expect(prUrlPatch("https://example.com/pr/1", "https://example.com/pr/1")).toEqual({});
+    expect(prUrlPatch(null, "")).toEqual({});
   });
 });

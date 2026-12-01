@@ -185,6 +185,7 @@ enum TaskCmd {
         status: Option<String>,
         #[arg(long)]
         branch: Option<String>,
+        /// The task's pull request ("" clears it)
         #[arg(long = "pr")]
         pr: Option<String>,
         /// Replace the tags (comma-separated; "" clears them)
@@ -1735,6 +1736,24 @@ mod tests {
             Cmd::Task(TaskCmd::Claim { id }) => assert_eq!(id, 7),
             _ => panic!("expected `task claim`"),
         }
+        match Cli::try_parse_from([
+            "keitora",
+            "task",
+            "update",
+            "7",
+            "--pr",
+            "https://example.com/pr/2",
+        ])
+        .unwrap()
+        .cmd
+        {
+            Cmd::Task(TaskCmd::Update { pr, .. }) => {
+                assert_eq!(pr.as_deref(), Some("https://example.com/pr/2"));
+            }
+            _ => panic!("expected `task update --pr`"),
+        }
+        // `--url` is left free for other links a task may carry later.
+        assert!(Cli::try_parse_from(["keitora", "task", "update", "7", "--url", "x"]).is_err());
         match Cli::try_parse_from(["keitora", "session", "idle"])
             .unwrap()
             .cmd

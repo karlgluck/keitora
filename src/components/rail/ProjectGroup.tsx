@@ -282,6 +282,7 @@ export const ProjectGroup = memo(function ProjectGroup({
   selected,
   hintVisible,
   reduceMotion,
+  emojiOn,
   home,
   now,
   onToggle,
@@ -289,9 +290,10 @@ export const ProjectGroup = memo(function ProjectGroup({
   onOpenDiff,
   onOpenLane,
   onLaneContextMenu,
+  onLaneEmoji,
+  onReorderLanes,
   onNewWorktree,
   onOpenMenu,
-  onReorderLanes,
 }: {
   group: GroupModel;
   open: boolean;
@@ -301,6 +303,8 @@ export const ProjectGroup = memo(function ProjectGroup({
   selected: string | null;
   hintVisible: boolean;
   reduceMotion: boolean;
+  /** Lanes show their emoji and offer to set one. */
+  emojiOn: boolean;
   /** The home directory, shown as `~` in the project path; null until known. */
   home: string | null;
   /** The minute clock that ages the last-activity label. */
@@ -310,11 +314,13 @@ export const ProjectGroup = memo(function ProjectGroup({
   onOpenDiff: (g: GroupModel, worktree: string) => void;
   onOpenLane: (g: GroupModel, worktree: string, target: LaneOpenTarget) => void;
   onLaneContextMenu: (g: GroupModel, worktree: string, x: number, y: number) => void;
+  /** Open the emoji picker for a lane at viewport coordinates. */
+  onLaneEmoji: (g: GroupModel, worktree: string, x: number, y: number) => void;
+  /** A lane was dropped in a new place: every lane's name in the new order. */
+  onReorderLanes: (g: GroupModel, order: string[]) => void;
   onNewWorktree: (g: GroupModel) => void;
   /** Open the project menu at viewport coordinates; `from` gets focus back on close. */
   onOpenMenu: (g: GroupModel, x: number, y: number, from: HTMLElement | null) => void;
-  /** A lane was dropped in a new place: every lane's name in the new order. */
-  onReorderLanes: (g: GroupModel, order: string[]) => void;
 }) {
   const bodyId = useId();
   // The header is the draggable node, so the lifted copy starts from it. Nothing gets a
@@ -358,6 +364,10 @@ export const ProjectGroup = memo(function ProjectGroup({
   const laneContextMenu = useCallback(
     (w: string, x: number, y: number) => onLaneContextMenu(groupRef.current, w, x, y),
     [onLaneContextMenu],
+  );
+  const laneEmoji = useCallback(
+    (w: string, x: number, y: number) => onLaneEmoji(groupRef.current, w, x, y),
+    [onLaneEmoji],
   );
   const reorderLanes = useCallback(
     (order: string[]) => onReorderLanes(groupRef.current, order),
@@ -444,7 +454,7 @@ export const ProjectGroup = memo(function ProjectGroup({
       <div className="rail-group-body" id={bodyId} role="group" aria-label={`${key} worktrees`}>
         <div className="rail-group-body-inner">
           <div className="rail-group-lanes">
-            {lanes.length === 0 ? (
+            {lanes.length === 0 && group.hiddenLanes === 0 ? (
               <div className="rail-group-empty">{group.loading ? "Loading…" : "No worktrees"}</div>
             ) : (
               <LaneList
@@ -454,12 +464,19 @@ export const ProjectGroup = memo(function ProjectGroup({
                 selected={isActive ? selected : null}
                 badges={badges}
                 hintVisible={hintVisible}
+                emojiOn={emojiOn}
                 onSelect={selectLane}
                 onOpenDiff={openDiff}
                 onOpen={openLane}
                 onContextMenu={laneContextMenu}
+                onEmoji={laneEmoji}
                 onReorder={reorderLanes}
               />
+            )}
+            {group.hiddenLanes > 0 && (
+              <div className="rail-group-hidden">
+                {group.hiddenLanes} hidden by the emoji filter
+              </div>
             )}
           </div>
         </div>

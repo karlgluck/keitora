@@ -29,7 +29,7 @@ import { blockStateCls, type DotState } from "./laneState";
 import type { ProjectOverview } from "./projectsOverview";
 import { sameOrder } from "./railOrder";
 import type { SessionState, WorktreeSession } from "./sessions";
-import { DEFAULT_RAIL_VIEW, sortWorktrees } from "./worktreeOrder";
+import { DEFAULT_RAIL_VIEW, effectiveView, isHidden, sortWorktrees } from "./worktreeOrder";
 
 export interface LaneModel {
   name: string;
@@ -50,6 +50,8 @@ export interface LaneModel {
   building: boolean;
   working: boolean;
   blockState: DotState;
+  /** The worktree's emoji; always null while emoji are off. */
+  emoji: string | null;
   /** The session's state could not be confirmed against a fresh herdr snapshot. */
   stale: boolean;
   /** The lane's drive relationship; null when it neither drives nor is driven. */
@@ -85,10 +87,13 @@ export interface GroupModel {
   isActive: boolean;
   /** Built from the overview, which has not loaded yet. */
   loading: boolean;
-  /** The lanes the rail shows, sorted. */
+  /** The lanes the rail shows, sorted; the filtered-out ones are left out. */
   lanes: LaneModel[];
-  /** Every lane's name in sort order: what a drag reorders. */
+  /** Every lane's name in sort order, filtered-out ones included: what a drag reorders. */
   order: string[];
+  /** Lanes left out by the emoji filter. */
+  hiddenLanes: number;
+  /** Over every lane, filtered-out ones included, so a hidden lane still raises its flag. */
   summaryStats: SummaryStats;
 }
 
@@ -114,7 +119,7 @@ export interface BuildGroupsInput {
   /** The active project's selected worktree. */
   selected: string | null;
   maxDots: number;
-  /** How lanes are sorted; defaults to registry order. */
+  /** How lanes are sorted and filtered; defaults to registry order, no emoji. */
   view?: RailView;
   /** Dropped worktree orders by registry key, not yet reported by the project list. */
   worktreeOrders?: Readonly<Record<string, readonly string[]>>;
@@ -148,6 +153,7 @@ export function buildLane(
     building,
     working: activity?.working === true,
     blockState: blockStateCls(attn, session, ok, building, terminated),
+    emoji: null,
     stale: session?.stale === true,
     drive: buildLaneDrive(session, activity),
   };
@@ -253,7 +259,7 @@ export function activeRegistryKey(
 
 /** One GroupModel per project, in `projects` order. */
 export function buildGroups(i: BuildGroupsInput): GroupModel[] {
-  const view = i.view ?? DEFAULT_RAIL_VIEW;
+  const view = effectiveView(i.view ?? DEFAULT_RAIL_VIEW);
   return i.projects.map((p) => {
     const key = p.name;
     const resolvedName = p.resolved_name;
@@ -302,11 +308,17 @@ export function buildGroups(i: BuildGroupsInput): GroupModel[] {
     }
     lanes = attachDrivenSummaries(lanes);
 
+    const emojiOf = (name: string) => (view.emoji ? (p.worktree_emoji?.[name] ?? null) : null);
     const sorted = sortWorktrees(
       lanes,
       view.worktree_sort,
       i.worktreeOrders?.[key] ?? p.worktree_order ?? [],
-    );
+      emojiOf,
+    ).map((l) => {
+      const emoji = emojiOf(l.name);
+      return emoji === l.emoji ? l : { ...l, emoji };
+    });
+    const shown = sorted.filter((l) => !isHidden(l.emoji, view.hidden_emoji));
 
     return {
       key,
@@ -314,8 +326,9 @@ export function buildGroups(i: BuildGroupsInput): GroupModel[] {
       summary: p,
       isActive,
       loading: !rich && i.overview === null,
-      lanes: sorted,
+      lanes: shown,
       order: sorted.map((l) => l.name),
+      hiddenLanes: sorted.length - shown.length,
       summaryStats: summarize(
         sorted,
         i.liveCounts.get(resolvedName) ?? 0,
@@ -378,9 +391,10 @@ export function shareGroups(prev: readonly GroupModel[] | null, next: GroupModel
     };
     const unchanged =
       sameLanes &&
+      shared.order === p.order &&
+      g.hiddenLanes === p.hiddenLanes &&
       shared.summary === p.summary &&
       shared.summaryStats === p.summaryStats &&
-      shared.order === p.order &&
       g.resolvedName === p.resolvedName &&
       g.isActive === p.isActive &&
       g.loading === p.loading;

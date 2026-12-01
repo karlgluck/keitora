@@ -15,6 +15,8 @@ export interface TaskFormValues {
   priority: Priority;
   description: string;
   tags: string[];
+  /** The task's pull request ("" for none). */
+  prUrl: string;
   /** Ids of the tasks this one depends on (edit mode only). */
   blockedBy: number[];
 }
@@ -50,6 +52,7 @@ export function TaskFormDialog({
   const [description, setDescription] = useState(initial?.description ?? "");
   const [tags, setTags] = useState((initial?.tags ?? []).join(", "));
   const tagsId = useId();
+  const [prUrl, setPrUrl] = useState(initial?.prUrl ?? "");
   const [blockedBy, setBlockedBy] = useState(formatIds(initial?.blockedBy ?? []));
   const [busy, setBusy] = useState(false);
   const [err, setErr] = useState<string | null>(null);
@@ -64,6 +67,7 @@ export function TaskFormDialog({
     setPriority(initial?.priority ?? "normal");
     setDescription(initial?.description ?? "");
     setTags((initial?.tags ?? []).join(", "));
+    setPrUrl(initial?.prUrl ?? "");
     setBlockedBy(formatIds(initial?.blockedBy ?? []));
     setErr(null);
     // Re-seed only on open/close transitions, not on every parent re-render
@@ -88,6 +92,7 @@ export function TaskFormDialog({
         priority,
         description: description.trim(),
         tags: parseTags(tags),
+        prUrl: prUrl.trim(),
         blockedBy: deps.ids,
       });
       onOpenChange(false);
@@ -159,6 +164,16 @@ export function TaskFormDialog({
           onChange={setTags}
           tags={tagOptions}
           placeholder="ui, backend"
+        />
+      </label>
+
+      <label className="flex flex-col gap-1.5">
+        <span className={labelText}>PR</span>
+        <input
+          className={`${field} font-mono`}
+          value={prUrl}
+          onChange={(e) => setPrUrl(e.target.value)}
+          placeholder="https://github.com/owner/repo/pull/1"
         />
       </label>
 
