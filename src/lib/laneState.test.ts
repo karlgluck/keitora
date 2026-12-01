@@ -123,17 +123,19 @@ describe("blockClassName", () => {
 const restart = { kind: "restart" } as const;
 const fresh = { kind: "fresh" } as const;
 const terminate = { kind: "terminate" } as const;
+const park = { kind: "park" } as const;
 const launch = { kind: "launch" } as const;
 const launchFresh = { kind: "launch-fresh" } as const;
 const focus = { kind: "focus" } as const;
 
 describe("worktreeMenuItems", () => {
-  it("offers a transfer to Codex and a switch to Antigravity from Claude", () => {
+  it("offers a transfer to Codex, a switch to Antigravity and Park from Claude", () => {
     expect(worktreeMenuItems("claude", false)).toEqual([
       restart,
       fresh,
       { kind: "transfer", to: "codex" },
       { kind: "switch", to: "antigravity" },
+      park,
       terminate,
     ]);
   });
@@ -171,6 +173,7 @@ describe("worktreeMenuItems", () => {
       fresh,
       { kind: "transfer", to: "codex" },
       { kind: "switch", to: "antigravity" },
+      park,
       terminate,
     ]);
   });
@@ -211,6 +214,7 @@ describe("laneMenuAction", () => {
     expect(laneMenuAction(restart)).toEqual({ kind: "restart", fresh: false });
     expect(laneMenuAction(fresh)).toEqual({ kind: "restart", fresh: true });
     expect(laneMenuAction(terminate)).toEqual({ kind: "terminate" });
+    expect(laneMenuAction(park)).toEqual({ kind: "park" });
     expect(laneMenuAction(launch)).toEqual({ kind: "launch", fresh: false });
     expect(laneMenuAction(launchFresh)).toEqual({ kind: "launch", fresh: true });
   });
@@ -243,6 +247,7 @@ describe("laneMenuAction", () => {
       "transfer",
       "switch",
       "terminate",
+      "park",
       "launch",
       "diff",
       "new-worktree",
@@ -286,8 +291,8 @@ describe("actionDisabledReason", () => {
 });
 
 describe("sessionItemDisabledReason", () => {
-  it("disables restart, start fresh and terminate only while a transfer or switch is in flight", () => {
-    for (const item of [restart, fresh, terminate]) {
+  it("disables restart, start fresh, park and terminate only while a transfer or switch is in flight", () => {
+    for (const item of [restart, fresh, park, terminate]) {
       expect(sessionItemDisabledReason(item, false)).toBeNull();
       expect(sessionItemDisabledReason(item, true)).toBe("A transfer or switch is in progress");
     }
