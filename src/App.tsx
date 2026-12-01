@@ -12,6 +12,7 @@ import { AgentUpdateDialogHost } from "./components/AgentUpdateDialog";
 import { AgentUpdatesProvider } from "./components/AgentUpdatesProvider";
 import { AttentionBannersProvider, useAttentionBanners } from "./components/AttentionBanners";
 import { Board } from "./components/Board";
+import { availableTags } from "./components/board/tagFilter";
 import { ConfirmDialogProvider, useConfirmDialog } from "./components/ConfirmDialog";
 import { CreateWorktreeDialog } from "./components/CreateWorktreeDialog";
 import { DepsProvider } from "./components/DepsProvider";
@@ -22,6 +23,7 @@ import { FontSizeHud, type FontSizeHudHandle } from "./components/FontSizeHud";
 import { HealthProvider } from "./components/HealthProvider";
 import { Inspector } from "./components/Inspector";
 import { KeybindingHelp } from "./components/KeybindingHelp";
+import { NewTaskDialog } from "./components/NewTaskDialog";
 import { Onboarding } from "./components/Onboarding";
 import { PerfOverlay } from "./components/PerfOverlay";
 import { QuitConfirmModal } from "./components/QuitConfirmModal";
@@ -211,6 +213,9 @@ function AppInner() {
   const [helpOpen, setHelpOpen] = useState(false);
   const [perfOpen, setPerfOpen] = useState(false);
   const [wtOpen, setWtOpen] = useState(false);
+  // The New task form's starting project (a registry key); null = closed. The board's
+  // New button opens it on the active project, a project's menu on that project.
+  const [newTaskProject, setNewTaskProject] = useState<string | null>(null);
   const [settingsOpen, setSettingsOpen] = useState(false);
   // Add-project dialog — single instance lifted here so both the rail and
   // SettingsDrawer share one mount (avoids duplicate flow state).
@@ -226,6 +231,8 @@ function AppInner() {
   // the keyboard cycle order can never disagree. One
   // fetch + one subscription via useProjectList.
   const registryProjects = useProjectList();
+  const registryKeys = useMemo(() => registryProjects.map((p) => p.name), [registryProjects]);
+  const activeKey = registryProjects.find((p) => p.active)?.name ?? null;
   // Worktrees + session states of every registered project, for the rail's groups of
   // projects other than the active one (null until the first load).
   const projectsOverview = useProjectsOverview();
@@ -435,6 +442,9 @@ function AppInner() {
     reservations: dispatched,
     reload: reloadTasks,
   } = useTasks(activeProjectName, activeBackend);
+  // Every tag in use on the project's tasks, suggested by the New task form and the
+  // Inspector's Edit form.
+  const projectTags = useMemo(() => availableTags(tasks ?? []), [tasks]);
   // Bumps whenever the task list reloads, so the open inspector refetches in step.
   const [taskRev, setTaskRev] = useState(0);
   // biome-ignore lint/correctness/useExhaustiveDependencies: mount-only increment; stable setter intentionally omitted
@@ -1480,6 +1490,7 @@ function AppInner() {
           onOpenDiff={openLaneDiff}
           onLaneAction={laneAction}
           onNewWorktree={newWorktreeIn}
+          onNewTask={(g) => setNewTaskProject(g.key)}
           onReorder={persistProjectOrder}
           onAddProject={() => setAddProjectOpen(true)}
           onOpenSettings={() => setSettingsOpen(true)}
@@ -1511,6 +1522,17 @@ function AppInner() {
           }}
         />
 
+        {/* Adds a task to any project without switching to it — opened from the board or
+            a project's menu in the rail. */}
+        <NewTaskDialog
+          project={newTaskProject}
+          onClose={() => setNewTaskProject(null)}
+          projects={registryKeys}
+          activeKey={activeKey}
+          activeTags={projectTags}
+          onCreated={reloadTasks}
+        />
+
         {/* Board surface — center stage + inspector. Only mounted in board view. */}
         {view === "board" && (
           <>
@@ -1525,6 +1547,7 @@ function AppInner() {
                 reload={reloadTasks}
                 registerOpenCardMenu={registerOpenCardMenu}
                 dispatched={dispatched ?? []}
+                onNewTask={() => setNewTaskProject(activeKey)}
               />
             </div>
             <Inspector
@@ -1532,6 +1555,7 @@ function AppInner() {
               revision={taskRev}
               actor={actor}
               reload={reloadTasks}
+              tagOptions={projectTags}
               onClose={() => setSelectedTaskId(null)}
               collapsed={inspectorCollapsed}
               onToggleCollapsed={() => {

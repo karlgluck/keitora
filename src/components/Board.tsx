@@ -8,7 +8,6 @@ import {
   type DragEndEvent,
   DragOverlay,
   type DragStartEvent,
-  KeyboardSensor,
   PointerSensor,
   useSensor,
   useSensors,
@@ -17,14 +16,12 @@ import { Plus } from "lucide-react";
 import { useCallback, useEffect, useMemo, useRef, useState } from "react";
 import type { Reservation } from "../lib/dispatch";
 import type { WorktreeSession } from "../lib/sessions";
-import { newTask, type TaskWithDeps } from "../lib/tasks";
+import type { TaskWithDeps } from "../lib/tasks";
 import { useDispatchActions } from "../lib/useDispatchActions";
 import { decideLane, useDispatchTargets } from "../lib/useDispatchTargets";
 import { useLocalStorageState } from "../lib/useLocalStorageState";
 import { LaneLayout } from "./board/LaneLayout";
-import { availableTags } from "./board/tagFilter";
 import { useBoardLanes } from "./board/useBoardLanes";
-import { TaskFormDialog } from "./TaskFormDialog";
 import { useToast } from "./Toast";
 
 const PRIORITY_RANK: Record<TaskWithDeps["priority"], number> = {
@@ -66,6 +63,7 @@ export function Board({
   reload,
   registerOpenCardMenu,
   dispatched,
+  onNewTask,
 }: {
   tasks: TaskWithDeps[];
   worktreeNames: string[];
@@ -79,9 +77,10 @@ export function Board({
   registerOpenCardMenu?: (fn: () => void) => void;
   /** Reservations already injected — cards in this set show `sent ✓`. */
   dispatched: Reservation[];
+  /** Open the New task form on this project. */
+  onNewTask: () => void;
 }) {
   const [err, setErr] = useState<string | null>(null);
-  const [newOpen, setNewOpen] = useState(false);
   const [activeId, setActiveId] = useState<number | null>(null);
   const [menuTaskId, setMenuTaskId] = useState<number | null>(null);
   // One-shot fly-in: the task that just dispatched and its target worktree.
@@ -94,8 +93,6 @@ export function Board({
   const boardLanes = useBoardLanes(tasks, worktreeNames, sessions);
   const frontReserved = useMemo(() => frontReservedByWorktree(boardLanes), [boardLanes]);
   const byId = useMemo(() => new Map(tasks.map((t) => [t.id, t])), [tasks]);
-  // Every tag in use on the project's tasks, suggested by the New task form.
-  const projectTags = useMemo(() => availableTags(tasks), [tasks]);
 
   // Stable lookup: "taskId:worktree" → already dispatched.
   const dispatchedSet = useMemo(
@@ -112,10 +109,12 @@ export function Board({
   const draggedCard = activeId !== null ? (byId.get(activeId) ?? null) : null;
   const decisions = useDispatchTargets(draggedCard, lanesForTargets, sessions);
 
-  const sensors = useSensors(
-    useSensor(PointerSensor, { activationConstraint: { distance: 6 } }),
-    useSensor(KeyboardSensor),
-  );
+  // Pointer only. dnd-kit's KeyboardSensor started a drag on Enter/Space on a focused
+  // card — including an Enter pressed in the card's "Dispatch to…" menu, which
+  // reaches the card through the React tree despite the portal — and the drag then
+  // sat mid-animation with no lane to move to. The keyboard path to dispatch is the
+  // menu (`d`), not keyboard dragging.
+  const sensors = useSensors(useSensor(PointerSensor, { activationConstraint: { distance: 6 } }));
 
   // Run a mutation, surface any store error, then refetch immediately (the
   // tasks://changed watcher will also fire, but this keeps the UI snappy).
@@ -229,7 +228,7 @@ export function Board({
           show done
         </label>
         <button
-          onClick={() => setNewOpen(true)}
+          onClick={onNewTask}
           className="flex items-center gap-1.5 rounded-chip border border-accent/40 bg-accent-dim px-2.5 py-1 text-[11.5px] text-accent-text"
         >
           <Plus size={13} /> New
@@ -257,17 +256,6 @@ export function Board({
           )}
         </DragOverlay>
       </DndContext>
-
-      <TaskFormDialog
-        open={newOpen}
-        onOpenChange={setNewOpen}
-        mode="new"
-        tagOptions={projectTags}
-        onSubmit={async (v) => {
-          await newTask(v.title, v.description, v.priority, v.tags);
-          await reload();
-        }}
-      />
     </div>
   );
 }
