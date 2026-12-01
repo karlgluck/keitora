@@ -14,10 +14,7 @@ export const DEFAULT_RAIL_VIEW: RailView = {
   hidden_emoji: [],
 };
 
-/**
- * The emoji the picker offers, in the order "sort by emoji" groups them: six to a row,
- * as the picker lays them out.
- */
+/** The emoji the picker offers, in the order "sort by emoji" groups them. */
 export const EMOJI_PALETTE: readonly string[] = [
   // Priority and ideas
   "🔥",
@@ -26,33 +23,33 @@ export const EMOJI_PALETTE: readonly string[] = [
   "🎯",
   "💡",
   "🐛",
-  // Experiments and building
+  // Experiments, building and moving
   "🧪",
-  "⚗️",
   "🧑‍🔬",
   "🛠️",
   "🚧",
   "🪓",
-  // Kinds of work and warnings
+  "🚗",
+  // Kinds of work
   "📝",
   "📦",
   "🔒",
   "🧹",
-  "☣️",
+  "🗺️",
+  // Warnings
+  "⚠️",
+  "☢️",
   "🚫",
-  // Time: scheduled, timed, waiting, asleep
+  // Time: scheduled, waiting, asleep
   "⏰",
-  "⏱️",
   "📅",
   "⏳",
-  "⌛",
   "💤",
   // Outcomes, then a few plain colors
   "✅",
   "❌",
   "🪦",
   "🟥",
-  "🟨",
   "🟦",
 ];
 

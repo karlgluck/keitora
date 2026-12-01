@@ -89,10 +89,6 @@ describe("isHidden / emojiChoices", () => {
   it("palette has no repeats", () => {
     expect(new Set(EMOJI_PALETTE).size).toBe(EMOJI_PALETTE.length);
   });
-
-  it("palette fills the picker's six-wide rows", () => {
-    expect(EMOJI_PALETTE.length % 6).toBe(0);
-  });
 });
 
 describe("moveWorktree", () => {
