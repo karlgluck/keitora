@@ -3209,6 +3209,13 @@ fn refresh_alias(src: &Path, dst: &Path) -> std::io::Result<()> {
     mirror_file(src, dst).or_else(|e| if dst.is_file() { Ok(()) } else { Err(e) })
 }
 
+/// Windows: the per-user `keitora.exe` copy the app puts first on agent panes' `PATH`
+/// (see [`windows_keitora_bin_dir`]), whether or not it exists yet.
+#[cfg(windows)]
+pub fn windows_keitora_alias_path() -> Option<PathBuf> {
+    Some(managed_keitora_bin_dir()?.join("keitora.exe"))
+}
+
 /// The uncached body of [`windows_keitora_bin_dir`] — resolves the env-derived paths, then
 /// delegates the file work to [`refresh_alias`].
 #[cfg(windows)]
@@ -6706,6 +6713,43 @@ idle_shutdown_secs = 60
         // Already the leading segment → returned unchanged (no accumulation on re-spawn).
         let already = r"C:\Users\x\AppData\Local\keitora\bin;C:\Windows";
         assert_eq!(prepend_path(dir, Some(already)), already);
+    }
+
+    /// The failure behind an upgrade leaving an old CLI: a running `keitora.exe` can't
+    /// be replaced. A running copy of a system exe stands in for it here.
+    #[cfg(windows)]
+    #[test]
+    fn refresh_alias_replaces_a_running_dst() {
+        let tmp = TempDir::new().unwrap();
+        let bin = tmp.path().join("bin");
+        std::fs::create_dir_all(&bin).unwrap();
+        let dst = bin.join("keitora.exe");
+        let system = std::env::var_os("SystemRoot").map(PathBuf::from).unwrap();
+        std::fs::copy(system.join("System32").join("PING.EXE"), &dst).unwrap();
+        let mut running = std::process::Command::new(&dst)
+            .args(["-n", "30", "127.0.0.1"])
+            .stdout(std::process::Stdio::null())
+            .spawn()
+            .unwrap();
+        let src = tmp.path().join("src.exe");
+        std::fs::write(&src, b"NEW BUILD").unwrap();
+
+        let result = refresh_alias(&src, &dst);
+        let set_aside = std::fs::read_dir(&bin)
+            .unwrap()
+            .flatten()
+            .filter(|e| {
+                e.file_name()
+                    .to_string_lossy()
+                    .starts_with("keitora.exe.old-")
+            })
+            .count();
+        let _ = running.kill();
+        let _ = running.wait();
+
+        result.unwrap();
+        assert_eq!(std::fs::read(&dst).unwrap(), b"NEW BUILD");
+        assert_eq!(set_aside, 1, "the running copy was moved aside");
     }
 
     // The copy/refresh/fallback branches of the alias install.
