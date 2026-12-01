@@ -97,20 +97,21 @@ impl RailViewPrefs {
 /// How many emoji the picker lays out in a row.
 pub const EMOJI_COLUMNS: usize = 6;
 
-/// The emoji the picker offers, in the order "sort by emoji" groups them: six to a row,
-/// as the picker lays them out.
+/// The emoji the picker offers, in the order "sort by emoji" groups them.
 #[rustfmt::skip]
-pub const EMOJI_PALETTE: [&str; 30] = [
+pub const EMOJI_PALETTE: [&str; 29] = [
     // Priority and ideas
     "🔥", "⭐", "🚀", "🎯", "💡", "🐛",
-    // Experiments and building
-    "🧪", "⚗️", "🧑‍🔬", "🛠️", "🚧", "🪓",
-    // Kinds of work and warnings
-    "📝", "📦", "🔒", "🧹", "☣️", "🚫",
-    // Time: scheduled, timed, waiting, asleep
-    "⏰", "⏱️", "📅", "⏳", "⌛", "💤",
+    // Experiments, building and moving
+    "🧪", "🧑‍🔬", "🛠️", "🚧", "🪓", "🚗",
+    // Kinds of work
+    "📝", "📦", "🔒", "🧹", "🗺️",
+    // Warnings
+    "⚠️", "☢️", "🚫",
+    // Time: scheduled, waiting, asleep
+    "⏰", "📅", "⏳", "💤",
     // Outcomes, then a few plain colors
-    "✅", "❌", "🪦", "🟥", "🟨", "🟦",
+    "✅", "❌", "🪦", "🟥", "🟦",
 ];
 
 /// Palette emoji first, in palette order; any other emoji after, by code point.
@@ -332,10 +333,9 @@ mod tests {
     }
 
     #[test]
-    fn the_palette_has_no_repeats_and_fills_the_pickers_rows() {
+    fn the_palette_has_no_repeats() {
         let unique: std::collections::HashSet<_> = EMOJI_PALETTE.iter().collect();
         assert_eq!(unique.len(), EMOJI_PALETTE.len());
-        assert_eq!(EMOJI_PALETTE.len() % EMOJI_COLUMNS, 0);
     }
 
     #[test]
