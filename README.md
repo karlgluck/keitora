@@ -203,16 +203,22 @@ stopped agent by itself, then delivers the prompt once the agent is idle, as if 
 given; pass `--no-wake` to have the send refused instead. The driven worktree doesn't have to be
 the selected one, and Keitora never switches your project or selection to wake it.
 
+**Driving another project's worktree.** Name it `project/worktree`, using the project's name from
+`keitora config projects`: `keitora drive other-proj/bravo`, `keitora send other-proj/bravo "..."`,
+and so on for every verb. Both projects must be registered with the app. One call names one
+project, so wait on two projects' worktrees in two calls. Events and prompts name such a worktree
+the same way, and `release --all`, `prompts` and `drives` also cover the drives you hold in other
+projects. The driven lane shows its driver as `proj/alpha`.
+
 **Human override.** A driven lane shows who drives it and any prompt being decided. From its menu
 you can **Take over** (the human becomes the driver), **Release**, or **Pause** (the driver's
 requests, except `read`, are refused until resumed).
 
 **Limits.**
 
-- Driving is one level deep: a driven worktree can't drive another.
-- Both worktrees must be in the same project.
-- `send`, `read`, `reset`, `swap` and `wake` are carried out by the app, so the project must be
-  open in its window (a request for a project that isn't open is refused with
+- Driving is one level deep, across projects too: a driven worktree can't drive another.
+- `send`, `read`, `reset`, `swap` and `wake` are carried out by the app, so the driven worktree's
+  project must be open in its window (a request for a project that isn't open is refused with
   `project not open in Keitora`). Prompt decisions don't need the window.
 - Codex's `request_user_input` questions aren't brokered; they reach the human directly.
 - Antigravity has no permission hook to broker, so a driven Antigravity session's prompts all

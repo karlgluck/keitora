@@ -113,4 +113,12 @@ describe("intentForSwitch", () => {
       action: { kind: "new-worktree" },
     });
   });
+
+  it("parks a project header click as a board action with no lane", () => {
+    expect(intentForSwitch("beta", { silent: true, action: { kind: "board" } }, false)).toEqual({
+      project: "beta",
+      worktree: null,
+      action: { kind: "board" },
+    });
+  });
 });

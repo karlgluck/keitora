@@ -6,6 +6,7 @@
 mod drive;
 mod gate;
 mod hook_log;
+mod registry;
 mod status;
 mod stop_capture;
 
@@ -625,9 +626,91 @@ fn record_session(
     Ok(capture || cap.payload_session)
 }
 
-/// Run a driver verb against the project's local store and print its result. A
-/// non-zero outcome (timeout, refusal) exits with its code after printing.
-fn run_drive(config: &Config, verb: drive::Verb, json: bool) -> Result<(), Box<dyn Error>> {
+/// Run a driver verb and print its result. A worktree named `proj/wt` runs the verb in
+/// that registered project, with the caller as `own/me`; `release --all`, `prompts` and
+/// `drives` also cover the caller's drives held in other projects. A non-zero outcome
+/// (timeout, refusal) exits with its code after printing.
+fn run_drive(config: &Config, mut verb: drive::Verb, json: bool) -> Result<(), Box<dyn Error>> {
+    let me = cli_actor();
+    drive::require_me(&me)?;
+    let user = UserConfig::load().ok();
+    let own = user
+        .as_ref()
+        .and_then(|u| registry::key_of(u, &config.project_config().root));
+    let out = match drive::localize(&mut verb, own.as_deref())? {
+        Some(target) => {
+            let (Some(user), Some(own)) = (&user, &own) else {
+                return Err(Box::new(drive::ExitError::new(
+                    6,
+                    "this project isn't registered with Keitora, so it can't drive another \
+                     project's worktrees — add it in the app first",
+                )));
+            };
+            let Some(there) = registry::project_in(user, &target) else {
+                return Err(Box::new(drive::ExitError::new(
+                    6,
+                    format!(
+                        "unknown project \"{target}\" — run `keitora config projects` to see \
+                         registered names"
+                    ),
+                )));
+            };
+            let me = keitora_tasks::qualify_worktree(own, &me);
+            drive_in(&there, Some(target), me, Some(user), verb)?
+        }
+        None if drive::spans_projects(&verb) => {
+            let key = drive::list_key(&verb);
+            let mut outs = vec![drive_in(
+                config,
+                own.clone(),
+                me.clone(),
+                user.as_ref(),
+                verb.clone(),
+            )?];
+            if let (Some(user), Some(own)) = (&user, &own) {
+                let mine = keitora_tasks::qualify_worktree(own, &me);
+                let ours = |driver: &str| match verb {
+                    drive::Verb::Drives => keitora_tasks::split_qualified(driver)
+                        .is_some_and(|(p, _)| p == own.as_str()),
+                    _ => driver == mine,
+                };
+                let mut projects: Vec<String> = registry::drives_elsewhere(user, own)
+                    .into_iter()
+                    .filter(|(_, d)| ours(&d.driver))
+                    .map(|(p, _)| p)
+                    .collect();
+                projects.dedup();
+                for p in projects {
+                    if let Some(there) = registry::project_in(user, &p) {
+                        outs.push(drive_in(
+                            &there,
+                            Some(p),
+                            mine.clone(),
+                            Some(user),
+                            verb.clone(),
+                        )?);
+                    }
+                }
+            }
+            drive::combine(key, outs)
+        }
+        None => drive_in(config, own, me, user.as_ref(), verb)?,
+    };
+    println!("{}", out.render(json));
+    if out.code != 0 {
+        return Err(Box::new(drive::ExitError::new(out.code, "")));
+    }
+    Ok(())
+}
+
+/// Run `verb` against `config`'s project (registry name `key`) as the caller `me`.
+fn drive_in(
+    config: &Config,
+    key: Option<String>,
+    me: String,
+    user: Option<&UserConfig>,
+    verb: drive::Verb,
+) -> Result<drive::Output, drive::ExitError> {
     let local = LocalStore::open(&config.db_path).map_err(drive::store_err)?;
     let worktree_path = |w: &str| {
         config
@@ -646,9 +729,13 @@ fn run_drive(config: &Config, verb: drive::Verb, json: bool) -> Result<(), Box<d
         let entry = config.project_config().worktree_entry(w);
         Some(keitora_tasks::resolve_cli(entry.as_ref(), &user))
     };
+    let elsewhere = || match (user, &key) {
+        (Some(u), Some(k)) => registry::drives_elsewhere(u, k),
+        _ => Vec::new(),
+    };
     let ctx = drive::Ctx {
         local: &local,
-        me: cli_actor(),
+        me,
         worktrees: config.worktrees.clone(),
         worktree_path: &worktree_path,
         worktree_cli: &worktree_cli,
@@ -657,13 +744,10 @@ fn run_drive(config: &Config, verb: drive::Verb, json: bool) -> Result<(), Box<d
         stdin: &read_stdin,
         project: config.project_config().project.name.clone(),
         status_db: Some(keitora_tasks::status_db_path()),
+        key: key.clone(),
+        elsewhere: &elsewhere,
     };
-    let out = drive::run(&ctx, verb)?;
-    println!("{}", out.render(json));
-    if out.code != 0 {
-        return Err(Box::new(drive::ExitError::new(out.code, "")));
-    }
-    Ok(())
+    drive::run(&ctx, verb)
 }
 
 /// `keitora status`: read-only over the project's task DB and the app's `status.db`.
