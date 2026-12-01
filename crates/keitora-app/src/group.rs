@@ -70,7 +70,7 @@ use crate::menu::{fill, OnPick};
 use crate::motion::{
     self, block_pulses, sprite_motion, PulseClock, BLOCK_GLOW, BLOCK_SHAPE, WORK_DOT,
 };
-use crate::rail::worktree_order::EMOJI_PALETTE;
+use crate::rail::worktree_order::{EMOJI_COLUMNS, EMOJI_PALETTE};
 use crate::rail::{drop_line_bar, OpenTarget, OpenedMenu, RailView};
 use crate::rail::{
     KeyReorder, ReorderCancel, ReorderDown, ReorderDrop, ReorderPickUp, ReorderUp, REORDER_CONTEXT,
@@ -2455,9 +2455,8 @@ fn lane_emoji_button(name: &SharedString, emoji: String, c: &Ctx<'_>) -> impl In
         .test_support()
 }
 
-/// The size of one emoji cell in the picker, and how many go in a row.
+/// The size of one emoji cell in the picker.
 const EMOJI_CELL: f32 = 28.0;
-const EMOJI_COLUMNS: usize = 6;
 
 /// A lane's emoji picker (`EmojiPicker` in `Rail.tsx`): the palette in a grid, and "Remove
 /// emoji" when the lane has one. A pick saves and closes it; Escape or a click outside
