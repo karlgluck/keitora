@@ -453,6 +453,36 @@ describe("buildGroups", () => {
   });
 });
 
+// ── buildGroups: worktree sort ────────────────────────────────────────────────
+
+describe("buildGroups sorting", () => {
+  const withRail = { ...alpha, worktree_order: ["a3", "a1"] };
+  const rail = (over: Partial<BuildGroupsInput> = {}) =>
+    input({
+      projects: [withRail, beta],
+      activeWorktrees: [wt("a1"), wt("a2"), wt("a3")],
+      ...over,
+    });
+  const lanes = (g: { lanes: { name: string }[] }) => g.lanes.map((l) => l.name);
+
+  it("keeps the registry's custom order by default", () => {
+    expect(lanes(buildGroups(rail())[0])).toEqual(["a3", "a1", "a2"]);
+  });
+
+  it("sorts by the custom order, a dropped one winning over the registry's", () => {
+    const view = { worktree_sort: "custom" as const };
+    expect(lanes(buildGroups(rail({ view }))[0])).toEqual(["a3", "a1", "a2"]);
+    const [a] = buildGroups(rail({ view, worktreeOrders: { alpha: ["a2", "a1", "a3"] } }));
+    expect(lanes(a)).toEqual(["a2", "a1", "a3"]);
+    expect(a.order).toEqual(["a2", "a1", "a3"]);
+  });
+
+  it("sorts alphabetically", () => {
+    const view = { worktree_sort: "alpha" as const };
+    expect(lanes(buildGroups(rail({ view }))[0])).toEqual(["a1", "a2", "a3"]);
+  });
+});
+
 // ── summarize ─────────────────────────────────────────────────────────────────
 
 describe("summarize", () => {

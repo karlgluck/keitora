@@ -8,7 +8,7 @@
 // header looks selected, and the focused lane carries the rail's single accent focus bar.
 
 import * as DropdownMenu from "@radix-ui/react-dropdown-menu";
-import { Activity, HelpCircle, Settings } from "lucide-react";
+import { Activity, ArrowDownUp, HelpCircle, Settings } from "lucide-react";
 import { Fragment, useCallback, useEffect, useMemo, useRef, useState } from "react";
 import { cardModel } from "../lib/deps";
 import {
@@ -19,7 +19,7 @@ import {
 } from "../lib/drive";
 import { runDriveAction as runDriveActionIn } from "../lib/drives";
 import { formatBytes, formatCpu, formatUptime } from "../lib/format";
-import type { CliKind, DaemonInfo } from "../lib/ipc";
+import type { CliKind, DaemonInfo, RailView, WorktreeSort } from "../lib/ipc";
 import {
   daemonRestart,
   daemonStatus,
@@ -54,6 +54,7 @@ import { removeProject } from "../lib/settings";
 import { transferKey } from "../lib/transferPhase";
 import { useLocalStorageJson } from "../lib/useLocalStorageState";
 import { usePrefersReducedMotion } from "../lib/usePrefersReducedMotion";
+import { SORT_LABEL } from "../lib/worktreeOrder";
 import { useConfirmDialog } from "./ConfirmDialog";
 import { useDeps, useDepsInstall } from "./DepsProvider";
 import { RestartDaemonDialog } from "./RestartDaemonDialog";
@@ -467,6 +468,49 @@ function WorktreeMenu({
   );
 }
 
+const SORTS: readonly WorktreeSort[] = ["custom", "alpha"];
+
+// The rail's worktree sort, from the button beside "Projects". Applies to every project.
+function WorktreeViewMenu({
+  view,
+  onChange,
+}: {
+  view: RailView;
+  onChange: (patch: Partial<RailView>) => void;
+}) {
+  const title = `Sort worktrees: ${SORT_LABEL[view.worktree_sort]}`;
+  return (
+    <DropdownMenu.Root>
+      <DropdownMenu.Trigger asChild>
+        <button
+          type="button"
+          className="rail-add-btn rail-view-btn"
+          title={title}
+          aria-label={title}
+        >
+          <ArrowDownUp size={13} aria-hidden="true" />
+        </button>
+      </DropdownMenu.Trigger>
+      <DropdownMenu.Portal>
+        <DropdownMenu.Content align="end" sideOffset={4} className={menuContentCls}>
+          <DropdownMenu.Label className={menuLabelCls}>Sort worktrees</DropdownMenu.Label>
+          <DropdownMenu.RadioGroup
+            value={view.worktree_sort}
+            onValueChange={(v) => onChange({ worktree_sort: v as WorktreeSort })}
+          >
+            {SORTS.map((s) => (
+              <DropdownMenu.RadioItem key={s} value={s} className={`${menuItemCls} text-tx-2`}>
+                <span className="w-3">{s === view.worktree_sort ? "✓" : ""}</span>
+                {SORT_LABEL[s]}
+              </DropdownMenu.RadioItem>
+            ))}
+          </DropdownMenu.RadioGroup>
+        </DropdownMenu.Content>
+      </DropdownMenu.Portal>
+    </DropdownMenu.Root>
+  );
+}
+
 // The project header's menu (right-click on the header, or its ⋯ button).
 type ProjectMenuState = {
   /** Registry key of the project. */
@@ -613,6 +657,9 @@ export function Rail({
   onNewTask,
   onNewWorktree,
   onReorder,
+  railView,
+  onRailView,
+  onReorderWorktrees,
   onAddProject,
   onOpenSettings,
   onOpenHelp,
@@ -637,6 +684,11 @@ export function Rail({
   onNewWorktree: (g: GroupModel) => void;
   /** Persist a new project order (registry keys). */
   onReorder: (keys: string[]) => Promise<void>;
+  /** How worktrees are sorted. */
+  railView: RailView;
+  onRailView: (patch: Partial<RailView>) => Promise<void>;
+  /** A worktree was dropped in a new place: the project's new worktree order. */
+  onReorderWorktrees: (g: GroupModel, order: string[]) => void;
   onAddProject: () => void;
   onOpenSettings: () => void;
   onOpenHelp: () => void;
@@ -830,12 +882,17 @@ export function Rail({
 
   const menuGroup = projectMenu ? (groups.find((g) => g.key === projectMenu.key) ?? null) : null;
 
+  const changeView = (patch: Partial<RailView>) => {
+    onRailView(patch).catch((e: unknown) => showToast(String(e)));
+  };
+
   return (
     <nav className="rail">
       <div className="rail-label-row">
         <div className="rail-label">Projects</div>
         <div className="rail-label-actions">
           {hintVisible && <span className="rail-cycle-hint">{modKeyLabel} ← →</span>}
+          <WorktreeViewMenu view={railView} onChange={changeView} />
           <button
             type="button"
             className="rail-add-btn"
@@ -860,6 +917,7 @@ export function Rail({
           onOpenDiff={onOpenDiff}
           onOpenLane={openLane}
           onLaneContextMenu={openLaneMenu}
+          onReorderLanes={onReorderWorktrees}
           onNewWorktree={onNewWorktree}
           onOpenMenu={openProjectMenu}
           onReorder={onReorder}

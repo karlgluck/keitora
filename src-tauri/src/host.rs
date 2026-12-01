@@ -120,6 +120,8 @@ pub struct ProjectSummary {
     pub worktrees: Vec<String>,
     /// Backend kind string from `[tasks] backend` (e.g. `"sqlite"`, `"github"`).
     pub backend: String,
+    /// The rail's custom worktree order (registry `worktree_order`); empty when unset.
+    pub worktree_order: Vec<String>,
 }
 
 /// Build a `ProjectSummary` from a resolved `ProjectConfig`. The registry name is
@@ -134,6 +136,7 @@ fn project_summary(pc: &keitora_tasks::ProjectConfig, active: bool) -> ProjectSu
         db_path: pc.tasks.db_path.display().to_string(),
         worktrees: pc.worktrees(),
         backend: pc.tasks.backend.clone(),
+        worktree_order: Vec::new(),
     }
 }
 
@@ -169,6 +172,7 @@ fn project_summaries(user_cfg: &keitora_tasks::UserConfig) -> Vec<ProjectSummary
             Err(_) => continue,
         };
         let mut summary = project_summary(&pc, name == active_name);
+        summary.worktree_order = user_cfg.projects[&name].worktree_order.clone();
         // Prefer the registry key as the display name (it is what set_active uses);
         // `resolved_name` keeps the session namespace.
         summary.name = name;
@@ -281,6 +285,59 @@ fn reorder_projects(app: AppHandle, order: Vec<String>) -> Result<(), String> {
     // Only the order changed: a dedicated event so project-scoped consumers of
     // `project://changed` (project reload, diff refresh) are not re-run.
     let _ = app.emit("projects://reordered", ());
+    Ok(())
+}
+
+/// Persist a project's custom worktree order (registry key + worktree names) and tell
+/// the frontend to reload the project list, which carries it.
+#[tauri::command(async)]
+fn set_worktree_order(app: AppHandle, key: String, order: Vec<String>) -> Result<(), String> {
+    {
+        let _registry = keitora_tasks::UserConfig::write_lock();
+        let mut user_cfg = keitora_tasks::UserConfig::load().map_err(|e| e.to_string())?;
+        if !user_cfg.set_worktree_order(&key, order) {
+            return Err(format!("no project named {key}"));
+        }
+        user_cfg.save().map_err(|e| e.to_string())?;
+    }
+    let _ = app.emit("projects://reordered", ());
+    Ok(())
+}
+
+/// How the rail lists worktrees: the `[rail]` table with its defaults applied.
+#[derive(serde::Serialize, Debug, PartialEq)]
+pub struct RailView {
+    pub worktree_sort: keitora_tasks::WorktreeSort,
+}
+
+fn rail_view(cfg: &keitora_tasks::RailConfig) -> RailView {
+    RailView {
+        worktree_sort: cfg.worktree_sort(),
+    }
+}
+
+#[tauri::command(async)]
+fn get_rail_view() -> Result<RailView, String> {
+    let user_cfg = keitora_tasks::UserConfig::load().map_err(|e| e.to_string())?;
+    Ok(rail_view(&user_cfg.rail))
+}
+
+/// Update the given parts of the `[rail]` table (an omitted one is left as is) and
+/// emit `rail://changed`.
+#[tauri::command(async)]
+fn set_rail_view(
+    app: AppHandle,
+    worktree_sort: Option<keitora_tasks::WorktreeSort>,
+) -> Result<(), String> {
+    {
+        let _registry = keitora_tasks::UserConfig::write_lock();
+        let mut user_cfg = keitora_tasks::UserConfig::load().map_err(|e| e.to_string())?;
+        if worktree_sort.is_some() {
+            user_cfg.rail.worktree_sort = worktree_sort;
+        }
+        user_cfg.save().map_err(|e| e.to_string())?;
+    }
+    let _ = app.emit("rail://changed", ());
     Ok(())
 }
 
@@ -642,6 +699,9 @@ pub struct SettingsUser {
     /// Whether the app checks for updates by itself (`[updates] auto_check`;
     /// on unless explicitly disabled).
     pub auto_check_updates: bool,
+    /// Whether per-worktree sticky notes are available (`[sticky_notes] enabled`;
+    /// off unless explicitly enabled).
+    pub sticky_notes_enabled: bool,
     /// Effective agent CLI update-check interval in hours
     /// (`[updates] agent_check_hours`: unset → 6, `0` = app start only).
     pub agent_update_check_hours: u32,
@@ -764,6 +824,7 @@ fn build_settings_snapshot(
             default_cli: user_cfg.default_cli.unwrap_or_default(),
             available,
             auto_check_updates: user_cfg.updates.auto_check(),
+            sticky_notes_enabled: user_cfg.sticky_notes.enabled(),
             agent_update_check_hours: user_cfg.updates.agent_check_hours(),
         },
     }
@@ -1108,6 +1169,53 @@ fn set_update_auto_check(enabled: bool) -> Result<(), String> {
 fn set_agent_update_check_hours(hours: u32) -> Result<(), String> {
     keitora_tasks::UserConfig::update(|c| c.updates.agent_check_hours = Some(hours))
         .map_err(|e| e.to_string())
+}
+
+/// Persist the user-level `[sticky_notes] enabled` flag and tell the UI, which shows
+/// or hides the sticky-note toggle and any open note at once.
+#[tauri::command(async)]
+fn set_sticky_notes_enabled(app: AppHandle, enabled: bool) -> Result<(), String> {
+    {
+        let _registry = keitora_tasks::UserConfig::write_lock();
+        let mut user_cfg = keitora_tasks::UserConfig::load().map_err(|e| e.to_string())?;
+        user_cfg.sticky_notes.enabled = Some(enabled);
+        user_cfg.save().map_err(|e| e.to_string())?;
+    }
+    let _ = app.emit("sticky-notes://enabled", enabled);
+    Ok(())
+}
+
+/// The sticky-notes file of the registered project `project` (registry key), beside
+/// its task DB.
+fn sticky_notes_path(project: &str) -> Result<std::path::PathBuf, String> {
+    let user_cfg = keitora_tasks::UserConfig::load().map_err(|e| e.to_string())?;
+    let pref = user_cfg
+        .projects
+        .get(project)
+        .ok_or_else(|| format!("unknown project: {project}"))?;
+    let pc = keitora_tasks::effective_config(pref).map_err(|e| e.to_string())?;
+    Ok(keitora_tasks::sticky_notes::notes_path(&pc.tasks.db_path))
+}
+
+/// The sticky note for `worktree` of `project`, or `None` when it has none.
+#[tauri::command(async)]
+fn get_sticky_note(
+    project: String,
+    worktree: String,
+) -> Result<Option<keitora_tasks::sticky_notes::StickyNote>, String> {
+    let path = sticky_notes_path(&project)?;
+    keitora_tasks::sticky_notes::get(&path, &worktree).map_err(|e| e.to_string())
+}
+
+/// Store the sticky note for `worktree` of `project` (a hidden, empty note is removed).
+#[tauri::command(async)]
+fn save_sticky_note(
+    project: String,
+    worktree: String,
+    note: keitora_tasks::sticky_notes::StickyNote,
+) -> Result<(), String> {
+    let path = sticky_notes_path(&project)?;
+    keitora_tasks::sticky_notes::put(&path, &worktree, note).map_err(|e| e.to_string())
 }
 
 /// Remove a project from the user registry (clearing `active` if it pointed at
@@ -2857,6 +2965,9 @@ pub fn run() {
             projects_overview,
             set_active_project,
             reorder_projects,
+            set_worktree_order,
+            get_rail_view,
+            set_rail_view,
             onboard_project,
             detect_legacy,
             migrate_legacy,
@@ -2874,6 +2985,9 @@ pub fn run() {
             save_user_settings,
             set_skip_permissions,
             set_update_auto_check,
+            set_sticky_notes_enabled,
+            get_sticky_note,
+            save_sticky_note,
             set_agent_update_check_hours,
             crate::updater::commands::update_status,
             crate::updater::commands::update_check,
@@ -3661,6 +3775,43 @@ mod tests {
         );
         assert_eq!(s.worktrees, vec!["acme".to_string()]);
         assert!(s.active);
+    }
+
+    /// `project_summaries` carries each project's worktree order from its registry entry.
+    #[test]
+    fn project_summary_list_carries_worktree_order() {
+        use keitora_tasks::{ProjectRef, UserConfig};
+
+        let tmp = tempfile::TempDir::new().unwrap();
+        let mut cfg = UserConfig::default();
+        for name in ["proj", "other-proj"] {
+            let root = tmp.path().join(name);
+            std::fs::create_dir_all(&root).unwrap();
+            cfg.projects.insert(name.into(), ProjectRef::new(root));
+        }
+        cfg.set_worktree_order("proj", vec!["bravo".into(), "alpha".into()]);
+
+        let list = super::project_summaries(&cfg);
+        let proj = list.iter().find(|s| s.name == "proj").unwrap();
+        assert_eq!(proj.worktree_order, vec!["bravo", "alpha"]);
+        let other = list.iter().find(|s| s.name == "other-proj").unwrap();
+        assert!(other.worktree_order.is_empty());
+    }
+
+    #[test]
+    fn rail_view_applies_defaults() {
+        let mut rail = keitora_tasks::RailConfig::default();
+        assert_eq!(
+            super::rail_view(&rail),
+            super::RailView {
+                worktree_sort: keitora_tasks::WorktreeSort::Custom,
+            }
+        );
+        rail.worktree_sort = Some(keitora_tasks::WorktreeSort::Alpha);
+        assert_eq!(
+            super::rail_view(&rail).worktree_sort,
+            keitora_tasks::WorktreeSort::Alpha
+        );
     }
 
     /// `project_summaries` follows the registry's display order, reports the

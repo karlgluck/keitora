@@ -13,6 +13,10 @@ interface LaneLayoutProps {
   lanes: LaneData[];
   decisions: Map<string, Decision>;
   dragging: boolean;
+  /** The worktree the rail and terminal views are on (its row is marked). */
+  currentWorktree: string | null;
+  /** Make a worktree current (a click on its row). */
+  onSelectWorktree: (worktree: string) => void;
   flyIn: { id: number; worktree: string } | null;
   sessions: Map<string, WorktreeSession>;
   actor: string | null;
@@ -34,6 +38,8 @@ export function LaneLayout({
   lanes,
   decisions,
   dragging,
+  currentWorktree,
+  onSelectWorktree,
   flyIn,
   sessions,
   actor,
@@ -94,6 +100,8 @@ export function LaneLayout({
             lane={lane}
             decision={decisions.get(lane.key)}
             headerFlash={flyIn?.worktree === lane.key}
+            current={lane.key === currentWorktree}
+            onSelectWorktree={onSelectWorktree}
             {...sharedProps}
           />
         ))}

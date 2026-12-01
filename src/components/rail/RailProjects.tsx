@@ -65,6 +65,7 @@ export function RailProjects({
   onNewWorktree,
   onOpenMenu,
   onReorder,
+  onReorderLanes,
 }: {
   groups: GroupModel[];
   /** Registry keys of the open groups. */
@@ -82,6 +83,7 @@ export function RailProjects({
   onNewWorktree: (g: GroupModel) => void;
   onOpenMenu: (g: GroupModel, x: number, y: number, from: HTMLElement | null) => void;
   onReorder: (keys: string[]) => Promise<void>;
+  onReorderLanes: (g: GroupModel, order: string[]) => void;
 }) {
   const { showToast } = useToast();
   const home = useHomeDir();
@@ -284,6 +286,7 @@ export function RailProjects({
             onLaneContextMenu={onLaneContextMenu}
             onNewWorktree={onNewWorktree}
             onOpenMenu={onOpenMenu}
+            onReorderLanes={onReorderLanes}
           />
         ))}
         {lineTop !== null && (
