@@ -80,6 +80,7 @@ import {
   type ProjectSummary,
   previewClaudeTransfer,
   reorderProjects,
+  setWorktreeEmoji,
   setWorktreeOrder,
   switchWorktreeCli,
   takeXdgLeakNotice,
@@ -251,7 +252,7 @@ function AppInner() {
   const registryProjects = useProjectList();
   const registryKeys = useMemo(() => registryProjects.map((p) => p.name), [registryProjects]);
   const activeKey = registryProjects.find((p) => p.active)?.name ?? null;
-  // How the rail sorts worktrees.
+  // How the rail sorts and filters worktrees, and whether they carry emoji.
   const { view: railView, update: updateRailView } = useRailView();
   // Dropped worktree orders by project key, shown until the project list reports them.
   const [worktreeOrders, setWorktreeOrders] = useState<Readonly<Record<string, readonly string[]>>>(
@@ -1075,6 +1076,12 @@ function AppInner() {
     },
     [railView.worktree_sort, updateRailView, showToast],
   );
+  const setLaneEmoji = useCallback(
+    (g: GroupModel, worktree: string, emoji: string | null) => {
+      setWorktreeEmoji(g.key, worktree, emoji).catch((e: unknown) => showToast(String(e)));
+    },
+    [showToast],
+  );
 
   // Run a lane action in the active project, through the same handlers as the rail's
   // worktree menu. Lane actions need a worktree; "new-worktree" is project-level.
@@ -1307,7 +1314,7 @@ function AppInner() {
   // ── Central keymap ──────────────────────────────────────────────────────────
   // Ordered list of available worktree names; drives Cmd+Up/Down cycling.
   // Follows the active group's lanes once they are its own, so the keys walk the rail's
-  // order.
+  // order and skip worktrees its emoji filter hides.
   const activeGroupLanes = activeReady ? railGroups.find((g) => g.isActive)?.lanes : undefined;
   const availableWorktrees = useMemo(
     () =>
@@ -1317,7 +1324,8 @@ function AppInner() {
     [activeGroupLanes, activeWorktrees],
   );
   availableRef.current = availableWorktrees;
-  // The board's rows follow the rail: its sort and custom order.
+  // The board's rows follow the rail: its sort and custom order, with worktrees the emoji
+  // filter hides kept (their cards stay on the board).
   const activeGroupOrder = activeReady ? railGroups.find((g) => g.isActive)?.order : undefined;
   const worktreeNames = useMemo(
     () =>
@@ -1630,6 +1638,7 @@ function AppInner() {
           railView={railView}
           onRailView={updateRailView}
           onReorderWorktrees={reorderWorktrees}
+          onSetEmoji={setLaneEmoji}
           onAddProject={() => setAddProjectOpen(true)}
           onOpenSettings={() => setSettingsOpen(true)}
           onOpenHelp={() => setHelpOpen(true)}

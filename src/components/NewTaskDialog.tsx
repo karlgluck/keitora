@@ -3,7 +3,7 @@
 
 import { useEffect, useState } from "react";
 import { taskProjectArg } from "../lib/taskProject";
-import { listTasks, newTask } from "../lib/tasks";
+import { listTasks, newTask, updateTask } from "../lib/tasks";
 import { availableTags } from "./board/tagFilter";
 import { TaskFormDialog } from "./TaskFormDialog";
 import { useToast } from "./Toast";
@@ -68,6 +68,7 @@ export function NewTaskDialog({
       tagOptions={other === undefined ? activeTags : otherTags}
       onSubmit={async (v) => {
         const t = await newTask(v.title, v.description, v.priority, v.tags, other);
+        if (v.prUrl) await updateTask(t.id, { pr_url: v.prUrl }, other);
         if (other === undefined) await onCreated();
         else showToast(`Created #${t.id} in ${other}`);
       }}

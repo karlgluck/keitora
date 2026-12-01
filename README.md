@@ -133,10 +133,11 @@ The command-line tool works with the same task list as the app, so you, or Claud
 from inside any worktree:
 
 ```sh
-keitora task list                  # open and in-progress tasks
-keitora task new "Fix pause menu"  # add a task
-keitora task claim <id>            # take a task for this worktree
-keitora task done <id>             # finish it, and see what it unblocked
+keitora task list                   # open and in-progress tasks
+keitora task new "Fix pause menu"   # add a task
+keitora task claim <id>             # take a task for this worktree
+keitora task update <id> --pr <url> # set or change the task's PR
+keitora task done <id>              # finish it, and see what it unblocked
 ```
 
 With the app running, a script can also dispatch and monitor work without the board:
