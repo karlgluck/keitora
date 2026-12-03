@@ -44,6 +44,15 @@
   --color-normal: #56b6e0;
   --color-low: #6b7585;
 
+  /* status pills — GitHub's colors, so a PR's state reads the same as on github.com */
+  --color-gh-green: #3fb950;
+  --color-gh-purple: #a371f7;
+  --color-gh-orange: #db6d28;
+  --color-gh-red: #f85149;
+  --color-gh-yellow: #d29922;
+  --color-gh-blue: #4493f8;
+  --color-gh-gray: #9198a1;
+
   /* radii */
   --radius-card: 11px;
   --radius-chip: 8px;
@@ -96,6 +105,14 @@ html[data-theme="light"] {
   --color-high: #c67d10;
   --color-normal: #1f88b8;
   --color-low: #6b7585;
+
+  --color-gh-green: #1a7f37;
+  --color-gh-purple: #8250df;
+  --color-gh-orange: #bc4c00;
+  --color-gh-red: #d1242f;
+  --color-gh-yellow: #9a6700;
+  --color-gh-blue: #0969da;
+  --color-gh-gray: #59636e;
 }
 
 /* Diff view line coloring — green (added) / red (removed), legible in both themes.

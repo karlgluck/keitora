@@ -1,6 +1,7 @@
 // Static class maps for task priority/status → token colors. Enumerated (not
 // interpolated) so Tailwind's compiler detects every class name.
 
+import type { StatusTone } from "./pending";
 import type { SessionState } from "./sessions";
 import type { Priority, TaskStatus } from "./tasks";
 
@@ -31,6 +32,17 @@ export const PRIORITY_BAR: Record<Priority, string> = {
   high: "bg-high",
   normal: "bg-normal",
   low: "bg-low",
+};
+
+// Ready-card status chip, by the color of what it waits on.
+export const TONE_PILL: Record<StatusTone, string> = {
+  green: "border-gh-green/40 bg-gh-green/15 text-gh-green",
+  purple: "border-gh-purple/40 bg-gh-purple/15 text-gh-purple",
+  orange: "border-gh-orange/40 bg-gh-orange/15 text-gh-orange",
+  red: "border-gh-red/40 bg-gh-red/15 text-gh-red",
+  yellow: "border-gh-yellow/40 bg-gh-yellow/15 text-gh-yellow",
+  blue: "border-gh-blue/40 bg-gh-blue/15 text-gh-blue",
+  gray: "border-gh-gray/40 bg-gh-gray/15 text-gh-gray",
 };
 
 export const PRIORITY_PILL: Record<Priority, string> = {

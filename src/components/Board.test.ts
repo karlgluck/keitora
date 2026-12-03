@@ -28,6 +28,17 @@ describe("stateChip", () => {
       text: "ready",
       title: "paused; dispatching it resumes on @a when that is in the pool",
     });
+    expect(stateChip({ kind: "ready", from: null, pending: "editor_playtest" })).toEqual({
+      text: "Editor Playtest",
+      title: "paused until its next step is done",
+      tone: "blue",
+    });
+    expect(
+      stateChip(
+        { kind: "ready", from: null, pending: "merge" },
+        { url: "u", merge: "queued", ci: "no_ci_push" },
+      ),
+    ).toMatchObject({ text: "Queued", tone: "orange" });
     expect(stateChip({ kind: "review", worktree: "a" })).toEqual({
       text: "review",
       title: "@a finished; mark it done once reviewed",

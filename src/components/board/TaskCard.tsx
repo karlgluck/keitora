@@ -4,16 +4,17 @@
 // Retry on a pending card whose send failed, Release on an assigned card, Reopen on a
 // backlog card, Claim for the focused worktree, and a review card's branch and PR, so
 // the reviewer knows what to look at. A Ready card shows what it waits on (editable),
-// the worktree it came from, and — waiting on Merge or CI Playtest — its PR's live
-// state. The card menu adds Reopen on a done one. Mark done lives in the Inspector,
+// and the worktree it came from; its state chip names and colors what it waits on —
+// waiting on Merge or CI Playtest, its PR's live state. The card menu adds Reopen on a
+// done one. Mark done lives in the Inspector,
 // not on the card.
 
 import { useDraggable } from "@dnd-kit/core";
 import { openUrl } from "@tauri-apps/plugin-opener";
 import { motion } from "motion/react";
 import type { CardState } from "../../lib/cardState";
-import { PENDING, prStatusLine } from "../../lib/pending";
-import { PRIORITY_BAR } from "../../lib/taskStyles";
+import { PENDING, type PrStatus, readyStatus, type StatusTone } from "../../lib/pending";
+import { PRIORITY_BAR, TONE_PILL } from "../../lib/taskStyles";
 import { claimTask, type TaskWithDeps } from "../../lib/tasks";
 import { usePrefersReducedMotion } from "../../lib/usePrefersReducedMotion";
 import { DispatchMenu } from "../DispatchMenu";
@@ -23,8 +24,12 @@ import type { CardEnv } from "./cardHelpers";
 // into a "+N more" chip so the card grows in width predictably instead of wrapping.
 const MAX_VISIBLE_TAGS = 3;
 
-/** Pure: the state chip's text and tooltip for a card. Exported for tests. */
-export function stateChip(state: CardState): { text: string; title: string } | null {
+/** Pure: the state chip's text and tooltip for a card, and for a Ready card the color of
+ *  what it waits on (given its PR's state, if any). Exported for tests. */
+export function stateChip(
+  state: CardState,
+  pr?: PrStatus,
+): { text: string; title: string; tone?: StatusTone } | null {
   switch (state.kind) {
     case "pending": {
       const why = state.reason.replace(/^pending: /, "");
@@ -46,13 +51,13 @@ export function stateChip(state: CardState): { text: string; title: string } | n
       };
     case "backlog":
       return { text: "backlog", title: "hidden from dispatch; reopen it to work on it" };
-    case "ready":
-      return {
-        text: "ready",
-        title: state.from
-          ? `paused; dispatching it resumes on @${state.from} when that is in the pool`
-          : "paused until its next step is done",
-      };
+    case "ready": {
+      const title = state.from
+        ? `paused; dispatching it resumes on @${state.from} when that is in the pool`
+        : "paused until its next step is done";
+      const status = readyStatus(state.pending, pr);
+      return status ? { text: status.text, title, tone: status.tone } : { text: "ready", title };
+    }
     default:
       return null;
   }
@@ -125,7 +130,7 @@ export function TaskCard({
   const badgeTextCls = compact ? "text-[9px]" : "text-[10px]";
   const tagTextCls = compact ? "text-[9px]" : "text-[10px]";
   const actionMtCls = compact ? "mt-1.5" : "mt-2.5";
-  const chip = stateChip(state);
+  const chip = stateChip(state, ready && task.pr_url ? env.prStatuses.get(task.pr_url) : undefined);
   const pendingNote =
     state.kind === "pending" ? (state.failure ?? state.reason.replace(/^pending: /, "")) : null;
   // One-click Dispatch (to the pool, or back to a Ready card's worktree) is the fork's.
@@ -134,8 +139,6 @@ export function TaskCard({
     (ready !== null || (state.kind === "open" && task.status === "open")) &&
     blocked_by.length === 0 &&
     env.pool.size > 0;
-  const prLine =
-    ready && task.pr_url ? prStatusLine(ready.pending, env.prStatuses.get(task.pr_url)) : null;
 
   const stop = {
     onPointerDown: (e: React.PointerEvent) => e.stopPropagation(),
@@ -201,7 +204,9 @@ export function TaskCard({
                 ? "border-urgent/40 bg-urgent/10 text-urgent"
                 : backlog
                   ? "border-line bg-bg-3 text-tx-3"
-                  : "border-accent/40 bg-accent-dim text-accent-text"
+                  : chip.tone
+                    ? TONE_PILL[chip.tone]
+                    : "border-accent/40 bg-accent-dim text-accent-text"
             }`}
           >
             {chip.text}
@@ -261,7 +266,7 @@ export function TaskCard({
           )}
         </div>
       )}
-      {/* A Ready card: what it waits on, where it came from, and its PR's state. */}
+      {/* A Ready card: what it waits on, where it came from, and its PR. */}
       {ready && (
         <div
           className={`${compact ? "mt-1" : "mt-1.5"} flex min-w-0 flex-wrap items-center gap-x-2 gap-y-1 pl-2 text-[10px] text-tx-3`}
@@ -283,17 +288,6 @@ export function TaskCard({
             ))}
           </select>
           {ready.from && <span className="font-mono">from @{ready.from}</span>}
-          {prLine && (
-            <span
-              className={`whitespace-nowrap rounded-full border px-1.5 py-px ${
-                prLine.bad
-                  ? "border-urgent/40 bg-urgent/10 text-urgent"
-                  : "border-line bg-bg-3 text-tx-2"
-              }`}
-            >
-              {prLine.text}
-            </span>
-          )}
           {task.pr_url && (
             <button
               type="button"
