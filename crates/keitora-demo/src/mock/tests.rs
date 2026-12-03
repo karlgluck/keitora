@@ -1237,6 +1237,25 @@ fn onboarding_refuses_what_core_refuses() {
 }
 
 #[test]
+fn git_init_lets_a_plain_folder_be_onboarded() {
+    let (m, _) = mock("normal");
+    let err = block_on(m.git_init_folder("D:/repos/nowhere")).unwrap_err();
+    assert_eq!(err.message(), "Path is not a directory: D:/repos/nowhere");
+    let err = block_on(m.git_init_folder(NEW_PROJ)).unwrap_err();
+    assert_eq!(
+        err.message(),
+        format!("Already a git repository: {NEW_PROJ}")
+    );
+    block_on(m.git_init_folder(PLAIN_DIR)).unwrap();
+    assert!(actions(&m).contains(&Action::GitInitFolder {
+        path: PLAIN_DIR.into()
+    }));
+    let added = block_on(m.onboard_project(PLAIN_DIR)).unwrap();
+    assert_eq!(added.name, "scratch");
+    assert!(block_on(m.git_init_folder(PLAIN_DIR)).is_err(), "once only");
+}
+
+#[test]
 fn onboarding_a_registered_root_makes_it_active_again() {
     let (m, _) = mock("normal");
     let before = keys(&m);

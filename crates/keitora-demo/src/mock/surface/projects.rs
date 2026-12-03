@@ -97,6 +97,13 @@ impl Projects for Demo {
         })
     }
 
+    fn git_init_folder(&self, path: &str) -> BackendFuture<()> {
+        let path = path.to_string();
+        self.act(Action::GitInitFolder { path: path.clone() }, move |st| {
+            st.git_init(&path)
+        })
+    }
+
     fn detect_legacy(&self) -> BackendFuture<Option<String>> {
         self.read(|st| st.legacy.clone())
     }

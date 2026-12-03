@@ -1197,6 +1197,37 @@ fn a_refused_folder_shows_why_and_can_be_retried(cx: &mut TestAppContext) {
 }
 
 #[gpui::test]
+fn a_folder_without_git_can_be_initialized_and_added(cx: &mut TestAppContext) {
+    let r = open(cx, "normal");
+    // Only a no-.git refusal offers git init.
+    r.add_project(cx, Some("D:/repos/nowhere"));
+    r.click(cx, ids::ADD_PROJECT_CHOOSE);
+    assert!(r.exists(cx, ids::ADD_PROJECT_ERROR));
+    assert!(!r.exists(cx, ids::ADD_PROJECT_GIT_INIT));
+    r.click(cx, ids::ADD_PROJECT_CANCEL);
+    r.add_project(cx, Some(PLAIN_DIR));
+    r.click(cx, ids::ADD_PROJECT_CHOOSE);
+    assert!(r.shows(cx, add::GIT_INIT));
+    r.mock.clear_log();
+    r.click(cx, ids::ADD_PROJECT_GIT_INIT);
+    assert_eq!(
+        r.actions()[..2],
+        [
+            Action::GitInitFolder {
+                path: PLAIN_DIR.into()
+            },
+            Action::OnboardProject {
+                path: PLAIN_DIR.into()
+            },
+        ]
+    );
+    // On to the worktree picker, as for any repository.
+    assert!(!r.exists(cx, ids::ADD_PROJECT_ERROR));
+    assert!(r.exists(cx, ids::PICKER));
+    assert!(r.props(cx).iter().any(|p| p.group.key == "scratch"));
+}
+
+#[gpui::test]
 fn a_cancelled_folder_prompt_stays_on_the_entry_step(cx: &mut TestAppContext) {
     let r = open(cx, "normal");
     r.mock.clear_log();

@@ -1,6 +1,7 @@
 //! The add-project dialog (`AddProjectDialog.tsx` around `AddProjectFlow.tsx`): choose a
 //! folder (or import a legacy config when one was found), check it, then pick the
 //! worktrees to track. Steps: entry → checking → error (with "Try again") or the picker.
+//! A folder refused for having no `.git` gets a button to `git init` it and carry on.
 //! Escape, the backdrop and the ✕ close it at any step, as React's do.
 //!
 //! The folder chooser is the platform's directory prompt behind [`PathPicker`], a
@@ -13,6 +14,7 @@ use crate::dialog::copy::PickerVariant;
 use gpui_kit::base::TestTextExt;
 use gpui_kit::prelude::*;
 use gpui_kit::{div, px, App, Context, Entity, Render, SharedString, Window};
+use keitora_surfaces::rules::not_a_git_repo;
 use keitora_surfaces::Projects;
 
 use super::frame::{error_line, frame, heading, on, Button, Frame, Size, Tone};
@@ -31,6 +33,7 @@ pub const CHOOSE: &str = "Choose project folder…";
 pub const IMPORT: &str = "Import existing task-config.json";
 pub const CHECKING: &str = "Checking folder…";
 pub const TRY_AGAIN: &str = "Try again";
+pub const GIT_INIT: &str = "Initialize a git repository here";
 /// The folder prompt's title.
 pub const CHOOSE_PROMPT: &str = "Choose project folder";
 
@@ -112,7 +115,6 @@ impl AddProject {
         }
         self.choosing = true;
         let picked = PathPicker::folder(CHOOSE_PROMPT, cx);
-        let projects = self.projects.clone();
         cx.spawn(async move |this, cx| {
             let picked = picked.await;
             // Onboard only while the dialog is still up: one dismissed (or preempted)
@@ -130,7 +132,35 @@ impl AddProject {
                 return;
             };
             let path = path.to_string_lossy().into_owned();
-            let result = projects.onboard_project(&path).await;
+            let _ = this.update(cx, |f, cx| f.onboard(path, cx));
+        })
+        .detach();
+    }
+
+    /// `git init` the folder onboarding refused for having no `.git`, then onboard it.
+    fn git_init(&mut self, path: String, cx: &mut Context<Self>) {
+        if !self.idle() {
+            return;
+        }
+        self.set_step(Step::Checking, cx);
+        let init = self.projects.git_init_folder(&path);
+        cx.spawn(async move |this, cx| {
+            let result = init.await;
+            let _ = this.update(cx, |f, cx| match result {
+                Ok(()) => f.onboard(path, cx),
+                Err(e) => f.set_step(Step::Error(e.message().to_string().into()), cx),
+            });
+        })
+        .detach();
+    }
+
+    /// Onboard the folder at `path` (the checking step is up): on to the picker, or the
+    /// error step.
+    fn onboard(&mut self, path: String, cx: &mut Context<Self>) {
+        self.set_step(Step::Checking, cx);
+        let onboard = self.projects.onboard_project(&path);
+        cx.spawn(async move |this, cx| {
+            let result = onboard.await;
             let _ = this.update(cx, |f, cx| match result {
                 Ok(project) => {
                     let ctl = f.ctl.clone();
@@ -205,6 +235,10 @@ impl Render for AddProject {
             Step::Entry => None,
         };
         let ctl = self.ctl.clone();
+        let init_path = error
+            .as_deref()
+            .and_then(not_a_git_repo)
+            .map(str::to_string);
         card.child(heading(NO_PROJECT, None, cx))
             .children(
                 error
@@ -218,6 +252,12 @@ impl Render for AddProject {
                     .gap(px(8.))
                     .mt(px(2.))
                     .w_full()
+                    .children(init_path.map(|path| {
+                        Button::new(ids::ADD_PROJECT_GIT_INIT, GIT_INIT, Tone::Primary)
+                            .size(Size::Wide)
+                            .stop(&self.keys, cx)
+                            .on_click(on(&this, move |f, cx| f.git_init(path.clone(), cx)))
+                    }))
                     .child(
                         Button::new(ids::ADD_PROJECT_CHOOSE, CHOOSE, Tone::Primary)
                             .size(Size::Wide)

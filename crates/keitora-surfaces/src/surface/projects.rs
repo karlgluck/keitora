@@ -26,6 +26,10 @@ pub trait Projects: Send + Sync {
     /// root is just made active again. Refused when `path` is not a directory or not a git
     /// repository.
     fn onboard_project(&self, path: &str) -> BackendFuture<ProjectSummary>;
+    /// Run `git init` in the folder at `path`, which onboarding refused for having no
+    /// `.git`, so it can be onboarded. Refused for a path that isn't a directory or is
+    /// already a git repository.
+    fn git_init_folder(&self, path: &str) -> BackendFuture<()>;
     /// A legacy `task-config.json` the user can import, if there is one.
     fn detect_legacy(&self) -> BackendFuture<Option<String>>;
     /// Import the legacy config: the project it describes, registered and active, or `None`

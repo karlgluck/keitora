@@ -465,6 +465,7 @@ pub const ADD_PROJECT_IMPORT: &str = "add-project-import";
 pub const ADD_PROJECT_CANCEL: &str = "add-project-cancel";
 pub const ADD_PROJECT_RETRY: &str = "add-project-retry";
 pub const ADD_PROJECT_ERROR: &str = "add-project-error";
+pub const ADD_PROJECT_GIT_INIT: &str = "add-project-git-init";
 // The perf overlay.
 pub const PERF_OVERLAY: &str = "perf-overlay";
 pub const PERF_CLOSE: &str = "perf-close";

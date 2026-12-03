@@ -151,6 +151,14 @@ impl keitora_surfaces::Projects for Exec {
         self.job(move |s| setup::onboard(s, &path))
     }
 
+    fn git_init_folder(&self, path: &str) -> BackendFuture<()> {
+        let path = path.to_string();
+        self.job(move |_| {
+            keitora_tasks::git::init_repo(std::path::Path::new(&path))
+                .map_err(BackendError::Invalid)
+        })
+    }
+
     fn detect_legacy(&self) -> BackendFuture<Option<String>> {
         self.job(setup::detect_legacy)
     }

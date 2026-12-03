@@ -188,6 +188,7 @@ pub enum ActionKind {
     TaskDelete,
     TaskNew,
     OnboardProject,
+    GitInitFolder,
     MigrateLegacy,
     DiscoverWorktrees,
     SetWorktrees,
@@ -375,6 +376,9 @@ pub enum Action {
     OnboardProject {
         path: String,
     },
+    GitInitFolder {
+        path: String,
+    },
     MigrateLegacy,
     DiscoverWorktrees {
         root: String,
@@ -508,6 +512,7 @@ impl Action {
             Action::TaskDelete { .. } => ActionKind::TaskDelete,
             Action::TaskNew { .. } => ActionKind::TaskNew,
             Action::OnboardProject { .. } => ActionKind::OnboardProject,
+            Action::GitInitFolder { .. } => ActionKind::GitInitFolder,
             Action::MigrateLegacy => ActionKind::MigrateLegacy,
             Action::DiscoverWorktrees { .. } => ActionKind::DiscoverWorktrees,
             Action::SetWorktrees { .. } => ActionKind::SetWorktrees,
@@ -702,6 +707,8 @@ struct State {
     diff: DiffWorld,
     /// A legacy `task-config.json` an import would read (`set_legacy`).
     legacy: Option<String>,
+    /// Known folders `git_init_folder` turned into repositories (normalized roots).
+    git_inited: BTreeSet<String>,
     /// `task_get`'s knobs: held reads (delivered on release), armed failures, the count.
     task_gets: ReadKnobs,
     /// `get_settings`'s knobs, as `task_gets`.
@@ -940,6 +947,7 @@ impl State {
             claims: BTreeMap::new(),
             diff: DiffWorld::default(),
             legacy: None,
+            git_inited: BTreeSet::new(),
             task_gets: ReadKnobs::default(),
             settings_reads: ReadKnobs::default(),
             update_status: UpdateStatus::Unchecked,
@@ -1247,7 +1255,7 @@ impl State {
                 let f = folders::folder(&root).ok_or_else(|| {
                     BackendError::Invalid(format!("Path is not a directory: {path}"))
                 })?;
-                if !f.git {
+                if !self.is_git(f) {
                     return Err(BackendError::Invalid(format!(
                         "Path is not a git repository (no .git): {path}"
                     )));
@@ -1270,6 +1278,25 @@ impl State {
         Ok(self.summary(p))
     }
 
+    /// Whether known folder `f` holds a `.git`: its own, or one `git_init_folder` made.
+    fn is_git(&self, f: &folders::MockFolder) -> bool {
+        f.git || self.git_inited.contains(f.root)
+    }
+
+    /// `git init` the known folder at `path`, as `keitora_tasks::git::init_repo` refuses
+    /// or accepts it.
+    fn git_init(&mut self, path: &str) -> BackendResult<()> {
+        let f = folders::folder(path)
+            .ok_or_else(|| BackendError::Invalid(format!("Path is not a directory: {path}")))?;
+        if self.is_git(f) {
+            return Err(BackendError::Invalid(format!(
+                "Already a git repository: {path}"
+            )));
+        }
+        self.git_inited.insert(f.root.to_string());
+        Ok(())
+    }
+
     fn migrate(&mut self) -> BackendResult<Option<ProjectSummary>> {
         match self.legacy.take() {
             Some(_) => self.onboard(folders::LEGACY_PROJ.to_string()).map(Some),
@@ -1288,7 +1315,7 @@ impl State {
         let tracked =
             |name: &str| project.is_some_and(|p| p.worktrees.iter().any(|w| w.name == name));
         if let Some(f) = folders::folder(&norm) {
-            if !f.git {
+            if !self.is_git(f) {
                 return Err(BackendError::Failed(format!(
                     "Path is not a git repository (no .git): {root}"
                 )));
