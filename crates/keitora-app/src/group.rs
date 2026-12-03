@@ -56,6 +56,7 @@ use gpui_kit::{
     FocusHandle, Focusable, FontWeight, Hsla, IntoElement, MouseButton, Render, Role, SharedString,
     Stateful, Subscription, Svg, TestSupportExt, TimedTransformation, WeakEntity, Window,
 };
+use keitora_surfaces::providers::cli_title;
 use keitora_surfaces::{BuildProgress, BuildState, CliKind, WorkflowState, WorktreeStatus};
 use keitora_terminal::themes::ThemeKey;
 
@@ -2071,24 +2072,11 @@ fn lane_actions(row: &LaneRow<'_>, c: &Ctx<'_>) -> Div {
         Some(h) => a11y::tab_stop(e, h, c.ring),
         None => e,
     };
-    // With emoji on, a lane without one offers to set one.
-    let set_emoji = (c.emoji_on && row.lane.emoji.is_none()).then(|| {
-        let name: SharedString = labels::lane_emoji(&n, None).into();
-        let me = c.me.clone();
-        let lane = n.clone();
-        button(&ids::lane_emoji(&k, &n), "smile-plus", "Set emoji", &name)
-            .on_click(move |_, _, cx| {
-                cx.stop_propagation();
-                let _ = me.update(cx, |g, cx| g.open_emoji_picker(&lane, cx));
-            })
-            .test_support()
-    });
     div()
         .flex_none()
         .flex()
         .items_center()
         .gap(px(1.))
-        .children(set_emoji)
         .child(stop(
             button(&l.folder, "folder-open", "Open folder", &l.folder_name)
                 .on_click(h.click({
@@ -2343,16 +2331,13 @@ fn lane_head(row: &LaneRow<'_>, c: &Ctx<'_>) -> Div {
         .gap(px(9.))
         .h(px(m.lane_head_row))
         .min_w_0()
-        .when_some(lane.emoji.clone().filter(|_| c.emoji_on), |d, e| {
-            d.child(lane_emoji_button(&l.name, e, c))
+        .map(|d| {
+            if c.emoji_on {
+                d.child(lane_emoji_button(&l.name, lane, c))
+            } else {
+                d.child(agent_mark(lane.cli, t))
+            }
         })
-        .child(
-            svg()
-                .flex_none()
-                .path(provider_glyph(lane.cli))
-                .size(px(14.))
-                .text_color(hsla(t.tx1)),
-        )
         .child(titled(
             div()
                 .flex_1()
@@ -2427,11 +2412,29 @@ fn lane_head(row: &LaneRow<'_>, c: &Ctx<'_>) -> Div {
         .when(ok, |d| d.child(lane_actions(row, c)))
 }
 
-/// A lane's emoji, a button that opens its picker.
-fn lane_emoji_button(name: &SharedString, emoji: String, c: &Ctx<'_>) -> impl IntoElement {
+/// A lane's agent mark: its provider's glyph.
+fn agent_mark(cli: CliKind, t: &RailTheme) -> Svg {
+    svg()
+        .flex_none()
+        .path(provider_glyph(cli))
+        .size(px(14.))
+        .text_color(hsla(t.tx1))
+}
+
+/// The tooltip on a lane's emoji button: its agent, then what a click does.
+fn lane_emoji_tip(cli: CliKind, emoji: Option<&str>) -> String {
+    let verb = if emoji.is_some() { "Change" } else { "Set" };
+    format!("{} · {verb} emoji", cli_title(cli))
+}
+
+/// With emoji on, the mark leading a lane's name row: its emoji, or its agent mark until it
+/// has one. Either way it is a button that opens the emoji picker.
+fn lane_emoji_button(name: &SharedString, lane: &LaneModel, c: &Ctx<'_>) -> impl IntoElement {
     let t = c.t;
-    let label: SharedString = labels::lane_emoji(name, Some(&emoji)).into();
-    let (me, lane) = (c.me.clone(), name.clone());
+    let emoji = lane.emoji.as_deref();
+    let label: SharedString = labels::lane_emoji(name, emoji).into();
+    let tip: SharedString = lane_emoji_tip(lane.cli, emoji).into();
+    let (me, target) = (c.me.clone(), name.clone());
     div()
         .id(ids::lane_emoji(&c.c.key, name))
         .role(Role::Button)
@@ -2440,18 +2443,22 @@ fn lane_emoji_button(name: &SharedString, emoji: String, c: &Ctx<'_>) -> impl In
         .flex()
         .items_center()
         .justify_center()
-        .size(px(20.))
+        .size(px(18.))
+        .m(px(-2.))
         .rounded(px(4.))
         .text_size(px(13.))
         .line_height(px(16.))
         .cursor_pointer()
         .hover(|s| s.bg(hsla(t.bg3)))
-        .tooltip(|w, cx| Tooltip::new("Change emoji").build(w, cx))
+        .tooltip(move |w, cx| Tooltip::new(tip.clone()).build(w, cx))
         .on_click(move |_, _, cx| {
             cx.stop_propagation();
-            let _ = me.update(cx, |g, cx| g.open_emoji_picker(&lane, cx));
+            let _ = me.update(cx, |g, cx| g.open_emoji_picker(&target, cx));
         })
-        .child(emoji)
+        .map(|d| match lane.emoji.clone() {
+            Some(e) => d.child(e),
+            None => d.child(agent_mark(lane.cli, t)),
+        })
         .test_support()
 }
 
@@ -2864,6 +2871,16 @@ mod tests {
     use keitora_surfaces::TaskRef;
 
     use crate::store::{initial_reads, load_all, RailStore};
+
+    /// The emoji button's tooltip names the lane's agent, then sets or changes its emoji.
+    #[test]
+    fn the_emoji_button_tip_names_the_agent() {
+        assert_eq!(lane_emoji_tip(CliKind::Claude, None), "Claude · Set emoji");
+        assert_eq!(
+            lane_emoji_tip(CliKind::Codex, Some("🔥")),
+            "Codex · Change emoji"
+        );
+    }
 
     /// The large scenario's active group (twelve lanes), as the store gives it.
     fn active_props() -> GroupProps {

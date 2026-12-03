@@ -4434,8 +4434,8 @@ fn a_failed_lane_order_save_rolls_back(cx: &mut TestAppContext) {
     assert!(r.read(cx, |v| v.store().ui.worktree_orders.is_empty()));
 }
 
-/// With emoji on, a lane without one offers to set one; the picker's pick saves it, the
-/// lane then shows it, and hiding it in the view menu filters the lane out.
+/// With emoji on, a lane's agent mark is the emoji button; the picker's pick saves it, the
+/// emoji then takes the mark's place, and hiding it in the view menu filters the lane out.
 #[gpui::test]
 fn an_emoji_is_picked_shown_and_filtered(cx: &mut TestAppContext) {
     let r = open(cx, "normal");
@@ -4457,6 +4457,10 @@ fn an_emoji_is_picked_shown_and_filtered(cx: &mut TestAppContext) {
     }));
     let shown = r.props_of(cx, "my-game").group.lanes[0].emoji.clone();
     assert_eq!(shown.as_deref(), Some("🔥"));
+    assert!(
+        r.exists(cx, ids::lane_emoji("my-game", &lane)),
+        "the set emoji stays the button"
+    );
     // The view menu lists it; hiding it filters the lane out, and the group says so.
     let rows = r.read(cx, |v| v.view_menu());
     assert!(rows.iter().any(|row| matches!(
