@@ -52,25 +52,57 @@ export const CI_LABEL: Record<string, string> = {
   no_ci_push: "No [ci] push",
 };
 
-/** The PR status a Ready card shows for its pending step: the merge state while it
- *  waits on Merge, the `[ci]` build while it waits on CI Playtest, else nothing. */
-export function prStatusLine(
+/** A Ready card's status color. The names follow GitHub's status pills (open green,
+ *  merged purple, queued orange, failing red, running yellow, draft gray). */
+export type StatusTone = "green" | "purple" | "orange" | "red" | "yellow" | "blue" | "gray";
+
+/** Each pending step's color before any PR state refines it: not moving is gray, in
+ *  progress is yellow, an open PR awaiting merge is green, a local playtest is blue, and
+ *  a run queued for a quiet machine is orange like a merge queue. */
+export const PENDING_TONE: Record<string, StatusTone> = {
+  planning: "gray",
+  implementation: "yellow",
+  merge: "green",
+  ci_playtest: "yellow",
+  editor_playtest: "blue",
+  quiet_machine: "orange",
+  unblocking: "gray",
+};
+
+export const MERGE_TONE: Record<string, StatusTone> = {
+  merged: "purple",
+  closed: "red",
+  queued: "orange",
+  conflicted: "red",
+  tests_failing: "red",
+  tests_running: "yellow",
+  ready_to_merge: "green",
+};
+
+export const CI_TONE: Record<string, StatusTone> = {
+  building: "yellow",
+  build_available: "green",
+  build_failed: "red",
+  no_ci_push: "gray",
+};
+
+/** What a Ready card's status chip says and its color: the PR's merge state while it
+ *  waits on Merge, the `[ci]` build while it waits on CI Playtest, else the step itself.
+ *  Null when it waits on nothing. */
+export function readyStatus(
   pending: string | null | undefined,
   status: PrStatus | undefined,
-): { text: string; bad: boolean } | null {
-  if (!status) return null;
-  if (pending === "merge") {
+): { text: string; tone: StatusTone } | null {
+  if (!pending) return null;
+  if (pending === "merge" && status) {
     const m = status.merge;
-    return {
-      text: MERGE_LABEL[m] ?? m,
-      bad: m === "conflicted" || m === "tests_failing" || m === "closed",
-    };
+    return { text: MERGE_LABEL[m] ?? m, tone: MERGE_TONE[m] ?? "gray" };
   }
-  if (pending === "ci_playtest") {
+  if (pending === "ci_playtest" && status) {
     const c = status.ci;
-    return { text: CI_LABEL[c] ?? c, bad: c === "build_failed" };
+    return { text: CI_LABEL[c] ?? c, tone: CI_TONE[c] ?? "gray" };
   }
-  return null;
+  return { text: pendingLabel(pending) ?? pending, tone: PENDING_TONE[pending] ?? "gray" };
 }
 
 /** The PR URLs whose state the board follows: Ready tasks waiting on Merge or CI

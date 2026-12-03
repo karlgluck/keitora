@@ -1,5 +1,5 @@
 import { describe, expect, it } from "vitest";
-import { followPending, type PrStatus, pendingLabel, prStatusLine, watchedPrUrls } from "./pending";
+import { followPending, type PrStatus, pendingLabel, readyStatus, watchedPrUrls } from "./pending";
 import type { TaskWithDeps } from "./tasks";
 
 const URL = "https://github.com/me/proj/pull/7";
@@ -40,32 +40,46 @@ describe("pendingLabel", () => {
   });
 });
 
-describe("prStatusLine", () => {
-  it("shows the merge state while waiting on Merge", () => {
-    expect(prStatusLine("merge", status("ready_to_merge"))).toEqual({
+describe("readyStatus", () => {
+  it("colors the merge state like GitHub while waiting on Merge", () => {
+    expect(readyStatus("merge", status("merged"))).toEqual({ text: "Merged", tone: "purple" });
+    expect(readyStatus("merge", status("queued"))).toEqual({ text: "Queued", tone: "orange" });
+    expect(readyStatus("merge", status("conflicted"))).toEqual({
+      text: "Conflicted",
+      tone: "red",
+    });
+    expect(readyStatus("merge", status("tests_failing"))?.tone).toBe("red");
+    expect(readyStatus("merge", status("closed"))?.tone).toBe("red");
+    expect(readyStatus("merge", status("tests_running"))?.tone).toBe("yellow");
+    expect(readyStatus("merge", status("ready_to_merge"))).toEqual({
       text: "Ready to Merge",
-      bad: false,
+      tone: "green",
     });
-    expect(prStatusLine("merge", status("conflicted"))).toEqual({ text: "Conflicted", bad: true });
-    expect(prStatusLine("merge", status("tests_failing"))?.bad).toBe(true);
-    expect(prStatusLine("merge", status("queued"))?.text).toBe("Queued");
-    expect(prStatusLine("merge", status("merged"))?.text).toBe("Merged");
   });
 
-  it("shows the [ci] build while waiting on CI Playtest", () => {
-    expect(prStatusLine("ci_playtest", status("tests_running", "building"))).toEqual({
+  it("colors the [ci] build while waiting on CI Playtest", () => {
+    expect(readyStatus("ci_playtest", status("tests_running", "building"))).toEqual({
       text: "Building",
-      bad: false,
+      tone: "yellow",
     });
-    expect(prStatusLine("ci_playtest", status("ready_to_merge", "build_available"))?.text).toBe(
-      "Build Available",
+    expect(readyStatus("ci_playtest", status("ready_to_merge", "build_available"))?.tone).toBe(
+      "green",
     );
-    expect(prStatusLine("ci_playtest", status("tests_failing", "build_failed"))?.bad).toBe(true);
+    expect(readyStatus("ci_playtest", status("tests_failing", "build_failed"))?.tone).toBe("red");
   });
 
-  it("shows nothing for other steps or without a status", () => {
-    expect(prStatusLine("editor_playtest", status("merged"))).toBeNull();
-    expect(prStatusLine("merge", undefined)).toBeNull();
+  it("colors the step itself for other steps or without a status", () => {
+    expect(readyStatus("editor_playtest", status("merged"))).toEqual({
+      text: "Editor Playtest",
+      tone: "blue",
+    });
+    expect(readyStatus("unblocking", undefined)).toEqual({ text: "Unblocking", tone: "gray" });
+    expect(readyStatus("merge", undefined)).toEqual({ text: "Merge", tone: "green" });
+    expect(readyStatus("later", undefined)).toEqual({ text: "later", tone: "gray" });
+  });
+
+  it("is null when the card waits on nothing", () => {
+    expect(readyStatus(null, status("merged"))).toBeNull();
   });
 });
 
