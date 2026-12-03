@@ -6,9 +6,12 @@
 import { useDroppable } from "@dnd-kit/core";
 import { useEffect, useMemo, useState } from "react";
 import type { Decision } from "../../lib/useDispatchTargets";
+import { useLocalStorageJson } from "../../lib/useLocalStorageState";
 import { type CardEnv, decisionClasses, stateOf } from "./cardHelpers";
 import { LaneHeader } from "./LaneHeader";
 import { LaneTagFilter } from "./LaneTagFilter";
+import { ReadyViewMenu } from "./ReadyViewMenu";
+import { applyReadyView, DEFAULT_READY_VIEW, isReadyView, statusChoices } from "./readyView";
 import { TaskCard } from "./TaskCard";
 import { activeSelection, availableTags, filterTasksByTags } from "./tagFilter";
 import type { Lane as LaneData } from "./useBoardLanes";
@@ -51,11 +54,25 @@ export function Lane({ lane, dragging, decision, headerFlash, env, backlog }: La
   useEffect(() => {
     if (activeTags.length !== selectedTags.length) setSelectedTags(activeTags);
   }, [activeTags, selectedTags.length]);
-  const visibleTasks = useMemo(
-    () => (isOpenLane ? filterTasksByTags(lane.tasks, activeTags) : lane.tasks),
-    [isOpenLane, lane.tasks, activeTags],
+  // Sort and status filter — Ready lane only. Persisted, like the rail's worktree view.
+  const isReadyLane = lane.kind === "ready";
+  const [readyView, setReadyView] = useLocalStorageJson(
+    "keitora.board.readyView",
+    DEFAULT_READY_VIEW,
+    isReadyView,
   );
-  const filterActive = isOpenLane && activeTags.length > 0;
+  const visibleTasks = useMemo(
+    () =>
+      isOpenLane
+        ? filterTasksByTags(lane.tasks, activeTags)
+        : isReadyLane
+          ? applyReadyView(lane.tasks, readyView)
+          : lane.tasks,
+    [isOpenLane, isReadyLane, lane.tasks, activeTags, readyView],
+  );
+  const filterActive =
+    (isOpenLane && activeTags.length > 0) ||
+    (isReadyLane && visibleTasks.length < lane.tasks.length);
   const toggleTag = (tag: string) =>
     setSelectedTags((s) => (s.includes(tag) ? s.filter((x) => x !== tag) : [...s, tag]));
 
@@ -127,6 +144,12 @@ export function Lane({ lane, dragging, decision, headerFlash, env, backlog }: La
                 onClear={() => setSelectedTags([])}
               />
             </>
+          ) : isReadyLane ? (
+            <ReadyViewMenu
+              view={readyView}
+              choices={statusChoices(lane.tasks, readyView.hidden)}
+              onChange={setReadyView}
+            />
           ) : undefined
         }
         filteredCount={filterActive ? visibleTasks.length : undefined}
