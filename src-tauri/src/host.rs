@@ -3127,6 +3127,7 @@ pub fn run() {
             tasks::task_new,
             tasks::task_release,
             tasks::task_mark_done,
+            tasks::task_mark_merged_done,
             tasks::task_delete,
             dispatch::dispatch_apply,
             dispatch::park_worktree,

@@ -1,5 +1,12 @@
 import { describe, expect, it } from "vitest";
-import { followPending, type PrStatus, pendingLabel, readyStatus, watchedPrUrls } from "./pending";
+import {
+  followPending,
+  mergedDoneToast,
+  type PrStatus,
+  pendingLabel,
+  readyStatus,
+  watchedPrUrls,
+} from "./pending";
 import type { TaskWithDeps } from "./tasks";
 
 const URL = "https://github.com/me/proj/pull/7";
@@ -84,18 +91,31 @@ describe("readyStatus", () => {
 });
 
 describe("watchedPrUrls", () => {
-  it("follows Ready tasks waiting on Merge or CI Playtest that have a PR", () => {
+  it("follows every Ready task that has a PR", () => {
     const other = "https://github.com/me/proj/pull/8";
+    const third = "https://github.com/me/proj/pull/9";
     expect(
       watchedPrUrls([
         task(1, "ready", "merge", URL),
         task(2, "ready", "ci_playtest", URL),
         task(3, "ready", "ci_playtest", other),
-        task(4, "ready", "editor_playtest", "https://github.com/me/proj/pull/9"),
+        task(4, "ready", "editor_playtest", third),
         task(5, "ready", "merge", null),
         task(6, "review", "merge", "https://github.com/me/proj/pull/10"),
       ]),
-    ).toEqual([URL, other]);
+    ).toEqual([URL, other, third]);
+  });
+});
+
+describe("mergedDoneToast", () => {
+  it("says whether the worktree was parked, and why not", () => {
+    expect(mergedDoneToast(7, "alpha", { kind: "parked", branch: "llm/me/alpha-parking" })).toBe(
+      "Marked #7 done and parked @alpha",
+    );
+    expect(mergedDoneToast(7, "alpha", { kind: "skipped", reason: "it is on next" })).toBe(
+      "Marked #7 done; left @alpha as it was: it is on next",
+    );
+    expect(mergedDoneToast(7, null, null)).toBe("Marked #7 done");
   });
 });
 

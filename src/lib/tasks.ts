@@ -5,6 +5,7 @@
 import type { UnlistenFn } from "@tauri-apps/api/event";
 import { useCallback, useEffect, useMemo, useRef } from "react";
 import type { DispatchFailure, Reservation } from "./dispatch";
+import type { ParkOutcome } from "./pending";
 import { shouldSeedFromCache } from "./projectScope";
 import { getTransport, liveListen } from "./transport";
 import { useLiveResource } from "./useLiveResource";
@@ -302,6 +303,12 @@ export function finishActions(status: TaskStatus): { markDone: boolean; reopen: 
 /** A human's Mark done: closes the task whoever holds it (active, review or open). */
 export function markTaskDone(id: number): Promise<DoneResult> {
   return invoke("task_mark_done", { id });
+}
+
+/** Mark done a task whose PR is merged, and park the worktree it came from when that
+ *  is still on the PR's branch with nothing else on it. */
+export function markMergedDone(id: number): Promise<DoneResult & { park: ParkOutcome | null }> {
+  return invoke("task_mark_merged_done", { id });
 }
 
 /** Update task `id` of `project` (a registry key; omitted = the active project). */

@@ -527,6 +527,57 @@ pub async fn task_mark_done(id: i64) -> Result<DoneResult, IpcError> {
     })
 }
 
+/// Result of `task_mark_merged_done`: the done task, and what parking the worktree it
+/// came from did (`None` when no worktree is recorded).
+#[derive(Serialize)]
+pub struct MergedDoneResult {
+    task: Task,
+    unblocked: Vec<i64>,
+    park: Option<keitora_tasks::park::ParkOutcome>,
+}
+
+/// A Ready task whose PR is merged: mark it done, then park the worktree it came from
+/// if that worktree is still on the PR's branch with nothing else on it. The merge is
+/// confirmed with `gh` first; a PR that isn't merged leaves the task as it was.
+#[tauri::command]
+pub async fn task_mark_merged_done(id: i64) -> Result<MergedDoneResult, IpcError> {
+    let (backend, config) = open_backend().map_err(IpcError::internal)?;
+    let task = backend
+        .get(id)
+        .await
+        .map_err(|e| to_ipc_error(&e))?
+        .ok_or_else(|| IpcError::internal(format!("task #{id} not found")))?
+        .task;
+    let url = task
+        .pr_url
+        .as_deref()
+        .ok_or_else(|| IpcError::internal(format!("task #{id} has no PR")))?;
+    let pr = keitora_tasks::park::merged_pr(url)
+        .await
+        .map_err(IpcError::internal)?
+        .ok_or_else(|| IpcError::internal(format!("{url} is not merged")))?;
+    let outcome = backend
+        .force_done(id, &keitora_tasks::current_worktree())
+        .await
+        .map_err(|e| to_ipc_error(&e))?;
+    let park = match task.last_worktree {
+        Some(wt) => Some(
+            tauri::async_runtime::spawn_blocking(move || {
+                keitora_tasks::park::park_project_worktree(&config, &wt, &pr)
+            })
+            .await
+            .map_err(|e| IpcError::internal(e.to_string()))?
+            .unwrap_or_else(|reason| keitora_tasks::park::ParkOutcome::Skipped { reason }),
+        ),
+        None => None,
+    };
+    Ok(MergedDoneResult {
+        task: outcome.task,
+        unblocked: outcome.unblocked,
+        park,
+    })
+}
+
 /// Update task `id` of `project` (a registry key; `None` = the active project).
 #[tauri::command]
 pub async fn task_update(

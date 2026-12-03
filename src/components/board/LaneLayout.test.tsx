@@ -30,6 +30,7 @@ const env: CardEnv = {
   onReopen: noop,
   onReady: noop,
   onSetPending: noop,
+  onMarkMergedDone: noop,
   prStatuses: new Map(),
   workflow: true,
 };

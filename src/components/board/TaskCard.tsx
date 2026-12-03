@@ -5,9 +5,9 @@
 // backlog card, Claim for the focused worktree, and a review card's branch and PR, so
 // the reviewer knows what to look at. A Ready card shows what it waits on (editable),
 // and the worktree it came from; its state chip names and colors what it waits on —
-// waiting on Merge or CI Playtest, its PR's live state. The card menu adds Reopen on a
-// done one. Mark done lives in the Inspector,
-// not on the card.
+// waiting on Merge or CI Playtest, its PR's live state. Once that PR is merged, Mark
+// Done takes Dispatch's place. The card menu adds Reopen on a done one. Mark done for
+// any other card lives in the Inspector.
 
 import { useDraggable } from "@dnd-kit/core";
 import { openUrl } from "@tauri-apps/plugin-opener";
@@ -130,7 +130,8 @@ export function TaskCard({
   const badgeTextCls = compact ? "text-[9px]" : "text-[10px]";
   const tagTextCls = compact ? "text-[9px]" : "text-[10px]";
   const actionMtCls = compact ? "mt-1.5" : "mt-2.5";
-  const chip = stateChip(state, ready && task.pr_url ? env.prStatuses.get(task.pr_url) : undefined);
+  const prStatus = ready && task.pr_url ? env.prStatuses.get(task.pr_url) : undefined;
+  const chip = stateChip(state, prStatus);
   const pendingNote =
     state.kind === "pending" ? (state.failure ?? state.reason.replace(/^pending: /, "")) : null;
   // One-click Dispatch (to the pool, or back to a Ready card's worktree) is the fork's.
@@ -139,6 +140,8 @@ export function TaskCard({
     (ready !== null || (state.kind === "open" && task.status === "open")) &&
     blocked_by.length === 0 &&
     env.pool.size > 0;
+  // A Ready card whose PR is merged is finished: Mark Done replaces Dispatch.
+  const merged = prStatus?.merge === "merged";
 
   const stop = {
     onPointerDown: (e: React.PointerEvent) => e.stopPropagation(),
@@ -379,24 +382,44 @@ export function TaskCard({
           </button>
         </div>
       ) : ready ? (
-        canDispatch && (
+        merged ? (
           <div className={`${actionMtCls} pl-2`}>
             <button
               title={
-                ready.from && env.pool.has(ready.from)
-                  ? `Send it back to @${ready.from}`
-                  : "Send to a worktree from the dispatch pool (an idle one first)"
+                ready.from
+                  ? `Its PR is merged: mark it done and park @${ready.from} if that is still on the PR's branch`
+                  : "Its PR is merged: mark it done"
               }
               onClick={(e) => {
                 e.stopPropagation();
-                env.onAutoDispatch(t.id);
+                env.onMarkMergedDone(t.id);
               }}
               {...stop}
               className="rounded-chip border border-accent bg-accent px-2.5 py-1 text-[11px] font-semibold text-[var(--color-on-accent)]"
             >
-              Dispatch
+              Mark Done
             </button>
           </div>
+        ) : (
+          canDispatch && (
+            <div className={`${actionMtCls} pl-2`}>
+              <button
+                title={
+                  ready.from && env.pool.has(ready.from)
+                    ? `Send it back to @${ready.from}`
+                    : "Send to a worktree from the dispatch pool (an idle one first)"
+                }
+                onClick={(e) => {
+                  e.stopPropagation();
+                  env.onAutoDispatch(t.id);
+                }}
+                {...stop}
+                className="rounded-chip border border-accent bg-accent px-2.5 py-1 text-[11px] font-semibold text-[var(--color-on-accent)]"
+              >
+                Dispatch
+              </button>
+            </div>
+          )
         )
       ) : (
         task.status === "open" &&

@@ -49,9 +49,11 @@ export interface CardEnv {
   onReopen: (taskId: number) => void;
   /** Move a card to Ready (keeping what it waits on). */
   onReady: (taskId: number) => void;
+  /** Mark done a Ready card whose PR is merged, parking the worktree it came from. */
+  onMarkMergedDone: (taskId: number) => void;
   /** Set what a card waits on (`""` clears it). */
   onSetPending: (taskId: number, pending: string) => void;
-  /** Live PR states by URL, for Ready cards waiting on Merge or CI Playtest. */
+  /** Live PR states by URL, for Ready cards. */
   prStatuses: Map<string, PrStatus>;
   /** The fork's dispatch workflow is on: cards offer one-click Dispatch and Move to
    *  Ready. */

@@ -21,6 +21,7 @@ pub mod hook_log;
 mod local_store;
 mod migration;
 mod model;
+pub mod park;
 pub mod path_key;
 pub mod pr_status;
 mod sqlite_backend;
