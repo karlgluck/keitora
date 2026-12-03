@@ -21,6 +21,7 @@ use super::BoardView;
 use crate::focus::metrics::MetricsSource;
 use crate::focus::{FocusOptions, FocusShell, Terminals, View};
 use crate::ids;
+use crate::rail::menus::MenuRow;
 use crate::rail::{RailOptions, RailView};
 use crate::state_file::tests::TempDir;
 use crate::state_file::StateFile;
@@ -626,6 +627,32 @@ fn the_backlog_shows_in_open_on_its_toggle_and_b_moves_a_card_there_and_back(
     assert!(!state.load_show_backlog());
 }
 
+/// The Ready lane's sort button opens its menu; a pick there is kept in the state file
+/// and a new board starts with it.
+#[gpui::test]
+fn the_ready_view_is_picked_from_its_menu_and_kept(cx: &mut TestAppContext) {
+    use crate::board::ready_view::{ReadyMenuItem, ReadySort};
+    let dir = TempDir::new("board-ready-view");
+    let state = StateFile::at(dir.file());
+    let r = open_with(cx, View::Board, state.clone());
+    assert!(r.exists(cx, ids::BOARD_READY_SORT));
+    r.click(cx, ids::BOARD_READY_SORT);
+    assert!(cx.read(|cx| r.board.read(cx).ready.read(cx).sort_menu_open()));
+    let rows = cx.read(|cx| r.board.read(cx).ready_menu());
+    assert!(rows.iter().any(|row| matches!(
+        row,
+        MenuRow::Entry { label, .. } if label == "✓ Priority"
+    )));
+    r.board.update(cx, |b, cx| {
+        b.pick_ready_item(ReadyMenuItem::Sort(ReadySort::Status), cx)
+    });
+    cx.run_until_parked();
+    assert_eq!(state.load_ready_view().sort, ReadySort::Status, "saved");
+    let again = open_with(cx, View::Board, state.clone());
+    let sort = cx.read(|cx| again.board.read(cx).store().ready_view().sort);
+    assert_eq!(sort, ReadySort::Status);
+}
+
 #[gpui::test]
 fn show_done_is_saved_and_the_done_lane_collapses(cx: &mut TestAppContext) {
     let dir = TempDir::new("board-done");
@@ -1013,6 +1040,7 @@ fn tab_reaches_the_board_controls_in_order(cx: &mut TestAppContext) {
         ids::BOARD_NEW,
         ids::BOARD_CARDS,
         ids::TAG_FILTER_BUTTON,
+        ids::BOARD_READY_SORT,
         ids::BOARD_DONE_TOGGLE,
         ids::INSPECTOR_TOGGLE,
     ];

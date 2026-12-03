@@ -62,6 +62,7 @@ pub mod inspector_rows;
 pub mod lane;
 pub mod lane_state;
 pub mod lanes;
+pub mod ready_view;
 pub mod row;
 pub mod selection_sync;
 pub mod store;
@@ -90,7 +91,9 @@ use crate::board::dispatch_menu::{
     RELEASE_ITEM,
 };
 use crate::board::lanes::{DONE_LANE, OPEN_LANE, READY_LANE};
+use crate::board::ready_view::{ready_menu_rows, toggle_status, ReadyMenuItem};
 use crate::rail::drop::VSpan;
+use crate::rail::menus::MenuRow;
 use crate::theme::color::Rgba;
 use futures::StreamExt;
 use gpui_kit::base::TestTextExt;
@@ -238,6 +241,7 @@ impl BoardView {
     ) -> Self {
         let mut store = BoardStore::new(state.load_show_done());
         store.set_show_backlog(state.load_show_backlog());
+        store.set_ready_view(state.load_ready_view());
         let tasks = Arc::clone(&keitora.tasks);
         let inspector = {
             let (tasks, state) = (Arc::clone(&tasks), state.clone());
@@ -712,6 +716,33 @@ impl BoardView {
                 crate::toast::error(cx, format!("Could not open the PR of #{id}: {e}"));
             }
         }
+    }
+
+    /// The Ready lane's sort menu rows as they are now.
+    pub fn ready_menu(&self) -> Vec<MenuRow<ReadyMenuItem>> {
+        ready_menu_rows(self.store.ready_view(), &self.store.ready_choices())
+    }
+
+    /// A pick in the Ready lane's sort menu: a sort, or a status to show or hide. The
+    /// view is kept in the state file.
+    pub fn pick_ready_item(&mut self, item: ReadyMenuItem, cx: &mut Context<Self>) {
+        let mut view = self.store.ready_view().clone();
+        match item {
+            ReadyMenuItem::Sort(sort) => view.sort = sort,
+            ReadyMenuItem::Status(i) => {
+                let choices = self.store.ready_choices();
+                let Some(status) = choices.get(i) else {
+                    return;
+                };
+                view.hidden = toggle_status(&view.hidden, status);
+            }
+            ReadyMenuItem::NoCards => return,
+        }
+        if let Err(e) = self.state.save_ready_view(&view) {
+            eprintln!("keitora-app: could not save the board state: {e}");
+        }
+        let ch = self.store.set_ready_view(view);
+        self.sync(ch, cx);
     }
 
     /// The Open lane's backlog toggle: show the backlog cards there, or hide them.
@@ -2037,7 +2068,7 @@ impl Render for BoardView {
         });
         let ready_width = *self.ready_width.get_or_insert_with(|| {
             let lane = &self.ready.read(cx).props().lane;
-            if lane.cards.is_empty() {
+            if lane.cards.is_empty() && !lane.filtered() {
                 lane::READY_EMPTY_WIDTH
             } else {
                 side_lane_width(lane, false, &measure)

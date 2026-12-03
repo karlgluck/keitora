@@ -23,17 +23,21 @@ use std::rc::Rc;
 use crate::a11y::labels;
 use crate::board::dispatch_menu::Decision;
 use crate::board::lanes::{DONE_LANE, OPEN_LANE};
+use crate::board::ready_view::ReadyMenuItem;
 use crate::board::tag_filter::filter_tags;
+use crate::menu::{fill, OnPick};
 use gpui_kit::base::{Selectable, TestTextExt};
 use gpui_kit::component::checkbox::Checkbox;
 use gpui_kit::component::input::{Input, InputEvent, InputState};
+use gpui_kit::component::menu::PopupMenu;
 use gpui_kit::component::popover::Popover;
+use gpui_kit::component::tooltip::Tooltip;
 use gpui_kit::component::Sizable;
 use gpui_kit::prelude::*;
 use gpui_kit::{
-    div, px, svg, Anchor, App, Context, Entity, FocusHandle, Focusable, FontWeight, IntoElement,
-    KeyBinding, Render, RenderOnce, Role, ScrollHandle, SharedString, Subscription, TestSupportExt,
-    WeakEntity, Window,
+    anchored, deferred, div, px, svg, Anchor, App, Context, DismissEvent, Div, Entity, FocusHandle,
+    Focusable, FontWeight, IntoElement, KeyBinding, Render, RenderOnce, Role, ScrollHandle,
+    SharedString, Subscription, TestSupportExt, WeakEntity, Window,
 };
 
 use super::card::{
@@ -99,7 +103,9 @@ pub fn side_lane_width(lane: &SideLane, collapsed: bool, m: &dyn Measure) -> f32
     let backlog = lane.backlog.map_or(0.0, |(_, n)| {
         m.width(&backlog_label(n), 9.5, false) + 12.0 + 2.0 + 8.0
     });
-    let header = label.max(status) + 8.0 + chip + filter + backlog + toggle + 8.0;
+    // The Ready lane's 20 px sort button and its gap.
+    let sort = if lane.ready_sort.is_some() { 28.0 } else { 0.0 };
+    let header = label.max(status) + 8.0 + chip + filter + backlog + sort + toggle + 8.0;
     let cards = if collapsed {
         0.0
     } else {
@@ -133,6 +139,7 @@ pub fn width_changed(a: &LaneProps, b: &LaneProps) -> bool {
         || x.tags.is_empty() != y.tags.is_empty()
         || x.selected_tags.len() != y.selected_tags.len()
         || x.backlog.map(|(_, n)| n) != y.backlog.map(|(_, n)| n)
+        || x.ready_sort.is_some() != y.ready_sort.is_some()
         || !same_contents(&x.cards, &y.cards)
 }
 
@@ -184,6 +191,9 @@ pub struct SideLaneView {
     /// The Open lane's tag filter trigger: a keyboard stop (the popover gives the
     /// keyboard back to it on close).
     tag_filter_focus: FocusHandle,
+    /// The Ready lane's sort button: a keyboard stop, and its menu while open.
+    sort_focus: FocusHandle,
+    sort_menu: Option<(Entity<PopupMenu>, Subscription)>,
     #[cfg(any(test, feature = "perf"))]
     renders: u64,
 }
@@ -238,6 +248,8 @@ impl SideLaneView {
             toggle_focus: cx.focus_handle().tab_stop(true),
             backlog_focus: cx.focus_handle().tab_stop(true),
             tag_filter_focus: cx.focus_handle().tab_stop(true),
+            sort_focus: cx.focus_handle().tab_stop(true),
+            sort_menu: None,
             #[cfg(any(test, feature = "perf"))]
             renders: 0,
         }
@@ -305,6 +317,95 @@ impl SideLaneView {
             s.input.update(cx, |i, cx| i.set_value("", window, cx));
         }
         cx.notify();
+    }
+
+    /// The Ready lane's sort button: its menu (the board's rows) under it. A second press
+    /// closes it.
+    pub fn open_sort_menu(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if self.sort_menu.take().is_some() {
+            cx.notify();
+            return;
+        }
+        let Some(rows) = self.board.upgrade().map(|b| b.read(cx).ready_menu()) else {
+            return;
+        };
+        let board = self.board.clone();
+        let focus = self.sort_focus.clone();
+        let menu = PopupMenu::build(window, cx, move |menu, _, _| {
+            let board = board.clone();
+            let on_pick: OnPick<ReadyMenuItem> = Rc::new(move |item, _, cx| {
+                let _ = board.update(cx, |b, cx| b.pick_ready_item(item, cx));
+            });
+            fill(menu.action_context(focus), &rows, on_pick)
+        });
+        menu.focus_handle(cx).focus(window, cx);
+        let sub = cx.subscribe_in(&menu, window, |this, _, _: &DismissEvent, _, cx| {
+            this.sort_menu = None;
+            cx.notify();
+        });
+        self.sort_menu = Some((menu, sub));
+        cx.notify();
+    }
+
+    /// Whether the Ready lane's sort menu is open.
+    #[cfg(test)]
+    pub fn sort_menu_open(&self) -> bool {
+        self.sort_menu.is_some()
+    }
+
+    /// The Ready lane's sort button (`ReadyViewMenu.tsx`): its title names the sort and
+    /// how many statuses are hidden, and it reads as a filter in use while any is.
+    fn sort_button(&self, b: &'static BoardColors, cx: &mut Context<Self>) -> Option<Div> {
+        let (title, filtering) = self.props.lane.ready_sort.clone()?;
+        let menu = self.sort_menu.as_ref().map(|(m, _)| m.clone());
+        let open = menu.is_some();
+        let popup = menu.map(|menu| {
+            div().absolute().top(px(20.)).right_0().child(
+                deferred(
+                    anchored()
+                        .snap_to_window_with_margin(px(8.))
+                        .child(div().mt(px(2.)).child(menu)),
+                )
+                .with_priority(1),
+            )
+        });
+        let tip = title.clone();
+        let button = div()
+            .id(ids::BOARD_READY_SORT)
+            .role(Role::Button)
+            .aria_label(title)
+            .aria_expanded(open)
+            .flex()
+            .items_center()
+            .justify_center()
+            .size(px(20.))
+            .rounded(px(4.))
+            .cursor_pointer()
+            .when(open, |d| d.bg(b.bg3))
+            .hover(|s| s.bg(b.bg3))
+            .tooltip(move |w, cx| Tooltip::new(tip.clone()).build(w, cx))
+            .on_click(cx.listener(|this, _, window, cx| {
+                cx.stop_propagation();
+                this.open_sort_menu(window, cx);
+            }))
+            .child(
+                svg()
+                    .path(icon("arrow-down-up"))
+                    .size(px(13.))
+                    .text_color(if filtering { b.accent_text } else { b.tx3 }),
+            )
+            .test_support();
+        Some(
+            div()
+                .relative()
+                .flex_none()
+                .child(crate::a11y::tab_stop(
+                    button,
+                    &self.sort_focus,
+                    b.accent_text,
+                ))
+                .children(popup),
+        )
     }
 
     /// Close the filter if it is open (the keyboard is leaving the board).
@@ -618,6 +719,7 @@ impl Render for SideLaneView {
         }
         let b = &RailTheme::of(cx).derived().board;
         let filter = self.tag_filter(b, cx);
+        let sort = self.sort_button(b, cx);
         let lane = &self.props.lane;
         let is_collapsed = self.props.collapsed == Some(true);
         let toggle_focus = self.toggle_focus.clone();
@@ -732,6 +834,7 @@ impl Render for SideLaneView {
             )
             .children(backlog)
             .children(filter)
+            .children(sort)
             .child(super::count_chip(lane.count, b))
             .children(toggle);
         // Open and Ready are drop targets: their bodies show the decision while a card is

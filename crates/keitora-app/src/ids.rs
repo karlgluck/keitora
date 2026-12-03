@@ -257,6 +257,8 @@ pub const BOARD_NEW: &str = "board-new";
 pub const BOARD_DONE_TOGGLE: &str = "board-done-toggle";
 /// The Open lane's backlog toggle.
 pub const BOARD_BACKLOG_TOGGLE: &str = "board-backlog-toggle";
+/// The Ready lane's sort and status filter button.
+pub const BOARD_READY_SORT: &str = "board-ready-sort";
 /// The lifted copy of a dragged card.
 pub const CARD_DRAG_PREVIEW: &str = "card-drag-preview";
 /// The Open lane's tag filter: its trigger (the popover's id), the search field's

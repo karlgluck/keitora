@@ -1232,8 +1232,8 @@ fn the_arrows_move_nothing_unless_the_region_itself_has_the_keyboard(cx: &mut Te
         r.cards_focused(cx),
         "a click on a card gives the region the keyboard"
     );
-    // Inside the region the backlog toggle comes first, then the tag filter, then the
-    // Done lane's toggle.
+    // Inside the region the backlog toggle comes first, then the tag filter, the Ready
+    // lane's sort button, then the Done lane's toggle.
     r.press(cx, "tab");
     assert_eq!(
         r.snapshot(cx, ids::BOARD_BACKLOG_TOGGLE).focused(),
@@ -1241,6 +1241,8 @@ fn the_arrows_move_nothing_unless_the_region_itself_has_the_keyboard(cx: &mut Te
     );
     r.press(cx, "tab");
     assert_eq!(r.snapshot(cx, ids::TAG_FILTER_BUTTON).focused(), Some(true));
+    r.press(cx, "tab");
+    assert_eq!(r.snapshot(cx, ids::BOARD_READY_SORT).focused(), Some(true));
     r.press(cx, "tab");
     assert_eq!(r.snapshot(cx, ids::BOARD_DONE_TOGGLE).focused(), Some(true));
     assert!(!r.cards_focused(cx));

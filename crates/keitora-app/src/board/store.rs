@@ -40,6 +40,7 @@ use crate::board::lanes::{
     build_lanes, is_side_lane, lane_status_text, row_status_text, Lane, LaneKind, DONE_LANE,
     OPEN_LANE, READY_LANE,
 };
+use crate::board::ready_view::{apply_ready_view, status_choices, ReadyView};
 use crate::board::store::task_cache::{tasks_for_project, TaskCache};
 use crate::board::tag_filter::{active_selection, available_tags, filter_tasks_by_tags};
 use keitora_surfaces::card_state::{card_states, sent_ids, CardState as Shown};
@@ -103,6 +104,8 @@ pub struct SideLane {
     pub selected_tags: Rc<[String]>,
     /// Open only: the backlog toggle, on or off, and how many backlog cards there are.
     pub backlog: Option<(bool, usize)>,
+    /// Ready only: the sort button's title, and whether it hides any status.
+    pub ready_sort: Option<(SharedString, bool)>,
 }
 
 impl Default for SideLane {
@@ -118,6 +121,7 @@ impl Default for SideLane {
             tags: Rc::new([]),
             selected_tags: Rc::new([]),
             backlog: None,
+            ready_sort: None,
         }
     }
 }
@@ -134,13 +138,14 @@ impl PartialEq for SideLane {
             && self.tags == o.tags
             && self.selected_tags == o.selected_tags
             && self.backlog == o.backlog
+            && self.ready_sort == o.ready_sort
     }
 }
 
 impl SideLane {
-    /// The tag filter narrows the lane.
+    /// The tag filter (Open) or the status filter (Ready) narrows the lane.
     pub fn filtered(&self) -> bool {
-        !self.selected_tags.is_empty()
+        !self.selected_tags.is_empty() || self.ready_sort.as_ref().is_some_and(|(_, on)| *on)
     }
 }
 
@@ -264,6 +269,8 @@ pub struct BoardStore {
     selected: Option<i64>,
     show_done: bool,
     show_backlog: bool,
+    /// How the Ready lane sorts and filters its cards.
+    ready_view: ReadyView,
     done_collapsed: bool,
     /// The Open lane's selected tags (as chosen; pruned to the tags present).
     filter: Vec<String>,
@@ -544,6 +551,31 @@ impl BoardStore {
             board: true,
             ..BoardChanges::default()
         }
+    }
+
+    /// How the Ready lane sorts and filters its cards.
+    pub fn ready_view(&self) -> &ReadyView {
+        &self.ready_view
+    }
+
+    /// Sort and filter the Ready lane by `view`.
+    pub fn set_ready_view(&mut self, view: ReadyView) -> BoardChanges {
+        if self.ready_view == view {
+            return BoardChanges::default();
+        }
+        self.ready_view = view;
+        self.recompute()
+    }
+
+    /// The statuses the Ready lane's Show list offers: every one a Ready card has, plus
+    /// every hidden one.
+    pub fn ready_choices(&self) -> Vec<String> {
+        let ready = self
+            .tasks
+            .iter()
+            .filter(|t| t.status == TaskStatus::Ready)
+            .map(|t| &t.task);
+        status_choices(ready, &self.ready_view.hidden)
     }
 
     /// Show the backlog in the Open lane, or hide it.
@@ -1041,21 +1073,33 @@ impl BoardStore {
                         // The toggle is the fork's dispatch workflow's.
                         backlog: (!self.workflow_off)
                             .then_some((self.show_backlog, self.backlog.len())),
+                        ready_sort: None,
                     });
                 }
                 // Without the workflow, Ready shows only while it holds cards, so they
                 // can be moved out.
                 LaneKind::Ready if self.workflow_off && lane.count == 0 => {}
                 LaneKind::Ready => {
+                    // The sort and status filter; the chip counts what shows.
+                    let view = &self.ready_view;
+                    let shown = apply_ready_view(&lane.tasks, view);
                     let last = self.ready.as_ref();
+                    let title = view.title();
                     ready = Some(SideLane {
                         key: text(last.map(|l| &l.key), &lane.key),
                         label: text(last.map(|l| &l.label), &lane.label),
                         status: text(last.map(|l| &l.status), &lane_status_text(lane)),
-                        count: lane.count,
-                        cards: cards(lane, &lane.tasks, last.map(|l| &l.cards)),
+                        count: shown.len(),
+                        cards: cards(lane, &shown, last.map(|l| &l.cards)),
                         decision: decision(&lane.key),
                         over: over(&lane.key),
+                        ready_sort: Some((
+                            text(
+                                last.and_then(|l| l.ready_sort.as_ref()).map(|(t, _)| t),
+                                &title,
+                            ),
+                            view.filtering(),
+                        )),
                         ..SideLane::default()
                     });
                 }
@@ -1320,6 +1364,57 @@ mod tests {
         // Nothing to watch: nothing to look up.
         let mut idle = loaded("proj", vec![task(1, TaskStatus::Open, None)]);
         assert_eq!(idle.pr_lookup(t0), None);
+    }
+
+    /// The Ready lane follows its view: hidden statuses are left out (the chip counts
+    /// what shows), and "by status" orders the rest by what each card waits on.
+    #[test]
+    fn the_ready_lane_sorts_and_filters_by_status() {
+        use crate::board::ready_view::{ReadySort, NO_STATUS};
+        let mut none = task(3, TaskStatus::Ready, None);
+        none.task.last_worktree = Some("alpha".into());
+        let mut s = loaded(
+            "proj",
+            vec![
+                ready_task(1, "merge", PR1),
+                ready_task(2, "planning", PR1),
+                none,
+            ],
+        );
+        let ids = |s: &BoardStore| -> Vec<i64> {
+            s.ready_lane().unwrap().cards.iter().map(|c| c.id).collect()
+        };
+        let before = ids(&s);
+        let lane = s.ready_lane().unwrap();
+        assert_eq!(
+            lane.ready_sort,
+            Some(("Sort Ready: Priority".into(), false))
+        );
+        assert_eq!(s.ready_choices(), ["planning", "merge", NO_STATUS]);
+        s.set_ready_view(ReadyView {
+            sort: ReadySort::Status,
+            hidden: vec![],
+        });
+        assert_eq!(ids(&s), [2, 1, 3]);
+        let ch = s.set_ready_view(ReadyView {
+            sort: ReadySort::Status,
+            hidden: vec!["merge".into()],
+        });
+        assert!(ch.ready);
+        let lane = s.ready_lane().unwrap();
+        assert_eq!(ids(&s), [2, 3]);
+        assert_eq!(lane.count, 2);
+        assert!(lane.filtered());
+        assert_eq!(
+            lane.ready_sort,
+            Some(("Sort Ready: By status · 1 status hidden".into(), true))
+        );
+        // The hidden status stays listed, so it can be turned back on.
+        assert_eq!(s.ready_choices(), ["planning", "merge", NO_STATUS]);
+        s.set_ready_view(ReadyView::default());
+        assert_eq!(ids(&s), before);
+        // Only the Ready lane has the button.
+        assert_eq!(s.open_lane().unwrap().ready_sort, None);
     }
 
     #[test]

@@ -8,7 +8,8 @@
 //! the terminal's history window (`"terminal.snapshot_history_rows"`) and whether the app
 //! checks for its own updates in the background (`"updates.auto_check"`); and whether the
 //! per-worktree sticky notes are on (`"sticky_notes.enabled"`); and how the rail lists
-//! worktrees (`"rail.emoji"`, `"rail.worktree_sort"`, `"rail.hidden_emoji"`). Nothing else
+//! worktrees (`"rail.emoji"`, `"rail.worktree_sort"`, `"rail.hidden_emoji"`); and how the
+//! board's Ready column sorts and filters its cards (`"board.ready_view"`). Nothing else
 //! goes here (a project's worktree order and emoji live on its registry entry): the project order belongs to the backend. Each save rewrites only its own key and
 //! keeps the others.
 //!
@@ -16,6 +17,7 @@
 
 use std::path::{Path, PathBuf};
 
+use crate::board::ready_view::ReadyView;
 use crate::rail::expand::is_stored_expanded;
 use crate::rail::worktree_order::{clean_hidden, RailViewPrefs, WorktreeSort};
 use crate::shell::window_state::rules::SavedWindow;
@@ -34,6 +36,8 @@ pub const THEME_KEY: &str = "theme";
 pub const SHOW_DONE_KEY: &str = "boardShowDone";
 /// The board's Open-lane backlog toggle.
 pub const SHOW_BACKLOG_KEY: &str = "boardShowBacklog";
+/// The board's Ready column view: its sort and hidden statuses (`ReadyView::to_json`).
+pub const READY_VIEW_KEY: &str = "board.ready_view";
 /// The task inspector collapsed (React's `keitora:inspectorCollapsed`).
 pub const INSPECTOR_COLLAPSED_KEY: &str = "inspectorCollapsed";
 /// The window's saved state (`crate::shell::window_state::rules::SavedWindow`).
@@ -219,6 +223,19 @@ impl StateFile {
     /// Store whether the app checks for its own updates (the settings drawer's toggle).
     pub fn save_auto_check(&self, on: bool) -> std::io::Result<()> {
         self.save_key(AUTO_CHECK_KEY, serde_json::json!(on))
+    }
+
+    /// The Ready column's stored view; priority order with nothing hidden when nothing
+    /// valid is stored.
+    pub fn load_ready_view(&self) -> ReadyView {
+        self.read_value()
+            .and_then(|v| v.get(READY_VIEW_KEY).and_then(ReadyView::from_json))
+            .unwrap_or_default()
+    }
+
+    /// Store the Ready column's view.
+    pub fn save_ready_view(&self, view: &ReadyView) -> std::io::Result<()> {
+        self.save_key(READY_VIEW_KEY, view.to_json())
     }
 
     /// The board's stored "show done"; off when nothing valid is stored.
@@ -437,6 +454,28 @@ pub mod tests {
         assert!(!f.load_show_backlog(), "the backlog toggle is its own key");
         f.save_show_backlog(true).unwrap();
         assert!(f.load_show_backlog());
+    }
+
+    #[test]
+    fn the_ready_view_round_trips_and_a_malformed_one_reads_as_the_default() {
+        use crate::board::ready_view::ReadySort;
+        let dir = TempDir::new("ready-view");
+        let f = StateFile::at(dir.file());
+        assert_eq!(f.load_ready_view(), ReadyView::default(), "nothing stored");
+        f.save_show_done(true).unwrap();
+        let v = ReadyView {
+            sort: ReadySort::Status,
+            hidden: vec!["merge".into()],
+        };
+        f.save_ready_view(&v).unwrap();
+        assert_eq!(f.load_ready_view(), v);
+        assert!(f.load_show_done(), "saving it keeps the other keys");
+        std::fs::write(
+            dir.file(),
+            r#"{"board.ready_view": {"sort": "alpha", "hidden": []}}"#,
+        )
+        .unwrap();
+        assert_eq!(f.load_ready_view(), ReadyView::default());
     }
 
     // The history window is read from its own key, clamped, and defaults to 500
