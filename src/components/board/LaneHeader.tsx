@@ -95,7 +95,8 @@ export function LaneHeader({
   collapsed: boolean;
   /** Called when the user clicks the collapse toggle (Done + empty-offline lanes). */
   onToggleCollapse?: () => void;
-  /** Optional control rendered just before the count chip (the Open lane's tag filter). */
+  /** Optional control rendered just before the count chip (the Open lane's tag filter,
+   *  the Ready lane's sort and status filter). */
   filterSlot?: ReactNode;
   /** When set, the count chip shows this instead of `lane.count` (filtered view). */
   filteredCount?: number;
