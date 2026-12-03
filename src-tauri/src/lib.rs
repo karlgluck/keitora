@@ -9,6 +9,7 @@ mod agent_switch;
 mod agent_updates;
 mod antigravity_hooks;
 mod antigravity_trust;
+mod auto_title;
 mod backend;
 mod bg_notifier;
 mod cli_install;

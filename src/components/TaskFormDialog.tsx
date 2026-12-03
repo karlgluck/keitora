@@ -1,11 +1,13 @@
 // Reusable task form in a Radix dialog — used for "New task" (NewTaskDialog) and "Edit"
 // (Inspector). Edit also covers the task's dependencies ("Blocked by"), which only
-// exist once the task does. New can also pick the project the task goes to.
+// exist once the task does. New can also pick the project the task goes to. A button by
+// the title asks the user's agent for one, written from the description.
 
 import * as Dialog from "@radix-ui/react-dialog";
+import { Sparkles } from "lucide-react";
 import { useEffect, useId, useState } from "react";
 import { LAYER_MODAL, MODAL_OVERLAY_CLS } from "../lib/layers";
-import { errorMessage, type Priority, parseTags, parseTaskIds } from "../lib/tasks";
+import { errorMessage, type Priority, parseTags, parseTaskIds, suggestTitle } from "../lib/tasks";
 import { TagInput } from "./TagInput";
 
 const PRIORITIES: Priority[] = ["low", "normal", "high", "urgent"];
@@ -55,7 +57,9 @@ export function TaskFormDialog({
   const [prUrl, setPrUrl] = useState(initial?.prUrl ?? "");
   const [blockedBy, setBlockedBy] = useState(formatIds(initial?.blockedBy ?? []));
   const [busy, setBusy] = useState(false);
+  const [titling, setTitling] = useState(false);
   const [err, setErr] = useState<string | null>(null);
+  const titleId = useId();
 
   // Re-seed the form from `initial` each time the dialog opens. useState only
   // reads `initial` on first mount, but this dialog is kept mounted and reused
@@ -73,6 +77,18 @@ export function TaskFormDialog({
     // Re-seed only on open/close transitions, not on every parent re-render
     // (which recreates the inline `initial` object).
   }, [open]);
+
+  const autoTitle = async () => {
+    setTitling(true);
+    setErr(null);
+    try {
+      setTitle(await suggestTitle(description));
+    } catch (e) {
+      setErr(errorMessage(e));
+    } finally {
+      setTitling(false);
+    }
+  };
 
   const submit = async () => {
     if (!title.trim()) {
@@ -127,16 +143,34 @@ export function TaskFormDialog({
         </label>
       )}
 
-      <label className="flex flex-col gap-1.5">
-        <span className={labelText}>Title</span>
+      <div className="flex flex-col gap-1.5">
+        <div className="flex items-center justify-between">
+          <label htmlFor={titleId} className={labelText}>
+            Title
+          </label>
+          <button
+            type="button"
+            onClick={autoTitle}
+            disabled={titling || !description.trim()}
+            title={
+              description.trim()
+                ? "Ask your agent for a title from the description"
+                : "Write a description first"
+            }
+            className="flex items-center gap-1 rounded-chip px-1.5 py-0.5 text-[10.5px] text-accent-text hover:bg-bg-3 disabled:cursor-not-allowed disabled:opacity-40"
+          >
+            <Sparkles size={11} /> {titling ? "Thinking…" : "Auto-title"}
+          </button>
+        </div>
         <input
+          id={titleId}
           className={field}
           value={title}
           onChange={(e) => setTitle(e.target.value)}
           autoFocus
           placeholder="What needs doing?"
         />
-      </label>
+      </div>
 
       <label className="flex flex-col gap-1.5">
         <span className={labelText}>Priority</span>

@@ -311,6 +311,12 @@ export function markMergedDone(id: number): Promise<DoneResult & { park: ParkOut
   return invoke("task_mark_merged_done", { id });
 }
 
+/** Ask the user's agent (Claude or Codex, headlessly) for a title for a task with
+ *  `description`. */
+export function suggestTitle(description: string): Promise<string> {
+  return invoke("task_suggest_title", { description });
+}
+
 /** Update task `id` of `project` (a registry key; omitted = the active project). */
 export function updateTask(id: number, patch: TaskUpdatePatch, project?: string): Promise<void> {
   return invoke("task_update", { id, patch, project: project ?? null });
