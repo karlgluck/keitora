@@ -50,7 +50,7 @@ use gpui_kit::{
 };
 use keitora_surfaces::card_state::CardState as Shown;
 use keitora_surfaces::tasks::{
-    pr_status_line, Pending, PrStatus, Priority, TaskStatus, TaskWithDeps,
+    ready_status, Pending, PrStatus, Priority, StatusTone, TaskStatus, TaskWithDeps,
 };
 
 use super::store::FlyIn;
@@ -184,8 +184,38 @@ pub fn card_state(t: &TaskWithDeps, c: &CardContext, shown: &Shown) -> CardState
 }
 
 /// The state chip's text and its tooltip (`stateChip`): none for an open, blocked or done
-/// card (a blocked one has its own pill, a done one its check).
-pub fn state_chip(shown: &Shown) -> Option<(&'static str, String)> {
+/// card (a blocked one has its own pill, a done one its check). A Ready card's chip names
+/// what it waits on (given its PR's state, `pr`), colored to match: see [`ready_chip`].
+pub fn state_chip(
+    shown: &Shown,
+    pr: Option<&PrStatus>,
+) -> Option<(Cow<'static, str>, String, Option<StatusTone>)> {
+    if let Shown::Ready { from, .. } = shown {
+        let title = match from {
+            Some(w) => format!("paused; dispatching it resumes on @{w} when that is in the pool"),
+            None => "paused until its next step is done".to_string(),
+        };
+        return Some(match ready_chip(shown, pr) {
+            Some((text, tone)) => (text.into(), title, Some(tone)),
+            None => ("ready".into(), title, None),
+        });
+    }
+    let (text, title) = plain_chip(shown)?;
+    Some((text.into(), title, None))
+}
+
+/// A Ready card's chip text and color: its PR's merge state while it waits on Merge, the
+/// `[ci]` build while it waits on CI Playtest, else the step itself; `None` when it waits
+/// on nothing (the chip then just says "ready").
+pub fn ready_chip(shown: &Shown, pr: Option<&PrStatus>) -> Option<(String, StatusTone)> {
+    match shown {
+        Shown::Ready { pending, .. } => ready_status(pending.as_deref(), pr),
+        _ => None,
+    }
+}
+
+/// The chip of a card that isn't Ready: fixed text and its tooltip.
+fn plain_chip(shown: &Shown) -> Option<(&'static str, String)> {
     match shown {
         Shown::Pending {
             reason, failure, ..
@@ -215,15 +245,6 @@ pub fn state_chip(shown: &Shown) -> Option<(&'static str, String)> {
             "backlog",
             "hidden from dispatch; reopen it to work on it".to_string(),
         )),
-        Shown::Ready { from, .. } => Some((
-            "ready",
-            match from {
-                Some(w) => {
-                    format!("paused; dispatching it resumes on @{w} when that is in the pool")
-                }
-                None => "paused until its next step is done".to_string(),
-            },
-        )),
         _ => None,
     }
 }
@@ -240,22 +261,17 @@ pub fn pending_note(shown: &Shown) -> Option<&str> {
 
 /// The line under a card's title: a pending card's [`pending_note`], the branch of a card
 /// in review (what the reviewer looks at), or a Ready card's [`ready_note`].
-pub fn card_note<'a>(
-    t: &'a TaskWithDeps,
-    shown: &'a Shown,
-    pr: Option<&PrStatus>,
-) -> Option<Cow<'a, str>> {
+pub fn card_note<'a>(t: &'a TaskWithDeps, shown: &'a Shown) -> Option<Cow<'a, str>> {
     match shown {
         Shown::Review { .. } => t.branch.as_deref().map(Cow::Borrowed),
-        Shown::Ready { .. } => ready_note(shown, pr).map(|(n, _)| Cow::Owned(n)),
+        Shown::Ready { .. } => ready_note(shown).map(Cow::Owned),
         _ => pending_note(shown).map(Cow::Borrowed),
     }
 }
 
-/// A Ready card's line: what it waits on, the worktree it came from, and its PR's live
-/// state for that wait (Merge or CI Playtest), e.g. "Merge · from @alpha · Tests Failing".
-/// The flag is set when the PR's state needs a human.
-pub fn ready_note(shown: &Shown, pr: Option<&PrStatus>) -> Option<(String, bool)> {
+/// A Ready card's line: what it waits on and the worktree it came from, e.g. "Merge ·
+/// from @alpha". Its PR's live state is in the state chip.
+pub fn ready_note(shown: &Shown) -> Option<String> {
     let Shown::Ready { from, pending } = shown else {
         return None;
     };
@@ -264,12 +280,7 @@ pub fn ready_note(shown: &Shown, pr: Option<&PrStatus>) -> Option<(String, bool)
     if let Some(w) = from {
         parts.push(format!("from @{w}"));
     }
-    let line = pr.and_then(|s| pr_status_line(pending, s));
-    let bad = line.as_ref().is_some_and(|(_, bad)| *bad);
-    if let Some((text, _)) = line {
-        parts.push(text);
-    }
-    Some((parts.join(" · "), bad))
+    Some(parts.join(" · "))
 }
 
 /// The PR a card in review or in Ready links to (a cleared one, `""`, is none).
@@ -278,6 +289,14 @@ fn review_pr<'a>(t: &'a TaskWithDeps, shown: &Shown) -> Option<&'a str> {
         Shown::Review { .. } | Shown::Ready { .. } => t.pr_url.as_deref().filter(|u| !u.is_empty()),
         _ => None,
     }
+}
+
+/// A status tone's place in [`BoardColors::tones`].
+fn tone_index(tone: StatusTone) -> usize {
+    StatusTone::ALL
+        .iter()
+        .position(|t| *t == tone)
+        .unwrap_or(StatusTone::ALL.len() - 1)
 }
 
 /// The badge id kind of a state chip.
@@ -340,12 +359,11 @@ pub struct CardContent {
     pub blocked: Option<SharedString>,
     /// The state chip and its tooltip.
     pub chip: Option<(SharedString, SharedString)>,
+    /// A Ready card's chip color, by what it waits on.
+    pub chip_tone: Option<StatusTone>,
     /// A pending card's note: why it waits, or why its send failed; a card in review's
     /// branch; a Ready card's wait.
     pub note: Option<SharedString>,
-    /// The note says something needs a human (a Ready card's PR is failing or
-    /// conflicted).
-    pub note_bad: bool,
     /// A card in review's PR, opened by its PR button.
     pub pr_url: Option<SharedString>,
     /// The worktree this card was just injected into, and its line ("sent → @wt", while
@@ -382,10 +400,11 @@ impl CardContent {
         let fly = fly_in
             .filter(|_| state.open)
             .map(|w| SharedString::from(format!("sent → @{w}")));
-        let chip: Option<(SharedString, SharedString)> =
-            state_chip(shown).map(|(text, title)| (text.into(), title.into()));
-        let note = card_note(t, shown, pr).map(|n| SharedString::from(n.into_owned()));
-        let note_bad = ready_note(shown, pr).is_some_and(|(_, bad)| bad);
+        let (chip, chip_tone) = match state_chip(shown, pr) {
+            Some((text, title, tone)) => (Some((text.into(), title.into())), tone),
+            None => (None, None),
+        };
+        let note = card_note(t, shown).map(|n| SharedString::from(n.into_owned()));
         let pr_url = review_pr(t, shown).map(|u| SharedString::from(u.to_string()));
         // The one badge a card carries besides the blocked pill: its state chip, or the
         // done check.
@@ -437,8 +456,8 @@ impl CardContent {
                 fly: badge_when(fly.is_some(), "fly"),
             },
             chip,
+            chip_tone,
             note,
-            note_bad,
             pr_url,
             fly_in: fly_in.map(|w| SharedString::from(w.to_string())),
             fly,
@@ -459,7 +478,7 @@ impl CardContent {
     }
 
     /// This content still shows `t` in `state`, its PR in state `pr` (compared without
-    /// allocating, but for a Ready card's line): the recompute reuses it.
+    /// allocating, but for a Ready card's line and chip): the recompute reuses it.
     pub fn matches_with_pr(
         &self,
         t: &TaskWithDeps,
@@ -480,9 +499,23 @@ impl CardContent {
                 .take(MAX_VISIBLE_TAGS)
                 .map(String::as_str))
             && *self.blocked_by == *t.blocked_by
-            && self.note.as_deref() == card_note(t, shown, pr).as_deref()
+            && self.note.as_deref() == card_note(t, shown).as_deref()
+            && self.ready_chip_matches(shown, pr)
             && self.pr_url.as_deref() == review_pr(t, shown)
             && self.fly_in.as_deref() == fly_in
+    }
+
+    /// A Ready card's chip still says what `pr` makes it say (any other card's chip
+    /// follows its shown state alone).
+    fn ready_chip_matches(&self, shown: &Shown, pr: Option<&PrStatus>) -> bool {
+        if !matches!(shown, Shown::Ready { .. }) {
+            return true;
+        }
+        let text = self.chip.as_ref().map(|(text, _)| &**text);
+        match ready_chip(shown, pr) {
+            Some((t, tone)) => text == Some(t.as_str()) && self.chip_tone == Some(tone),
+            None => text == Some("ready") && self.chip_tone.is_none(),
+        }
     }
 
     /// The card's natural width (`w-fit`), full or compact, measured once.
@@ -965,6 +998,8 @@ pub fn task_card(
             (b.urgent, b.blocked_bg, b.urgent.opacity(0.4))
         } else if s.backlog() {
             (b.tx3, b.bg3, b.line)
+        } else if let Some(tone) = c.chip_tone {
+            b.tones[tone_index(tone)]
         } else {
             (b.accent_text, b.accent_dim, b.accent_pill_border)
         };
@@ -1027,11 +1062,7 @@ pub fn task_card(
                 .whitespace_nowrap()
                 .text_size(px(10.))
                 .line_height(px(13.))
-                .text_color(if s.failed() || c.note_bad {
-                    b.urgent
-                } else {
-                    b.tx3
-                })
+                .text_color(if s.failed() { b.urgent } else { b.tx3 })
                 .child(line.clone())
                 .test_support(),
             || line.clone(),
@@ -1674,10 +1705,11 @@ mod tests {
         assert_eq!(&*c.ids.badge, "card-review:4");
         assert_eq!(&*c.ids.pr, "card-pr:4");
         assert_eq!(
-            state_chip(&shown),
+            state_chip(&shown, None),
             Some((
-                "review",
-                "@alpha finished; mark it done once reviewed".into()
+                "review".into(),
+                "@alpha finished; mark it done once reviewed".into(),
+                None
             ))
         );
         assert!(c.matches(&t, s, &shown, None));
@@ -1697,24 +1729,54 @@ mod tests {
     // stateChip
     #[test]
     fn labels_pending_failed_sent_active_and_backlog_cards() {
+        let chip = |s: &Shown| state_chip(s, None).map(|(t, title, _)| (t.into_owned(), title));
         assert_eq!(
-            state_chip(&pending("a", None)),
-            Some(("pending", "@a is busy".to_string()))
+            chip(&pending("a", None)),
+            Some(("pending".into(), "@a is busy".to_string()))
         );
         assert_eq!(
-            state_chip(&pending("a", Some("herdr down"))),
-            Some(("send failed", "herdr down".to_string()))
+            chip(&pending("a", Some("herdr down"))),
+            Some(("send failed".into(), "herdr down".to_string()))
         );
-        assert_eq!(state_chip(&sent("a")).unwrap().0, "sent ✓");
+        assert_eq!(chip(&sent("a")).unwrap().0, "sent ✓");
         assert_eq!(
-            state_chip(&Shown::Active {
+            chip(&Shown::Active {
                 worktree: Some("a".into())
             }),
-            Some(("active", "claimed by @a".to_string()))
+            Some(("active".into(), "claimed by @a".to_string()))
         );
-        assert_eq!(state_chip(&Shown::Backlog).unwrap().0, "backlog");
-        assert_eq!(state_chip(&Shown::Open), None);
-        assert_eq!(state_chip(&Shown::Done), None);
+        assert_eq!(chip(&Shown::Backlog).unwrap().0, "backlog");
+        assert_eq!(chip(&Shown::Open), None);
+        assert_eq!(chip(&Shown::Done), None);
+    }
+
+    /// A Ready card's chip names what it waits on in that step's color; waiting on Merge,
+    /// its PR's live state takes the step's place.
+    #[test]
+    fn a_ready_card_chip_names_and_colors_what_it_waits_on() {
+        let ready = |pending: Option<&str>| Shown::Ready {
+            from: None,
+            pending: pending.map(str::to_string),
+        };
+        assert_eq!(
+            state_chip(&ready(Some("editor_playtest")), None),
+            Some((
+                "Editor Playtest".into(),
+                "paused until its next step is done".into(),
+                Some(StatusTone::Blue)
+            ))
+        );
+        let queued = PrStatus {
+            url: "u".into(),
+            merge: "queued".into(),
+            ci: "no_ci_push".into(),
+        };
+        let (text, _, tone) = state_chip(&ready(Some("merge")), Some(&queued)).unwrap();
+        assert_eq!((&*text, tone), ("Queued", Some(StatusTone::Orange)));
+        let (text, _, tone) = state_chip(&ready(None), None).unwrap();
+        assert_eq!((&*text, tone), ("ready", None));
+        assert_eq!(tone_index(StatusTone::Green), 0);
+        assert_eq!(tone_index(StatusTone::Gray), 6);
     }
 
     #[test]

@@ -1191,7 +1191,7 @@ pub fn board_inputs(
 mod tests {
     use super::*;
     use crate::board::card::Phase;
-    use keitora_surfaces::tasks::{Priority, Task};
+    use keitora_surfaces::tasks::{Priority, StatusTone, Task};
 
     fn session(project: &str, wt: &str, state: SessionState) -> WorktreeSession {
         serde_json::from_value(serde_json::json!({
@@ -1325,16 +1325,18 @@ mod tests {
     #[test]
     fn a_looked_up_pr_shows_on_its_ready_card() {
         let mut s = loaded("proj", vec![ready_task(1, "merge", PR1)]);
-        assert_eq!(s.content(1).note.as_deref(), Some("Merge · from @alpha"));
+        let c = s.content(1);
+        assert_eq!(c.note.as_deref(), Some("Merge · from @alpha"));
+        assert_eq!(c.chip.as_ref().map(|(t, _)| &**t), Some("Merge"));
+        assert_eq!(c.chip_tone, Some(StatusTone::Green));
         let urls = [PR1.to_string()];
         let ch = s.set_pr_statuses(&urls, vec![pr(PR1, "tests_failing", "no_ci_push")]);
         assert!(ch.ready);
+        // The PR's state takes the step's place in the chip, in its color.
         let c = s.content(1);
-        assert_eq!(
-            c.note.as_deref(),
-            Some("Merge · from @alpha · Tests Failing")
-        );
-        assert!(c.note_bad);
+        assert_eq!(c.note.as_deref(), Some("Merge · from @alpha"));
+        assert_eq!(c.chip.as_ref().map(|(t, _)| &**t), Some("Tests Failing"));
+        assert_eq!(c.chip_tone, Some(StatusTone::Red));
         // The same state again changes nothing.
         let again = s.set_pr_statuses(&urls, vec![pr(PR1, "tests_failing", "no_ci_push")]);
         assert!(again.is_empty());

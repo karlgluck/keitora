@@ -159,39 +159,87 @@ pub struct PrStatus {
     pub ci: String,
 }
 
-/// The PR state a Ready card shows for what it waits on: the merge state while it waits
-/// on Merge, the `[ci]` build while it waits on CI Playtest, else nothing. The flag is
-/// set when the state needs a human (conflicted, failing, closed).
-pub fn pr_status_line(pending: Option<Pending>, status: &PrStatus) -> Option<(String, bool)> {
-    match pending? {
-        Pending::Merge => {
-            let m = status.merge.as_str();
-            let text = match m {
-                "merged" => "Merged",
-                "closed" => "Closed",
-                "queued" => "Queued",
-                "conflicted" => "Conflicted",
-                "tests_failing" => "Tests Failing",
-                "tests_running" => "Tests Running",
-                "ready_to_merge" => "Ready to Merge",
-                other => other,
-            };
-            let bad = matches!(m, "conflicted" | "tests_failing" | "closed");
-            Some((text.to_string(), bad))
+/// A Ready card's status color. The names follow GitHub's status pills (open green,
+/// merged purple, queued orange, failing red, running yellow, draft gray).
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub enum StatusTone {
+    Green,
+    Purple,
+    Orange,
+    Red,
+    Yellow,
+    Blue,
+    Gray,
+}
+
+impl StatusTone {
+    pub const ALL: [StatusTone; 7] = [
+        StatusTone::Green,
+        StatusTone::Purple,
+        StatusTone::Orange,
+        StatusTone::Red,
+        StatusTone::Yellow,
+        StatusTone::Blue,
+        StatusTone::Gray,
+    ];
+}
+
+impl Pending {
+    /// Its color before any PR state refines it: not moving is gray, in progress is
+    /// yellow, an open PR awaiting merge is green, a local playtest is blue, and a run
+    /// queued for a quiet machine is orange like a merge queue.
+    pub fn tone(self) -> StatusTone {
+        match self {
+            Pending::Planning | Pending::Unblocking => StatusTone::Gray,
+            Pending::Implementation | Pending::CiPlaytest => StatusTone::Yellow,
+            Pending::Merge => StatusTone::Green,
+            Pending::EditorPlaytest => StatusTone::Blue,
+            Pending::QuietMachine => StatusTone::Orange,
         }
-        Pending::CiPlaytest => {
-            let c = status.ci.as_str();
-            let text = match c {
-                "building" => "Building",
-                "build_available" => "Build Available",
-                "build_failed" => "Build Failed",
-                "no_ci_push" => "No [ci] push",
-                other => other,
-            };
-            Some((text.to_string(), c == "build_failed"))
-        }
-        _ => None,
     }
+}
+
+/// A PR's merge state as the board shows it, and its color.
+fn merge_status(m: &str) -> (&str, StatusTone) {
+    match m {
+        "merged" => ("Merged", StatusTone::Purple),
+        "closed" => ("Closed", StatusTone::Red),
+        "queued" => ("Queued", StatusTone::Orange),
+        "conflicted" => ("Conflicted", StatusTone::Red),
+        "tests_failing" => ("Tests Failing", StatusTone::Red),
+        "tests_running" => ("Tests Running", StatusTone::Yellow),
+        "ready_to_merge" => ("Ready to Merge", StatusTone::Green),
+        other => (other, StatusTone::Gray),
+    }
+}
+
+/// A PR's latest `[ci]` build as the board shows it, and its color.
+fn ci_status(c: &str) -> (&str, StatusTone) {
+    match c {
+        "building" => ("Building", StatusTone::Yellow),
+        "build_available" => ("Build Available", StatusTone::Green),
+        "build_failed" => ("Build Failed", StatusTone::Red),
+        "no_ci_push" => ("No [ci] push", StatusTone::Gray),
+        other => (other, StatusTone::Gray),
+    }
+}
+
+/// What a Ready card's status chip says and its color: the PR's merge state while it waits
+/// on Merge, the `[ci]` build while it waits on CI Playtest, else the step itself (an
+/// unknown spelling as written, in gray). `None` when it waits on nothing.
+pub fn ready_status(
+    pending: Option<&str>,
+    status: Option<&PrStatus>,
+) -> Option<(String, StatusTone)> {
+    let raw = pending.filter(|p| !p.is_empty())?;
+    let step = Pending::parse(raw);
+    let (text, tone) = match (step, status) {
+        (Some(Pending::Merge), Some(s)) => merge_status(&s.merge),
+        (Some(Pending::CiPlaytest), Some(s)) => ci_status(&s.ci),
+        (Some(p), _) => (p.label(), p.tone()),
+        (None, _) => (raw, StatusTone::Gray),
+    };
+    Some((text.to_string(), tone))
 }
 
 /// The PR URLs whose state the board follows: Ready tasks waiting on Merge or CI Playtest
@@ -601,23 +649,49 @@ mod tests {
         }
     }
 
+    fn status(pending: Option<&str>, s: Option<&PrStatus>) -> Option<(String, StatusTone)> {
+        ready_status(pending, s)
+    }
+
+    fn shows(text: &str, tone: StatusTone) -> Option<(String, StatusTone)> {
+        Some((text.to_string(), tone))
+    }
+
     #[test]
-    fn a_ready_card_shows_the_pr_state_for_what_it_waits_on() {
-        let s = pr("conflicted", "build_available");
+    fn a_ready_card_colors_the_merge_state_like_github_while_waiting_on_merge() {
+        use StatusTone::*;
+        let m = |merge: &str| status(Some("merge"), Some(&pr(merge, "no_ci_push")));
+        assert_eq!(m("merged"), shows("Merged", Purple));
+        assert_eq!(m("queued"), shows("Queued", Orange));
+        assert_eq!(m("conflicted"), shows("Conflicted", Red));
+        assert_eq!(m("tests_failing").unwrap().1, Red);
+        assert_eq!(m("closed").unwrap().1, Red);
+        assert_eq!(m("tests_running").unwrap().1, Yellow);
+        assert_eq!(m("ready_to_merge"), shows("Ready to Merge", Green));
+    }
+
+    #[test]
+    fn a_ready_card_colors_the_ci_build_while_waiting_on_ci_playtest() {
+        use StatusTone::*;
+        let c = |merge: &str, ci: &str| status(Some("ci_playtest"), Some(&pr(merge, ci)));
+        assert_eq!(c("tests_running", "building"), shows("Building", Yellow));
+        assert_eq!(c("ready_to_merge", "build_available").unwrap().1, Green);
+        assert_eq!(c("tests_failing", "build_failed").unwrap().1, Red);
+    }
+
+    #[test]
+    fn a_ready_card_colors_the_step_itself_otherwise() {
+        use StatusTone::*;
+        let merged = pr("merged", "no_ci_push");
         assert_eq!(
-            pr_status_line(Some(Pending::Merge), &s),
-            Some(("Conflicted".to_string(), true))
+            status(Some("editor_playtest"), Some(&merged)),
+            shows("Editor Playtest", Blue)
         );
-        assert_eq!(
-            pr_status_line(Some(Pending::CiPlaytest), &s),
-            Some(("Build Available".to_string(), false))
-        );
-        assert_eq!(pr_status_line(Some(Pending::Planning), &s), None);
-        assert_eq!(pr_status_line(None, &s), None);
-        assert_eq!(
-            pr_status_line(Some(Pending::Merge), &pr("ready_to_merge", "x")),
-            Some(("Ready to Merge".to_string(), false))
-        );
+        assert_eq!(status(Some("unblocking"), None), shows("Unblocking", Gray));
+        assert_eq!(status(Some("merge"), None), shows("Merge", Green));
+        assert_eq!(status(Some("later"), None), shows("later", Gray));
+        assert_eq!(status(None, Some(&merged)), None);
+        assert_eq!(status(Some(""), None), None);
     }
 
     #[test]
