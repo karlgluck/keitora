@@ -168,6 +168,26 @@ impl Tasks for Demo {
         self.act(Action::TaskMarkDone { id }, move |st| st.mark_done(id))
     }
 
+    /// The mock's agent titles a task with its description's first line, cleaned as a
+    /// real reply is.
+    fn task_suggest_title(&self, description: &str) -> BackendFuture<String> {
+        let description = description.to_string();
+        self.act(
+            Action::TaskSuggestTitle {
+                description: description.clone(),
+            },
+            move |_| {
+                if description.trim().is_empty() {
+                    return Err(BackendError::Invalid(
+                        keitora_core::auto_title::NO_DESCRIPTION.into(),
+                    ));
+                }
+                keitora_core::auto_title::clean_title(&description)
+                    .ok_or_else(|| BackendError::Failed("the agent gave no title".into()))
+            },
+        )
+    }
+
     fn task_mark_merged_done(&self, id: i64) -> BackendFuture<MergedDoneResult> {
         self.act(Action::TaskMarkMergedDone { id }, move |st| {
             st.mark_merged_done(id)

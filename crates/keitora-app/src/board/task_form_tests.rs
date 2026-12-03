@@ -497,3 +497,33 @@ fn a_project_menu_s_new_task_opens_the_form_on_that_project(cx: &mut TestAppCont
         "the task that went elsewhere is toasted"
     );
 }
+
+#[gpui::test]
+fn auto_title_writes_the_title_from_the_description(cx: &mut TestAppContext) {
+    use crate::dialog::task_form::{AUTO_TITLE, AUTO_TITLE_BUSY};
+    let r = open(cx, View::Board);
+    r.new_form(cx);
+    assert!(r.shows_text(cx, AUTO_TITLE));
+    r.mock.clear_log();
+    // Off until the description has text.
+    r.click(cx, ids::TASK_FORM_AUTO_TITLE);
+    assert_eq!(r.actions(), []);
+    r.click(cx, ids::TASK_FORM_DESCRIPTION);
+    r.type_text(cx, "Fix the login bug.");
+    r.press(cx, "enter");
+    r.type_text(cx, "It drops the session.");
+    r.click(cx, ids::TASK_FORM_AUTO_TITLE);
+    assert!(!r.shows_text(cx, AUTO_TITLE_BUSY), "settled");
+    assert_eq!(
+        r.actions(),
+        [Action::TaskSuggestTitle {
+            description: "Fix the login bug.\nIt drops the session.".into()
+        }]
+    );
+    r.mock.clear_log();
+    r.click(cx, ids::TASK_FORM_SUBMIT);
+    match r.actions().as_slice() {
+        [Action::TaskNew { title, .. }] => assert_eq!(title, "Fix the login bug"),
+        a => panic!("{a:?}"),
+    }
+}

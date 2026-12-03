@@ -4,7 +4,8 @@
 //! read from its own board when it is picked. Title (with the focus), Priority (a select), Tags (a comma-separated field
 //! with the project's tags offered under it, `TagInput.tsx`), PR (the task's pull request),
 //! Blocked by (edit only: the ids of the tasks this one depends on) and Description
-//! (several lines).
+//! (several lines). Auto-title, by the Title, asks the user's agent for a title written
+//! from the description (off until the description has text).
 //!
 //! A new task with a PR is created, then given its PR. An edit saves the fields, the tags
 //! and the PR only when they changed, then the dependency edges
@@ -47,7 +48,8 @@ use keitora_surfaces::tasks::{Priority, TaskUpdatePatch};
 use keitora_surfaces::{BackendError, Tasks};
 
 use super::frame::{
-    error_line, footer, frame, on, section_label, Button, Frame, Tone, CARD_RADIUS, CHIP_RADIUS,
+    error_line, footer, frame, on, section_label, Button, Frame, Size, Tone, CARD_RADIUS,
+    CHIP_RADIUS,
 };
 use super::{Ctl, Host, Keys, Reply};
 use crate::assets::{MONO_FONT, UI_FONT};
@@ -57,6 +59,9 @@ use crate::theme::{hsla, RailTheme};
 
 /// React's width.
 pub const WIDTH: f32 = 460.;
+/// The Auto-title button's label, and while the agent writes.
+pub const AUTO_TITLE: &str = "Auto-title";
+pub const AUTO_TITLE_BUSY: &str = "Thinking…";
 /// The tag list's width: the field's (the dialog's less its padding).
 const LIST_WIDTH: f32 = WIDTH - 40.;
 
@@ -197,6 +202,8 @@ pub struct Form {
     list_open: bool,
     highlight: Option<usize>,
     busy: bool,
+    /// The agent is writing a title.
+    titling: bool,
     err: Option<SharedString>,
     tasks: Arc<dyn Tasks>,
     reply: Reply<Saved>,
@@ -293,7 +300,15 @@ impl Form {
                 .placeholder("https://github.com/owner/repo/pull/1")
                 .default_value(pr_url)
         });
-        let mut subs = vec![cx.subscribe(&tags, |f, _, ev: &InputEvent, cx| f.tags_event(ev, cx))];
+        let mut subs = vec![
+            cx.subscribe(&tags, |f, _, ev: &InputEvent, cx| f.tags_event(ev, cx)),
+            // Auto-title follows whether the description has text.
+            cx.subscribe(&description, |_, _, ev: &InputEvent, cx| {
+                if matches!(ev, InputEvent::Change) {
+                    cx.notify();
+                }
+            }),
+        ];
         let picking = target.map(|t| {
             let index = t.projects.iter().position(|p| *p == t.project);
             let items = SearchableVec::new(
@@ -334,6 +349,7 @@ impl Form {
             list_open: false,
             highlight: None,
             busy: false,
+            titling: false,
             err: None,
             tasks,
             reply,
@@ -484,6 +500,33 @@ impl Form {
         };
         self.pick(&tag, window, cx);
         true
+    }
+
+    /// Ask the user's agent for a title from the description, and put it in the Title.
+    fn auto_title(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let description = self.description.read(cx).value().to_string();
+        if self.titling || description.trim().is_empty() {
+            return;
+        }
+        self.titling = true;
+        self.err = None;
+        cx.notify();
+        let ask = self.tasks.task_suggest_title(&description);
+        let window = window.window_handle();
+        cx.spawn(async move |this, cx| {
+            let result = ask.await;
+            let _ = window.update(cx, |_, window, cx| {
+                let _ = this.update(cx, |f, cx| {
+                    f.titling = false;
+                    match result {
+                        Ok(title) => f.title.update(cx, |t, cx| t.set_value(title, window, cx)),
+                        Err(e) => f.err = Some(e.message().to_string().into()),
+                    }
+                    cx.notify();
+                });
+            });
+        })
+        .detach();
     }
 
     fn submit(&mut self, cx: &mut Context<Self>) {
@@ -712,6 +755,7 @@ impl Render for Form {
                             .test_support(),
                     )
             };
+        let has_description = !self.description.read(cx).value().trim().is_empty();
         let project = self.picking.as_ref().map(|p| {
             field(ids::TASK_FORM_PROJECT)
                 .child(section_label("Project", None, 0., cx))
@@ -726,7 +770,38 @@ impl Render for Form {
             .children(project)
             .child(
                 field(ids::TASK_FORM_TITLE)
-                    .child(section_label("Title", None, 0., cx))
+                    .child(
+                        div()
+                            .flex()
+                            .items_center()
+                            .justify_between()
+                            .child(section_label("Title", None, 0., cx))
+                            .child(
+                                Button::new(
+                                    ids::TASK_FORM_AUTO_TITLE,
+                                    if self.titling {
+                                        AUTO_TITLE_BUSY
+                                    } else {
+                                        AUTO_TITLE
+                                    },
+                                    Tone::Quiet,
+                                )
+                                .size(Size::Compact)
+                                .title(if has_description {
+                                    "Ask your agent for a title from the description"
+                                } else {
+                                    "Write a description first"
+                                })
+                                .disabled(self.titling || !has_description)
+                                .stop(&self.keys, cx)
+                                .on_click({
+                                    let this = this.clone();
+                                    move |window, cx| {
+                                        let _ = this.update(cx, |f, cx| f.auto_title(window, cx));
+                                    }
+                                }),
+                            ),
+                    )
                     .child(Input::new(&self.title)),
             )
             .child(

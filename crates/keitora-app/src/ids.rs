@@ -438,6 +438,7 @@ pub fn inspector_dep(id: i64, nth: usize) -> SharedString {
 /// The New task form's Project field.
 pub const TASK_FORM_PROJECT: &str = "task-form-project";
 pub const TASK_FORM_TITLE: &str = "task-form-title";
+pub const TASK_FORM_AUTO_TITLE: &str = "task-form-auto-title";
 pub const TASK_FORM_PRIORITY: &str = "task-form-priority";
 pub const TASK_FORM_TAGS: &str = "task-form-tags";
 pub const TASK_FORM_TAGS_INPUT: &str = "task-form-tags-input";

@@ -175,6 +175,7 @@ pub enum ActionKind {
     TaskReady,
     TaskMarkDone,
     TaskMarkMergedDone,
+    TaskSuggestTitle,
     TaskAddDep,
     TaskRemoveDep,
     SetWorktreeDispatch,
@@ -315,6 +316,9 @@ pub enum Action {
     },
     TaskMarkMergedDone {
         id: i64,
+    },
+    TaskSuggestTitle {
+        description: String,
     },
     TaskAddDep {
         id: i64,
@@ -499,6 +503,7 @@ impl Action {
             Action::TaskReady { .. } => ActionKind::TaskReady,
             Action::TaskMarkDone { .. } => ActionKind::TaskMarkDone,
             Action::TaskMarkMergedDone { .. } => ActionKind::TaskMarkMergedDone,
+            Action::TaskSuggestTitle { .. } => ActionKind::TaskSuggestTitle,
             Action::TaskAddDep { .. } => ActionKind::TaskAddDep,
             Action::TaskRemoveDep { .. } => ActionKind::TaskRemoveDep,
             Action::SetWorktreeDispatch { .. } => ActionKind::SetWorktreeDispatch,

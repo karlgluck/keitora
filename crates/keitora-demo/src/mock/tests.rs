@@ -2781,3 +2781,16 @@ fn mark_merged_done_waits_for_the_merge_then_parks() {
     );
     assert!(actions(&m).contains(&Action::TaskMarkMergedDone { id: t.id }));
 }
+
+/// The mock's agent titles a task from its description's first line, and refuses a blank
+/// one.
+#[test]
+fn suggest_title_answers_from_the_description() {
+    let (m, _) = mock("normal");
+    let title = block_on(m.task_suggest_title("Title: \"Fix the login bug.\"\nmore")).unwrap();
+    assert_eq!(title, "Fix the login bug");
+    assert!(matches!(
+        block_on(m.task_suggest_title("  \n")),
+        Err(BackendError::Invalid(_))
+    ));
+}

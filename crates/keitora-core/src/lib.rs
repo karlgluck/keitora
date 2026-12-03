@@ -32,6 +32,7 @@
 
 pub mod activity;
 pub mod agent_updates;
+pub mod auto_title;
 pub mod deps;
 pub mod diff;
 pub use keitora_tasks::digest;

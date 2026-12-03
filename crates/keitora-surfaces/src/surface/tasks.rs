@@ -94,4 +94,8 @@ pub trait Tasks: Send + Sync {
     /// but only when that worktree is still on the PR's branch, clean, and holds nothing
     /// past the PR's head; otherwise it is left alone and the outcome says why.
     fn task_mark_merged_done(&self, id: i64) -> BackendFuture<MergedDoneResult>;
+    /// A title for a task with `description`, written by the user's agent run headlessly
+    /// (`claude -p`, or `codex exec` when Codex is the default CLI). Refused for a blank
+    /// description or when the agent isn't found; it can take a while.
+    fn task_suggest_title(&self, description: &str) -> BackendFuture<String>;
 }

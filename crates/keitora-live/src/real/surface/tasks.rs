@@ -140,6 +140,28 @@ impl keitora_surfaces::Tasks for Exec {
         self.write(move |s| tasks::task_mark_done(s, id))
     }
 
+    /// The agent is found on the worker and run on a thread of its own: it can take a
+    /// minute.
+    fn task_suggest_title(&self, description: &str) -> BackendFuture<String> {
+        let description = description.to_string();
+        if description.trim().is_empty() {
+            return futures::future::ready(Err(keitora_surfaces::BackendError::Invalid(
+                keitora_core::auto_title::NO_DESCRIPTION.into(),
+            )))
+            .boxed();
+        }
+        let agent = self.job(tasks::title_agent);
+        async move {
+            let (cli, exe) = agent.await?;
+            off_worker("keitora-auto-title", move || {
+                keitora_core::auto_title::suggest_title(cli, &exe, &description)
+                    .map_err(keitora_surfaces::BackendError::Failed)
+            })
+            .await
+        }
+        .boxed()
+    }
+
     /// The task is read and marked done on the worker; `gh` and parking (which fetches
     /// origin) each run on a thread of their own, so neither holds up a board read.
     fn task_mark_merged_done(&self, id: i64) -> BackendFuture<MergedDoneResult> {
