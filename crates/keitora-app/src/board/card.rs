@@ -12,8 +12,9 @@
 //! state allows: Dispatch (one click, the backend picks a pool worktree) and Claim on an
 //! open card, Retry on a failed one, Release on a reserved one (on hover unless it
 //! failed), Reopen on a backlog card, Dispatch on a Ready card (back to the worktree it
-//! left), and a card in review's or Ready card's PR, when it has one. Mark done
-//! lives in the Inspector, not on the card. Buttons stop the press, so they never select
+//! left) or, once its PR is merged, Mark Done in Dispatch's place (which also parks that
+//! worktree), and a card in review's or Ready card's PR, when it has one. Mark done for
+//! any other card lives in the Inspector. Buttons stop the press, so they never select
 //! the card or start a drag.
 //!
 //! A card that isn't terminal (nor in the backlog) is a drag source (GPUI's
@@ -129,6 +130,8 @@ pub struct CardState {
     pub emphasized: bool,
     /// The one-click Dispatch button.
     pub dispatch: bool,
+    /// Mark Done: a Ready card whose PR is merged (in Dispatch's place).
+    pub mark_done: bool,
     /// Retry: a failed send, on its row.
     pub retry: bool,
     /// Reopen: a backlog card.
@@ -174,12 +177,25 @@ pub fn card_state(t: &TaskWithDeps, c: &CardContext, shown: &Shown) -> CardState
         reserved: on_lane,
         emphasized: on_lane && phase == Phase::Sent,
         dispatch: ((free && phase == Phase::Open) || resumable) && c.can_dispatch,
+        mark_done: false,
         retry: on_lane && phase == Phase::Failed,
         reopen: backlog,
         claim: free && c.actor,
         release: on_lane,
         caret: true,
         drag: !terminal && !backlog,
+    }
+}
+
+impl CardState {
+    /// This state, given whether the card's PR is merged (and Mark Done offered at all):
+    /// a merged Ready card is finished, so Mark Done takes Dispatch's place.
+    pub fn with_merged_pr(mut self, merged: bool) -> Self {
+        if merged && self.phase == Phase::Ready {
+            self.mark_done = true;
+            self.dispatch = false;
+        }
+        self
     }
 }
 
@@ -326,6 +342,7 @@ pub struct CardIds {
     pub card: SharedString,
     pub caret: SharedString,
     pub dispatch: SharedString,
+    pub mark_done: SharedString,
     pub retry: SharedString,
     pub reopen: SharedString,
     pub pr: SharedString,
@@ -445,6 +462,7 @@ impl CardContent {
                 card: ids::card(id),
                 caret: when(state.caret, ids::card_caret),
                 dispatch: when(state.dispatch, ids::card_dispatch),
+                mark_done: when(state.mark_done, ids::card_mark_done),
                 retry: when(state.retry, ids::card_retry),
                 reopen: when(state.reopen, ids::card_reopen),
                 pr: when(pr_url.is_some(), ids::card_pr),
@@ -546,7 +564,9 @@ impl CardContent {
                 out.push(PR);
             }
         } else if s.phase == Phase::Ready {
-            if s.dispatch {
+            if s.mark_done {
+                out.push(MARK_DONE);
+            } else if s.dispatch {
                 out.push("Dispatch");
             }
             if self.pr_url.is_some() {
@@ -566,6 +586,8 @@ impl CardContent {
 
 /// A card in review's or Ready card's PR link.
 pub const PR: &str = "PR ↗";
+/// A merged Ready card's Mark Done button.
+pub const MARK_DONE: &str = "Mark Done";
 
 /// What changes as the user interacts: patched in place, never rebuilt.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
@@ -783,6 +805,8 @@ pub struct CardHooks {
     pub retry: CardHook,
     /// Bring a backlog card back to Open.
     pub reopen: CardHook,
+    /// Mark done a merged Ready card, parking the worktree it came from.
+    pub mark_done: CardHook,
     /// Open a card in review's PR.
     pub open_pr: CardHook,
     /// The caret: open (or close) the card's menu.
@@ -1107,6 +1131,7 @@ pub fn task_card(
         let buttons = shown_buttons.into_iter().map(|label| {
             let (bid, accent, hook) = match label {
                 "Dispatch" => (c.ids.dispatch.clone(), true, hooks.dispatch.clone()),
+                MARK_DONE => (c.ids.mark_done.clone(), true, hooks.mark_done.clone()),
                 "Retry" => (c.ids.retry.clone(), true, hooks.retry.clone()),
                 "Reopen" => (c.ids.reopen.clone(), false, hooks.reopen.clone()),
                 PR => (c.ids.pr.clone(), false, hooks.open_pr.clone()),

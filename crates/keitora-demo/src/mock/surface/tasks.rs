@@ -2,8 +2,8 @@
 
 use futures::future::{self, FutureExt};
 use keitora_surfaces::tasks::{
-    BoardSnapshot, ClaimResult, DispatchOutcome, DoneResult, Pending, PrStatus, Priority, Task,
-    TaskDetail, TaskUpdatePatch,
+    BoardSnapshot, ClaimResult, DispatchOutcome, DoneResult, MergedDoneResult, Pending, PrStatus,
+    Priority, Task, TaskDetail, TaskUpdatePatch,
 };
 use keitora_surfaces::{ActiveTask, BackendError, BackendFuture, Tasks};
 
@@ -166,6 +166,12 @@ impl Tasks for Demo {
 
     fn task_mark_done(&self, id: i64) -> BackendFuture<DoneResult> {
         self.act(Action::TaskMarkDone { id }, move |st| st.mark_done(id))
+    }
+
+    fn task_mark_merged_done(&self, id: i64) -> BackendFuture<MergedDoneResult> {
+        self.act(Action::TaskMarkMergedDone { id }, move |st| {
+            st.mark_merged_done(id)
+        })
     }
 }
 

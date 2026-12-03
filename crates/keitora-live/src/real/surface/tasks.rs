@@ -2,12 +2,12 @@
 
 use futures::FutureExt;
 use keitora_surfaces::tasks::{
-    BoardSnapshot, ClaimResult, DispatchOutcome, DoneResult, Pending, PrStatus, Priority, Task,
-    TaskDetail, TaskUpdatePatch,
+    BoardSnapshot, ClaimResult, DispatchOutcome, DoneResult, MergedDoneResult, Pending, PrStatus,
+    Priority, Task, TaskDetail, TaskUpdatePatch,
 };
 use keitora_surfaces::{ActiveTask, BackendFuture};
 
-use crate::real::Exec;
+use crate::real::{off_worker, Exec};
 use crate::tasks;
 
 impl keitora_surfaces::Tasks for Exec {
@@ -138,5 +138,46 @@ impl keitora_surfaces::Tasks for Exec {
 
     fn task_mark_done(&self, id: i64) -> BackendFuture<DoneResult> {
         self.write(move |s| tasks::task_mark_done(s, id))
+    }
+
+    /// The task is read and marked done on the worker; `gh` and parking (which fetches
+    /// origin) each run on a thread of their own, so neither holds up a board read.
+    fn task_mark_merged_done(&self, id: i64) -> BackendFuture<MergedDoneResult> {
+        let target = self.job(move |s| tasks::merged_done_target(s, id));
+        let (state, worker, poller) = (
+            std::sync::Arc::clone(&self.state),
+            self.worker.clone(),
+            std::sync::Arc::clone(&self.poller),
+        );
+        async move {
+            let tasks::MergedDoneTarget {
+                url,
+                worktree,
+                config,
+            } = target.await?;
+            let pr = off_worker("keitora-merged-pr", move || tasks::merged_pr(&url)).await?;
+            let done = worker
+                .run(move || {
+                    let r = tasks::task_mark_done(&state, id);
+                    poller.run_once(&state);
+                    r
+                })
+                .await?;
+            let park = match worktree.clone() {
+                Some(wt) => Some(
+                    off_worker("keitora-park", move || {
+                        Ok(tasks::park_after_merge(&config, &wt, &pr))
+                    })
+                    .await?,
+                ),
+                None => None,
+            };
+            Ok(MergedDoneResult {
+                done,
+                worktree,
+                park,
+            })
+        }
+        .boxed()
     }
 }

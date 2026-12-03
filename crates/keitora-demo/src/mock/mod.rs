@@ -47,9 +47,9 @@ use keitora_surfaces::settings::{
     UserSettingsSave,
 };
 use keitora_surfaces::tasks::{
-    BoardSnapshot, ClaimOutcome, ClaimResult, DepNode, DispatchOutcome, DoneResult, LogEntry,
-    Pending, PrStatus, Priority, Reservation, Task, TaskDetail, TaskStatus, TaskUpdatePatch,
-    TaskWithDeps, ALREADY_DISPATCHED,
+    pr_merged, BoardSnapshot, ClaimOutcome, ClaimResult, DepNode, DispatchOutcome, DoneResult,
+    LogEntry, MergedDoneResult, ParkOutcome, Pending, PrStatus, Priority, Reservation, Task,
+    TaskDetail, TaskStatus, TaskUpdatePatch, TaskWithDeps, ALREADY_DISPATCHED,
 };
 use keitora_surfaces::updates::{
     UpdatePhase, UpdateProgress, UpdateProgressEvent, UpdateSnapshot, UpdateStatus,
@@ -174,6 +174,7 @@ pub enum ActionKind {
     TaskReopen,
     TaskReady,
     TaskMarkDone,
+    TaskMarkMergedDone,
     TaskAddDep,
     TaskRemoveDep,
     SetWorktreeDispatch,
@@ -309,6 +310,9 @@ pub enum Action {
         pending: Option<Pending>,
     },
     TaskMarkDone {
+        id: i64,
+    },
+    TaskMarkMergedDone {
         id: i64,
     },
     TaskAddDep {
@@ -490,6 +494,7 @@ impl Action {
             Action::TaskReopen { .. } => ActionKind::TaskReopen,
             Action::TaskReady { .. } => ActionKind::TaskReady,
             Action::TaskMarkDone { .. } => ActionKind::TaskMarkDone,
+            Action::TaskMarkMergedDone { .. } => ActionKind::TaskMarkMergedDone,
             Action::TaskAddDep { .. } => ActionKind::TaskAddDep,
             Action::TaskRemoveDep { .. } => ActionKind::TaskRemoveDep,
             Action::SetWorktreeDispatch { .. } => ActionKind::SetWorktreeDispatch,
@@ -2387,6 +2392,31 @@ impl State {
             return Err(BackendError::Invalid(why));
         }
         self.finish(i, id, WRITER)
+    }
+
+    /// Mark Done on a merged Ready card: refused unless the task's PR reads as merged
+    /// (`set_pr_status`); the worktree it came from is parked on its parking branch.
+    fn mark_merged_done(&mut self, id: i64) -> BackendResult<MergedDoneResult> {
+        let i = self.board_idx()?;
+        let t = self.found(i, id)?;
+        let url = t
+            .pr_url
+            .clone()
+            .filter(|u| !u.is_empty())
+            .ok_or_else(|| BackendError::Invalid(format!("task #{id} has no PR")))?;
+        if !self.pr_statuses.get(&url).is_some_and(pr_merged) {
+            return Err(BackendError::Invalid(format!("{url} is not merged")));
+        }
+        let worktree = t.last_worktree.clone();
+        let done = self.mark_done(id)?;
+        let park = worktree.as_deref().map(|wt| ParkOutcome::Parked {
+            branch: keitora_tasks::park::parking_branch("me", std::path::Path::new(wt)),
+        });
+        Ok(MergedDoneResult {
+            done,
+            worktree,
+            park,
+        })
     }
 
     /// Put `worktree` of project `key` in or out of the dispatch pool.

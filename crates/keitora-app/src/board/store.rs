@@ -45,7 +45,7 @@ use crate::board::store::task_cache::{tasks_for_project, TaskCache};
 use crate::board::tag_filter::{active_selection, available_tags, filter_tasks_by_tags};
 use keitora_surfaces::card_state::{card_states, sent_ids, CardState as Shown};
 use keitora_surfaces::tasks::{
-    follow_pending, watched_pr_urls, BoardSnapshot, DispatchFailure, Pending, PrStatus,
+    follow_pending, pr_merged, watched_pr_urls, BoardSnapshot, DispatchFailure, Pending, PrStatus,
     Reservation, TaskStatus, TaskWithDeps,
 };
 use keitora_surfaces::{SessionState, WorktreeSession};
@@ -863,8 +863,7 @@ impl BoardStore {
 
     // ── Ready cards' PRs ─────────────────────────────────────────────────────
 
-    /// The PRs to look up now, if any: those of the Ready cards waiting on Merge or CI
-    /// Playtest, unless the same set was asked for less than [`PR_LOOKUP_GAP`] before
+    /// The PRs to look up now, if any: those of the Ready cards, unless the same set was asked for less than [`PR_LOOKUP_GAP`] before
     /// `now`. Asking marks them asked at `now`.
     pub fn pr_lookup(&mut self, now: Instant) -> Option<Vec<String>> {
         let urls = watched_pr_urls(self.tasks.iter().map(|t| &t.task));
@@ -1016,9 +1015,11 @@ impl BoardStore {
                 .map(|t| {
                     let open = Shown::Open;
                     let shown = self.shown.get(&t.id).unwrap_or(&open);
-                    let state = card_state(t, &c, shown);
                     let fly = fly_for(t, &c);
                     let pr = t.pr_url.as_deref().and_then(|u| self.pr_statuses.get(u));
+                    // Mark Done on a merged Ready card is the fork's dispatch workflow's.
+                    let merged = !self.workflow_off && pr.is_some_and(pr_merged);
+                    let state = card_state(t, &c, shown).with_merged_pr(merged);
                     let content = match old.get(&t.id) {
                         Some(o) if o.matches_with_pr(t, state, shown, fly, pr) => Rc::clone(o),
                         _ => Rc::new(CardContent::with_pr(t, state, shown, fly, pr)),
@@ -1234,7 +1235,7 @@ pub fn board_inputs(
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::board::card::Phase;
+    use crate::board::card::{Phase, MARK_DONE, PR};
     use keitora_surfaces::tasks::{Priority, StatusTone, Task};
 
     fn session(project: &str, wt: &str, state: SessionState) -> WorktreeSession {
@@ -1467,6 +1468,50 @@ mod tests {
         assert!(s.pending_moves().is_empty(), "nothing looked up yet");
         s.set_pr_statuses(&[PR1.to_string()], vec![pr(PR1, "queued", "building")]);
         assert_eq!(s.pending_moves(), [(1, Pending::Merge)]);
+    }
+
+    #[test]
+    fn a_merged_ready_card_offers_mark_done_in_place_of_dispatch() {
+        use crate::board::controller::{BoardDone, BoardIntent};
+        use keitora_surfaces::tasks::{DoneResult, MergedDoneResult, ParkOutcome};
+        let mut s = loaded("proj", vec![ready_task(1, "editor_playtest", PR1)]);
+        // Every Ready card's PR is followed, whatever it waits on.
+        assert_eq!(s.pr_lookup(Instant::now()), Some(vec![PR1.to_string()]));
+        let card = |s: &BoardStore| s.ready_lane().unwrap().cards[0].clone();
+        assert!(!card(&s).state.mark_done);
+        s.set_pr_statuses(&[PR1.to_string()], vec![pr(PR1, "merged", "no_ci_push")]);
+        let c = card(&s);
+        assert!(c.state.mark_done && !c.state.dispatch);
+        assert_eq!(c.buttons(), [MARK_DONE, PR]);
+        // Marked done: the toast says the worktree was parked.
+        let intent = BoardIntent::MarkMergedDone { id: 1 };
+        assert!(s.begin(&intent).run);
+        assert!(!s.begin(&intent).run, "one call at a time");
+        let done = MergedDoneResult {
+            done: DoneResult {
+                task: task(1, TaskStatus::Done, None).task,
+                unblocked: Vec::new(),
+            },
+            worktree: Some("alpha".into()),
+            park: Some(ParkOutcome::Parked {
+                branch: "llm/me/alpha-parking".into(),
+            }),
+        };
+        let f = s.settle(intent, BoardDone::MergedDone(Ok(Box::new(done))));
+        assert!(f.reload && !s.in_flight(1));
+        assert_eq!(
+            f.notices[0].toast().body,
+            "Marked #1 done and parked @alpha"
+        );
+        // With the fork's dispatch workflow off, a merged card offers no Mark Done.
+        s.apply_snapshot(BoardSnapshot {
+            project: "proj".into(),
+            tasks: vec![ready_task(1, "editor_playtest", PR1)],
+            dispatch_workflow_off: true,
+            ..Default::default()
+        })
+        .unwrap();
+        assert!(!card(&s).state.mark_done);
     }
 
     impl BoardStore {

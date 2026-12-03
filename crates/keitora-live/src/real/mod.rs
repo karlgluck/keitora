@@ -1481,8 +1481,32 @@ fn broadcast(subs: &mut Vec<UnboundedSender<Event>>, event: &Event, probe: impl 
 
 pub(crate) type Job = Box<dyn FnOnce() + Send>;
 
+/// Run blocking `f` on a thread of its own named `name` (never a worker), answering
+/// `Unavailable` when the thread can't start and `Failed` when it panics.
+pub(crate) fn off_worker<T: Send + 'static>(
+    name: &str,
+    f: impl FnOnce() -> Result<T, BackendError> + Send + 'static,
+) -> BackendFuture<T> {
+    let (tx, rx) = oneshot::channel();
+    let spawned = std::thread::Builder::new()
+        .name(name.into())
+        .spawn(move || {
+            let r = catch_unwind(AssertUnwindSafe(f))
+                .unwrap_or_else(|_| Err(failed("a backend thread hit a bug".into())));
+            let _ = tx.send(r);
+        });
+    if spawned.is_err() {
+        return future::ready(Err(BackendError::Unavailable(
+            "could not start a backend thread".into(),
+        )))
+        .boxed();
+    }
+    rx.map(|r| r.unwrap_or_else(|_| Err(stopped()))).boxed()
+}
+
 /// One thread that runs blocking work in submission order. It ends once the backend is
 /// dropped and its queue is drained; it is never joined.
+#[derive(Clone)]
 pub(crate) struct Worker {
     tx: mpsc::Sender<Job>,
 }

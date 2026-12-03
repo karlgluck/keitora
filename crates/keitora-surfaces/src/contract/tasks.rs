@@ -433,6 +433,17 @@ pub fn mark_done_then_reopen(make: Make) {
     );
 }
 
+/// Mark Done on a merged card refuses a task with no PR before asking `gh`, and leaves
+/// the task as it was.
+pub fn mark_merged_done_refuses_a_task_without_a_pr(make: Make) {
+    let s = make(&tasks_world());
+    let b = &s.keitora;
+    let before = task_of(b, 3);
+    assert!(before.pr_url.is_none());
+    assert!(is_invalid(block_on(b.tasks.task_mark_merged_done(3))));
+    assert_eq!(task_of(b, 3).status, before.status);
+}
+
 /// With no active project the board is empty and there is nothing to write to.
 pub fn no_active_project_has_an_empty_board(make: Make) {
     let s = make(&tasks_world().with_active(None));
@@ -578,6 +589,10 @@ macro_rules! tasks_contract {
             #[test]
             fn mark_done_then_reopen() {
                 c::tasks::mark_done_then_reopen(&make);
+            }
+            #[test]
+            fn mark_merged_done_refuses_a_task_without_a_pr() {
+                c::tasks::mark_merged_done_refuses_a_task_without_a_pr(&make);
             }
             #[test]
             fn no_active_project_has_an_empty_board() {

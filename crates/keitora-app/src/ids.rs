@@ -209,6 +209,11 @@ pub fn card_retry(id: i64) -> SharedString {
     format!("card-retry:{id}").into()
 }
 
+/// A merged Ready card's Mark Done button.
+pub fn card_mark_done(id: i64) -> SharedString {
+    format!("card-mark-done:{id}").into()
+}
+
 /// A backlog card's Reopen button.
 pub fn card_reopen(id: i64) -> SharedString {
     format!("card-reopen:{id}").into()

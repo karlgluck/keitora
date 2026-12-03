@@ -177,7 +177,11 @@ under **Waiting on** in the Ready card's menu, or `task update <id> --pending <v
 a PR, the card shows the PR's merge state (Tests Failing, Tests Running, Ready to Merge, Conflicted,
 Queued, Merged) or the build from its latest `[ci]` push (Building, Build Available), read with `gh`
 when the board refreshes (at most every 30 seconds) and every minute while it shows. A CI Playtest whose PR reaches the merge queue moves on to Merge by
-itself. The GitHub task backend stores `pending` but can't move tasks to Ready yet.
+itself. Once a Ready card's PR is merged (whatever it waits on), **Mark Done** takes Dispatch's place:
+it confirms the merge with `gh`, marks the task done, and parks the worktree the task came from on
+its parking branch at the latest base branch, as `/park` does, but only when that worktree is still
+on the PR's branch, is clean, and holds nothing past the PR's head; otherwise the toast says why it
+was left alone. The GitHub task backend stores `pending` but can't move tasks to Ready yet.
 
 The dispatch pool, pending cards that send themselves, one-click Dispatch, the review hand-off
 and Ready are this fork's dispatch workflow. Turn it off in Settings (`[fork] dispatch_workflow =

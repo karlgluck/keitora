@@ -2718,3 +2718,47 @@ fn recovery_start_fresh_replaces_the_conversation_once() {
         worktree: "alpha".into()
     }));
 }
+
+/// Mark Done on a merged Ready card waits for the PR to read as merged, then finishes the
+/// task and parks the worktree it came from.
+#[test]
+fn mark_merged_done_waits_for_the_merge_then_parks() {
+    let (m, _) = mock("normal");
+    let snap = block_on(m.board_snapshot()).unwrap();
+    let t = snap
+        .tasks
+        .iter()
+        .find(|t| t.status == TaskStatus::Active && t.assigned_to.is_some())
+        .expect("an active task")
+        .task
+        .clone();
+    let wt = t.assigned_to.clone().unwrap();
+    let url = "https://github.com/me/proj/pull/42".to_string();
+    let patch = TaskUpdatePatch {
+        pr_url: Some(url.clone()),
+        ..TaskUpdatePatch::default()
+    };
+    block_on(m.task_update(t.id, patch)).unwrap();
+    block_on(m.task_ready(t.id, None)).unwrap();
+    let pr = |merge: &str| PrStatus {
+        url: url.clone(),
+        merge: merge.into(),
+        ci: "no_ci_push".into(),
+    };
+    m.set_pr_status(pr("open"));
+    assert!(matches!(
+        block_on(m.task_mark_merged_done(t.id)),
+        Err(BackendError::Invalid(why)) if why.contains("not merged")
+    ));
+    m.set_pr_status(pr("merged"));
+    let r = block_on(m.task_mark_merged_done(t.id)).unwrap();
+    assert_eq!(r.done.task.status, TaskStatus::Done);
+    assert_eq!(r.worktree.as_deref(), Some(wt.as_str()));
+    assert_eq!(
+        r.park,
+        Some(ParkOutcome::Parked {
+            branch: format!("llm/me/{}-parking", wt.to_lowercase())
+        })
+    );
+    assert!(actions(&m).contains(&Action::TaskMarkMergedDone { id: t.id }));
+}

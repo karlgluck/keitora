@@ -5,7 +5,8 @@
 use futures::future::BoxFuture;
 use futures::FutureExt;
 use keitora_surfaces::tasks::{
-    BoardSnapshot, ClaimResult, DispatchOutcome, Pending, PrStatus, TaskUpdatePatch,
+    BoardSnapshot, ClaimResult, DispatchOutcome, MergedDoneResult, Pending, PrStatus,
+    TaskUpdatePatch,
 };
 use keitora_surfaces::{BackendError, EventReceiver, Keitora};
 
@@ -30,6 +31,8 @@ pub enum BoardIntent {
     SetPending { id: i64, pending: Option<Pending> },
     /// Look up the live state of the Ready cards' PRs.
     PrStatuses { urls: Vec<String> },
+    /// Mark done a Ready task whose PR is merged, parking the worktree it came from.
+    MarkMergedDone { id: i64 },
 }
 
 /// The typed result of a board intent's call.
@@ -45,6 +48,7 @@ pub enum BoardDone {
     Readied(Result<(), BackendError>),
     PendingSet(Result<(), BackendError>),
     PrStatuses(Result<Vec<PrStatus>, BackendError>),
+    MergedDone(Result<Box<MergedDoneResult>, BackendError>),
 }
 
 #[derive(Clone)]
@@ -94,6 +98,10 @@ impl BoardController {
             BoardIntent::PrStatuses { urls } => b
                 .pr_statuses(urls.clone())
                 .map(BoardDone::PrStatuses)
+                .boxed(),
+            BoardIntent::MarkMergedDone { id } => b
+                .task_mark_merged_done(*id)
+                .map(|r| BoardDone::MergedDone(r.map(Box::new)))
                 .boxed(),
         };
         async move { (intent, done.await) }.boxed()

@@ -691,6 +691,12 @@ impl BoardView {
         self.act(BoardIntent::Ready { id, pending: None }, cx);
     }
 
+    /// Mark done a Ready task whose PR is merged (the backend confirms the merge with
+    /// `gh`), parking the worktree it came from when nothing there would be lost.
+    pub fn mark_merged_done(&mut self, id: i64, cx: &mut Context<Self>) {
+        self.act(BoardIntent::MarkMergedDone { id }, cx);
+    }
+
     /// Set what a Ready task waits on (`None` clears it).
     pub fn set_pending(&mut self, id: i64, pending: Option<Pending>, cx: &mut Context<Self>) {
         self.act(BoardIntent::SetPending { id, pending }, cx);
@@ -1880,6 +1886,7 @@ fn card_hooks(
         dispatch: run(BoardView::dispatch_auto),
         retry: run(BoardView::dispatch_in_place),
         reopen: run(BoardView::reopen),
+        mark_done: run(BoardView::mark_merged_done),
         open_pr: run(BoardView::open_pr),
         menu,
         drag,

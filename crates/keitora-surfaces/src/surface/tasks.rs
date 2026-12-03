@@ -1,8 +1,8 @@
 //! The Tasks Surface: the active project's task board.
 
 use crate::tasks::{
-    BoardSnapshot, ClaimResult, DispatchOutcome, DoneResult, Pending, PrStatus, Priority, Task,
-    TaskDetail, TaskUpdatePatch,
+    BoardSnapshot, ClaimResult, DispatchOutcome, DoneResult, MergedDoneResult, Pending, PrStatus,
+    Priority, Task, TaskDetail, TaskUpdatePatch,
 };
 use crate::ActiveTask;
 use crate::BackendFuture;
@@ -87,4 +87,11 @@ pub trait Tasks: Send + Sync {
     /// no longer wait on anything. The app acts, never the CLI, so the agent-session
     /// refusal doesn't apply. Already done is fine; a cancelled task is refused.
     fn task_mark_done(&self, id: i64) -> BackendFuture<DoneResult>;
+    /// Mark Done on a Ready card whose PR is merged: the merge is confirmed with `gh`
+    /// first (a PR that isn't merged, or a task without one, is refused and the task left
+    /// as it was), then the task is marked done as [`Tasks::task_mark_done`] does, then the
+    /// worktree it came from is parked on its parking branch at the latest base branch,
+    /// but only when that worktree is still on the PR's branch, clean, and holds nothing
+    /// past the PR's head; otherwise it is left alone and the outcome says why.
+    fn task_mark_merged_done(&self, id: i64) -> BackendFuture<MergedDoneResult>;
 }

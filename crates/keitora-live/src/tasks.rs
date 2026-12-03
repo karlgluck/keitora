@@ -45,8 +45,8 @@ use keitora_core::session::SessionKey;
 use keitora_core::transfer::PaneError;
 use keitora_surfaces::rules::{dispatch_gate, Gate, WORKFLOW_OFF_AUTO};
 use keitora_surfaces::tasks::{
-    BoardSnapshot, ClaimOutcome, ClaimResult, DispatchOutcome, DoneResult, Pending, PrStatus,
-    Priority, Task, TaskDetail, TaskUpdatePatch, ALREADY_DISPATCHED,
+    BoardSnapshot, ClaimOutcome, ClaimResult, DispatchOutcome, DoneResult, ParkOutcome, Pending,
+    PrStatus, Priority, Task, TaskDetail, TaskUpdatePatch, ALREADY_DISPATCHED,
 };
 use keitora_surfaces::ActiveTask;
 use keitora_surfaces::{BackendError, APP_ACTOR};
@@ -469,6 +469,52 @@ pub(crate) fn task_mark_done(s: &State, id: i64) -> Result<DoneResult, BackendEr
         task: map(&done.task)?,
         unblocked: done.unblocked,
     })
+}
+
+/// What Mark Done on a merged Ready card needs before it asks `gh`: the task's PR, the
+/// worktree it came from, and its project (where that worktree is parked). A task without
+/// a PR is refused.
+pub(crate) struct MergedDoneTarget {
+    pub(crate) url: String,
+    pub(crate) worktree: Option<String>,
+    pub(crate) config: ProjectConfig,
+}
+
+/// Read [`MergedDoneTarget`] of task `id` in the active project.
+pub(crate) fn merged_done_target(s: &State, id: i64) -> Result<MergedDoneTarget, BackendError> {
+    let (store, config) = s.writable_store()?;
+    let task = block_on(store.require(id)).map_err(err)?;
+    let url = task
+        .pr_url
+        .filter(|u| !u.is_empty())
+        .ok_or_else(|| BackendError::Invalid(format!("task #{id} has no PR")))?;
+    Ok(MergedDoneTarget {
+        url,
+        worktree: task.last_worktree,
+        config,
+    })
+}
+
+/// The PR at `url`'s head once it is merged; refused while it isn't, or when `gh` can't
+/// tell.
+pub(crate) fn merged_pr(url: &str) -> Result<keitora_tasks::park::MergedPr, BackendError> {
+    keitora_tasks::park::merged_pr_blocking(url)
+        .map_err(|e| BackendError::Unavailable(format!("could not read {url} with gh: {e}")))?
+        .ok_or_else(|| BackendError::Invalid(format!("{url} is not merged")))
+}
+
+/// Park `worktree` of `config` after `pr` merged; a failure is a skip, with its reason.
+pub(crate) fn park_after_merge(
+    config: &ProjectConfig,
+    worktree: &str,
+    pr: &keitora_tasks::park::MergedPr,
+) -> ParkOutcome {
+    match keitora_tasks::park::park_project_worktree(config, worktree, pr) {
+        Ok(keitora_tasks::park::ParkOutcome::Parked { branch }) => ParkOutcome::Parked { branch },
+        Ok(keitora_tasks::park::ParkOutcome::Skipped { reason }) | Err(reason) => {
+            ParkOutcome::Skipped { reason }
+        }
+    }
 }
 
 pub(crate) fn task_delete(s: &State, id: i64) -> Result<(), BackendError> {

@@ -73,7 +73,8 @@ impl BoardStore {
             | BoardIntent::Backlog { id }
             | BoardIntent::Reopen { id }
             | BoardIntent::Ready { id, .. }
-            | BoardIntent::SetPending { id, .. } => *id,
+            | BoardIntent::SetPending { id, .. }
+            | BoardIntent::MarkMergedDone { id } => *id,
         };
         // A second call for a task while one is in flight is ignored.
         if !self.inflight.insert(id) {
@@ -159,6 +160,17 @@ impl BoardStore {
                 match r {
                     Ok(()) => f.reload = true,
                     Err(e) => self.action_failed(None, &e, &mut f),
+                }
+            }
+            // Marked done: the toast says whether the worktree was parked, and if not, why.
+            (BoardIntent::MarkMergedDone { id }, BoardDone::MergedDone(r)) => {
+                self.inflight.remove(&id);
+                match r {
+                    Ok(done) => {
+                        f.notices.push(Notice::Toast(Toast::success(done.toast())));
+                        f.reload = true;
+                    }
+                    Err(e) => self.action_failed(Some("Mark Done failed"), &e, &mut f),
                 }
             }
             // A lookup that failed leaves the last states up (`gh` may be briefly away):

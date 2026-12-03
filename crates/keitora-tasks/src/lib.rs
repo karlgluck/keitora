@@ -25,6 +25,7 @@ mod live_guard;
 mod local_store;
 mod migration;
 mod model;
+pub mod park;
 pub mod path_key;
 pub mod pr_status;
 mod registration;

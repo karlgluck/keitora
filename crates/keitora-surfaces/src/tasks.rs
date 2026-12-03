@@ -242,23 +242,22 @@ pub fn ready_status(
     Some((text.to_string(), tone))
 }
 
-/// The PR URLs whose state the board follows: Ready tasks waiting on Merge or CI Playtest
-/// that have a PR, sorted and without repeats.
+/// The PR URLs whose state the board follows: every Ready task's PR (so a merged one
+/// offers Mark Done, whatever it waits on), sorted and without repeats.
 pub fn watched_pr_urls<'a>(tasks: impl IntoIterator<Item = &'a Task>) -> Vec<String> {
     let mut urls: Vec<String> = tasks
         .into_iter()
         .filter(|t| t.status == TaskStatus::Ready)
-        .filter(|t| {
-            matches!(
-                t.pending.as_deref().and_then(Pending::parse),
-                Some(Pending::Merge | Pending::CiPlaytest)
-            )
-        })
         .filter_map(|t| t.pr_url.clone())
         .collect();
     urls.sort();
     urls.dedup();
     urls
+}
+
+/// Whether a PR's live state says it is merged.
+pub fn pr_merged(status: &PrStatus) -> bool {
+    status.merge == "merged"
 }
 
 /// The `pending` a Ready task should move on to given its PR's state, or `None` to leave
@@ -397,6 +396,41 @@ pub struct TaskDetail {
 pub struct DoneResult {
     pub task: Task,
     pub unblocked: Vec<i64>,
+}
+
+/// What Mark Done on a merged Ready card did to the worktree the task came from.
+#[derive(Serialize, Deserialize, Clone, Debug, PartialEq, Eq)]
+#[serde(tag = "kind", rename_all = "snake_case")]
+pub enum ParkOutcome {
+    /// The worktree now sits on `branch` (its parking branch) at the base branch's tip.
+    Parked { branch: String },
+    /// The worktree was left as it was, for `reason`.
+    Skipped { reason: String },
+}
+
+/// A merged Ready task marked done: the done task, the worktree it came from (`None` when
+/// none is recorded) and what parking that worktree did.
+#[derive(Serialize, Deserialize, Clone, Debug, PartialEq, Eq)]
+pub struct MergedDoneResult {
+    pub done: DoneResult,
+    pub worktree: Option<String>,
+    pub park: Option<ParkOutcome>,
+}
+
+impl MergedDoneResult {
+    /// The toast for it: whether the worktree was parked, and if not, why.
+    pub fn toast(&self) -> String {
+        let id = self.done.task.id;
+        match (self.worktree.as_deref(), &self.park) {
+            (Some(wt), Some(ParkOutcome::Parked { .. })) => {
+                format!("Marked #{id} done and parked @{wt}")
+            }
+            (Some(wt), Some(ParkOutcome::Skipped { reason })) => {
+                format!("Marked #{id} done; left @{wt} as it was: {reason}")
+            }
+            _ => format!("Marked #{id} done"),
+        }
+    }
 }
 
 /// The fields a task update sets (`TaskUpdatePatch`); `None` leaves one alone.
@@ -695,7 +729,7 @@ mod tests {
     }
 
     #[test]
-    fn the_board_watches_ready_prs_waiting_on_merge_or_ci() {
+    fn the_board_watches_every_ready_pr() {
         let mut a = Task::new(1, "a", TaskStatus::Ready);
         a.pending = Some("merge".into());
         a.pr_url = Some("https://github.com/me/proj/pull/2".into());
@@ -718,9 +752,43 @@ mod tests {
             watched_pr_urls(&tasks),
             [
                 "https://github.com/me/proj/pull/1",
-                "https://github.com/me/proj/pull/2"
+                "https://github.com/me/proj/pull/2",
+                "https://github.com/me/proj/pull/9"
             ]
         );
+    }
+
+    #[test]
+    fn the_merged_done_toast_says_whether_the_worktree_was_parked() {
+        let result = |worktree: Option<&str>, park: Option<ParkOutcome>| MergedDoneResult {
+            done: DoneResult {
+                task: Task::new(7, "t", TaskStatus::Done),
+                unblocked: Vec::new(),
+            },
+            worktree: worktree.map(str::to_string),
+            park,
+        };
+        let parked = ParkOutcome::Parked {
+            branch: "llm/me/alpha-parking".into(),
+        };
+        let skipped = ParkOutcome::Skipped {
+            reason: "it is on next".into(),
+        };
+        assert_eq!(
+            result(Some("alpha"), Some(parked)).toast(),
+            "Marked #7 done and parked @alpha"
+        );
+        assert_eq!(
+            result(Some("alpha"), Some(skipped)).toast(),
+            "Marked #7 done; left @alpha as it was: it is on next"
+        );
+        assert_eq!(result(None, None).toast(), "Marked #7 done");
+    }
+
+    #[test]
+    fn only_a_merged_pr_is_merged() {
+        assert!(pr_merged(&pr("merged", "building")));
+        assert!(!pr_merged(&pr("queued", "building")));
     }
 
     #[test]
