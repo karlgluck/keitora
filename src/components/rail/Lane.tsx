@@ -1,7 +1,7 @@
 // One lane row of the rail: a worktree's status block, name, task, stage, branch and build
 // bar. Available lanes are selectable; others render muted with their status.
 
-import { FileDiff, FolderOpen, SmilePlus, SquareTerminal } from "lucide-react";
+import { FileDiff, FolderOpen, SquareTerminal } from "lucide-react";
 import type { CSSProperties, MouseEvent } from "react";
 import { memo, useEffect, useRef, useState } from "react";
 import {
@@ -15,6 +15,7 @@ import { driveKind, driveTag } from "../../lib/drive";
 import type { WorkflowState, WorktreeActivity, WorktreeStatus } from "../../lib/ipc";
 import { blockAnimates, blockClassName } from "../../lib/laneState";
 import { isWindows } from "../../lib/platform";
+import { cliTitle } from "../../lib/providers";
 import type { LaneModel } from "../../lib/railGroups";
 import { usePrefersReducedMotion } from "../../lib/usePrefersReducedMotion";
 import { useHealth } from "../HealthProvider";
@@ -172,7 +173,8 @@ export const Lane = memo(function Lane({
   isSelected: boolean;
   hintBadge?: number;
   hintVisible: boolean;
-  /** Show the lane's emoji (or, without one, a button to set it). */
+  /** Lead the name row with the lane's emoji in place of its agent mark; either one opens
+   * the emoji picker. */
   emojiOn: boolean;
   onSelect: (worktree: string) => void;
   onOpenDiff: (worktree: string) => void;
@@ -251,18 +253,23 @@ export const Lane = memo(function Lane({
       <span className={blockCls} title={terminated ? TERMINATED_LABEL : undefined} />
       <div className="lane">
         <div className="lane-head">
-          {emojiOn && lane.emoji !== null && (
+          {emojiOn ? (
             <button
               type="button"
               className="lane-emoji"
-              title="Change emoji"
-              aria-label={`Change emoji for ${lane.name} (${lane.emoji})`}
+              title={`${cliTitle(lane.cli)} · ${lane.emoji === null ? "Set" : "Change"} emoji`}
+              aria-label={
+                lane.emoji === null
+                  ? `Set emoji for ${lane.name}`
+                  : `Change emoji for ${lane.name} (${lane.emoji})`
+              }
               onClick={pickEmoji}
             >
-              {lane.emoji}
+              {lane.emoji ?? <ProviderGlyph cli={lane.cli} />}
             </button>
+          ) : (
+            <ProviderGlyph cli={lane.cli} />
           )}
-          <ProviderGlyph cli={lane.cli} />
           <span className="lane-name" title={nameTitle}>
             {lane.name}
           </span>
@@ -280,17 +287,6 @@ export const Lane = memo(function Lane({
           )}
           {ok && (
             <span className="lane-actions">
-              {emojiOn && lane.emoji === null && (
-                <button
-                  type="button"
-                  className="lane-diff-btn"
-                  title="Set emoji"
-                  aria-label={`Set emoji for ${lane.name}`}
-                  onClick={pickEmoji}
-                >
-                  <SmilePlus size={13} aria-hidden="true" />
-                </button>
-              )}
               <button
                 type="button"
                 className="lane-diff-btn"

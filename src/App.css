@@ -2861,14 +2861,20 @@ html[data-theme="light"] .rail-group-overlay .rail-group-head {
   box-shadow: 0 6px 18px rgba(0, 0, 0, 0.35);
 }
 
-/* A worktree's emoji, leading its name row; a click opens the picker. */
+/* A worktree's emoji, or its agent mark until it has one, leading its name row; a click
+   opens the picker. Takes the agent mark's 14px footprint. */
 .lane-emoji {
   flex: none;
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  width: 18px;
+  height: 18px;
   font: inherit;
   font-size: 13px;
   line-height: 1;
-  padding: 1px 2px;
-  margin: -2px -4px -2px -2px;
+  padding: 0;
+  margin: -2px;
   border: 1px solid transparent;
   border-radius: var(--radius-chip);
   background: transparent;
