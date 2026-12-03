@@ -21,11 +21,12 @@ import { Plus } from "lucide-react";
 import { useCallback, useEffect, useMemo, useRef, useState } from "react";
 import { cardStates, sentIds } from "../lib/cardState";
 import type { DispatchFailure, Reservation } from "../lib/dispatch";
-import { followPending, watchedPrUrls } from "../lib/pending";
+import { followPending, mergedDoneToast, watchedPrUrls } from "../lib/pending";
 import type { WorktreeSession } from "../lib/sessions";
 import {
   backlogTask,
   errorMessage,
+  markMergedDone,
   readyTask,
   reopenTask,
   type TaskWithDeps,
@@ -206,8 +207,18 @@ export function Board({
     [act],
   );
 
-  // Live PR states for Ready cards waiting on Merge or CI Playtest, refreshed with the
-  // task list. A CI Playtest whose PR has reached the merge queue moves on to Merge.
+  const runMarkMergedDone = useCallback(
+    (taskId: number) => {
+      const from = byId.get(taskId)?.last_worktree ?? null;
+      act(() =>
+        markMergedDone(taskId).then((r) => showToast(mergedDoneToast(taskId, from, r.park))),
+      );
+    },
+    [act, byId, showToast],
+  );
+
+  // Live PR states for Ready cards, refreshed with the task list. A CI Playtest whose
+  // PR has reached the merge queue moves on to Merge.
   const prStatuses = usePrStatuses(
     useMemo(() => watchedPrUrls(tasks), [tasks]),
     tasks,
@@ -308,6 +319,7 @@ export function Board({
     onReopen: runReopen,
     onReady: runReady,
     onSetPending: runSetPending,
+    onMarkMergedDone: runMarkMergedDone,
     prStatuses,
     workflow,
   };

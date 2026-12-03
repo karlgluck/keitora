@@ -105,13 +105,12 @@ export function readyStatus(
   return { text: pendingLabel(pending) ?? pending, tone: PENDING_TONE[pending] ?? "gray" };
 }
 
-/** The PR URLs whose state the board follows: Ready tasks waiting on Merge or CI
- *  Playtest that have a PR, sorted and without repeats. */
+/** The PR URLs whose state the board follows: every Ready task's PR (so a merged one
+ *  offers Mark Done, whatever it waits on), sorted and without repeats. */
 export function watchedPrUrls(tasks: TaskWithDeps[]): string[] {
   const urls = new Set<string>();
   for (const t of tasks) {
-    if (t.status !== "ready" || !t.pr_url) continue;
-    if (t.pending === "merge" || t.pending === "ci_playtest") urls.add(t.pr_url);
+    if (t.status === "ready" && t.pr_url) urls.add(t.pr_url);
   }
   return [...urls].sort();
 }
@@ -126,6 +125,22 @@ export function followPending(
     return "merge";
   }
   return null;
+}
+
+/** What Mark Done did to the worktree a merged task came from, as `task_mark_merged_done`
+ *  reports it. */
+export type ParkOutcome = { kind: "parked"; branch: string } | { kind: "skipped"; reason: string };
+
+/** The toast for a merged task marked done: whether its worktree was parked, and if
+ *  not, why. */
+export function mergedDoneToast(
+  id: number,
+  worktree: string | null,
+  park: ParkOutcome | null,
+): string {
+  if (!worktree || !park) return `Marked #${id} done`;
+  if (park.kind === "parked") return `Marked #${id} done and parked @${worktree}`;
+  return `Marked #${id} done; left @${worktree} as it was: ${park.reason}`;
 }
 
 /** Look up each PR's live state with `gh`; a PR that can't be read is left out. */
