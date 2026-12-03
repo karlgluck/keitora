@@ -1193,6 +1193,14 @@ export function onboardProject(path: string): Promise<ProjectSummary> {
   return invoke<ProjectSummary>("onboard_project", { path });
 }
 
+/** Run `git init` in a folder Add Project rejected as not a git repository. */
+export function gitInitFolder(path: string): Promise<void> {
+  return invoke<void>("git_init_folder", { path });
+}
+
+/** The error onboardProject throws for a folder with no `.git`, naming that folder. */
+export const NOT_A_GIT_REPO = "Path is not a git repository (no .git): ";
+
 /**
  * Detect a legacy task-config.json WITHOUT migrating it. Returns its path, or
  * null if none found — so onboarding can offer import instead of writing silently.

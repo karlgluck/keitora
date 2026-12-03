@@ -1,11 +1,19 @@
 // Presentation-agnostic add-project flow: folder picker → onboard_project →
-// worktree picker → onComplete. Used by both Onboarding (first-run full-screen)
+// worktree picker → onComplete. A folder that isn't a git repository gets a button to
+// `git init` it and carry on. Used by both Onboarding (first-run full-screen)
 // and AddProjectDialog (on-demand modal). Extracted from Onboarding.tsx so the
 // step machine and handlers are shared.
 
 import { open } from "@tauri-apps/plugin-dialog";
 import { useEffect, useState } from "react";
-import { detectLegacy, migrateLegacy, onboardProject, type ProjectSummary } from "../lib/ipc";
+import {
+  detectLegacy,
+  gitInitFolder,
+  migrateLegacy,
+  NOT_A_GIT_REPO,
+  onboardProject,
+  type ProjectSummary,
+} from "../lib/ipc";
 import { WorktreePicker } from "./WorktreePicker";
 
 export interface AddProjectFlowProps {
@@ -66,7 +74,24 @@ export function AddProjectFlow({ onComplete, onCancel }: AddProjectFlowProps) {
     });
     // User cancelled the picker — stay on entry.
     if (path === null) return;
+    await onboard(path);
+  }
 
+  // Initialise the rejected folder as a git repository, then onboard it as usual.
+  async function handleGitInit(path: string) {
+    setStep("checking");
+    setErrorMsg(null);
+    try {
+      await gitInitFolder(path);
+    } catch (e: unknown) {
+      setErrorMsg(String(e));
+      setStep("error");
+      return;
+    }
+    await onboard(path);
+  }
+
+  async function onboard(path: string) {
     setStep("checking");
     setErrorMsg(null);
     try {
@@ -95,6 +120,11 @@ export function AddProjectFlow({ onComplete, onCancel }: AddProjectFlowProps) {
     );
   }
 
+  // The folder onboarding rejected for having no `.git`, if that was the error.
+  const notGitPath = errorMsg?.startsWith(NOT_A_GIT_REPO)
+    ? errorMsg.slice(NOT_A_GIT_REPO.length)
+    : null;
+
   // entry | error
   return (
     <div className="msg-card">
@@ -105,6 +135,15 @@ export function AddProjectFlow({ onComplete, onCancel }: AddProjectFlowProps) {
         </p>
       )}
       <div style={{ display: "flex", flexDirection: "column", gap: "8px", marginTop: "12px" }}>
+        {notGitPath && (
+          <button
+            className="pane-btn"
+            title={`Run git init in ${notGitPath}`}
+            onClick={() => void handleGitInit(notGitPath)}
+          >
+            Initialize a git repository here
+          </button>
+        )}
         <button className="pane-btn" onClick={() => void handleChooseFolder()}>
           Choose project folder…
         </button>

@@ -432,6 +432,13 @@ fn emit_project_reseed(app: &AppHandle) {
     }
 }
 
+/// `git init` a folder that Add Project rejected for having no `.git`, so the user
+/// can add it without leaving Keitora.
+#[tauri::command(async)]
+fn git_init_folder(path: String) -> Result<(), String> {
+    keitora_tasks::git::init_repo(std::path::Path::new(&path))
+}
+
 /// Onboard a folder as a Keitora project: validate it is a git repo, scaffold a
 /// `keitora.toml` if absent (migrating a legacy `task-config.json` in place if one
 /// is present), then register + activate it.
@@ -3064,6 +3071,7 @@ pub fn run() {
             get_rail_view,
             set_rail_view,
             onboard_project,
+            git_init_folder,
             detect_legacy,
             migrate_legacy,
             discover_worktrees,
