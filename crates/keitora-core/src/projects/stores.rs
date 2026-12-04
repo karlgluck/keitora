@@ -277,4 +277,44 @@ mod tests {
         assert!(reg.is_active("proj"));
         assert!(!reg.is_active("my-game"));
     }
+
+    #[test]
+    fn watched_projects_include_toml_less_projects_and_skip_stale_ones() {
+        let _env = keitora_tasks::test_env::EnvOverride::isolated();
+        let tmp = tempfile::tempdir().unwrap();
+        // A registered project with no keitora.toml: watched, at its scaffold DB.
+        let bare = tmp.path().join("proj");
+        std::fs::create_dir_all(&bare).unwrap();
+        // A registered project with a keitora.toml pinning its DB.
+        let pinned = tmp.path().join("other-proj");
+        std::fs::create_dir_all(&pinned).unwrap();
+        std::fs::write(
+            pinned.join("keitora.toml"),
+            "[project]\nname = \"other-proj\"\n\n[tasks]\ndb_path = \"shared/tasks.db\"\n",
+        )
+        .unwrap();
+        let mut cfg = UserConfig::default();
+        cfg.register("proj", bare);
+        cfg.register("other-proj", pinned);
+        cfg.register("gone", tmp.path().join("gone")); // root no longer exists
+
+        let watched = watched_projects(&cfg);
+        let names: Vec<(&str, &str)> = watched
+            .iter()
+            .map(|(k, pc)| (k.as_str(), pc.project.name.as_str()))
+            .collect();
+        assert_eq!(names, vec![("other-proj", "other-proj"), ("proj", "proj")]);
+        // The committed db_path wins where there is one; the bare project gets one too.
+        let other_db = watched[0]
+            .1
+            .tasks
+            .db_path
+            .to_string_lossy()
+            .replace('\\', "/");
+        assert!(
+            other_db.ends_with("other-proj/shared/tasks.db"),
+            "{other_db}"
+        );
+        assert!(watched[1].1.tasks.db_path.ends_with("tasks.db"));
+    }
 }
