@@ -3055,6 +3055,7 @@ mod settings;
 mod settings_a11y;
 mod settings_form;
 mod shell;
+mod sticky_note;
 
 // ── Attention toasts ─────────────────────────────────────────────────────────
 

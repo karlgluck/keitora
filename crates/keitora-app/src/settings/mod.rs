@@ -117,6 +117,8 @@ pub enum SettingsEvent {
     Zoom(FontZoom),
     /// "Send F6 to terminal" was switched (and saved).
     SendF6(bool),
+    /// The sticky notes were switched on or off (and saved).
+    StickyNotes(bool),
 }
 
 /// What the drawer's sections read and ask, all the shell's.
@@ -203,6 +205,7 @@ impl SettingsDrawer {
         section: SettingsSection,
         font_size: f32,
         send_f6: bool,
+        sticky_notes: bool,
         window: &mut Window,
         cx: &mut Context<Self>,
     ) -> Self {
@@ -227,8 +230,9 @@ impl SettingsDrawer {
         });
         let form = cx.new(|cx| SettingsForm::new(rail, keitora.clone(), window, cx));
         let project = cx.new(|cx| ProjectSection::new(&form, cx));
-        let appearance =
-            cx.new(|cx| AppearanceSection::new(font_size, send_f6, state.clone(), window, cx));
+        let appearance = cx.new(|cx| {
+            AppearanceSection::new(font_size, send_f6, sticky_notes, state.clone(), window, cx)
+        });
         let user = cx.new(|cx| UserSection::new(&form, cx));
         let providers = ByCli::from_fn(|cli| cx.new(|cx| ProviderGroup::new(cli, &form, cx)));
         let restart = cx.new(|cx| RestartPrompt::new(&form, cx));
@@ -243,6 +247,7 @@ impl SettingsDrawer {
             cx.subscribe(&appearance, |_, _, ev: &AppearanceEvent, cx| match ev {
                 AppearanceEvent::Zoom(z) => cx.emit(SettingsEvent::Zoom(*z)),
                 AppearanceEvent::SendF6(on) => cx.emit(SettingsEvent::SendF6(*on)),
+                AppearanceEvent::StickyNotes(on) => cx.emit(SettingsEvent::StickyNotes(*on)),
             }),
             // The load line and the restart prompt come and go with the form.
             cx.observe(&form, |_, _, cx| cx.notify()),

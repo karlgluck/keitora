@@ -202,6 +202,20 @@ pub struct WorktreeEntry {
     pub path: String,
 }
 
+/// One worktree's sticky note: free-form text a user leaves themselves about what is going
+/// on there, shown over its terminal. `x`/`y` are px from the stage's top-left corner.
+#[derive(Serialize, Deserialize, Clone, Debug, Default, PartialEq)]
+pub struct StickyNote {
+    #[serde(default)]
+    pub text: String,
+    #[serde(default)]
+    pub visible: bool,
+    #[serde(default)]
+    pub x: f64,
+    #[serde(default)]
+    pub y: f64,
+}
+
 /// A worktree's active (claimed) task.
 #[derive(Serialize, Deserialize, Clone, Debug, PartialEq, Eq)]
 pub struct ActiveTask {

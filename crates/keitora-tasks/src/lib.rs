@@ -31,6 +31,7 @@ mod registry_lossless;
 pub mod rules;
 mod sqlite_backend;
 pub mod status_store;
+pub mod sticky_notes;
 #[cfg(any(test, feature = "live-path-guard"))]
 pub mod test_env;
 pub mod transcript;

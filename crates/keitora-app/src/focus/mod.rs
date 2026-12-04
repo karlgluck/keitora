@@ -97,6 +97,8 @@ use crate::rail::{
 use crate::settings::{SettingsDrawer, SettingsEvent};
 use crate::shell::notify;
 use crate::state_file::StateFile;
+use crate::sticky_note::rules::NoteKey;
+use crate::sticky_note::{StickyNoteEvent, StickyNotes};
 use crate::store::{AttentionNews, FocusTarget, StageLane};
 use crate::theme::{hsla, AppTheme, RailTheme};
 use crate::toast::ToastLayer;
@@ -137,6 +139,7 @@ gpui_kit::actions!(
         ZoomOut,
         ZoomReset,
         TogglePerf,
+        ToggleStickyNote,
         ToggleHelp,
         CloseHelp,
         PrevWorktree,
@@ -494,6 +497,11 @@ pub struct FocusShell {
     view_stops: [FocusHandle; VIEWS.len()],
     /// Gives the keyboard back when a focused control under the shell root goes away.
     _focus_lost: Subscription,
+    /// The selected worktree's sticky note, drawn over the stage in Focus while it shows.
+    sticky: Entity<StickyNotes>,
+    /// The sticky notes are on (the state file's switch, updated by the drawer's).
+    sticky_notes: bool,
+    _sticky_sub: Subscription,
 }
 
 impl FocusShell {
@@ -613,6 +621,14 @@ impl FocusShell {
                 this.take_keyboard(&owner, window, cx);
             }
         });
+        let sticky = {
+            let projects = Arc::clone(&keitora.projects);
+            cx.new(|cx| StickyNotes::new(projects, window, cx))
+        };
+        let sticky_sub = cx.subscribe(&sticky, |_, _, ev: &StickyNoteEvent, cx| match ev {
+            StickyNoteEvent::Changed => cx.notify(),
+        });
+        let sticky_notes = opts.state.load_sticky_notes();
         let mut shell = FocusShell {
             rail,
             deps,
@@ -672,6 +688,9 @@ impl FocusShell {
             _theme_sub: theme_sub,
             view_stops: VIEWS.map(|_| cx.focus_handle().tab_stop(true)),
             _focus_lost: focus_lost,
+            sticky,
+            sticky_notes,
+            _sticky_sub: sticky_sub,
         };
         // An activation puts the taskbar badge back (Explorer may have dropped it); either
         // edge tells the rail whether the user can see the window.
@@ -1283,6 +1302,7 @@ impl FocusShell {
             stage::StagePlan::default()
         };
         self.target = target;
+        self.sync_sticky_note(window, cx);
         self.capped = plan.capped;
         let live = plan.live;
         // A pane that is leaving the stage with the keyboard gives it back.
@@ -2060,8 +2080,9 @@ impl FocusShell {
             keitora: self.keitora.clone(),
             state: self.state.clone(),
         };
-        let (size, send_f6) = (self.font_size, self.send_f6);
-        let drawer = cx.new(|cx| SettingsDrawer::new(src, section, size, send_f6, window, cx));
+        let (size, send_f6, sticky) = (self.font_size, self.send_f6, self.sticky_notes);
+        let drawer =
+            cx.new(|cx| SettingsDrawer::new(src, section, size, send_f6, sticky, window, cx));
         let sub = cx.subscribe_in(
             &drawer,
             window,
@@ -2069,6 +2090,7 @@ impl FocusShell {
                 SettingsEvent::Close => this.close_settings(window, cx),
                 SettingsEvent::Zoom(z) => this.zoom(*z, cx),
                 SettingsEvent::SendF6(on) => this.send_f6 = *on,
+                SettingsEvent::StickyNotes(on) => this.set_sticky_notes(*on, window, cx),
             },
         );
         self.overlays.settings = Some((drawer, sub));
@@ -2160,6 +2182,50 @@ impl FocusShell {
             .update(cx, |r, cx| r.select_lane(&key, worktree, cx));
     }
 
+    /// Point the sticky note at the selected worktree of the ready project (at nothing while
+    /// the sticky notes are off).
+    fn sync_sticky_note(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let key = self
+            .sticky_notes
+            .then(|| {
+                self.target
+                    .project
+                    .as_deref()
+                    .zip(self.target.worktree.as_deref())
+            })
+            .flatten()
+            .map(|(p, w)| NoteKey::new(p, w));
+        self.sticky
+            .update(cx, |s, cx| s.set_target(key, window, cx));
+    }
+
+    /// The sticky notes were switched on or off in the drawer.
+    fn set_sticky_notes(&mut self, on: bool, window: &mut Window, cx: &mut Context<Self>) {
+        if self.sticky_notes != on {
+            self.sticky_notes = on;
+            self.sync_sticky_note(window, cx);
+            cx.notify();
+        }
+    }
+
+    /// Show or hide the selected worktree's sticky note (the TopBar's toggle and the chord).
+    pub fn toggle_sticky_note(&mut self, cx: &mut Context<Self>) {
+        self.sticky.update(cx, |s, cx| s.toggle(cx));
+    }
+
+    /// Whether the TopBar's note toggle shows, and lit: in Focus with the sticky notes on
+    /// and the selected worktree's note loaded.
+    fn note_toggle(&self, cx: &App) -> Option<bool> {
+        let shows = self.sticky_notes && self.view == View::Focus;
+        shows.then(|| self.sticky.read(cx).visible()).flatten()
+    }
+
+    /// The sticky note (tests).
+    #[cfg(test)]
+    pub fn sticky(&self) -> &Entity<StickyNotes> {
+        &self.sticky
+    }
+
     /// What the keymap's rules read now. `selected` and the lanes come from the ready
     /// project only: mid-switch the rail still names the old project's worktree.
     fn key_parts(&self, cx: &App) -> KeyParts {
@@ -2174,6 +2240,7 @@ impl FocusShell {
                 .is_some_and(|b| b.read(cx).has_selected_card()),
             projects: rail.project_keys(),
             active_project: rail.active_key().unwrap_or_default(),
+            sticky_notes: self.sticky_notes,
         }
     }
 
@@ -2210,6 +2277,7 @@ impl FocusShell {
             Effect::FontDecrease => self.zoom(FontZoom::Out, cx),
             Effect::FontReset => self.zoom(FontZoom::Reset, cx),
             Effect::TogglePerf => self.toggle_perf(cx),
+            Effect::ToggleStickyNote => self.toggle_sticky_note(cx),
             Effect::ToggleHelp => self.toggle_help(window, cx),
             Effect::OpenCardMenu => {
                 if let Some(board) = self.board.clone() {
@@ -2337,6 +2405,7 @@ struct KeyParts {
     has_selected_card: bool,
     projects: Vec<String>,
     active_project: String,
+    sticky_notes: bool,
 }
 
 impl KeyParts {
@@ -2348,6 +2417,7 @@ impl KeyParts {
             has_selected_card: self.has_selected_card,
             projects: &self.projects,
             active_project: &self.active_project,
+            sticky_notes: self.sticky_notes,
         }
     }
 }
@@ -2414,6 +2484,19 @@ impl Render for FocusShell {
                 )
                 .test_support()
         });
+        // The selected worktree's sticky note, over the stage in Focus while it shows.
+        let note = (self.view == View::Focus
+            && self.stage_error.is_none()
+            && self.target.worktree.is_some()
+            && self.note_toggle(cx) == Some(true))
+        .then(|| self.sticky.clone());
+        let note_toggle = self.note_toggle(cx).map(|on| {
+            let shell = cx.weak_entity();
+            let toggle: topbar::OnNote = std::rc::Rc::new(move |_, cx| {
+                let _ = shell.update(cx, |s, cx| s.toggle_sticky_note(cx));
+            });
+            (on, toggle)
+        });
         let error = self.stage_error.clone().map(|e| {
             div()
                 .id(ids::STAGE_ERROR)
@@ -2441,6 +2524,7 @@ impl Render for FocusShell {
             .children(error)
             .children(pane)
             .children(grid)
+            .children(note)
             .children(hud)
             .test_support();
         let root = div()
@@ -2464,6 +2548,7 @@ impl Render for FocusShell {
             ZoomOut => Command::FontDecrease,
             ZoomReset => Command::FontReset,
             TogglePerf => Command::PerfToggle,
+            ToggleStickyNote => Command::NoteToggle,
             ToggleHelp => Command::HelpToggle,
             PrevWorktree => Command::WorktreePrev,
             NextWorktree => Command::WorktreeNext,
@@ -2496,6 +2581,7 @@ impl Render for FocusShell {
             self.view,
             &self.view_stops,
             on_view,
+            note_toggle,
         ))
         // Cached: typing and the rail's pulses never re-render the banners. A cached view
         // lays out at the style given here, not at its content, so the height is the

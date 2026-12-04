@@ -1,5 +1,6 @@
 //! The TopBar (`TopBar.tsx`, `.topbar`): the brand, a read-only `project / worktree`
-//! breadcrumb, and the Board/Focus/Grid view switch.
+//! breadcrumb, the sticky note toggle (in Focus, with the sticky notes on), and the
+//! Board/Focus/Grid view switch.
 
 use std::rc::Rc;
 use std::sync::{Arc, OnceLock};
@@ -69,6 +70,19 @@ impl View {
 /// What a click on a live view button does.
 pub type OnView = Rc<dyn Fn(View, &mut Window, &mut gpui_kit::App)>;
 
+/// What a click on the sticky note toggle does.
+pub type OnNote = Rc<dyn Fn(&mut Window, &mut gpui_kit::App)>;
+
+/// The sticky note toggle's accessible name and tooltip.
+pub fn note_toggle_label(shown: bool) -> &'static str {
+    match (shown, cfg!(target_os = "macos")) {
+        (true, true) => "Hide sticky note (⌘+Shift+N)",
+        (true, false) => "Hide sticky note (Ctrl+Shift+N)",
+        (false, true) => "Show sticky note (⌘+Shift+N)",
+        (false, false) => "Show sticky note (Ctrl+Shift+N)",
+    }
+}
+
 /// The breadcrumb's text: hidden without a project; the worktree only once it is set.
 pub fn crumb(project: Option<&str>, worktree: Option<&str>) -> Option<String> {
     let p = project?;
@@ -95,7 +109,8 @@ fn mark() -> Arc<Image> {
 
 /// The TopBar for `project` (registry key) and `worktree` (the selected lane, once the
 /// project is ready), with `active` lit in the switch; `on_view` hears the live buttons.
-/// `stops` are the switch's keyboard stops, one per view in [`VIEWS`] order.
+/// `stops` are the switch's keyboard stops, one per view in [`VIEWS`] order. `note` is the
+/// sticky note toggle, lit while the note shows, when it is offered.
 pub fn topbar(
     t: &RailTheme,
     project: Option<&str>,
@@ -103,6 +118,7 @@ pub fn topbar(
     active: View,
     stops: &[FocusHandle; 3],
     on_view: OnView,
+    note: Option<(bool, OnNote)>,
 ) -> impl IntoElement {
     let brand = div()
         .flex()
@@ -169,11 +185,43 @@ pub fn topbar(
             .test_text(text)
     });
 
+    let has_note = note.is_some();
+    let note = note.map(|(on, toggle)| {
+        let label = note_toggle_label(on);
+        div()
+            .id(ids::TOPBAR_NOTE)
+            .role(Role::Button)
+            .aria_label(label)
+            .aria_selected(on)
+            .ml_auto()
+            .flex_none()
+            .px(px(8.))
+            .py(px(3.))
+            .rounded(px(6.))
+            .border_1()
+            .text_size(px(12.))
+            .cursor_pointer()
+            .map(|d| {
+                if on {
+                    d.text_color(hsla(t.accent_text))
+                        .border_color(hsla(t.line))
+                        .bg(hsla(t.accent_dim))
+                } else {
+                    d.text_color(hsla(t.tx3))
+                        .border_color(gpui_kit::transparent_black())
+                        .hover(|s| s.text_color(hsla(t.tx1)).bg(hsla(t.bg2)))
+                }
+            })
+            .on_click(move |_, window, cx| toggle(window, cx))
+            .child("Note")
+            .test_support()
+    });
+
     let views = div()
         .id(ids::VIEW_SWITCH)
         .role(Role::Region)
         .aria_label("Views")
-        .ml_auto()
+        .when(!has_note, |d| d.ml_auto())
         .flex_none()
         .flex()
         .bg(hsla(t.bg2))
@@ -224,6 +272,7 @@ pub fn topbar(
         .border_color(hsla(t.line))
         .child(brand)
         .children(crumb_el)
+        .children(note)
         .child(views)
         .test_support()
 }

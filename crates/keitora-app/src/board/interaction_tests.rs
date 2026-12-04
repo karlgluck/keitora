@@ -1433,5 +1433,8 @@ fn entering_the_board_scrolls_the_current_worktree_row_into_view(cx: &mut TestAp
     r.draw(cx);
     r.draw(cx);
     assert_eq!(current_rows(&r, cx), ["charlie"]);
-    assert!(rows_offset(&r, cx) < 0.0, "charlie's row was scrolled into view");
+    assert!(
+        rows_offset(&r, cx) < 0.0,
+        "charlie's row was scrolled into view"
+    );
 }

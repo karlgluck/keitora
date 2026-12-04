@@ -1,7 +1,7 @@
 //! The Projects Surface: the registry, its worktrees and the OS hand-offs on them.
 
 use crate::{BackendFuture, ProjectWorktrees};
-use crate::{ProjectOverview, ProjectSummary, WorktreeCandidate, WorktreeEntry};
+use crate::{ProjectOverview, ProjectSummary, StickyNote, WorktreeCandidate, WorktreeEntry};
 
 /// Registry calls (`set_active_project`, `remove_project`, `reveal_project_root`,
 /// `set_worktrees`, `create_worktree`) take the registry key; the worktree hand-offs take
@@ -44,4 +44,10 @@ pub trait Projects: Send + Sync {
     /// auto-picked.
     fn set_worktree_dispatch(&self, key: &str, worktree: &str, dispatch: bool)
         -> BackendFuture<()>;
+    /// The sticky note of `worktree` in project `key`, or `None` when it has none. Notes
+    /// live beside the project's task DB, apart from the tasks and the committed config.
+    fn sticky_note(&self, key: &str, worktree: &str) -> BackendFuture<Option<StickyNote>>;
+    /// Store the sticky note of `worktree` in project `key`; a hidden note with no text is
+    /// removed rather than kept.
+    fn save_sticky_note(&self, key: &str, worktree: &str, note: StickyNote) -> BackendFuture<()>;
 }

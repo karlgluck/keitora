@@ -280,6 +280,15 @@ pub const GRID_CAPPED: &str = "grid-capped";
 pub const STAGE_ERROR: &str = "stage-error";
 /// The font size readout shown briefly after a zoom.
 pub const ZOOM_HUD: &str = "zoom-hud";
+/// The sticky note's layer over the stage, the note, its header (the drag handle), its ×
+/// and its text.
+pub const STICKY_NOTE_LAYER: &str = "sticky-note-layer";
+pub const STICKY_NOTE: &str = "sticky-note";
+pub const STICKY_NOTE_HEAD: &str = "sticky-note-head";
+pub const STICKY_NOTE_CLOSE: &str = "sticky-note-close";
+pub const STICKY_NOTE_TEXT: &str = "sticky-note-text";
+/// The TopBar's sticky note toggle.
+pub const TOPBAR_NOTE: &str = "topbar-note";
 
 // The diff view.
 pub const DIFF_VIEW: &str = "diff-view";
@@ -465,6 +474,7 @@ pub const SETTINGS_FONT_RESET: &str = "settings-font-reset";
 pub const SETTINGS_FONT_SIZE: &str = "settings-font-size";
 /// The "Send F6 to terminal" switch.
 pub const SETTINGS_SEND_F6: &str = "settings-send-f6";
+pub const SETTINGS_STICKY_NOTES: &str = "settings-sticky-notes";
 pub const SETTINGS_HEALTH: &str = "settings-health";
 /// The `recently cleared (n)` toggle.
 pub const SETTINGS_HEALTH_CLEARED: &str = "settings-health-cleared";

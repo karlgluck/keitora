@@ -6,8 +6,8 @@
 //! placement (`"window"`), the diff view's mode and whitespace toggles (`"diffSbs"`,
 //! `"diffHideWs"`), and two read-only settings set by hand until there is a settings page:
 //! the terminal's history window (`"terminal.snapshot_history_rows"`) and whether the app
-//! checks for its own updates in the background (`"updates.auto_check"`). Nothing else goes
-//! here: the project order belongs to the backend. Each save rewrites only its own key and
+//! checks for its own updates in the background (`"updates.auto_check"`); and whether the
+//! per-worktree sticky notes are on (`"sticky_notes.enabled"`). Nothing else goes here: the project order belongs to the backend. Each save rewrites only its own key and
 //! keeps the others.
 //!
 //! The path is injected, so tests write to a temp dir and never touch the real file.
@@ -43,6 +43,8 @@ pub const DIFF_HIDE_WS_KEY: &str = "diffHideWs";
 pub const AUTO_CHECK_KEY: &str = "updates.auto_check";
 /// F6 and Shift+F6 go to a focused pane's program instead of moving between regions.
 pub const SEND_F6_KEY: &str = "terminal.send_f6";
+/// Per-worktree sticky notes over the terminal (off unless turned on).
+pub const STICKY_NOTES_KEY: &str = "sticky_notes.enabled";
 
 /// What the app draws with, as stored.
 #[derive(Clone, Copy, Debug, PartialEq)]
@@ -154,6 +156,16 @@ impl StateFile {
     /// is stored. Read before each scheduled check, so a change applies without a restart.
     pub fn load_auto_check(&self) -> bool {
         self.load_bool(AUTO_CHECK_KEY, true)
+    }
+
+    /// Whether the per-worktree sticky notes are on; off when nothing valid is stored.
+    pub fn load_sticky_notes(&self) -> bool {
+        self.load_bool(STICKY_NOTES_KEY, false)
+    }
+
+    /// Store whether the sticky notes are on (the settings drawer's switch).
+    pub fn save_sticky_notes(&self, on: bool) -> std::io::Result<()> {
+        self.save_key(STICKY_NOTES_KEY, serde_json::json!(on))
     }
 
     /// Store whether the app checks for its own updates (the settings drawer's toggle).
@@ -425,6 +437,27 @@ pub mod tests {
         assert_eq!(v[FONT_SIZE_KEY], serde_json::json!(15.0));
         f.save_auto_check(true).unwrap();
         assert!(f.load_auto_check());
+    }
+
+    #[test]
+    fn sticky_notes_are_off_unless_turned_on() {
+        let dir = TempDir::new("sticky-notes");
+        let f = StateFile::at(dir.file());
+        assert!(!f.load_sticky_notes(), "no file");
+        f.save_font_size(15.0).unwrap();
+        f.save_sticky_notes(true).unwrap();
+        assert!(f.load_sticky_notes());
+        let v: serde_json::Value =
+            serde_json::from_str(&std::fs::read_to_string(dir.file()).unwrap()).unwrap();
+        assert_eq!(v[STICKY_NOTES_KEY], serde_json::json!(true));
+        assert_eq!(
+            v[FONT_SIZE_KEY],
+            serde_json::json!(15.0),
+            "the rest is kept"
+        );
+        f.save_sticky_notes(false).unwrap();
+        assert!(!f.load_sticky_notes());
+        assert!(!StateFile::memory().load_sticky_notes());
     }
 
     #[test]

@@ -5,7 +5,7 @@ use std::sync::Arc;
 use keitora_core::projects::{self, registry};
 use keitora_surfaces::{
     rules, BackendError, BackendFuture, ProjectOverview, ProjectSummary, ProjectWorktrees,
-    WorktreeCandidate, WorktreeEntry,
+    StickyNote, WorktreeCandidate, WorktreeEntry,
 };
 
 use crate::hooks::HookWriter;
@@ -183,5 +183,15 @@ impl keitora_surfaces::Projects for Exec {
         // A write: the poll pass after it pumps the lanes, so a worktree just put in the
         // pool sends its front pending card at once instead of on the next tick.
         self.write(move |s| setup::set_worktree_dispatch(s, &key, &worktree, dispatch))
+    }
+
+    fn sticky_note(&self, key: &str, worktree: &str) -> BackendFuture<Option<StickyNote>> {
+        let (key, worktree) = (key.to_string(), worktree.to_string());
+        self.job(move |s| setup::sticky_note(s, &key, &worktree))
+    }
+
+    fn save_sticky_note(&self, key: &str, worktree: &str, note: StickyNote) -> BackendFuture<()> {
+        let (key, worktree) = (key.to_string(), worktree.to_string());
+        self.job(move |s| setup::save_sticky_note(s, &key, &worktree, note))
     }
 }

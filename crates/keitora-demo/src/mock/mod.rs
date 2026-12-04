@@ -175,6 +175,7 @@ pub enum ActionKind {
     TaskAddDep,
     TaskRemoveDep,
     SetWorktreeDispatch,
+    SaveStickyNote,
     SetDiffBase,
     TaskDone,
     TaskUnclaim,
@@ -313,6 +314,11 @@ pub enum Action {
         key: String,
         worktree: String,
         dispatch: bool,
+    },
+    SaveStickyNote {
+        key: String,
+        worktree: String,
+        note: keitora_surfaces::StickyNote,
     },
     SetDiffBase {
         key: String,
@@ -456,6 +462,7 @@ impl Action {
             Action::TaskAddDep { .. } => ActionKind::TaskAddDep,
             Action::TaskRemoveDep { .. } => ActionKind::TaskRemoveDep,
             Action::SetWorktreeDispatch { .. } => ActionKind::SetWorktreeDispatch,
+            Action::SaveStickyNote { .. } => ActionKind::SaveStickyNote,
             Action::SetDiffBase { .. } => ActionKind::SetDiffBase,
             Action::TaskDone { .. } => ActionKind::TaskDone,
             Action::TaskUnclaim { .. } => ActionKind::TaskUnclaim,
@@ -704,6 +711,8 @@ struct State {
     focus_return: Option<(RecoveryPhase, bool)>,
     /// Queued sessions `recovery_start_fresh` marked to resume as a new conversation.
     recovery_fresh: BTreeSet<(String, String)>,
+    /// Sticky notes by `(registry key, worktree)`.
+    sticky_notes: BTreeMap<(String, String), keitora_surfaces::StickyNote>,
 }
 
 /// The leased perf sampler; the default is inactive with nothing cached.
@@ -915,6 +924,7 @@ impl State {
             crashed: false,
             focus_return: None,
             recovery_fresh: BTreeSet::new(),
+            sticky_notes: BTreeMap::new(),
         };
         for p in &mut st.projects {
             p.sync_tasks();

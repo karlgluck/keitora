@@ -8,7 +8,9 @@
 //!
 //! **Addition:** "Send F6 to terminal" (the app's state file, `terminal.send_f6`): F6 and
 //! Shift+F6 in a focused pane go to its program rather than moving between regions. The
-//! shell keeps the value; a toggle saves it and tells the shell.
+//! shell keeps the value; a toggle saves it and tells the shell. "Sticky notes" (the state
+//! file's `sticky_notes.enabled`) works the same way: it shows the TopBar's note toggle and
+//! the selected worktree's note over its terminal.
 
 use crate::theme::mode::{ThemeMode, THEME_MODES};
 use gpui_kit::base::TestTextExt;
@@ -37,6 +39,14 @@ pub const SEND_F6: &str = "Send F6 to terminal";
 pub const SEND_F6_NOTE: &str =
     "F6 and Shift+F6 go to the program in a focused pane (mc, htop) instead of moving between regions.";
 
+/// The sticky notes switch's row label (its accessible name) and note.
+pub const STICKY_NOTES: &str = "Show a note over each worktree's terminal";
+pub const STICKY_NOTES_NOTE: &str = if cfg!(target_os = "macos") {
+    "Toggle a worktree's note from the top bar or with ⌘+Shift+N. Notes are kept per project, apart from tasks."
+} else {
+    "Toggle a worktree's note from the top bar or with Ctrl+Shift+N. Notes are kept per project, apart from tasks."
+};
+
 /// The select's width (`w-44`).
 const SELECT_W: f32 = 176.;
 
@@ -49,12 +59,15 @@ pub enum AppearanceEvent {
     Zoom(FontZoom),
     /// "Send F6 to terminal" was switched (and saved).
     SendF6(bool),
+    /// The sticky notes were switched on or off (and saved).
+    StickyNotes(bool),
 }
 
 pub struct AppearanceSection {
     theme: Entity<ThemeSelect>,
     font_size: f32,
     send_f6: bool,
+    sticky_notes: bool,
     state: StateFile,
     stops: Stops,
     _sub: Subscription,
@@ -73,6 +86,7 @@ impl AppearanceSection {
     pub fn new(
         font_size: f32,
         send_f6: bool,
+        sticky_notes: bool,
         state: StateFile,
         window: &mut Window,
         cx: &mut Context<Self>,
@@ -96,6 +110,7 @@ impl AppearanceSection {
             theme,
             font_size,
             send_f6,
+            sticky_notes,
             state,
             stops: Stops::default(),
             _sub: sub,
@@ -108,6 +123,15 @@ impl AppearanceSection {
         let state = &self.state;
         if let Some(on) = flip_switch(&mut self.send_f6, |on| state.save_send_f6(on), cx) {
             cx.emit(AppearanceEvent::SendF6(on));
+        }
+    }
+
+    /// The sticky notes switch, as the F6 one.
+    fn toggle_sticky_notes(&mut self, cx: &mut Context<Self>) {
+        let state = &self.state;
+        if let Some(on) = flip_switch(&mut self.sticky_notes, |on| state.save_sticky_notes(on), cx)
+        {
+            cx.emit(AppearanceEvent::StickyNotes(on));
         }
     }
 
@@ -222,6 +246,14 @@ impl Render for AppearanceSection {
             cx,
         )
         .on_click(on(&me, |s, cx| s.toggle_send_f6(cx)));
+        let sticky_notes = switch(
+            ids::SETTINGS_STICKY_NOTES,
+            STICKY_NOTES,
+            self.sticky_notes,
+            &mut self.stops,
+            cx,
+        )
+        .on_click(on(&me, |s, cx| s.toggle_sticky_notes(cx)));
         section(ids::SETTINGS_APPEARANCE)
             .child(section_title(ids::SETTINGS_APPEARANCE, "Appearance", &t))
             .child(theme_row)
@@ -229,6 +261,8 @@ impl Render for AppearanceSection {
             .child(font_row)
             .child(labeled_row(SEND_F6, send_f6, &t))
             .child(note(SEND_F6_NOTE, &t))
+            .child(labeled_row(STICKY_NOTES, sticky_notes, &t))
+            .child(note(STICKY_NOTES_NOTE, &t))
             .test_support()
     }
 }
