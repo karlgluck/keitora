@@ -36,10 +36,12 @@ impl Projects for Demo {
             Some(p) => ProjectWorktrees {
                 project: Some(p.resolved().to_string()),
                 worktrees: p.worktrees.clone(),
+                dispatch_workflow_off: !st.settings.dispatch_workflow,
             },
             None => ProjectWorktrees {
                 project: None,
                 worktrees: Vec::new(),
+                dispatch_workflow_off: !st.settings.dispatch_workflow,
             },
         })
     }

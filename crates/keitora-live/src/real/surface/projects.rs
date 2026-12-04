@@ -45,6 +45,7 @@ impl keitora_surfaces::Projects for Exec {
             Ok(ProjectWorktrees {
                 project: views.project,
                 worktrees: map_rows(views.worktrees),
+                dispatch_workflow_off: !user.fork.dispatch_workflow(),
             })
         })
     }

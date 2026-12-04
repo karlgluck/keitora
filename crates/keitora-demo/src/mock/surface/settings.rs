@@ -44,6 +44,12 @@ impl Settings for Demo {
         })
     }
 
+    fn set_dispatch_workflow(&self, enabled: bool) -> BackendFuture<()> {
+        self.act(Action::SetDispatchWorkflow { enabled }, move |st| {
+            st.set_dispatch_workflow(enabled)
+        })
+    }
+
     fn set_skip_permissions(&self, cli: CliKind, enabled: bool) -> BackendFuture<()> {
         self.act(Action::SetSkipPermissions { cli, enabled }, move |st| {
             st.settings.set_skip_permissions(cli, enabled);

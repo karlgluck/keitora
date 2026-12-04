@@ -61,10 +61,10 @@ pub use config::{
     resolve_skip_permissions, same_file_name, short_path, sort_versions_desc, stamp_from_registry,
     strip_extended_prefix_str, unreserved_project_name, user_config_path, user_provider,
     user_provider_mut, write_atomic, CliConfig, CliKind, Config, DiffBase, DispatchConfig,
-    FieldIntent, HerdrPtyConfig, ProjectConfig, ProjectMeta, ProjectRef, ProjectSettingsPatch,
-    ProviderConfig, ProviderIds, ProviderSpec, PtyConfig, RecoveryConfig, ResolveError, TaskConfig,
-    UpdatesConfig, UserConfig, WorktreeEntry, AGENT_ENV, CLI_COUNT, CONFIG_HOME_ENV,
-    DISCOVER_NONE_TTL, RESERVED_PROJECT_NAME,
+    FieldIntent, ForkConfig, HerdrPtyConfig, ProjectConfig, ProjectMeta, ProjectRef,
+    ProjectSettingsPatch, ProviderConfig, ProviderIds, ProviderSpec, PtyConfig, RecoveryConfig,
+    ResolveError, TaskConfig, UpdatesConfig, UserConfig, WorktreeEntry, AGENT_ENV, CLI_COUNT,
+    CONFIG_HOME_ENV, DISCOVER_NONE_TTL, RESERVED_PROJECT_NAME,
 };
 /// Every `~` path the resolver expanded in this process (test builds only).
 #[cfg(any(test, feature = "live-path-guard"))]

@@ -179,6 +179,12 @@ Queued, Merged) or the build from its latest `[ci]` push (Building, Build Availa
 when the board refreshes (at most every 30 seconds) and every minute while it shows. A CI Playtest whose PR reaches the merge queue moves on to Merge by
 itself. The GitHub task backend stores `pending` but can't move tasks to Ready yet.
 
+The dispatch pool, pending cards that send themselves, one-click Dispatch, the review hand-off
+and Ready are this fork's dispatch workflow. Turn it off in Settings (`[fork] dispatch_workflow =
+false` in the user config) to dispatch the way upstream Keitora does: a card is sent only to an idle
+session and otherwise stays queued until you dispatch it again, `task dispatch` needs `--worktree`,
+and agents finish with `task done`.
+
 If `keitora` isn't on your `PATH`, the app offers to install it for you.
 
 ## Driving other worktrees

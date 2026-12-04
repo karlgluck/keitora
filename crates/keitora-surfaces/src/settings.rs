@@ -90,6 +90,13 @@ pub struct SettingsUser {
     pub auto_check_updates: bool,
     /// `[updates] agent_check_hours`; 0 = app start only.
     pub agent_update_check_hours: u32,
+    /// `[fork] dispatch_workflow`: the fork's dispatch workflow is on (unset: on).
+    #[serde(default = "on")]
+    pub dispatch_workflow: bool,
+}
+
+fn on() -> bool {
+    true
 }
 
 /// Everything the settings drawer needs in one read (`get_settings`).

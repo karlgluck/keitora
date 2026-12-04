@@ -58,6 +58,11 @@ pub fn dispatch_gate(
 pub const TRANSFER_IN_PROGRESS: &str =
     "a transfer or switch is already in progress for this worktree";
 
+/// Why a one-click Dispatch (no worktree named) is refused while the fork's dispatch
+/// workflow is off.
+pub const WORKFLOW_OFF_AUTO: &str = "one-click Dispatch is part of the fork's dispatch \
+     workflow, which is off in Settings; drop the card on a worktree instead";
+
 /// Why a swap report fails for a swap nothing waits for any more (it timed out, or was
 /// answered).
 pub const SWAP_NOT_WAITING: &str = "the swap is no longer waiting for Keitora";

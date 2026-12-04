@@ -851,6 +851,112 @@ mod launched {
         assert_eq!(r.assigned(1), None);
     }
 
+    // ── The fork's dispatch workflow off: upstream's dispatch ─────────────────────
+
+    /// The line upstream's dispatch types for task 1: it finishes with `task done`.
+    const UPSTREAM_LINE_1: &str = "Please pick up Keitora task #1. Run `./keitora task claim \
+                                   1` to claim it, then implement it: Write the parser. . When \
+                                   finished, run `./keitora task done 1`.";
+
+    fn workflow_off(r: &Rig) {
+        use keitora_surfaces::Settings as _;
+        block_on(r.b.set_dispatch_workflow(false)).unwrap();
+        r.host.clear();
+    }
+
+    #[test]
+    fn with_the_workflow_off_a_drop_types_upstreams_line_into_an_idle_lane() {
+        let r = rig();
+        r.running(MAIN, Some(SessionState::Idle));
+        workflow_off(&r);
+        let out = block_on(r.b.dispatch_apply(MAIN, 1)).unwrap();
+        assert!(out.dispatched, "{out:?}");
+        let pane = &r.host.panes()[0].pane_id;
+        assert_eq!(
+            r.typed(),
+            vec![
+                format!("send-text {pane} {UPSTREAM_LINE_1}"),
+                format!("send-keys {pane} Enter"),
+            ]
+        );
+        // No pool, and the board knows the workflow is off.
+        let board = block_on(r.b.board_snapshot()).unwrap();
+        assert!(board.dispatch_workflow_off && board.pool.is_none());
+        let wts = block_on(r.b.worktrees()).unwrap();
+        assert!(wts.dispatch_workflow_off);
+        // One-click Dispatch is refused.
+        match block_on(r.b.dispatch_apply("", 1)) {
+            Err(BackendError::Invalid(m)) => {
+                assert_eq!(m, keitora_surfaces::rules::WORKFLOW_OFF_AUTO)
+            }
+            other => panic!("{other:?}"),
+        }
+    }
+
+    #[test]
+    fn with_the_workflow_off_a_busy_lane_queues_it_and_never_sends_it_by_itself() {
+        let r = rig();
+        r.running("alpha", Some(SessionState::Busy));
+        // Out of the pool counts for nothing without the workflow.
+        block_on(r.b.set_worktree_dispatch(KEY, "alpha", false)).unwrap();
+        workflow_off(&r);
+        let out = block_on(r.b.dispatch_apply("alpha", 1)).unwrap();
+        assert!(!out.dispatched, "{out:?}");
+        assert_eq!(out.reason.as_deref(), Some("alpha busy — reserved"));
+        assert_eq!(r.assigned(1).as_deref(), Some("alpha"));
+        assert_eq!(
+            r.last_log(1, "alpha"),
+            Some(("queued".into(), String::new()))
+        );
+        // The lane goes idle: no pump sends it.
+        block_on(r.b.task_done(3, "alpha")).unwrap();
+        r.sb.write_hook(KEY, "alpha", SessionState::Idle).unwrap();
+        r.b.poll_sessions_once();
+        assert!(r.typed().is_empty(), "{:?}", r.typed());
+        // Dispatched again by hand, it goes out.
+        assert!(block_on(r.b.dispatch_apply("alpha", 1)).unwrap().dispatched);
+    }
+
+    #[test]
+    fn with_the_workflow_off_a_request_is_refused_unless_the_session_is_idle() {
+        let r = rig();
+        r.running("alpha", Some(SessionState::Busy));
+        workflow_off(&r);
+        let req = r.request(1, "alpha");
+        refused_like(
+            r.request_row(req),
+            "@alpha is busy",
+            "(queue it on the board instead)",
+        );
+        assert_eq!(r.assigned(1), None, "nothing reserved");
+        assert!(r.typed().is_empty(), "{:?}", r.typed());
+        // An idle lane takes it.
+        r.running(MAIN, Some(SessionState::Idle));
+        let req = r.request(1, MAIN);
+        assert_eq!(r.request_row(req), applied());
+        assert_eq!(r.typed().len(), 2, "{:?}", r.typed());
+        assert_eq!(r.assigned(1).as_deref(), Some(MAIN));
+    }
+
+    #[test]
+    fn with_the_workflow_off_a_request_whose_send_misses_leaves_nothing_reserved() {
+        let r = rig();
+        r.running(MAIN, Some(SessionState::Idle));
+        workflow_off(&r);
+        refuse_enter(&r.host);
+        let req = r.request(1, MAIN);
+        refused_like(
+            r.request_row(req),
+            "could not send to @proj",
+            "; nothing is left reserved",
+        );
+        assert_eq!(r.assigned(1), None);
+        assert_eq!(
+            r.last_log(1, MAIN),
+            Some(("released".into(), "nothing was sent".into()))
+        );
+    }
+
     /// A backend with no sessions runs no agent, so it takes no request: only the one
     /// backend over the Test home, so no other poll races it.
     #[test]

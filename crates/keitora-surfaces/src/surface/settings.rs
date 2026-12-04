@@ -15,6 +15,10 @@ pub trait Settings: Send + Sync {
     /// Write every provider's user-level path and the default CLI. Emits
     /// `Event::ProjectChanged`.
     fn save_user_settings(&self, save: UserSettingsSave) -> BackendFuture<()>;
+    /// Persist the user-level `[fork] dispatch_workflow` switch; it applies at once. Emits
+    /// `Event::WorktreesChanged` and `Event::TasksChanged`, so the rail and the board show
+    /// or hide the workflow's controls.
+    fn set_dispatch_workflow(&self, enabled: bool) -> BackendFuture<()>;
     /// Persist `cli`'s user-level autonomy flag. Persist-only: the next session spawned
     /// reads it.
     fn set_skip_permissions(&self, cli: CliKind, enabled: bool) -> BackendFuture<()>;

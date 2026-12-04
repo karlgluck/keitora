@@ -209,6 +209,7 @@ pub enum ActionKind {
     SaveProjectSettings,
     SaveUserSettings,
     SetSkipPermissions,
+    SetDispatchWorkflow,
     CommitSettingsToProject,
     RevealDaemonLog,
 }
@@ -451,6 +452,9 @@ pub enum Action {
         cli: CliKind,
         enabled: bool,
     },
+    SetDispatchWorkflow {
+        enabled: bool,
+    },
     CommitSettingsToProject,
     RevealDaemonLog,
 }
@@ -527,6 +531,7 @@ impl Action {
             Action::SaveProjectSettings { .. } => ActionKind::SaveProjectSettings,
             Action::SaveUserSettings { .. } => ActionKind::SaveUserSettings,
             Action::SetSkipPermissions { .. } => ActionKind::SetSkipPermissions,
+            Action::SetDispatchWorkflow { .. } => ActionKind::SetDispatchWorkflow,
             Action::CommitSettingsToProject => ActionKind::CommitSettingsToProject,
             Action::RevealDaemonLog => ActionKind::RevealDaemonLog,
         }
@@ -1418,6 +1423,14 @@ impl State {
         Ok(())
     }
 
+    /// Turn the fork's dispatch workflow on or off: the rail and the board re-read.
+    fn set_dispatch_workflow(&mut self, enabled: bool) -> BackendResult<()> {
+        self.settings.dispatch_workflow = enabled;
+        self.events.push(Event::WorktreesChanged);
+        self.events.push(Event::TasksChanged);
+        Ok(())
+    }
+
     /// Quit's "Stop all": every session of every project goes offline.
     fn stop_all_sessions(&mut self) -> BackendResult<()> {
         for p in &mut self.projects {
@@ -1765,6 +1778,7 @@ impl State {
                 agent_update_check_hours: self
                     .agent_check_hours
                     .unwrap_or(w.agent_update_check_hours),
+                dispatch_workflow: w.dispatch_workflow,
             },
         })
     }
@@ -1999,6 +2013,7 @@ impl State {
                 backlog: Vec::new(),
                 failures: Vec::new(),
                 pool: None,
+                dispatch_workflow_off: !self.settings.dispatch_workflow,
             });
         }
         let i = self.board_idx()?;
@@ -2020,7 +2035,9 @@ impl State {
             reservations: p.reservations.clone(),
             backlog,
             failures: Vec::new(),
-            pool: Some(p.pool()),
+            // No pool without the workflow: every worktree takes dispatches.
+            pool: self.settings.dispatch_workflow.then(|| p.pool()),
+            dispatch_workflow_off: !self.settings.dispatch_workflow,
         }
     }
 
@@ -2140,6 +2157,10 @@ impl State {
 
     fn dispatch(&mut self, worktree: &str, id: i64) -> BackendResult<DispatchOutcome> {
         let i = self.board_idx()?;
+        let workflow = self.settings.dispatch_workflow;
+        if !workflow && worktree.is_empty() {
+            return Err(BackendError::Invalid(seam::WORKFLOW_OFF_AUTO.into()));
+        }
         let picked = if worktree.is_empty() {
             Some(self.auto_pick(i, id)?)
         } else {
@@ -2154,7 +2175,7 @@ impl State {
         if let Some(why) = rules::unknown_worktree_refusal(worktree, &names) {
             return Err(BackendError::Invalid(why));
         }
-        if worktrees.iter().any(|w| w.name == worktree && !w.dispatch) {
+        if workflow && worktrees.iter().any(|w| w.name == worktree && !w.dispatch) {
             return Err(BackendError::Invalid(
                 keitora_tasks::dispatch::pool_refusal(worktree),
             ));

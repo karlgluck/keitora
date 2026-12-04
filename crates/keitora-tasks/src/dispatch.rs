@@ -69,6 +69,20 @@ pub fn request_refusal(
     task_refusal(task, worktree)
 }
 
+/// Pure: upstream's request rule, used while the fork's dispatch workflow is off: as
+/// [`request_refusal`], then the session's own refusal ([`session_refusal`]) for a session
+/// in `state`. Only an idle session takes a request; nothing is queued for later.
+pub fn upstream_request_refusal(
+    task: Option<&TaskWithDeps>,
+    task_id: i64,
+    worktree: &str,
+    configured: &[String],
+    state: &str,
+) -> Option<String> {
+    request_refusal(task, task_id, worktree, configured)
+        .or_else(|| session_refusal(state, worktree))
+}
+
 /// Pure: why a board dispatch of `task_id` onto `worktree` must be refused before anything
 /// is reserved, or `None` to go ahead. As [`request_refusal`]'s task checks, except that a
 /// card pending on another lane (assigned there, not yet sent: `sent` holds the ids of
@@ -121,6 +135,40 @@ pub fn not_ready_refusal(worktree: &str, why: &str) -> String {
     format!("@{worktree} is not ready for input yet ({why}); try again shortly")
 }
 
+/// Pure: upstream's refusal for a request whose inject sent nothing (the fork's dispatch
+/// workflow off). `detail` is the write error (may be empty); `reserved_before` says the
+/// card was already queued on that lane, so it stays there rather than being released.
+pub fn request_miss_reason(worktree: &str, detail: &str, reserved_before: bool) -> String {
+    let why = if detail.is_empty() {
+        String::new()
+    } else {
+        format!(" ({detail})")
+    };
+    let left = if reserved_before {
+        "it stays queued on the board as before"
+    } else {
+        "nothing is left reserved"
+    };
+    format!("could not send to @{worktree}{why}; {left}")
+}
+
+/// Pure: upstream's `(status, reason)` for a request (the fork's dispatch workflow off),
+/// from its apply result (`Ok((dispatched, reason))`, or the refusal): an inject (or an
+/// idempotent re-apply) is `applied`; anything else is `refused`: an error (nothing was
+/// reserved) or an inject that sent nothing (its reserve was undone).
+pub fn upstream_request_outcome(
+    result: Result<(bool, Option<String>), String>,
+) -> (&'static str, String) {
+    match result {
+        Ok((true, reason)) => ("applied", reason.unwrap_or_default()),
+        Ok((false, reason)) => (
+            "refused",
+            reason.unwrap_or_else(|| "nothing was sent".to_string()),
+        ),
+        Err(e) => ("refused", e),
+    }
+}
+
 /// Pure: the `(status, reason)` a dispatch request resolves to, from its apply result
 /// (`Ok(reason)`: the task is on the lane, sent or pending there, the reason saying which;
 /// `Err`: the refusal, with nothing changed). Any `Ok` is `applied`; an `Err` is `refused`.
@@ -158,6 +206,17 @@ pub fn default_line(ctx: &DispatchContext) -> String {
     )
 }
 
+/// Pure: upstream's built-in dispatch prompt, used while the fork's dispatch workflow is
+/// off: the agent finishes with `task done`, with no review hand-off.
+pub fn upstream_default_line(ctx: &DispatchContext) -> String {
+    let id = ctx.task.id;
+    format!(
+        "Please pick up Keitora task #{id}. Run `./keitora task claim {id}` to claim it, then implement it: {title}. {desc}. When finished, run `./keitora task done {id}`.",
+        title = ctx.task.title,
+        desc = ctx.task.description,
+    )
+}
+
 /// Pure: the ordered lines to inject for a dispatch, given the already-selected per-CLI
 /// step list ([`crate::DispatchConfig::steps_for`]). It carries no CLI-awareness itself.
 /// Each step is interpolated against `ctx`, then control-char/whitespace collapsed, and
@@ -167,13 +226,24 @@ pub fn default_line(ctx: &DispatchContext) -> String {
 /// all-blank list can't silently produce a no-op that still reports success). The submit
 /// byte is appended per line at injection time, NOT here.
 pub fn render_steps(steps: &[String], ctx: &DispatchContext) -> Vec<String> {
+    render_steps_for(steps, ctx, true)
+}
+
+/// [`render_steps`], falling back to [`upstream_default_line`] instead while the fork's
+/// dispatch workflow is off (`workflow` false).
+pub fn render_steps_for(steps: &[String], ctx: &DispatchContext, workflow: bool) -> Vec<String> {
     let rendered: Vec<String> = steps
         .iter()
         .map(|s| collapse(&interpolate(s, ctx)))
         .filter(|l| !l.is_empty())
         .collect();
     if rendered.is_empty() {
-        vec![collapse(&default_line(ctx))]
+        let line = if workflow {
+            default_line(ctx)
+        } else {
+            upstream_default_line(ctx)
+        };
+        vec![collapse(&line)]
     } else {
         rendered
     }
@@ -388,6 +458,24 @@ pub fn task_refusal(task: &TaskWithDeps, worktree: &str) -> Option<String> {
             "task #{id} is reserved for @{other}; release it first"
         )),
         _ => None,
+    }
+}
+
+/// Pure: why a session in `state` can't take a CLI dispatch, or `None` when it can.
+/// Only an `idle` session takes one. A `busy` or `waiting` session is refused rather
+/// than queued: the board's lanes are the queue, and a CLI request is a "send it now"
+/// that either lands or doesn't. `offline` is refused too, since dispatch only types
+/// into a live session and never starts one. Upstream's request rule, used while the
+/// fork's dispatch workflow is off.
+pub fn session_refusal(state: &str, worktree: &str) -> Option<String> {
+    match state {
+        "idle" => None,
+        "busy" | "waiting" => Some(format!(
+            "@{worktree} is {state}; dispatch only sends to an idle session (queue it on the board instead)"
+        )),
+        other => Some(format!(
+            "@{worktree} is {other}; start its session first (dispatch never launches an agent)"
+        )),
     }
 }
 
@@ -1278,6 +1366,77 @@ mod tests {
             pool("b", true, 0, None),
         ];
         assert_eq!(pick_worktree(&lanes).unwrap().worktree, "b");
+    }
+
+    #[test]
+    fn upstream_requests_refuse_a_session_that_is_not_idle() {
+        let open = card("open", None, vec![]);
+        let wts = vec!["alpha".to_string()];
+        assert_eq!(
+            upstream_request_refusal(Some(&open), 19, "alpha", &wts, "idle"),
+            None
+        );
+        let busy = upstream_request_refusal(Some(&open), 19, "alpha", &wts, "busy").unwrap();
+        assert!(busy.starts_with("@alpha is busy"), "{busy}");
+        // The task's own refusals come first.
+        assert_eq!(
+            upstream_request_refusal(None, 9, "alpha", &wts, "busy").as_deref(),
+            Some("task #9 not found")
+        );
+    }
+
+    #[test]
+    fn upstream_request_outcomes_refuse_a_send_that_missed() {
+        assert_eq!(
+            upstream_request_outcome(Ok((true, None))),
+            ("applied", String::new())
+        );
+        assert_eq!(
+            upstream_request_outcome(Ok((false, None))),
+            ("refused", "nothing was sent".to_string())
+        );
+        assert_eq!(
+            upstream_request_outcome(Err("nope".into())),
+            ("refused", "nope".to_string())
+        );
+        assert_eq!(
+            request_miss_reason("alpha", "pipe closed", false),
+            "could not send to @alpha (pipe closed); nothing is left reserved"
+        );
+        assert_eq!(
+            request_miss_reason("alpha", "", true),
+            "could not send to @alpha; it stays queued on the board as before"
+        );
+    }
+
+    #[test]
+    fn with_the_workflow_off_the_default_line_finishes_with_task_done() {
+        let task = task_fixture(7, "Fix it", "");
+        let ctx = DispatchContext {
+            task: &task,
+            worktree: "alpha",
+        };
+        let line = &render_steps_for(&[], &ctx, false)[0];
+        assert!(
+            line.ends_with("When finished, run `./keitora task done 7`."),
+            "{line}"
+        );
+        assert!(!line.contains("task review"), "{line}");
+        assert_eq!(render_steps_for(&[], &ctx, true), render_steps(&[], &ctx));
+    }
+
+    #[test]
+    fn session_refusal_truth_table() {
+        assert_eq!(session_refusal("idle", "alpha"), None);
+        // Busy and waiting are refused, not queued: the board is the queue.
+        for state in ["busy", "waiting"] {
+            let msg = session_refusal(state, "alpha").expect("refused");
+            assert!(msg.starts_with(&format!("@alpha is {state}")), "{msg}");
+            assert!(msg.contains("only sends to an idle session"), "{msg}");
+        }
+        let msg = session_refusal("offline", "alpha").expect("refused");
+        assert!(msg.starts_with("@alpha is offline"), "{msg}");
+        assert!(session_refusal("", "alpha").is_some());
     }
 
     #[test]

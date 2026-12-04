@@ -1254,6 +1254,15 @@ impl RailStore {
         }
     }
 
+    /// The fork's dispatch workflow is off (as the active project's worktree list last
+    /// said): the rail offers no dispatch pool toggle.
+    pub fn dispatch_workflow_off(&self) -> bool {
+        self.snap
+            .worktrees
+            .as_ref()
+            .is_some_and(|w| w.dispatch_workflow_off)
+    }
+
     /// The worktree menu for a lane, as it is now; `None` when the lane is gone or is
     /// not an available worktree (those have no menu).
     pub fn worktree_menu(&self, key: &str, name: &str) -> Option<Vec<MenuRow<WorktreeMenuItem>>> {
@@ -1272,7 +1281,9 @@ impl RailStore {
             available: &self.snap.providers,
             // No transfer runs in the rail yet (`transferBusyKeys` is a stub).
             transfer_busy: false,
-            dispatch: g.is_active.then_some(lane.dispatch),
+            // No pool toggle while the fork's dispatch workflow is off: every worktree
+            // takes dispatches then.
+            dispatch: (g.is_active && !self.dispatch_workflow_off()).then_some(lane.dispatch),
             emoji_on: g.emoji_on,
         }))
     }

@@ -244,6 +244,10 @@ pub struct BoardStore {
     failures: Vec<DispatchFailure>,
     /// The dispatch pool; `None`: every worktree.
     pool: Option<Vec<String>>,
+    /// The fork's dispatch workflow is off: the board offers only what upstream's does (no
+    /// one-click Dispatch, Move to Ready or backlog toggle; no Ready lane while it is
+    /// empty).
+    workflow_off: bool,
     /// The last board seen per project, to seed a switch back.
     cache: TaskCache,
     reservation_cache: HashMap<String, Vec<Reservation>>,
@@ -329,12 +333,21 @@ impl BoardStore {
     }
 
     /// The dispatch pool has one of the board's worktrees: one-click Dispatch can pick.
+    /// Never while the fork's dispatch workflow is off (it has no one-click Dispatch).
     pub fn can_dispatch(&self) -> bool {
-        self.inputs.worktree_names.iter().any(|w| self.in_pool(w))
+        !self.workflow_off && self.inputs.worktree_names.iter().any(|w| self.in_pool(w))
     }
 
+    /// The fork's dispatch workflow is off (as the last board read said).
+    #[cfg(test)]
+    pub fn workflow_off(&self) -> bool {
+        self.workflow_off
+    }
+
+    /// The backlog shows in the Open lane: its toggle is on, and the fork's dispatch
+    /// workflow (whose toggle it is) is on.
     pub fn show_backlog(&self) -> bool {
-        self.show_backlog
+        self.show_backlog && !self.workflow_off
     }
 
     /// The active project's snapshot has landed.
@@ -427,8 +440,12 @@ impl BoardStore {
             self.tasks = self.cache.get(&p).map(<[_]>::to_vec).unwrap_or_default();
             self.reservations = self.reservation_cache.get(&p).cloned().unwrap_or_default();
             let extras = self.extras_cache.get(&p).cloned().unwrap_or_default();
-            (self.backlog, self.failures, self.pool) =
-                (extras.backlog, extras.failures, extras.pool);
+            (self.backlog, self.failures, self.pool, self.workflow_off) = (
+                extras.backlog,
+                extras.failures,
+                extras.pool,
+                extras.workflow_off,
+            );
             self.selected = None;
             self.error = None;
             self.fly_in = None;
@@ -457,13 +474,19 @@ impl BoardStore {
             backlog: snap.backlog,
             failures: snap.failures,
             pool: snap.pool,
+            workflow_off: snap.dispatch_workflow_off,
         };
         self.extras_cache
             .insert(snap.project.clone(), extras.clone());
         self.note_failures(&snap.project, &extras.failures);
         self.tasks = tasks;
         self.reservations = snap.reservations;
-        (self.backlog, self.failures, self.pool) = (extras.backlog, extras.failures, extras.pool);
+        (self.backlog, self.failures, self.pool, self.workflow_off) = (
+            extras.backlog,
+            extras.failures,
+            extras.pool,
+            extras.workflow_off,
+        );
         self.loaded_for = Some(snap.project);
         self.revision += 1;
         if self.selected.is_some_and(|id| self.task(id).is_none()) {
@@ -791,13 +814,19 @@ impl BoardStore {
             tasks: &self.tasks,
             sent: &parts.1,
         };
-        Some(dispatch_menu_targets(
+        let mut model = dispatch_menu_targets(
             t,
             &self.shown(id),
             &self.inputs.worktree_names,
             self.pool.as_deref(),
             &ctx,
-        ))
+        );
+        // The auto-pick and Ready are the fork's dispatch workflow.
+        if self.workflow_off {
+            model.auto = false;
+            model.ready = false;
+        }
+        Some(model)
     }
 
     // ── Ready cards' PRs ─────────────────────────────────────────────────────
@@ -907,7 +936,7 @@ impl BoardStore {
             &self.failures,
             self.pool.as_deref(),
         );
-        let lanes = if self.show_backlog && !self.backlog.is_empty() {
+        let lanes = if self.show_backlog() && !self.backlog.is_empty() {
             let all: Vec<TaskWithDeps> = self.tasks.iter().chain(&self.backlog).cloned().collect();
             build_lanes(
                 &all,
@@ -1009,9 +1038,14 @@ impl BoardStore {
                         over: over(&lane.key),
                         tags: list(last.map(|l| &l.tags), tags),
                         selected_tags: list(last.map(|l| &l.selected_tags), active),
-                        backlog: Some((self.show_backlog, self.backlog.len())),
+                        // The toggle is the fork's dispatch workflow's.
+                        backlog: (!self.workflow_off)
+                            .then_some((self.show_backlog, self.backlog.len())),
                     });
                 }
+                // Without the workflow, Ready shows only while it holds cards, so they
+                // can be moved out.
+                LaneKind::Ready if self.workflow_off && lane.count == 0 => {}
                 LaneKind::Ready => {
                     let last = self.ready.as_ref();
                     ready = Some(SideLane {
@@ -1094,6 +1128,7 @@ struct Extras {
     backlog: Vec<TaskWithDeps>,
     failures: Vec<DispatchFailure>,
     pool: Option<Vec<String>>,
+    workflow_off: bool,
 }
 
 /// A failed send's identity: its task, lane and time.
@@ -2011,6 +2046,49 @@ mod tests {
         assert!(!s.can_dispatch());
         assert!(!s.open_lane().unwrap().cards[0].state.dispatch);
         assert!(s.menu_model(1).unwrap().empty_pool);
+    }
+
+    #[test]
+    fn with_the_dispatch_workflow_off_the_board_offers_only_upstreams() {
+        let mut s = loaded("proj", vec![]);
+        s.set_show_backlog(true);
+        let off = |tasks| BoardSnapshot {
+            project: "proj".into(),
+            tasks,
+            backlog: vec![task(7, TaskStatus::Backlog, None)],
+            dispatch_workflow_off: true,
+            ..Default::default()
+        };
+        s.apply_snapshot(off(vec![task(1, TaskStatus::Open, None)]))
+            .unwrap();
+        assert!(s.workflow_off());
+        // No one-click Dispatch, on the card or in its menu, and no Move to Ready.
+        assert!(!s.can_dispatch());
+        assert!(!s.open_lane().unwrap().cards[0].state.dispatch);
+        let m = s.menu_model(1).unwrap();
+        assert!(!m.auto && !m.ready, "{m:?}");
+        assert_eq!(m.shortcut("d"), None);
+        assert!(!m.targets.is_empty(), "the worktrees still take it");
+        // No backlog toggle, and the backlog stays out of Open even with it on.
+        let open = s.open_lane().unwrap();
+        assert_eq!(open.backlog, None);
+        assert_eq!(open.cards.iter().map(|c| c.id).collect::<Vec<_>>(), [1]);
+        // An empty Ready lane is gone; one holding cards stays, so they can be moved out.
+        assert!(s.ready_lane().is_none());
+        s.apply_snapshot(off(vec![ready_task(2, "merge", PR1)]))
+            .unwrap();
+        assert!(s.ready_lane().is_some());
+        // Back on: everything returns.
+        s.apply_snapshot(BoardSnapshot {
+            project: "proj".into(),
+            tasks: vec![task(1, TaskStatus::Open, None)],
+            backlog: vec![task(7, TaskStatus::Backlog, None)],
+            ..Default::default()
+        })
+        .unwrap();
+        assert!(s.can_dispatch() && s.ready_lane().is_some());
+        assert!(s.menu_model(1).unwrap().auto);
+        assert_eq!(s.open_lane().unwrap().backlog, Some((true, 1)));
     }
 
     fn failure(id: i64, at: &str) -> DispatchFailure {

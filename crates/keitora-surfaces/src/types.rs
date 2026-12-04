@@ -869,6 +869,10 @@ pub struct ProjectWorktrees {
     /// The resolved name the list belongs to; `None` before any project is ready.
     pub project: Option<String>,
     pub worktrees: Vec<WorktreeInfo>,
+    /// The fork's dispatch workflow is off (`[fork] dispatch_workflow = false`): there is
+    /// no dispatch pool, so the rail offers no "Accept dispatched tasks".
+    #[serde(default)]
+    pub dispatch_workflow_off: bool,
 }
 
 #[cfg(test)]

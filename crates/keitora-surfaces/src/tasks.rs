@@ -418,6 +418,11 @@ pub struct BoardSnapshot {
     /// auto-picked), in config order; `None` when the backend doesn't say (no limit).
     #[serde(default)]
     pub pool: Option<Vec<String>>,
+    /// The fork's dispatch workflow is off (`[fork] dispatch_workflow = false`): the board
+    /// offers only what upstream's does (no one-click Dispatch, Move to Ready or backlog
+    /// toggle, and no Ready column while it is empty), and `pool` is `None`.
+    #[serde(default)]
+    pub dispatch_workflow_off: bool,
 }
 
 /// A pending card whose latest send to its lane failed: nothing reached the session, so

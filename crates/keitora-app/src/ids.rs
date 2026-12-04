@@ -506,6 +506,8 @@ pub const SETTINGS_SAVE_PROJECT: &str = "settings-save-project";
 pub const SETTINGS_COMMIT: &str = "settings-commit";
 pub const SETTINGS_USER: &str = "settings-user";
 pub const SETTINGS_SAVE_USER: &str = "settings-save-user";
+/// The User section's switch for the fork's dispatch workflow.
+pub const SETTINGS_DISPATCH_WORKFLOW: &str = "settings-dispatch-workflow";
 /// The Default CLI buttons' group.
 pub const SETTINGS_DEFAULT_CLI: &str = "settings-default-cli-group";
 /// The Active project select's wrapper.

@@ -25,6 +25,13 @@
 //! only for a lane whose pane runs an agent (or none named, to auto-pick), and one older
 //! than [`REQUEST_MAX_AGE_SECS`] is refused as expired. A request for a bare-shell lane is
 //! left as filed.
+//!
+//! All of the above is the fork's dispatch workflow. With it off (`[fork]
+//! dispatch_workflow = false` in the user registry) dispatch runs as upstream Keitora's
+//! does ([`apply_upstream`]): a board drop types the task into an idle session or leaves it
+//! queued on the lane, a CLI request is refused unless the session is idle (and a request
+//! that sends nothing leaves nothing reserved), nothing auto-picks a lane, there is no
+//! pool, and no lane sends by itself.
 
 use std::collections::{HashMap, HashSet};
 use std::panic::{catch_unwind, AssertUnwindSafe};
@@ -36,7 +43,7 @@ use futures::executor::block_on;
 use keitora_core::locks::lock;
 use keitora_core::session::SessionKey;
 use keitora_core::transfer::PaneError;
-use keitora_surfaces::rules::{dispatch_gate, Gate};
+use keitora_surfaces::rules::{dispatch_gate, Gate, WORKFLOW_OFF_AUTO};
 use keitora_surfaces::tasks::{
     BoardSnapshot, ClaimOutcome, ClaimResult, DispatchOutcome, DoneResult, Pending, PrStatus,
     Priority, Task, TaskDetail, TaskUpdatePatch, ALREADY_DISPATCHED,
@@ -46,11 +53,12 @@ use keitora_surfaces::{BackendError, APP_ACTOR};
 use keitora_tasks::{
     dispatch::{
         auto_pick, board_refusal, dispatch_failures, failed_send_reason, inject_steps,
-        injection_outcome, lane_hold, lane_queue, last_dispatched, pending_reason, pool_refusal,
-        queued_reason, render_steps, request_outcome, request_refusal, transfer_refusal,
-        unknown_worktree_refusal, DispatchContext, Injection, LaneHold, PoolLane,
-        EMPTY_POOL_REFUSAL, FAILURE_SCAN, INTER_STEP_DELAY, REQUEST_MAX_AGE_SECS, SUBMIT_DELAY,
-        TERMINATED_DETAIL,
+        injection_outcome, lane_hold, lane_queue, last_dispatched, not_ready_refusal,
+        pending_reason, pool_refusal, queued_reason, render_steps_for, request_miss_reason,
+        request_outcome, request_refusal, transfer_refusal, unknown_worktree_refusal,
+        upstream_request_outcome, upstream_request_refusal, DispatchContext, Injection, LaneHold,
+        PoolLane, EMPTY_POOL_REFUSAL, FAILURE_SCAN, INTER_STEP_DELAY, REQUEST_MAX_AGE_SECS,
+        SUBMIT_DELAY, TERMINATED_DETAIL,
     },
     BackendError as StoreError, ClaimOutcome as StoreClaim, ListFilter, LocalStore, ProjectConfig,
     ReserveOutcome, SqliteBackend, TaskBackend, TaskUpdate, TaskWithDeps, WorktreeSession,
@@ -125,7 +133,7 @@ pub(crate) fn request_store_at(db: &Path, owns_cli: bool) -> Result<LocalStore, 
     .map_err(|e| BackendError::Failed(e.to_string()))
 }
 
-fn empty_board(project: String) -> BoardSnapshot {
+fn empty_board(project: String, workflow: bool) -> BoardSnapshot {
     BoardSnapshot {
         project,
         tasks: Vec::new(),
@@ -133,10 +141,17 @@ fn empty_board(project: String) -> BoardSnapshot {
         backlog: Vec::new(),
         failures: Vec::new(),
         pool: None,
+        dispatch_workflow_off: !workflow,
     }
 }
 
 impl State {
+    /// Whether the fork's dispatch workflow is on: the user registry's `[fork]
+    /// dispatch_workflow`, read afresh (on when unset, or when the registry can't be read).
+    pub(crate) fn dispatch_workflow(&self) -> bool {
+        self.load().map_or(true, |u| u.fork.dispatch_workflow())
+    }
+
     /// The active project's config when its task store is one this backend serves
     /// (SQLite: a GitHub-backed store reaches the network); `None` with no active project.
     fn task_project(&self) -> Result<Option<ProjectConfig>, BackendError> {
@@ -246,12 +261,13 @@ impl State {
 
     /// The board of the project registered as `project` (`None`: the active one).
     pub(crate) fn board_in(&self, project: Option<&str>) -> Result<BoardSnapshot, BackendError> {
+        let workflow = self.dispatch_workflow();
         let Some((store, config)) = self.read_store_in(project)? else {
-            return Ok(empty_board(String::new()));
+            return Ok(empty_board(String::new(), workflow));
         };
         let project = config.project.name.clone();
         let Some(store) = store else {
-            return Ok(empty_board(project));
+            return Ok(empty_board(project, workflow));
         };
         let filter = ListFilter::default().or_archive_days(config.tasks.archive_days);
         let snap = block_on(store.board_snapshot(&filter)).map_err(err)?;
@@ -273,7 +289,9 @@ impl State {
             reservations: map(&snap.reservations)?,
             backlog: map(&backlog)?,
             failures: map(&failures)?,
-            pool: Some(config.dispatch_pool()),
+            // No pool without the workflow: every worktree takes dispatches.
+            pool: workflow.then(|| config.dispatch_pool()),
+            dispatch_workflow_off: !workflow,
         })
     }
 
@@ -606,12 +624,14 @@ impl State {
     /// Type `task`'s dispatch steps into `worktree`'s session, rendered for the CLI the
     /// registry says it runs: the audit decision and the caller's answer, and the write's
     /// detail. The panes type only into a running session whose pane runs the worktree's
-    /// agent CLI.
+    /// agent CLI. With the fork's dispatch workflow off (`workflow` false) the built-in
+    /// prompt is upstream's, which finishes with `task done`.
     fn inject(
         &self,
         config: &ProjectConfig,
         worktree: &str,
         task: &keitora_tasks::Task,
+        workflow: bool,
     ) -> (Injection, String) {
         let project = &config.project.name;
         let cli = self
@@ -619,7 +639,7 @@ impl State {
             .and_then(|(key, _)| self.cli_of(&key, worktree))
             .unwrap_or(keitora_tasks::CliKind::Claude);
         let ctx = DispatchContext { task, worktree };
-        let steps = render_steps(config.dispatch.steps_for(cli), &ctx);
+        let steps = render_steps_for(config.dispatch.steps_for(cli), &ctx, workflow);
         let key = SessionKey {
             project: project.clone(),
             worktree: worktree.to_string(),
@@ -830,7 +850,7 @@ impl State {
         else {
             return FrontSend::Nothing;
         };
-        let (injected, detail) = self.inject(config, worktree, &task);
+        let (injected, detail) = self.inject(config, worktree, &task, true);
         if injected.dispatched {
             self.dispatch_holds
                 .mark(&project, worktree, row, Instant::now());
@@ -905,6 +925,9 @@ pub(crate) fn dispatch(
     id: i64,
 ) -> Result<DispatchOutcome, BackendError> {
     let (store, config) = s.writable_store()?;
+    if !s.dispatch_workflow() {
+        return apply_upstream(s, &store, &config, worktree, id, Mode::Board);
+    }
     apply(s, &store, &config, worktree, id, Mode::Board)
 }
 
@@ -1017,6 +1040,128 @@ fn apply(
     Ok(outcome)
 }
 
+// ── Upstream's dispatch (the fork's workflow off) ─────────────────────────────
+
+/// Pure: upstream's refusal of a CLI request against the lane's [`Gate`], before anything
+/// is reserved: the task's own refusals first, then the session's (by the state the gate
+/// read), then an unready session in its own words.
+pub(crate) fn gated_request_refusal(
+    task: Option<&TaskWithDeps>,
+    task_id: i64,
+    worktree: &str,
+    configured: &[String],
+    gate: &Gate,
+) -> Option<String> {
+    let state = match gate {
+        Gate::Offline => "offline",
+        Gate::NotIdle(state) => state.as_str(),
+        Gate::Go | Gate::Starting | Gate::SendSettling | Gate::NoAgent => "idle",
+    };
+    upstream_request_refusal(task, task_id, worktree, configured, state).or_else(|| match gate {
+        Gate::Starting => Some(not_ready_refusal(worktree, "starting")),
+        Gate::SendSettling => Some(not_ready_refusal(
+            worktree,
+            "a send to it is still settling",
+        )),
+        Gate::NoAgent => Some(not_ready_refusal(worktree, "no agent runs in its shell")),
+        Gate::Go | Gate::Offline | Gate::NotIdle(_) => None,
+    })
+}
+
+/// Upstream's dispatch, while the fork's dispatch workflow is off: reserve the task to
+/// `worktree`, then type it into the lane's session when the lane can take it now (the
+/// home's server runs it, its agent is idle, and no dispatch is still settling into it);
+/// otherwise a board drop leaves it queued there, to be dispatched again by hand. A CLI
+/// request is refused up front unless the session can take it now, and one whose send
+/// misses leaves nothing reserved. Nothing auto-picks a lane and there is no pool. A
+/// refusal comes before anything is reserved; once reserved the answer is never an error
+/// (a retry would type it twice), and the audit row is best-effort.
+fn apply_upstream(
+    s: &State,
+    store: &SqliteBackend,
+    config: &ProjectConfig,
+    worktree: &str,
+    id: i64,
+    mode: Mode,
+) -> Result<DispatchOutcome, BackendError> {
+    if worktree.is_empty() {
+        return Err(BackendError::Invalid(WORKFLOW_OFF_AUTO.into()));
+    }
+    if mode == Mode::Board {
+        if let Some(why) = unknown_worktree_refusal(worktree, &config.worktrees()) {
+            return Err(BackendError::Invalid(why));
+        }
+    }
+    let project = config.project.name.clone();
+    if s.transfers.is_transferring(&project, worktree) {
+        return Err(BackendError::Invalid(transfer_refusal(worktree)));
+    }
+    // Held from the gate read to the hold mark, as a drive send holds it.
+    let _gate = lock(&s.send_gate);
+    // Read before the reserve, so nothing is reserved on a refusal.
+    let lane = s.dispatch_lane(config, worktree);
+    // A request is refused up front; note whether the task was already reserved here (a
+    // card queued on this lane), so a send that misses leaves it as it was.
+    let mut reserved_before = false;
+    if mode == Mode::Request {
+        let twd = block_on(store.get(id)).map_err(err)?;
+        if let Some(why) =
+            gated_request_refusal(twd.as_ref(), id, worktree, &config.worktrees(), &lane.gate)
+        {
+            return Err(BackendError::Invalid(why));
+        }
+        reserved_before = twd.is_some_and(|t| t.task.assigned_to.as_deref() == Some(worktree));
+    }
+    let task = match block_on(store.dispatch_reserve(id, APP_ACTOR, worktree)).map_err(err)? {
+        ReserveOutcome::AlreadyDispatched => {
+            return Ok(DispatchOutcome {
+                dispatched: true,
+                reason: Some(ALREADY_DISPATCHED.to_string()),
+                worktree: Some(worktree.to_string()),
+            })
+        }
+        ReserveOutcome::Reserved(task) => task,
+    };
+    let (decision, detail, mut outcome) = match (&lane.gate, &lane.row) {
+        (Gate::Go, Some(row)) => {
+            let (injected, detail) = s.inject(config, worktree, &task, false);
+            if injected.dispatched {
+                s.dispatch_holds
+                    .mark(&project, worktree, row, Instant::now());
+            }
+            let outcome = DispatchOutcome {
+                dispatched: injected.dispatched,
+                reason: injected.reason,
+                worktree: Some(worktree.to_string()),
+            };
+            (injected.decision, detail, outcome)
+        }
+        (gate, _) => (
+            "queued",
+            String::new(),
+            DispatchOutcome {
+                dispatched: false,
+                reason: Some(queue_reason(gate, worktree, lane.terminated)),
+                worktree: Some(worktree.to_string()),
+            },
+        ),
+    };
+    if let Err(e) = block_on(store.dispatch_log_add(id, worktree, decision, &detail)) {
+        eprintln!("keitora-app: {decision} #{id} on {worktree} but couldn't log it: {e}");
+    }
+    // A request that sent nothing leaves nothing behind: undo the reserve it made (a
+    // partial inject reports dispatched and is kept, since the agent has input).
+    // Best-effort, like the audit rows; the outcome stays not-dispatched either way.
+    if mode == Mode::Request && !outcome.dispatched {
+        if !reserved_before {
+            let _ = block_on(store.release(id, APP_ACTOR));
+            let _ = block_on(store.dispatch_log_add(id, worktree, "released", "nothing was sent"));
+        }
+        outcome.reason = Some(request_miss_reason(worktree, &detail, reserved_before));
+    }
+    Ok(outcome)
+}
+
 // ── The lane pump ────────────────────────────────────────────────────────────
 
 /// Send each pool lane's front pending card once its lane is free, for the projects
@@ -1040,6 +1185,10 @@ pub(crate) fn pump_lanes(s: &State, parsed: &Parsed, names: &[String]) {
 }
 
 fn pump_project(s: &State, parsed: &Parsed, name: &str) -> Result<(), BackendError> {
+    // Upstream's lanes don't send by themselves.
+    if !parsed.user.fork.dispatch_workflow() {
+        return Ok(());
+    }
     let (_, ticked) = resolve_unique(name, &parsed.configs, |(_, c)| c.project.name.as_str())?;
     if ticked.tasks.backend != "sqlite" {
         return Ok(());
@@ -1184,6 +1333,8 @@ fn serve_project_requests(s: &State, parsed: &Parsed, name: &str) -> Result<(), 
     }
     // Resolved afresh for the serve: the tick's read only found the rows.
     let config = sqlite_project(s.project_config_by_name_in(&parsed.user, name)?.1)?;
+    // Off, requests are served as upstream's (refused unless the session takes it now).
+    let workflow = s.dispatch_workflow();
     // That read covers the first begin; each later one reads again.
     let mut gate_read = true;
     let (store, local) = s.writable_request_stores(&config)?;
@@ -1220,6 +1371,7 @@ fn serve_project_requests(s: &State, parsed: &Parsed, name: &str) -> Result<(), 
         }
         // A claimed row never stays claimed: a bug applying it refuses it.
         let result = catch_unwind(AssertUnwindSafe(|| {
+            let apply = if workflow { apply } else { apply_upstream };
             apply(
                 s,
                 &store,
@@ -1243,11 +1395,12 @@ fn serve_project_requests(s: &State, parsed: &Parsed, name: &str) -> Result<(), 
                 );
             }
         }
-        let (status, reason) = request_outcome(
-            result
-                .map(|o| o.reason)
-                .map_err(|e| e.message().to_string()),
-        );
+        let result = result.map_err(|e| e.message().to_string());
+        let (status, reason) = if workflow {
+            request_outcome(result.map(|o| o.reason))
+        } else {
+            upstream_request_outcome(result.map(|o| (o.dispatched, o.reason)))
+        };
         eprintln!(
             "keitora-app: dispatch request {} ({name}: task #{} → {}, by {}): {status} {reason}",
             req.id,

@@ -1443,6 +1443,28 @@ fn the_worktree_menu_opens_a_folder_or_terminal_without_switching(cx: &mut TestA
     );
 }
 
+/// With the fork's dispatch workflow off there is no pool: the worktree menu offers no
+/// "Accept dispatched tasks", and turned back on it does again.
+#[gpui::test]
+fn the_pool_toggle_is_gone_while_the_dispatch_workflow_is_off(cx: &mut TestAppContext) {
+    use keitora_surfaces::Settings as _;
+    let r = open(cx, "normal");
+    let has_toggle = |cx: &mut TestAppContext| {
+        r.right_click(cx, ids::lane("my-game", "main"));
+        let rows = r.menu_rows(cx);
+        r.press(cx, "escape");
+        rows.iter()
+            .any(|(l, _)| l.ends_with("Accept dispatched tasks"))
+    };
+    assert!(has_toggle(cx));
+    block_on(r.mock.set_dispatch_workflow(false)).unwrap();
+    cx.run_until_parked();
+    assert!(!has_toggle(cx), "off: no pool");
+    block_on(r.mock.set_dispatch_workflow(true)).unwrap();
+    cx.run_until_parked();
+    assert!(has_toggle(cx), "on again");
+}
+
 /// The worktree menu's pool toggle takes the lane out of the dispatch pool, says so, and
 /// shows unchecked the next time.
 #[gpui::test]
