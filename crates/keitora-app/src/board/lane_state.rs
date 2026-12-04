@@ -117,6 +117,8 @@ pub enum WorktreeMenuItem {
     /// "Open folder" / "Open terminal here": hand the worktree's directory to the file
     /// manager or a new shell window, for any project, without switching to it.
     Open(OpenTarget),
+    /// "Set emoji…": open the lane's emoji picker (only while worktree emoji are on).
+    SetEmoji,
 }
 
 impl WorktreeMenuItem {
@@ -136,6 +138,7 @@ impl WorktreeMenuItem {
             WorktreeMenuItem::DispatchPool(_) => "dispatch-pool",
             WorktreeMenuItem::Open(OpenTarget::Folder) => "open-folder",
             WorktreeMenuItem::Open(OpenTarget::Shell) => "open-terminal",
+            WorktreeMenuItem::SetEmoji => "set-emoji",
         }
     }
 }
@@ -226,7 +229,8 @@ pub fn lane_menu_action(item: WorktreeMenuItem) -> Option<PendingAction> {
         WorktreeMenuItem::Focus
         | WorktreeMenuItem::Drive(_)
         | WorktreeMenuItem::DispatchPool(_)
-        | WorktreeMenuItem::Open(_) => None,
+        | WorktreeMenuItem::Open(_)
+        | WorktreeMenuItem::SetEmoji => None,
         WorktreeMenuItem::Restart => Some(PendingAction::Restart { fresh: false }),
         WorktreeMenuItem::Fresh => Some(PendingAction::Restart { fresh: true }),
         WorktreeMenuItem::Transfer(to) => Some(PendingAction::Transfer { to }),

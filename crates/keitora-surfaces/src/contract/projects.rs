@@ -359,6 +359,40 @@ pub fn sticky_notes_round_trip_per_worktree(make: Make) {
     assert_eq!(block_on(p.sticky_note("proj", "alpha")).unwrap(), None);
 }
 
+/// A project's worktree order and emoji save to it and come back on the project list; a
+/// junk emoji and an unknown project are refused, and clearing an emoji removes it.
+pub fn worktree_order_and_emoji_show_on_the_project_list(make: Make) {
+    let s = make(&World::standard());
+    let p = &s.keitora.projects;
+    let proj = |p: &dyn crate::Projects| {
+        block_on(p.list_projects())
+            .unwrap()
+            .into_iter()
+            .find(|x| x.name == "proj")
+            .expect("proj is listed")
+    };
+    assert!(proj(&**p).worktree_order.is_empty());
+    let order = vec!["bravo".to_string(), "alpha".to_string()];
+    block_on(p.set_worktree_order("proj", &order)).unwrap();
+    block_on(p.set_worktree_emoji("proj", "alpha", Some("🔥".into()))).unwrap();
+    let listed = proj(&**p);
+    assert_eq!(listed.worktree_order, order);
+    assert_eq!(
+        listed.worktree_emoji.get("alpha").map(String::as_str),
+        Some("🔥")
+    );
+    assert!(matches!(
+        block_on(p.set_worktree_emoji("proj", "alpha", Some("two words".into()))),
+        Err(crate::BackendError::Invalid(_))
+    ));
+    assert!(matches!(
+        block_on(p.set_worktree_order("no-such-project", &order)),
+        Err(crate::BackendError::NotFound(_))
+    ));
+    block_on(p.set_worktree_emoji("proj", "alpha", None)).unwrap();
+    assert!(proj(&**p).worktree_emoji.is_empty());
+}
+
 /// One `#[test]` per projects contract, over the subjects `$make` (`fn(&World) -> Subject`)
 /// builds.
 #[macro_export]
@@ -376,6 +410,10 @@ macro_rules! projects_contract {
             #[test]
             fn lists_projects_in_order() {
                 c::projects::lists_projects_in_order(&make);
+            }
+            #[test]
+            fn worktree_order_and_emoji_show_on_the_project_list() {
+                c::projects::worktree_order_and_emoji_show_on_the_project_list(&make);
             }
             #[test]
             fn sticky_notes_round_trip_per_worktree() {

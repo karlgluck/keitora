@@ -215,6 +215,7 @@ mod tests {
             },
             stale: false,
             drive: None,
+            emoji: None,
         }
     }
 

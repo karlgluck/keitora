@@ -230,3 +230,26 @@ fn the_board_shows_no_note(cx: &mut TestAppContext) {
     r.click(cx, ids::view_button("focus"));
     assert!(r.exists(cx, ids::STICKY_NOTE), "it still shows in Focus");
 }
+
+/// The drawer's worktree emoji switch saves `rail.emoji`, and the rail follows at once: a
+/// lane offers to set an emoji.
+#[gpui::test]
+fn the_worktree_emoji_switch_saves_and_the_rail_follows(cx: &mut TestAppContext) {
+    let dir = TempDir::new("worktree-emoji-switch");
+    let file = dir.0.join("state.json");
+    let r = super::settings::open_tall(cx, StateFile::at(&file));
+    r.open_settings(cx, keitora_surfaces::SettingsSection::General);
+    r.settle(cx);
+    let emoji_on =
+        |r: &Rig, cx: &mut TestAppContext| cx.read(|cx| r.rail.read(cx).store().rail_view().emoji);
+    assert!(!emoji_on(&r, cx));
+    r.click(cx, ids::SETTINGS_WORKTREE_EMOJI);
+    let v: serde_json::Value =
+        serde_json::from_str(&std::fs::read_to_string(&file).unwrap()).unwrap();
+    assert_eq!(
+        v[crate::state_file::RAIL_EMOJI_KEY],
+        serde_json::json!(true)
+    );
+    assert!(emoji_on(&r, cx));
+    assert!(StateFile::at(&file).load_rail_view().emoji);
+}

@@ -3664,8 +3664,11 @@ impl Rig {
     fn stops(&self, cx: &mut TestAppContext) -> Vec<(String, gpui_kit::FocusHandle)> {
         cx.read(|cx| {
             let rail = self.rail.read(cx);
-            let (add, dock) = rail.chrome_focus(cx);
-            let mut out = vec![("add-project".to_string(), add)];
+            let ([view, add], dock) = rail.chrome_focus(cx);
+            let mut out = vec![
+                ("view-menu".to_string(), view),
+                ("add-project".to_string(), add),
+            ];
             for p in rail.store().props() {
                 let k = &p.group.key;
                 let g = rail.group(k).unwrap().read(cx);
@@ -3726,11 +3729,7 @@ fn tab_walks_the_rail_in_reading_order(cx: &mut TestAppContext) {
     }
     assert_eq!(got, want);
     r.press(cx, "tab");
-    assert_eq!(
-        r.focused_stop(cx).as_deref(),
-        Some("add-project"),
-        "it wraps"
-    );
+    assert_eq!(r.focused_stop(cx).as_deref(), Some("view-menu"), "it wraps");
     r.press(cx, "shift-tab");
     assert_eq!(
         r.focused_stop(cx).as_deref(),
@@ -4031,7 +4030,7 @@ fn the_focused_stop_is_named_and_a_lane_button_is_its_toggle(cx: &mut TestAppCon
         key: k.clone(),
         part,
     };
-    let (add, dock) = cx.read(|cx| r.rail.read(cx).chrome_focus(cx));
+    let ([view, add], dock) = cx.read(|cx| r.rail.read(cx).chrome_focus(cx));
     let (header, folder) = cx.read(|cx| {
         let g = r.rail.read(cx).group(&k).unwrap().read(cx);
         (
@@ -4044,6 +4043,8 @@ fn the_focused_stop_is_named_and_a_lane_button_is_its_toggle(cx: &mut TestAppCon
     assert_eq!(r.rail_stop(cx), None, "the rail itself is no stop");
     r.focus_handle(cx, &add);
     assert_eq!(r.rail_stop(cx), Some(RailStop::Add));
+    r.focus_handle(cx, &view);
+    assert_eq!(r.rail_stop(cx), Some(RailStop::View));
     r.focus_handle(cx, &dock[2]);
     assert_eq!(r.rail_stop(cx), Some(RailStop::Dock(DockStop::Shortcuts)));
     for (h, part) in header.iter().zip([
@@ -4064,7 +4065,7 @@ fn the_focused_stop_is_named_and_a_lane_button_is_its_toggle(cx: &mut TestAppCon
 #[gpui::test]
 fn leaving_the_rail_remembers_the_stop(cx: &mut TestAppContext) {
     let r = open(cx, "normal");
-    let (add, _) = cx.read(|cx| r.rail.read(cx).chrome_focus(cx));
+    let ([_, add], _) = cx.read(|cx| r.rail.read(cx).chrome_focus(cx));
     let key = r.keys(cx)[0].clone();
     let more =
         cx.read(|cx| r.rail.read(cx).group(&key).unwrap().read(cx).header_focus()[3].clone());
@@ -4091,7 +4092,7 @@ fn leaving_the_rail_remembers_the_stop(cx: &mut TestAppContext) {
 #[gpui::test]
 fn a_gone_stop_lands_on_the_top_add(cx: &mut TestAppContext) {
     let r = open(cx, "normal");
-    let (add, dock) = cx.read(|cx| r.rail.read(cx).chrome_focus(cx));
+    let ([_, add], dock) = cx.read(|cx| r.rail.read(cx).chrome_focus(cx));
     let land = |cx: &mut TestAppContext, stop: RailStop| {
         r.rail.update(cx, |v, _| v.set_remembered(stop));
         cx.read(|cx| r.rail.read(cx).region_stop(cx))
@@ -4228,4 +4229,195 @@ fn a_terminated_lane_keeps_its_status_block_and_says_so(cx: &mut TestAppContext)
     );
     assert!(r.tooltip_shows(cx, ids::lane_status("my-game", "bravo"), "Terminated"));
     assert!(r.tooltip_shows(cx, ids::lane_name("my-game", "bravo"), "bravo — Terminated"));
+}
+
+// ── Worktree order, emoji and the view ──────────────────────────────────────
+
+impl Rig {
+    fn lane_names(&self, cx: &mut TestAppContext, key: &str) -> Vec<String> {
+        self.props_of(cx, key)
+            .group
+            .lanes
+            .iter()
+            .map(|l| l.name.clone())
+            .collect()
+    }
+
+    fn lane_centre(&self, cx: &mut TestAppContext, key: &str, name: &str) -> Point<Pixels> {
+        self.win(cx, |w, _| w.find(ids::lane(key, name)).bounds().center())
+    }
+
+    fn set_view(&self, cx: &mut TestAppContext, view: RailViewPrefs) {
+        self.rail.update(cx, |r, cx| r.set_rail_view(view, cx));
+        cx.run_until_parked();
+    }
+
+    fn emoji_on(&self, cx: &mut TestAppContext) {
+        self.set_view(
+            cx,
+            RailViewPrefs {
+                emoji: true,
+                ..RailViewPrefs::default()
+            },
+        );
+    }
+
+    fn picker_lane(&self, cx: &mut TestAppContext, key: &str) -> Option<String> {
+        cx.read(|cx| {
+            let g = self.rail.read(cx).group(key).unwrap().read(cx);
+            g.emoji_picker_lane().map(str::to_string)
+        })
+    }
+}
+
+/// Dragging a lane onto another moves it there at once, switches to custom order and
+/// saves the project's new order; the list reporting it settles the dropped order.
+#[gpui::test]
+fn a_lane_dropped_on_another_takes_its_place_and_the_order_is_saved(cx: &mut TestAppContext) {
+    let r = open(cx, "normal");
+    r.set_view(
+        cx,
+        RailViewPrefs {
+            worktree_sort: WorktreeSort::Alpha,
+            ..RailViewPrefs::default()
+        },
+    );
+    let before = r.lane_names(cx, "my-game");
+    assert!(before.len() >= 3, "{before:?}");
+    let (first, last) = (before[0].clone(), before.last().unwrap().clone());
+    let from = r.lane_centre(cx, "my-game", &last);
+    let to = r.lane_centre(cx, "my-game", &first);
+    r.mouse_down(cx, from);
+    r.mouse_drag_to(cx, point(from.x, from.y - px(LIFT)));
+    r.mouse_drag_to(cx, to);
+    let shown = cx.read(|cx| {
+        let g = r.rail.read(cx).group("my-game").unwrap().read(cx);
+        g.lane_drop().map(|(n, after)| (n.to_string(), after))
+    });
+    assert_eq!(
+        shown,
+        Some((first.clone(), false)),
+        "a line above the target"
+    );
+    r.mouse_up(cx, to);
+    cx.run_until_parked();
+    let mut want = before.clone();
+    let moved = want.pop().unwrap();
+    want.insert(0, moved);
+    assert_eq!(r.lane_names(cx, "my-game"), want);
+    assert_eq!(
+        r.read(cx, |v| v.store().rail_view().worktree_sort),
+        WorktreeSort::Custom
+    );
+    assert!(r.actions().contains(&Action::SetWorktreeOrder {
+        key: "my-game".into(),
+        order: want.clone(),
+    }));
+    // The list now carries the order: nothing is held over it.
+    assert!(r.read(cx, |v| v.store().ui.worktree_orders.is_empty()));
+    assert_eq!(r.props_of(cx, "my-game").group.order, want);
+    // The keyboard cycle follows the rail's order.
+    let cycle = r.read(cx, |v| v.store().available_lanes());
+    let shown: Vec<String> = want.iter().filter(|n| cycle.contains(n)).cloned().collect();
+    assert_eq!(cycle, shown);
+}
+
+/// A failed order save puts the list's order back and says why.
+#[gpui::test]
+fn a_failed_lane_order_save_rolls_back(cx: &mut TestAppContext) {
+    let r = open(cx, "normal");
+    let before = r.lane_names(cx, "my-game");
+    let (first, last) = (before[0].clone(), before.last().unwrap().clone());
+    r.mock.fail_next(ActionKind::SetWorktreeOrder);
+    r.rail
+        .update(cx, |v, cx| v.drop_lane("my-game", &last, &first, cx));
+    cx.run_until_parked();
+    assert_eq!(r.lane_names(cx, "my-game"), before);
+    assert!(r.read(cx, |v| v.store().ui.worktree_orders.is_empty()));
+}
+
+/// With emoji on, a lane without one offers to set one; the picker's pick saves it, the
+/// lane then shows it, and hiding it in the view menu filters the lane out.
+#[gpui::test]
+fn an_emoji_is_picked_shown_and_filtered(cx: &mut TestAppContext) {
+    let r = open(cx, "normal");
+    let lane = r.lane_names(cx, "my-game")[0].clone();
+    assert!(
+        !r.exists(cx, ids::lane_emoji("my-game", &lane)),
+        "emoji are off"
+    );
+    r.emoji_on(cx);
+    r.click(cx, ids::lane_emoji("my-game", &lane));
+    assert_eq!(r.picker_lane(cx, "my-game").as_deref(), Some(lane.as_str()));
+    assert!(r.exists(cx, ids::emoji_picker("my-game", &lane)));
+    r.click(cx, ids::emoji_pick("🔥"));
+    assert_eq!(r.picker_lane(cx, "my-game"), None, "a pick closes it");
+    assert!(r.actions().contains(&Action::SetWorktreeEmoji {
+        key: "my-game".into(),
+        worktree: lane.clone(),
+        emoji: Some("🔥".into()),
+    }));
+    let shown = r.props_of(cx, "my-game").group.lanes[0].emoji.clone();
+    assert_eq!(shown.as_deref(), Some("🔥"));
+    // The view menu lists it; hiding it filters the lane out, and the group says so.
+    let rows = r.read(cx, |v| v.view_menu());
+    assert!(rows.iter().any(|row| matches!(
+        row,
+        MenuRow::Entry { label, .. } if label == "✓ 🔥"
+    )));
+    r.rail
+        .update(cx, |v, cx| v.pick_view_item(ViewMenuItem::Emoji(0), cx));
+    cx.run_until_parked();
+    let g = r.props_of(cx, "my-game").group;
+    assert!(!g.lanes.iter().any(|l| l.name == lane));
+    assert_eq!(g.hidden_lanes, 1);
+    assert!(r.exists(cx, ids::group_hidden("my-game")));
+    assert!(!r.read(cx, |v| v.store().available_lanes()).contains(&lane));
+    // Emoji off: everything shows again.
+    r.rail
+        .update(cx, |v, cx| v.set_worktree_emoji_on(false, cx));
+    cx.run_until_parked();
+    assert_eq!(r.props_of(cx, "my-game").group.hidden_lanes, 0);
+}
+
+/// The worktree menu offers "Set emoji…" only with emoji on, and it opens the picker;
+/// Escape closes it.
+#[gpui::test]
+fn the_worktree_menu_opens_the_emoji_picker(cx: &mut TestAppContext) {
+    let r = open(cx, "normal");
+    let lane = r.lane_names(cx, "my-game")[0].clone();
+    let offers = |r: &Rig, cx: &mut TestAppContext| {
+        r.read(cx, |v| v.store().worktree_menu("my-game", &lane))
+            .unwrap()
+            .iter()
+            .any(|row| row.item() == Some(WorktreeMenuItem::SetEmoji))
+    };
+    assert!(!offers(&r, cx));
+    r.emoji_on(cx);
+    assert!(offers(&r, cx));
+    r.rail.update(cx, |v, cx| {
+        v.pick_lane_item("my-game", &lane, WorktreeMenuItem::SetEmoji, cx)
+    });
+    cx.run_until_parked();
+    r.win(cx, |_, _| ());
+    assert_eq!(r.picker_lane(cx, "my-game").as_deref(), Some(lane.as_str()));
+    r.press(cx, "escape");
+    assert_eq!(r.picker_lane(cx, "my-game"), None);
+}
+
+/// The button beside "Projects" opens the view menu; a sort picked there re-sorts the
+/// lanes.
+#[gpui::test]
+fn the_view_button_opens_the_sort_menu(cx: &mut TestAppContext) {
+    let r = open(cx, "normal");
+    r.click(cx, ids::RAIL_VIEW_MENU);
+    assert!(r.read(cx, |v| v.view_menu_open()));
+    r.rail.update(cx, |v, cx| {
+        v.pick_view_item(ViewMenuItem::Sort(WorktreeSort::Alpha), cx)
+    });
+    cx.run_until_parked();
+    let names = r.lane_names(cx, "my-game");
+    let mut sorted = names.clone();
+    sorted.sort_by(|a, b| crate::rail::worktree_order::natural_cmp(a, b));
+    assert_eq!(names, sorted);
 }

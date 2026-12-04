@@ -27,6 +27,14 @@ pub struct GroupDrag {
     pub key: String,
 }
 
+/// What a lane carries while it is dragged to a new place in its group.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct LaneDrag {
+    /// The lane's project (registry key): a lane only lands in its own group.
+    pub key: String,
+    pub name: String,
+}
+
 /// Where the group cards and their headers were laid out at the last prepaint, in window
 /// coordinates, and the scroll offset they were measured at.
 #[derive(Clone, Debug, Default, PartialEq)]

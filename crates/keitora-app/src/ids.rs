@@ -92,6 +92,13 @@ id_fns! {
     settings_health_dot(row) => "settings-health-dot";
     /// A lane's diff button.
     lane_diff(key, worktree) => "lane-diff";
+    /// A lane's emoji (a button opening the picker), or its "set emoji" button.
+    lane_emoji(key, worktree) => "lane-emoji";
+    /// A lane's emoji picker, and one emoji in it.
+    emoji_picker(key, worktree) => "emoji-picker";
+    emoji_pick(emoji) => "emoji-pick";
+    /// The line counting a group's lanes the emoji filter hides.
+    group_hidden(key) => "group-hidden";
     /// A lane's health glyph (a button).
     lane_health(key, worktree) => "lane-health";
     /// A lane's Ctrl-held number badge.
@@ -333,6 +340,10 @@ pub const RAIL: &str = "rail";
 pub const RAIL_LIST: &str = "rail-list";
 pub const RAIL_DOCK: &str = "rail-dock";
 pub const ADD_PROJECT: &str = "rail-add";
+/// The top row's worktree sort and emoji filter button.
+pub const RAIL_VIEW_MENU: &str = "rail-view-menu";
+/// The emoji picker's "Remove emoji".
+pub const EMOJI_REMOVE: &str = "emoji-remove";
 pub const DAEMON_CARD: &str = "daemon-card";
 pub const DAEMON_PENDING: &str = "daemon-pending";
 pub const DAEMON_OFFLINE: &str = "daemon-offline";
@@ -475,6 +486,8 @@ pub const SETTINGS_FONT_SIZE: &str = "settings-font-size";
 /// The "Send F6 to terminal" switch.
 pub const SETTINGS_SEND_F6: &str = "settings-send-f6";
 pub const SETTINGS_STICKY_NOTES: &str = "settings-sticky-notes";
+/// The worktree emoji switch.
+pub const SETTINGS_WORKTREE_EMOJI: &str = "settings-worktree-emoji";
 pub const SETTINGS_HEALTH: &str = "settings-health";
 /// The `recently cleared (n)` toggle.
 pub const SETTINGS_HEALTH_CLEARED: &str = "settings-health-cleared";

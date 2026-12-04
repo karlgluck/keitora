@@ -74,6 +74,14 @@ pub enum RailIntent {
         name: String,
         dispatch: bool,
     },
+    /// Save project `key`'s dropped worktree order.
+    SaveWorktreeOrder { key: String, order: Vec<String> },
+    /// Set (`Some`) or clear (`None`) the emoji of worktree `name` in project `key`.
+    SetWorktreeEmoji {
+        key: String,
+        name: String,
+        emoji: Option<String>,
+    },
 }
 
 /// The typed result of an intent's call.
@@ -230,6 +238,12 @@ impl RailController {
                 name,
                 dispatch,
             } => unit(k.projects.set_worktree_dispatch(key, name, *dispatch)),
+            RailIntent::SaveWorktreeOrder { key, order } => {
+                unit(k.projects.set_worktree_order(key, order))
+            }
+            RailIntent::SetWorktreeEmoji { key, name, emoji } => {
+                unit(k.projects.set_worktree_emoji(key, name, emoji.clone()))
+            }
         };
         async move {
             Settled {

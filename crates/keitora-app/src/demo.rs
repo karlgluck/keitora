@@ -319,7 +319,8 @@ fn act_overlay(demo: Demo, shell: &Entity<FocusShell>, cx: &mut App) {
 
 /// The keyboard demos: a key press puts the window in keyboard mode, so the focused stop
 /// draws its focus ring (`focus_visible`), as after real keyboard navigation. Tab from
-/// the rail's root reaches the top row's +, then the first group's toggle; the transfer
+/// the rail's root reaches the top row's worktree view button, its +, then the first
+/// group's toggle; the transfer
 /// overlay takes the keyboard to its Cancel itself; the update banner's demo puts it where F6
 /// lands in the banners, the toast's on the action of a toast it raises.
 fn act_keys(
@@ -346,8 +347,9 @@ fn act_keys(
         DemoVariant::Rail => {
             let rail = shell.read(cx).rail().read(cx).focus_handle().clone();
             window.focus(&rail, cx);
-            window.dispatch_keystroke(key("tab")?, cx);
-            window.dispatch_keystroke(key("tab")?, cx);
+            for _ in 0..3 {
+                window.dispatch_keystroke(key("tab")?, cx);
+            }
         }
         DemoVariant::Update => {
             let landing = shell

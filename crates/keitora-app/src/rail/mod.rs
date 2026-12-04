@@ -34,6 +34,7 @@ pub mod modifier_hint;
 pub mod order;
 pub mod stage;
 pub mod titles;
+pub mod worktree_order;
 
 use std::collections::HashMap;
 use std::sync::Arc;
@@ -43,21 +44,25 @@ use crate::banners::recovery::{restart_outcome, RestartOutcome, RESTART_FALLBACK
 use crate::board::lane_state::{lane_menu_action, PendingAction, WorktreeMenuItem};
 use crate::dialog::copy::{RestartCopy, SessionKill};
 use crate::focus::launch_failure::LaunchFailure;
+use crate::menu::{fill, OnPick};
 use crate::rail::attention::ShellView;
 use crate::rail::drive_badge::DriveMenuItem;
 use crate::rail::drive_badge::PaneDrive;
 use crate::rail::drop::VSpan;
 use crate::rail::expand::{collapse_others, expand_all, toggle};
 use crate::rail::group_view::{clamp_view_top, reveal_target};
-use crate::rail::menus::{MenuRow, ProjectMenuItem};
+use crate::rail::menus::{view_menu_rows, MenuRow, ProjectMenuItem, ViewMenuItem};
 use crate::rail::modifier_hint::{hint_reducer, HintAction, HintState, HINT_DELAY};
+use crate::rail::worktree_order::{emoji_choices, toggle_hidden, RailViewPrefs, WorktreeSort};
 use crate::rail_controller::{Done, RailController, RailIntent, Settled};
 use crate::settings::deps_copy::{CardActionKind, CardModel, CardTone};
 use crate::theme::color::{Rgba, TRANSPARENT};
 use futures::future::BoxFuture;
 use futures::{FutureExt, StreamExt};
+use gpui_kit::component::menu::PopupMenu;
 use gpui_kit::component::tooltip::Tooltip;
 use gpui_kit::prelude::*;
+use gpui_kit::{anchored, deferred, DismissEvent, Focusable};
 use gpui_kit::{
     div, point, px, svg, App, BackgroundExecutor, Bounds, BoxShadow, Context, Div, DragMoveEvent,
     Entity, FocusHandle, FontWeight, Hsla, IntoElement, KeyBinding, KeyDownEvent, Modifiers,
@@ -235,6 +240,7 @@ impl RailOptions {
             None => store.load_expanded(self.state.load()),
         }
         store.set_hints(self.hints);
+        store.ui.rail_view = self.state.load_rail_view();
         store
     }
 }
@@ -310,9 +316,14 @@ pub enum DockStop {
 /// it is when F6 lands ([`RailView::region_stop`]).
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum RailStop {
+    /// The top row's worktree view button.
+    View,
     Add,
     Dock(DockStop),
-    Group { key: String, part: GroupStop },
+    Group {
+        key: String,
+        part: GroupStop,
+    },
 }
 
 pub struct RailView {
@@ -363,6 +374,10 @@ pub struct RailView {
     hosted: bool,
     /// The top row's + (Add project): a Tab stop.
     add_focus: FocusHandle,
+    /// The top row's worktree view button (a Tab stop, which its menu hands focus back
+    /// to), and the menu while it is open.
+    view_focus: FocusHandle,
+    view_menu: Option<(Entity<PopupMenu>, gpui_kit::Subscription)>,
     /// Whether the last render built an accessibility tree: on the first one that does, the
     /// last drag's message is dropped, so a newly attached screen reader doesn't hear it.
     a11y_was_active: bool,
@@ -507,6 +522,8 @@ impl RailView {
             perf_open: false,
             hosted: false,
             add_focus: cx.focus_handle().tab_stop(true),
+            view_focus: cx.focus_handle().tab_stop(true),
+            view_menu: None,
             a11y_was_active: false,
             _focus_lost: None,
             remembered: None,
@@ -552,6 +569,9 @@ impl RailView {
         if is(&self.add_focus) {
             return Some(RailStop::Add);
         }
+        if is(&self.view_focus) {
+            return Some(RailStop::View);
+        }
         let dock = self.dock.read(cx);
         if let Some((stop, _)) = dock.focus.stops().into_iter().find(|(_, h)| is(h)) {
             return Some(RailStop::Dock(stop));
@@ -594,6 +614,7 @@ impl RailView {
     fn stop_handle(&self, stop: &RailStop, cx: &App) -> Option<FocusHandle> {
         match stop {
             RailStop::Add => Some(self.add_focus.clone()),
+            RailStop::View => Some(self.view_focus.clone()),
             RailStop::Dock(d) => {
                 let dock = self.dock.read(cx);
                 let offline = match &dock.model.daemon {
@@ -632,6 +653,9 @@ impl RailView {
 
     /// Close every group's project menu.
     fn close_menus(&mut self, cx: &mut Context<Self>) {
+        if self.view_menu.take().is_some() {
+            cx.notify();
+        }
         for g in self.groups.values() {
             g.update(cx, |g, cx| g.close_menu(cx));
         }
@@ -754,13 +778,13 @@ impl RailView {
         self.groups.get(key)
     }
 
-    /// The top row's + handle, and the dock's buttons' (settings, perf, shortcuts, the
-    /// offline badge, restart).
+    /// The top row's worktree view button and + handles, and the dock's buttons'
+    /// (settings, perf, shortcuts, the offline badge, restart).
     #[cfg(test)]
-    pub fn chrome_focus(&self, cx: &App) -> (FocusHandle, [FocusHandle; 5]) {
+    pub fn chrome_focus(&self, cx: &App) -> ([FocusHandle; 2], [FocusHandle; 5]) {
         let d = &self.dock.read(cx).focus;
         (
-            self.add_focus.clone(),
+            [self.view_focus.clone(), self.add_focus.clone()],
             [
                 d.settings.clone(),
                 d.perf.clone(),
@@ -1263,6 +1287,137 @@ impl RailView {
         );
     }
 
+    // ── Worktree order, emoji and the view ──────────────────────────────────
+
+    /// Show worktrees as `view` says, and keep it in the state file.
+    pub fn set_rail_view(&mut self, view: RailViewPrefs, cx: &mut Context<Self>) {
+        if let Err(e) = self.state.save_rail_view(&view) {
+            eprintln!("keitora-app: could not save the rail view: {e}");
+        }
+        let ch = self.store.set_rail_view(view);
+        self.sync(ch, cx);
+        cx.notify();
+    }
+
+    /// Worktree emoji were switched in the settings drawer (which saved the switch).
+    pub fn set_worktree_emoji_on(&mut self, on: bool, cx: &mut Context<Self>) {
+        let view = RailViewPrefs {
+            emoji: on,
+            ..self.store.rail_view().clone()
+        };
+        let ch = self.store.set_rail_view(view);
+        self.sync(ch, cx);
+        cx.notify();
+    }
+
+    /// A pick in the worktree view menu: a sort, or an emoji to show or hide.
+    pub fn pick_view_item(&mut self, item: ViewMenuItem, cx: &mut Context<Self>) {
+        let mut view = self.store.rail_view().clone();
+        match item {
+            ViewMenuItem::Sort(sort) => view.worktree_sort = sort,
+            ViewMenuItem::Emoji(i) => {
+                let choices = emoji_choices(
+                    self.store.emoji_in_use().iter().map(String::as_str),
+                    &view.hidden_emoji,
+                );
+                let Some(e) = choices.get(i) else {
+                    return;
+                };
+                view.hidden_emoji = toggle_hidden(&view.hidden_emoji, e);
+            }
+            ViewMenuItem::NoEmoji => return,
+        }
+        self.set_rail_view(view, cx);
+    }
+
+    /// The worktree view menu's rows as they are now.
+    pub fn view_menu(&self) -> Vec<MenuRow<ViewMenuItem>> {
+        let view = self.store.rail_view();
+        let in_use = self.store.emoji_in_use();
+        let choices = emoji_choices(in_use.iter().map(String::as_str), &view.hidden_emoji);
+        view_menu_rows(view, &choices)
+    }
+
+    /// The button beside "Projects": the worktree view menu, under it. A second press
+    /// closes it.
+    fn open_view_menu(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if self.view_menu.take().is_some() {
+            cx.notify();
+            return;
+        }
+        let rail = cx.weak_entity();
+        let rows = self.view_menu();
+        let focus = self.view_focus.clone();
+        let menu = PopupMenu::build(window, cx, move |menu, _, _| {
+            let rail = rail.clone();
+            let on_pick: OnPick<ViewMenuItem> = std::rc::Rc::new(move |item, _, cx| {
+                let _ = rail.update(cx, |r, cx| r.pick_view_item(item, cx));
+            });
+            fill(menu.action_context(focus), &rows, on_pick)
+        });
+        menu.focus_handle(cx).focus(window, cx);
+        let sub = cx.subscribe_in(&menu, window, |this, _, _: &DismissEvent, _, cx| {
+            this.view_menu = None;
+            cx.notify();
+        });
+        self.view_menu = Some((menu, sub));
+        cx.notify();
+    }
+
+    /// Whether the worktree view menu is open.
+    #[cfg(test)]
+    pub fn view_menu_open(&self) -> bool {
+        self.view_menu.is_some()
+    }
+
+    /// Open the emoji picker on lane `name` of project `key`.
+    pub fn open_emoji_picker(&mut self, key: &str, name: &str, cx: &mut Context<Self>) {
+        if let Some(g) = self.groups.get(key) {
+            g.update(cx, |g, cx| g.open_emoji_picker(name, cx));
+        }
+    }
+
+    /// Set (`Some`) or clear (`None`) the emoji of lane `name` in project `key`.
+    pub fn set_lane_emoji(
+        &mut self,
+        key: &str,
+        name: &str,
+        emoji: Option<String>,
+        cx: &mut Context<Self>,
+    ) {
+        self.dispatch(
+            RailIntent::SetWorktreeEmoji {
+                key: key.to_string(),
+                name: name.to_string(),
+                emoji,
+            },
+            cx,
+        );
+    }
+
+    /// Lane `name` of project `key` was dropped on lane `over`: show the new order at once,
+    /// switch to custom order (kept in the state file) and save the order.
+    pub fn drop_lane(&mut self, key: &str, name: &str, over: &str, cx: &mut Context<Self>) {
+        let sorted = self.store.rail_view().worktree_sort;
+        let Some((order, ch)) = self.store.drop_worktree(key, name, over) else {
+            return;
+        };
+        self.sync(ch, cx);
+        if sorted != WorktreeSort::Custom {
+            if let Err(e) = self.state.save_rail_view(self.store.rail_view()) {
+                eprintln!("keitora-app: could not save the rail view: {e}");
+            }
+            cx.notify();
+        }
+        self.dispatch(
+            RailIntent::SaveWorktreeOrder {
+                key: key.to_string(),
+                order,
+            },
+            cx,
+        );
+    }
+
     // ── Lanes ────────────────────────────────────────────────────────────────
 
     /// Ask the backend to switch project; the pending focus or action rides along in the
@@ -1609,6 +1764,8 @@ impl RailView {
             WorktreeMenuItem::Focus => self.select_lane(key, name, cx),
             // Any project, in place: the backend resolves the directory by registry key.
             WorktreeMenuItem::Open(target) => self.open_lane(key, name, target, cx),
+            // The picker opens on the lane, in its group's view.
+            WorktreeMenuItem::SetEmoji => self.open_emoji_picker(key, name, cx),
             // The pool toggle writes the registry: the worktrees and the board follow.
             WorktreeMenuItem::DispatchPool(on) => self.dispatch(
                 RailIntent::SetDispatch {
@@ -2192,7 +2349,7 @@ impl Render for RailView {
         .font_family(UI_FONT)
         .text_size(px(13.))
         .text_color(hsla(t.tx1))
-        .child(top_row(t, hints, &self.add_focus, cx))
+        .child(top_row(t, hints, &self.add_focus, self.top_view(), cx))
         .child(
             div()
                 .id(ids::RAIL_LIST)
@@ -2280,11 +2437,80 @@ fn mod_key_label() -> &'static str {
     }
 }
 
-/// "PROJECTS", the project-cycle hint while Ctrl is held, and the add button.
+/// The top row's worktree view button as it renders.
+struct TopView {
+    focus: FocusHandle,
+    /// Its title (the sort, and how many emoji are hidden).
+    title: SharedString,
+    /// Some emoji are hidden: the button reads as a filter in use.
+    filtering: bool,
+    menu: Option<Entity<PopupMenu>>,
+}
+
+impl RailView {
+    fn top_view(&self) -> TopView {
+        let view = self.store.rail_view();
+        TopView {
+            focus: self.view_focus.clone(),
+            title: view.title().into(),
+            filtering: !view.effective().hidden_emoji.is_empty(),
+            menu: self.view_menu.as_ref().map(|(m, _)| m.clone()),
+        }
+    }
+}
+
+/// The worktree view button (`WorktreeViewMenu` in `Rail.tsx`): sort and emoji filter, its
+/// menu anchored under it.
+fn view_button(t: &RailTheme, v: TopView, cx: &mut Context<RailView>) -> impl IntoElement {
+    let title = v.title.clone();
+    let open = v.menu.is_some();
+    let popup = v.menu.map(|menu| {
+        div().absolute().top(px(20.)).right_0().child(
+            deferred(
+                anchored()
+                    .snap_to_window_with_margin(px(8.))
+                    .child(div().mt(px(2.)).child(menu)),
+            )
+            .with_priority(1),
+        )
+    });
+    div()
+        .relative()
+        .child(crate::a11y::tab_stop(
+            div()
+                .id(ids::RAIL_VIEW_MENU)
+                .role(Role::Button)
+                .aria_label(v.title.clone())
+                .flex()
+                .items_center()
+                .justify_center()
+                .size(px(20.))
+                .rounded(px(4.))
+                .cursor_pointer()
+                .when(open, |d| d.bg(hsla(t.bg3)))
+                .hover(|s| s.bg(hsla(t.bg3)))
+                .tooltip(move |w, cx| Tooltip::new(title.clone()).build(w, cx))
+                .on_click(cx.listener(|this, _, window, cx| this.open_view_menu(window, cx)))
+                .child(
+                    svg()
+                        .path(icon("arrow-down-up"))
+                        .size(px(13.))
+                        .text_color(hsla(if v.filtering { t.accent } else { t.tx3 })),
+                )
+                .test_support(),
+            &v.focus,
+            hsla(t.accent_text),
+        ))
+        .children(popup)
+}
+
+/// "PROJECTS", the project-cycle hint while Ctrl is held, the worktree view button and
+/// the add button.
 fn top_row(
     t: &RailTheme,
     hints: bool,
     add: &FocusHandle,
+    view: TopView,
     cx: &mut Context<RailView>,
 ) -> impl IntoElement {
     div()
@@ -2317,6 +2543,7 @@ fn top_row(
                             .child(format!("{} ← →", mod_key_label())),
                     )
                 })
+                .child(view_button(t, view, cx))
                 .child(crate::a11y::tab_stop(
                     div()
                         .id(ids::ADD_PROJECT)

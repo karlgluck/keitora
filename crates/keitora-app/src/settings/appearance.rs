@@ -10,7 +10,8 @@
 //! Shift+F6 in a focused pane go to its program rather than moving between regions. The
 //! shell keeps the value; a toggle saves it and tells the shell. "Sticky notes" (the state
 //! file's `sticky_notes.enabled`) works the same way: it shows the TopBar's note toggle and
-//! the selected worktree's note over its terminal.
+//! the selected worktree's note over its terminal. "Worktree emoji" (the state file's
+//! `rail.emoji`) likewise: the rail's lanes show an emoji, and it can sort and filter by it.
 
 use crate::theme::mode::{ThemeMode, THEME_MODES};
 use gpui_kit::base::TestTextExt;
@@ -47,6 +48,11 @@ pub const STICKY_NOTES_NOTE: &str = if cfg!(target_os = "macos") {
     "Toggle a worktree's note from the top bar or with Ctrl+Shift+N. Notes are kept per project, apart from tasks."
 };
 
+/// The worktree emoji switch's row label (its accessible name) and note.
+pub const WORKTREE_EMOJI: &str = "Worktree emoji";
+pub const WORKTREE_EMOJI_NOTE: &str =
+    "Give each worktree an emoji in the rail, and sort and filter the rail by it.";
+
 /// The select's width (`w-44`).
 const SELECT_W: f32 = 176.;
 
@@ -61,6 +67,8 @@ pub enum AppearanceEvent {
     SendF6(bool),
     /// The sticky notes were switched on or off (and saved).
     StickyNotes(bool),
+    /// Worktree emoji were switched on or off (and saved).
+    WorktreeEmoji(bool),
 }
 
 pub struct AppearanceSection {
@@ -68,6 +76,7 @@ pub struct AppearanceSection {
     font_size: f32,
     send_f6: bool,
     sticky_notes: bool,
+    worktree_emoji: bool,
     state: StateFile,
     stops: Stops,
     _sub: Subscription,
@@ -87,6 +96,7 @@ impl AppearanceSection {
         font_size: f32,
         send_f6: bool,
         sticky_notes: bool,
+        worktree_emoji: bool,
         state: StateFile,
         window: &mut Window,
         cx: &mut Context<Self>,
@@ -111,6 +121,7 @@ impl AppearanceSection {
             font_size,
             send_f6,
             sticky_notes,
+            worktree_emoji,
             state,
             stops: Stops::default(),
             _sub: sub,
@@ -132,6 +143,15 @@ impl AppearanceSection {
         if let Some(on) = flip_switch(&mut self.sticky_notes, |on| state.save_sticky_notes(on), cx)
         {
             cx.emit(AppearanceEvent::StickyNotes(on));
+        }
+    }
+
+    /// The worktree emoji switch, as the F6 one.
+    fn toggle_worktree_emoji(&mut self, cx: &mut Context<Self>) {
+        let state = &self.state;
+        if let Some(on) = flip_switch(&mut self.worktree_emoji, |on| state.save_rail_emoji(on), cx)
+        {
+            cx.emit(AppearanceEvent::WorktreeEmoji(on));
         }
     }
 
@@ -254,6 +274,14 @@ impl Render for AppearanceSection {
             cx,
         )
         .on_click(on(&me, |s, cx| s.toggle_sticky_notes(cx)));
+        let worktree_emoji = switch(
+            ids::SETTINGS_WORKTREE_EMOJI,
+            WORKTREE_EMOJI,
+            self.worktree_emoji,
+            &mut self.stops,
+            cx,
+        )
+        .on_click(on(&me, |s, cx| s.toggle_worktree_emoji(cx)));
         section(ids::SETTINGS_APPEARANCE)
             .child(section_title(ids::SETTINGS_APPEARANCE, "Appearance", &t))
             .child(theme_row)
@@ -263,6 +291,8 @@ impl Render for AppearanceSection {
             .child(note(SEND_F6_NOTE, &t))
             .child(labeled_row(STICKY_NOTES, sticky_notes, &t))
             .child(note(STICKY_NOTES_NOTE, &t))
+            .child(labeled_row(WORKTREE_EMOJI, worktree_emoji, &t))
+            .child(note(WORKTREE_EMOJI_NOTE, &t))
             .test_support()
     }
 }

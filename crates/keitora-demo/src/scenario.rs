@@ -114,6 +114,12 @@ pub struct ProjectFixture {
     /// The highest task id handed out: new ids never reuse a deleted one.
     #[serde(default)]
     pub last_task_id: i64,
+    /// The rail's custom worktree order (the registry's `worktree_order`).
+    #[serde(default)]
+    pub worktree_order: Vec<String>,
+    /// Each worktree's emoji, by name (the registry's `worktree_emoji`).
+    #[serde(default)]
+    pub worktree_emoji: BTreeMap<String, String>,
 }
 
 fn default_backend() -> String {
@@ -148,6 +154,8 @@ impl ProjectFixture {
             deps: Vec::new(),
             logs: BTreeMap::new(),
             last_task_id: 0,
+            worktree_order: Vec::new(),
+            worktree_emoji: BTreeMap::new(),
         }
     }
 
@@ -399,6 +407,8 @@ fn generated(counts: &[usize], board: bool) -> Scenario {
                 deps: Vec::new(),
                 logs: BTreeMap::new(),
                 last_task_id: 0,
+                worktree_order: Vec::new(),
+                worktree_emoji: BTreeMap::new(),
             };
             for (w, name) in names.iter().enumerate() {
                 let i = base + w;
@@ -800,7 +810,7 @@ mod tests {
         let rendered = format!("{:#?}", Scenario::large());
         assert_eq!(
             fnv1a(rendered.as_bytes()),
-            0x0d78_bc7a_b454_8a2a,
+            0x9796_6e3e_eae3_329a,
             "len {}",
             rendered.len()
         );

@@ -40,6 +40,9 @@ use crate::rail::menus::{
     project_menu_rows, worktree_menu_rows, MenuRow, ProjectMenuItem, WorktreeMenuInput,
 };
 use crate::rail::order::{apply_order, move_to_slot, settle_override, LatestWins};
+use crate::rail::worktree_order::{
+    move_worktree, settle_worktree_orders, RailViewPrefs, WorktreeSort,
+};
 use crate::settings::deps_copy::{card_model, CardModel};
 use crate::settings::health_rows::{glyph_view, GlyphView, HealthIndex};
 use keitora_surfaces::clock::Clock;
@@ -444,6 +447,12 @@ pub struct UiState {
     pub pending_select: Option<(String, String)>,
     /// A pending selection just landed (in the active project), for the view to show it.
     pub landed_select: bool,
+    /// How the rail sorts and filters worktrees, and whether they carry emoji (the state
+    /// file's, loaded by the view).
+    pub rail_view: RailViewPrefs,
+    /// Dropped worktree orders by registry key, shown until the project list reports
+    /// them; a failed save drops its own.
+    pub worktree_orders: HashMap<String, Vec<String>>,
 }
 
 /// Everything one group view renders from.
@@ -1264,6 +1273,7 @@ impl RailStore {
             // No transfer runs in the rail yet (`transferBusyKeys` is a stub).
             transfer_busy: false,
             dispatch: g.is_active.then_some(lane.dispatch),
+            emoji_on: g.emoji_on,
         }))
     }
 
@@ -1685,6 +1695,8 @@ impl RailStore {
             live_counts: counts_by_project(&s.hints),
             selected: self.ui.selected.clone(),
             max_dots: MAX_DOTS,
+            view: self.ui.rail_view.clone(),
+            worktree_orders: self.ui.worktree_orders.clone(),
         }
     }
 
@@ -1747,6 +1759,63 @@ impl RailStore {
         }
         self.ui.order = None;
         self.recompute()
+    }
+
+    // ── Worktree order and view ──────────────────────────────────────────────
+
+    /// How the rail lists worktrees.
+    pub fn rail_view(&self) -> &RailViewPrefs {
+        &self.ui.rail_view
+    }
+
+    /// Show the worktrees as `view` says.
+    pub fn set_rail_view(&mut self, view: RailViewPrefs) -> Changes {
+        if self.ui.rail_view == view {
+            return Changes::default();
+        }
+        self.ui.rail_view = view;
+        self.recompute()
+    }
+
+    /// Worktree `active` of project `key` was dropped on `over`: show the new custom order
+    /// at once, and switch to custom order (a drag means "keep them like this"). Gives the
+    /// order to save, or `None` when nothing moved.
+    pub fn drop_worktree(
+        &mut self,
+        key: &str,
+        active: &str,
+        over: &str,
+    ) -> Option<(Vec<String>, Changes)> {
+        let order = move_worktree(&self.group(key)?.order, active, over)?;
+        self.ui
+            .worktree_orders
+            .insert(key.to_string(), order.clone());
+        self.ui.rail_view.worktree_sort = WorktreeSort::Custom;
+        Some((order, self.recompute()))
+    }
+
+    /// A save of project `key`'s worktree order `failed` did not go through: show the
+    /// list's order again, unless a later drop replaced it.
+    pub fn rollback_worktree_order(&mut self, key: &str, failed: &[String]) -> Changes {
+        if self.ui.worktree_orders.get(key).map(Vec::as_slice) != Some(failed) {
+            return Changes::default();
+        }
+        self.ui.worktree_orders.remove(key);
+        self.recompute()
+    }
+
+    /// Every emoji some worktree of some project has (what the filter lists).
+    pub fn emoji_in_use(&self) -> Vec<String> {
+        self.snap
+            .projects
+            .iter()
+            .flat_map(|p| p.worktree_emoji.values().cloned())
+            .collect()
+    }
+
+    /// The emoji of worktree `name` in project `key`, whether or not emoji show.
+    pub fn worktree_emoji(&self, key: &str, name: &str) -> Option<String> {
+        self.group(key)?.summary.worktree_emoji.get(name).cloned()
     }
 
     /// Record where the group cards were laid out (`cards`, in display order, window
@@ -2026,6 +2095,11 @@ impl RailStore {
         let active = self.active_resolved().map(str::to_string);
         self.derive_background(active.as_deref());
 
+        // A dropped worktree order shows until the project list reports it.
+        if !self.ui.worktree_orders.is_empty() {
+            self.ui.worktree_orders =
+                settle_worktree_orders(&self.ui.worktree_orders, &self.snap.projects);
+        }
         let mut next = build_groups(&self.build_input(active_key, ready));
         // A dropped order shows until the backend's own order catches up with it.
         let incoming: Vec<String> = next.iter().map(|g| g.key.clone()).collect();

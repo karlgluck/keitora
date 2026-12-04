@@ -7,7 +7,9 @@
 //! `"diffHideWs"`), and two read-only settings set by hand until there is a settings page:
 //! the terminal's history window (`"terminal.snapshot_history_rows"`) and whether the app
 //! checks for its own updates in the background (`"updates.auto_check"`); and whether the
-//! per-worktree sticky notes are on (`"sticky_notes.enabled"`). Nothing else goes here: the project order belongs to the backend. Each save rewrites only its own key and
+//! per-worktree sticky notes are on (`"sticky_notes.enabled"`); and how the rail lists
+//! worktrees (`"rail.emoji"`, `"rail.worktree_sort"`, `"rail.hidden_emoji"`). Nothing else
+//! goes here (a project's worktree order and emoji live on its registry entry): the project order belongs to the backend. Each save rewrites only its own key and
 //! keeps the others.
 //!
 //! The path is injected, so tests write to a temp dir and never touch the real file.
@@ -15,6 +17,7 @@
 use std::path::{Path, PathBuf};
 
 use crate::rail::expand::is_stored_expanded;
+use crate::rail::worktree_order::{clean_hidden, RailViewPrefs, WorktreeSort};
 use crate::shell::window_state::rules::SavedWindow;
 use crate::theme::mode::ThemeMode;
 use keitora_terminal::archive::{snapshot_history_rows_from_stored, SNAPSHOT_HISTORY_ROWS_KEY};
@@ -45,6 +48,12 @@ pub const AUTO_CHECK_KEY: &str = "updates.auto_check";
 pub const SEND_F6_KEY: &str = "terminal.send_f6";
 /// Per-worktree sticky notes over the terminal (off unless turned on).
 pub const STICKY_NOTES_KEY: &str = "sticky_notes.enabled";
+/// Worktrees show (and can be given) an emoji (off unless turned on).
+pub const RAIL_EMOJI_KEY: &str = "rail.emoji";
+/// How the rail sorts each project's worktrees (`WorktreeSort::as_str`).
+pub const RAIL_SORT_KEY: &str = "rail.worktree_sort";
+/// The emoji whose worktrees the rail leaves out.
+pub const RAIL_HIDDEN_EMOJI_KEY: &str = "rail.hidden_emoji";
 
 /// What the app draws with, as stored.
 #[derive(Clone, Copy, Debug, PartialEq)]
@@ -166,6 +175,45 @@ impl StateFile {
     /// Store whether the sticky notes are on (the settings drawer's switch).
     pub fn save_sticky_notes(&self, on: bool) -> std::io::Result<()> {
         self.save_key(STICKY_NOTES_KEY, serde_json::json!(on))
+    }
+
+    /// How the rail lists worktrees: emoji off, custom order and nothing hidden for what
+    /// isn't validly stored.
+    pub fn load_rail_view(&self) -> RailViewPrefs {
+        let v = self.read_value();
+        let get = |k: &str| v.as_ref().and_then(|v| v.get(k));
+        RailViewPrefs {
+            emoji: bool_at(v.as_ref(), RAIL_EMOJI_KEY, false),
+            worktree_sort: get(RAIL_SORT_KEY)
+                .and_then(serde_json::Value::as_str)
+                .and_then(WorktreeSort::parse)
+                .unwrap_or_default(),
+            hidden_emoji: clean_hidden(
+                get(RAIL_HIDDEN_EMOJI_KEY)
+                    .and_then(serde_json::Value::as_array)
+                    .into_iter()
+                    .flatten()
+                    .filter_map(|e| e.as_str().map(str::to_string)),
+            ),
+        }
+    }
+
+    /// Store whether worktrees carry an emoji (the settings drawer's switch).
+    pub fn save_rail_emoji(&self, on: bool) -> std::io::Result<()> {
+        self.save_key(RAIL_EMOJI_KEY, serde_json::json!(on))
+    }
+
+    /// Store how the rail lists worktrees (its three keys, keeping the others).
+    pub fn save_rail_view(&self, view: &RailViewPrefs) -> std::io::Result<()> {
+        self.save_key(RAIL_EMOJI_KEY, serde_json::json!(view.emoji))?;
+        self.save_key(
+            RAIL_SORT_KEY,
+            serde_json::json!(view.worktree_sort.as_str()),
+        )?;
+        self.save_key(
+            RAIL_HIDDEN_EMOJI_KEY,
+            serde_json::json!(clean_hidden(view.hidden_emoji.iter().cloned())),
+        )
     }
 
     /// Store whether the app checks for its own updates (the settings drawer's toggle).
@@ -458,6 +506,35 @@ pub mod tests {
         f.save_sticky_notes(false).unwrap();
         assert!(!f.load_sticky_notes());
         assert!(!StateFile::memory().load_sticky_notes());
+    }
+
+    #[test]
+    fn the_rail_view_defaults_off_and_round_trips_beside_the_other_keys() {
+        let dir = TempDir::new("rail-view");
+        let f = StateFile::at(dir.file());
+        assert_eq!(f.load_rail_view(), RailViewPrefs::default());
+        f.save_show_done(true).unwrap();
+        let view = RailViewPrefs {
+            emoji: true,
+            worktree_sort: WorktreeSort::Emoji,
+            hidden_emoji: vec!["💤".into(), " 💤 ".into(), "🔥".into()],
+        };
+        f.save_rail_view(&view).unwrap();
+        assert_eq!(
+            f.load_rail_view(),
+            RailViewPrefs {
+                hidden_emoji: vec!["💤".into(), "🔥".into()],
+                ..view
+            }
+        );
+        assert!(f.load_show_done(), "the other keys are kept");
+        // Junk reads as the defaults.
+        std::fs::write(
+            dir.file(),
+            r#"{"rail.emoji": "yes", "rail.worktree_sort": "sideways", "rail.hidden_emoji": 3}"#,
+        )
+        .unwrap();
+        assert_eq!(f.load_rail_view(), RailViewPrefs::default());
     }
 
     #[test]

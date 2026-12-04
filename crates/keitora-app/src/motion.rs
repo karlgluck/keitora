@@ -417,6 +417,7 @@ mod tests {
             block_state: state,
             stale: false,
             drive: None,
+            emoji: None,
         }
     }
 

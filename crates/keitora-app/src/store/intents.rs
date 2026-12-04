@@ -210,6 +210,18 @@ impl RailStore {
                     )))),
                 Some(e) => f.notices.push(Notice::failure(None, e)),
             },
+            RailIntent::SaveWorktreeOrder { key, order } => {
+                if let Some(e) = done.error() {
+                    f.notices.push(Notice::failure(None, e));
+                    f.changes = self.rollback_worktree_order(&key, &order);
+                }
+            }
+            RailIntent::SetWorktreeEmoji { name, .. } => {
+                if let Some(e) = done.error() {
+                    let prefix = format!("Could not set the emoji of {name}");
+                    f.notices.push(Notice::failure(Some(&prefix), e));
+                }
+            }
             RailIntent::TransferPreview { .. }
             | RailIntent::TransferDirect { .. }
             | RailIntent::RevealProject { .. }

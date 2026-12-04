@@ -7,6 +7,7 @@ use crate::board::lane_state::{
     WorktreeMenuItem,
 };
 use crate::rail::drive_badge::{drive_menu_disabled_reason, LaneDrive};
+use crate::rail::worktree_order::{RailViewPrefs, WorktreeSort};
 use crate::rail::OpenTarget;
 use keitora_surfaces::providers::{cli_title, ByCli};
 use keitora_surfaces::types::CliKind;
@@ -70,6 +71,7 @@ pub fn worktree_item_label(item: WorktreeMenuItem) -> String {
         WorktreeMenuItem::DispatchPool(false) => DISPATCH_POOL_LABEL.into(),
         WorktreeMenuItem::Open(OpenTarget::Folder) => "Open folder".into(),
         WorktreeMenuItem::Open(OpenTarget::Shell) => "Open terminal here".into(),
+        WorktreeMenuItem::SetEmoji => "Set emoji…".into(),
     }
 }
 
@@ -94,6 +96,8 @@ pub struct WorktreeMenuInput<'a> {
     /// Whether the worktree is in the dispatch pool, for the toggle; `None` (an inactive
     /// project's lane) shows none.
     pub dispatch: Option<bool>,
+    /// Worktree emoji are on: the menu offers "Set emoji…".
+    pub emoji_on: bool,
 }
 
 /// Why a worktree menu entry is disabled, or `None`.
@@ -120,8 +124,8 @@ pub fn worktree_item_disabled_reason(
 /// The worktree menu's rows: a heading naming the lane on an inactive project's lane, then
 /// the entries of `worktree_menu_items`, with a separator after "Focus" and before the
 /// drive entries; after a separator, "Open folder" and "Open terminal here" (any
-/// project's lane); and last, after a separator, the dispatch pool toggle (an active
-/// project's lane only).
+/// project's lane); with worktree emoji on, after a separator, "Set emoji…"; and last,
+/// after a separator, the dispatch pool toggle (an active project's lane only).
 pub fn worktree_menu_rows(i: &WorktreeMenuInput<'_>) -> Vec<MenuRow<WorktreeMenuItem>> {
     let mut rows = Vec::new();
     if i.inactive {
@@ -162,12 +166,87 @@ pub fn worktree_menu_rows(i: &WorktreeMenuInput<'_>) -> Vec<MenuRow<WorktreeMenu
             emphasis: Emphasis::Normal,
         });
     }
+    if i.emoji_on {
+        let item = WorktreeMenuItem::SetEmoji;
+        rows.push(MenuRow::Separator);
+        rows.push(MenuRow::Entry {
+            item,
+            label: worktree_item_label(item),
+            disabled: None,
+            emphasis: Emphasis::Normal,
+        });
+    }
     if let Some(on) = i.dispatch.filter(|_| !i.inactive) {
         let item = WorktreeMenuItem::DispatchPool(on);
         rows.push(MenuRow::Separator);
         rows.push(MenuRow::Entry {
             item,
             label: worktree_item_label(item),
+            disabled: None,
+            emphasis: Emphasis::Normal,
+        });
+    }
+    rows
+}
+
+/// One entry of the rail's worktree view menu (the button beside "Projects").
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub enum ViewMenuItem {
+    Sort(WorktreeSort),
+    /// Toggle the emoji at this index of the menu's choices.
+    Emoji(usize),
+    /// "No emoji set yet" (always disabled).
+    NoEmoji,
+}
+
+/// The worktree view menu's rows: the sorts (the emoji one only with emoji on), the one in
+/// use checked; then, with emoji on, every emoji in `choices` to show or hide, checked
+/// while shown.
+pub fn view_menu_rows(view: &RailViewPrefs, choices: &[String]) -> Vec<MenuRow<ViewMenuItem>> {
+    let shown = view.effective();
+    let check = |on: bool, label: &str| {
+        if on {
+            format!("✓ {label}")
+        } else {
+            label.to_string()
+        }
+    };
+    let mut rows = vec![MenuRow::Heading {
+        text: "Sort worktrees".into(),
+        title: view.title(),
+    }];
+    for sort in WorktreeSort::ALL {
+        if sort == WorktreeSort::Emoji && !view.emoji {
+            continue;
+        }
+        rows.push(MenuRow::Entry {
+            item: ViewMenuItem::Sort(sort),
+            label: check(sort == shown.worktree_sort, sort.label()),
+            disabled: None,
+            emphasis: Emphasis::Normal,
+        });
+    }
+    if !view.emoji {
+        return rows;
+    }
+    rows.push(MenuRow::Separator);
+    rows.push(MenuRow::Heading {
+        text: "Show".into(),
+        title: "Worktrees with an emoji turned off are hidden".into(),
+    });
+    if choices.is_empty() {
+        rows.push(MenuRow::Entry {
+            item: ViewMenuItem::NoEmoji,
+            label: "No emoji set yet".into(),
+            disabled: Some("Give a worktree an emoji from its menu or its lane".into()),
+            emphasis: Emphasis::Normal,
+        });
+    }
+    for (i, e) in choices.iter().enumerate() {
+        let on = !view.hidden_emoji.contains(e);
+        rows.push(MenuRow::Entry {
+            item: ViewMenuItem::Emoji(i),
+            label: check(on, e),
             disabled: None,
             emphasis: Emphasis::Normal,
         });
@@ -255,6 +334,7 @@ mod tests {
             available,
             transfer_busy: false,
             dispatch: None,
+            emoji_on: false,
         }
     }
 
@@ -467,6 +547,67 @@ mod tests {
             .iter()
             .all(|r| !matches!(r.item(), Some(M::DispatchPool(_)))));
         assert_eq!(lane_menu_action_of(M::DispatchPool(true)), None);
+    }
+
+    #[test]
+    fn set_emoji_shows_only_with_worktree_emoji_on() {
+        let a = avail(true, true);
+        let off = input(Claude, &a);
+        assert!(worktree_menu_rows(&off)
+            .iter()
+            .all(|r| r.item() != Some(M::SetEmoji)));
+        let on = WorktreeMenuInput {
+            emoji_on: true,
+            dispatch: Some(true),
+            ..input(Claude, &a)
+        };
+        let f = flat(&worktree_menu_rows(&on));
+        assert_eq!(
+            f[f.len() - 4..],
+            s(&[
+                ("---", false),
+                ("Set emoji…", true),
+                ("---", false),
+                ("✓ Accept dispatched tasks", true)
+            ])[..]
+        );
+        assert_eq!(lane_menu_action_of(M::SetEmoji), None);
+    }
+
+    #[test]
+    fn the_view_menu_lists_the_sorts_and_with_emoji_on_the_filter() {
+        let off = RailViewPrefs::default();
+        assert_eq!(
+            flat(&view_menu_rows(&off, &[])),
+            s(&[
+                ("# Sort worktrees", false),
+                ("✓ Custom order", true),
+                ("Alphabetical", true)
+            ])
+        );
+        let on = RailViewPrefs {
+            emoji: true,
+            worktree_sort: WorktreeSort::Emoji,
+            hidden_emoji: vec!["💤".into()],
+        };
+        assert_eq!(
+            flat(&view_menu_rows(&on, &["🔥".to_string(), "💤".to_string()])),
+            s(&[
+                ("# Sort worktrees", false),
+                ("Custom order", true),
+                ("Alphabetical", true),
+                ("✓ By emoji", true),
+                ("---", false),
+                ("# Show", false),
+                ("✓ 🔥", true),
+                ("💤", true)
+            ])
+        );
+        let none = view_menu_rows(&on, &[]);
+        assert_eq!(
+            flat(&none).last().unwrap(),
+            &("No emoji set yet".to_string(), false)
+        );
     }
 
     fn lane_menu_action_of(

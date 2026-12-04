@@ -150,6 +150,34 @@ impl Projects for Demo {
         )
     }
 
+    fn set_worktree_order(&self, key: &str, order: &[String]) -> BackendFuture<()> {
+        let (key, order) = (key.to_string(), order.to_vec());
+        self.act(
+            Action::SetWorktreeOrder {
+                key: key.clone(),
+                order: order.clone(),
+            },
+            move |st| st.set_worktree_order(&key, order),
+        )
+    }
+
+    fn set_worktree_emoji(
+        &self,
+        key: &str,
+        worktree: &str,
+        emoji: Option<String>,
+    ) -> BackendFuture<()> {
+        let (key, worktree) = (key.to_string(), worktree.to_string());
+        self.act(
+            Action::SetWorktreeEmoji {
+                key: key.clone(),
+                worktree: worktree.clone(),
+                emoji: emoji.clone(),
+            },
+            move |st| st.set_worktree_emoji(&key, &worktree, emoji),
+        )
+    }
+
     fn sticky_note(&self, key: &str, worktree: &str) -> BackendFuture<Option<StickyNote>> {
         let at = (key.to_string(), worktree.to_string());
         self.read(move |st| st.sticky_notes.get(&at).cloned())

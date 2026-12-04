@@ -354,7 +354,7 @@ impl Rig {
 
     /// The top row's + (Add project).
     fn rail_add(&self, cx: &mut TestAppContext) -> gpui_kit::FocusHandle {
-        cx.read(|cx| self.rail.read(cx).chrome_focus(cx).0)
+        cx.read(|cx| self.rail.read(cx).chrome_focus(cx).0[1].clone())
     }
 
     /// The header handles (toggle, grip, +, ⋯) of the shown lane's group, with its key.

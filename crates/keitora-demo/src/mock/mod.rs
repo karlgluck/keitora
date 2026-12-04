@@ -176,6 +176,8 @@ pub enum ActionKind {
     TaskRemoveDep,
     SetWorktreeDispatch,
     SaveStickyNote,
+    SetWorktreeOrder,
+    SetWorktreeEmoji,
     SetDiffBase,
     TaskDone,
     TaskUnclaim,
@@ -320,6 +322,15 @@ pub enum Action {
         worktree: String,
         note: keitora_surfaces::StickyNote,
     },
+    SetWorktreeOrder {
+        key: String,
+        order: Vec<String>,
+    },
+    SetWorktreeEmoji {
+        key: String,
+        worktree: String,
+        emoji: Option<String>,
+    },
     SetDiffBase {
         key: String,
         worktree: String,
@@ -463,6 +474,8 @@ impl Action {
             Action::TaskRemoveDep { .. } => ActionKind::TaskRemoveDep,
             Action::SetWorktreeDispatch { .. } => ActionKind::SetWorktreeDispatch,
             Action::SaveStickyNote { .. } => ActionKind::SaveStickyNote,
+            Action::SetWorktreeOrder { .. } => ActionKind::SetWorktreeOrder,
+            Action::SetWorktreeEmoji { .. } => ActionKind::SetWorktreeEmoji,
             Action::SetDiffBase { .. } => ActionKind::SetDiffBase,
             Action::TaskDone { .. } => ActionKind::TaskDone,
             Action::TaskUnclaim { .. } => ActionKind::TaskUnclaim,
@@ -1021,6 +1034,8 @@ impl State {
             db_path: format!("{}/.tasks.db", p.root),
             worktrees: p.worktrees.iter().map(|w| w.name.clone()).collect(),
             backend: p.backend.clone(),
+            worktree_order: p.worktree_order.clone(),
+            worktree_emoji: p.worktree_emoji.clone(),
         }
     }
 
@@ -1098,6 +1113,52 @@ impl State {
             .map(|p| (p.key.clone(), p))
             .collect();
         self.projects = order.iter().filter_map(|k| by_key.remove(k)).collect();
+        self.events.push(Event::ProjectsReordered(order));
+        Ok(())
+    }
+
+    /// Save project `key`'s custom worktree order, as the registry does: blanks and
+    /// repeats dropped.
+    fn set_worktree_order(&mut self, key: &str, order: Vec<String>) -> BackendResult<()> {
+        let p = self
+            .projects
+            .iter_mut()
+            .find(|p| p.key == key)
+            .ok_or_else(|| BackendError::NotFound(format!("project {key}")))?;
+        let mut seen = std::collections::HashSet::new();
+        p.worktree_order = order
+            .into_iter()
+            .filter(|w| !w.is_empty() && seen.insert(w.clone()))
+            .collect();
+        let order = self.order();
+        self.events.push(Event::ProjectsReordered(order));
+        Ok(())
+    }
+
+    /// Set or clear one worktree's emoji, refusing what the registry refuses.
+    fn set_worktree_emoji(
+        &mut self,
+        key: &str,
+        worktree: &str,
+        emoji: Option<String>,
+    ) -> BackendResult<()> {
+        let p = self
+            .projects
+            .iter_mut()
+            .find(|p| p.key == key)
+            .ok_or_else(|| BackendError::NotFound(format!("project {key}")))?;
+        match emoji.map(|e| e.trim().to_string()) {
+            Some(e) if !keitora_tasks::is_valid_worktree_emoji(&e) => {
+                return Err(BackendError::Invalid(format!("not an emoji: {e:?}")));
+            }
+            Some(e) => {
+                p.worktree_emoji.insert(worktree.to_string(), e);
+            }
+            None => {
+                p.worktree_emoji.remove(worktree);
+            }
+        }
+        let order = self.order();
         self.events.push(Event::ProjectsReordered(order));
         Ok(())
     }

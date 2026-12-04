@@ -44,6 +44,17 @@ pub trait Projects: Send + Sync {
     /// auto-picked.
     fn set_worktree_dispatch(&self, key: &str, worktree: &str, dispatch: bool)
         -> BackendFuture<()>;
+    /// Save project `key`'s custom worktree order (worktree names; blanks and repeats
+    /// are dropped). The project list carries it from then on.
+    fn set_worktree_order(&self, key: &str, order: &[String]) -> BackendFuture<()>;
+    /// Set (`Some`) or clear (`None`) the emoji of `worktree` in project `key`. Refused
+    /// when the emoji is not one short token (see `keitora_tasks::is_valid_worktree_emoji`).
+    fn set_worktree_emoji(
+        &self,
+        key: &str,
+        worktree: &str,
+        emoji: Option<String>,
+    ) -> BackendFuture<()>;
     /// The sticky note of `worktree` in project `key`, or `None` when it has none. Notes
     /// live beside the project's task DB, apart from the tasks and the committed config.
     fn sticky_note(&self, key: &str, worktree: &str) -> BackendFuture<Option<StickyNote>>;

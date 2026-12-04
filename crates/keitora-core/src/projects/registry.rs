@@ -15,7 +15,7 @@ use std::path::{Path, PathBuf};
 
 use keitora_tasks::{ProjectConfig, UserConfig};
 
-use super::summary::{project_summary, ProjectSummary};
+use super::summary::{project_summary, with_rail_prefs, ProjectSummary};
 use crate::EmitSink;
 
 /// `project://changed`: everything about the active project may have changed.
@@ -73,6 +73,31 @@ pub fn reorder_projects_at(registry: &Path, order: Vec<String>) -> Result<(), St
     })
     .map(|_| ())
     .map_err(|e| e.to_string())
+}
+
+/// Save the custom worktree order of the project registered as `key` (the rail's drag
+/// reorder). Refused when no project has that key. Takes the write lock.
+pub fn set_worktree_order_at(registry: &Path, key: &str, order: Vec<String>) -> Result<(), String> {
+    let saved = UserConfig::update_at(registry, |user_cfg| {
+        user_cfg.set_worktree_order(key, order).then_some(())
+    })
+    .map_err(|e| e.to_string())?;
+    saved.ok_or_else(|| format!("no project named {key}"))
+}
+
+/// Set (`Some`) or clear (`None`) the emoji of `worktree` in the project registered as
+/// `key`. Refused for an unknown project or an emoji that is not one short token. Takes
+/// the write lock.
+pub fn set_worktree_emoji_at(
+    registry: &Path,
+    key: &str,
+    worktree: &str,
+    emoji: Option<String>,
+) -> Result<(), String> {
+    UserConfig::try_update_at(registry, |user_cfg| {
+        user_cfg.set_worktree_emoji(key, worktree, emoji)
+    })
+    .map_err(|e| e.to_string())?
 }
 
 /// Make the project registered as `name` the active one. Refused when no such project is
@@ -296,7 +321,7 @@ pub fn remove_project_at(registry: &Path, name: &str) -> Result<String, String> 
 pub fn active_summary(user: &UserConfig) -> Option<ProjectSummary> {
     let (key, pref) = user.active_project()?;
     let pc = keitora_tasks::effective_config(pref).ok()?;
-    let mut summary = project_summary(&pc, true);
+    let mut summary = with_rail_prefs(project_summary(&pc, true), pref);
     summary.name = key.to_string();
     Some(summary)
 }
@@ -379,6 +404,29 @@ mod tests {
         let user = UserConfig::load_from(&reg).unwrap();
         assert_eq!(user.ordered_project_names(), ["beta", "alpha"]);
         assert_eq!(user.active.as_deref(), Some("alpha"));
+    }
+
+    /// A project's worktree order and emoji are saved on its registry entry, carried by
+    /// its summary, and refused for an unknown project or a junk emoji.
+    #[test]
+    fn worktree_order_and_emoji_save_to_the_entry_and_show_in_the_summary() {
+        let _env = keitora_tasks::test_env::EnvOverride::isolated();
+        let tmp = tempfile::TempDir::new().unwrap();
+        let reg = saved_two_projects(tmp.path());
+        set_worktree_order_at(&reg, "alpha", vec!["bravo".into(), "main".into()]).unwrap();
+        set_worktree_emoji_at(&reg, "alpha", "main", Some("🔥".into())).unwrap();
+        assert!(set_worktree_order_at(&reg, "gone", vec!["main".into()]).is_err());
+        assert!(set_worktree_emoji_at(&reg, "alpha", "main", Some("two words".into())).is_err());
+        let user = UserConfig::load_from(&reg).unwrap();
+        let alpha = active_summary(&user).unwrap();
+        assert_eq!(alpha.worktree_order, ["bravo", "main"]);
+        assert_eq!(alpha.worktree_emoji["main"], "🔥");
+        let listed = crate::projects::project_summaries(&user);
+        let beta = listed.iter().find(|p| p.name == "beta").unwrap();
+        assert!(beta.worktree_order.is_empty() && beta.worktree_emoji.is_empty());
+        set_worktree_emoji_at(&reg, "alpha", "main", None).unwrap();
+        let user = UserConfig::load_from(&reg).unwrap();
+        assert!(active_summary(&user).unwrap().worktree_emoji.is_empty());
     }
 
     #[test]

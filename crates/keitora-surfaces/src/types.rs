@@ -181,6 +181,13 @@ pub struct ProjectSummary {
     pub db_path: String,
     pub worktrees: Vec<String>,
     pub backend: String,
+    /// The rail's custom worktree order (what a drag sets); empty when unset. Worktrees
+    /// missing from it follow in registry order.
+    #[serde(default)]
+    pub worktree_order: Vec<String>,
+    /// Each worktree's emoji, by worktree name.
+    #[serde(default)]
+    pub worktree_emoji: std::collections::BTreeMap<String, String>,
 }
 
 /// A git worktree found under a project root (`git worktree list`), offered for tracking.

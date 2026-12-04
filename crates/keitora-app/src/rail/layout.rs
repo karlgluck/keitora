@@ -33,7 +33,8 @@ pub struct RailMetrics {
     /// `.rail-group-lanes` vertical padding.
     pub lanes_pad_t: f32,
     pub lanes_pad_b: f32,
-    /// `.rail-group-empty` ("Loading…" / "No worktrees"): padding plus one line.
+    /// `.rail-group-empty` ("Loading…" / "No worktrees"), and the line saying how many
+    /// lanes the emoji filter hides: padding plus one line.
     pub empty_row: f32,
     /// `.lane` border, each side.
     pub lane_border: f32,
@@ -138,13 +139,18 @@ pub fn header_height(stats: &SummaryStats, expanded: bool, m: &RailMetrics) -> f
 }
 
 /// A project group card's height: border, header, and while expanded its lanes (or the
-/// empty / loading line).
+/// empty / loading line) and the line counting the lanes the emoji filter hides.
 pub fn group_height(group: &GroupModel, expanded: bool, m: &RailMetrics) -> f32 {
     let mut h = 2.0 * m.card_border + header_height(&group.summary_stats, expanded, m);
     if expanded {
         h += m.lanes_pad_t + m.lanes_pad_b;
-        if group.lanes.is_empty() {
+        if group.hidden_lanes > 0 {
             h += m.empty_row;
+        }
+        if group.lanes.is_empty() {
+            if group.hidden_lanes == 0 {
+                h += m.empty_row;
+            }
         } else {
             h += group
                 .lanes
@@ -184,6 +190,7 @@ mod tests {
             block_state: DotState::Idle,
             stale: false,
             drive: None,
+            emoji: None,
         }
     }
 
@@ -214,10 +221,15 @@ mod tests {
                 db_path: "D:/repos/proj/tasks.db".into(),
                 worktrees: Vec::new(),
                 backend: "sqlite".into(),
+                worktree_order: Vec::new(),
+                worktree_emoji: Default::default(),
             },
             is_active: false,
             loading: false,
             summary_stats: stats(lanes.len()),
+            order: lanes.iter().map(|l| l.name.clone()).collect(),
+            hidden_lanes: 0,
+            emoji_on: false,
             lanes,
         }
     }
@@ -339,6 +351,24 @@ mod tests {
             ..group(Vec::new())
         };
         assert_eq!(group_height(&loading, true, &M), 95.0);
+    }
+
+    #[test]
+    fn lanes_the_emoji_filter_hides_add_one_line_in_place_of_the_empty_one() {
+        let all_hidden = GroupModel {
+            hidden_lanes: 2,
+            ..group(Vec::new())
+        };
+        assert_eq!(group_height(&all_hidden, true, &M), 62.0 + 9.0 + 24.0);
+        let some_hidden = GroupModel {
+            hidden_lanes: 1,
+            ..group(vec![lane("a")])
+        };
+        assert_eq!(
+            group_height(&some_hidden, true, &M),
+            62.0 + 9.0 + 51.0 + 24.0
+        );
+        assert_eq!(group_height(&some_hidden, false, &M), 78.0);
     }
 
     #[test]
