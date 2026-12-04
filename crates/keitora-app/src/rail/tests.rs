@@ -1333,6 +1333,9 @@ fn the_worktree_menu_lists_each_lane_states_entries(cx: &mut TestAppContext) {
         ("Transfer to Codex", true),
         ("Switch to Antigravity", false),
         ("Terminate session", true),
+        // Every lane can open its folder or a terminal there.
+        ("Open folder", true),
+        ("Open terminal here", true),
         // The active project's lanes end with the dispatch pool toggle.
         ("✓ Accept dispatched tasks", true),
     ]);
@@ -1348,7 +1351,7 @@ fn the_worktree_menu_lists_each_lane_states_entries(cx: &mut TestAppContext) {
     r.right_click(cx, ids::lane("my-game", "alpha"));
     let rows = r.menu_rows(cx);
     assert_eq!(rows[2].0, "Transfer to Claude");
-    let tail: Vec<&str> = rows[rows.len() - 4..]
+    let tail: Vec<&str> = rows[rows.len() - 6..]
         .iter()
         .map(|(l, _)| l.as_str())
         .collect();
@@ -1358,6 +1361,8 @@ fn the_worktree_menu_lists_each_lane_states_entries(cx: &mut TestAppContext) {
             "Take over",
             "Pause driver",
             "Release",
+            "Open folder",
+            "Open terminal here",
             "✓ Accept dispatched tasks"
         ]
     );
@@ -1370,6 +1375,8 @@ fn the_worktree_menu_lists_each_lane_states_entries(cx: &mut TestAppContext) {
         s(&[
             ("Launch", true),
             ("Launch fresh", true),
+            ("Open folder", true),
+            ("Open terminal here", true),
             ("✓ Accept dispatched tasks", true)
         ])
     );
@@ -1394,6 +1401,37 @@ fn the_worktree_menu_lists_each_lane_states_entries(cx: &mut TestAppContext) {
     r.right_click(cx, ids::lane("proj", "charlie"));
     assert!(!r.exists(cx, ids::POPUP_MENU));
     assert_eq!(r.read(cx, |v| v.last_menu().cloned()), before);
+}
+
+/// The worktree menu's open entries act on another project's lane in place: no switch,
+/// the backend resolves the directory by registry key.
+#[gpui::test]
+fn the_worktree_menu_opens_a_folder_or_terminal_without_switching(cx: &mut TestAppContext) {
+    use crate::board::lane_state::WorktreeMenuItem;
+    use crate::rail::OpenTarget;
+    let r = open(cx, "normal");
+    r.mock.clear_log();
+    for target in [OpenTarget::Folder, OpenTarget::Shell] {
+        cx.update(|cx| {
+            r.rail.update(cx, |v, cx| {
+                v.pick_lane_item("proj", "bravo", WorktreeMenuItem::Open(target), cx)
+            })
+        });
+        cx.run_until_parked();
+    }
+    assert_eq!(
+        r.actions(),
+        [
+            Action::OpenWorktreeFolder {
+                project: "proj".into(),
+                worktree: "bravo".into()
+            },
+            Action::OpenWorktreeShell {
+                project: "proj".into(),
+                worktree: "bravo".into()
+            },
+        ]
+    );
 }
 
 /// The worktree menu's pool toggle takes the lane out of the dispatch pool, says so, and

@@ -3139,7 +3139,13 @@ mod tests {
             .collect();
         assert_eq!(
             labels,
-            ["Launch", "Launch fresh", "✓ Accept dispatched tasks"]
+            [
+                "Launch",
+                "Launch fresh",
+                "Open folder",
+                "Open terminal here",
+                "✓ Accept dispatched tasks"
+            ]
         );
         assert!(store.worktree_menu("my-game", "nope").is_none());
         assert!(store.worktree_menu("nope", "main").is_none());

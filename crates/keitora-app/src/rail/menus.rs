@@ -7,6 +7,7 @@ use crate::board::lane_state::{
     WorktreeMenuItem,
 };
 use crate::rail::drive_badge::{drive_menu_disabled_reason, LaneDrive};
+use crate::rail::OpenTarget;
 use keitora_surfaces::providers::{cli_title, ByCli};
 use keitora_surfaces::types::CliKind;
 
@@ -67,6 +68,8 @@ pub fn worktree_item_label(item: WorktreeMenuItem) -> String {
         WorktreeMenuItem::Drive(D::Release) => "Release".into(),
         WorktreeMenuItem::DispatchPool(true) => format!("✓ {DISPATCH_POOL_LABEL}"),
         WorktreeMenuItem::DispatchPool(false) => DISPATCH_POOL_LABEL.into(),
+        WorktreeMenuItem::Open(OpenTarget::Folder) => "Open folder".into(),
+        WorktreeMenuItem::Open(OpenTarget::Shell) => "Open terminal here".into(),
     }
 }
 
@@ -116,7 +119,8 @@ pub fn worktree_item_disabled_reason(
 
 /// The worktree menu's rows: a heading naming the lane on an inactive project's lane, then
 /// the entries of `worktree_menu_items`, with a separator after "Focus" and before the
-/// drive entries, and last, after a separator, the dispatch pool toggle (an active
+/// drive entries; after a separator, "Open folder" and "Open terminal here" (any
+/// project's lane); and last, after a separator, the dispatch pool toggle (an active
 /// project's lane only).
 pub fn worktree_menu_rows(i: &WorktreeMenuInput<'_>) -> Vec<MenuRow<WorktreeMenuItem>> {
     let mut rows = Vec::new();
@@ -147,6 +151,16 @@ pub fn worktree_menu_rows(i: &WorktreeMenuInput<'_>) -> Vec<MenuRow<WorktreeMenu
         if item == WorktreeMenuItem::Focus {
             rows.push(MenuRow::Separator);
         }
+    }
+    rows.push(MenuRow::Separator);
+    for target in [OpenTarget::Folder, OpenTarget::Shell] {
+        let item = WorktreeMenuItem::Open(target);
+        rows.push(MenuRow::Entry {
+            item,
+            label: worktree_item_label(item),
+            disabled: None,
+            emphasis: Emphasis::Normal,
+        });
     }
     if let Some(on) = i.dispatch.filter(|_| !i.inactive) {
         let item = WorktreeMenuItem::DispatchPool(on);
@@ -261,13 +275,27 @@ mod tests {
         v.iter().map(|(l, e)| (l.to_string(), *e)).collect()
     }
 
+    /// The open entries every lane's menu ends with (an inactive project's lane included).
+    const OPEN: [(&str, bool); 3] = [
+        ("---", false),
+        ("Open folder", true),
+        ("Open terminal here", true),
+    ];
+
+    /// `v` then the open entries.
+    fn then_open(v: &[(&str, bool)]) -> Vec<(String, bool)> {
+        let mut out = s(v);
+        out.extend(s(&OPEN));
+        out
+    }
+
     #[test]
     fn a_live_claude_lane_offers_restart_moves_and_terminate() {
         let a = avail(true, false);
         let rows = worktree_menu_rows(&input(Claude, &a));
         assert_eq!(
             flat(&rows),
-            s(&[
+            then_open(&[
                 ("Restart session", true),
                 ("Start fresh conversation", true),
                 ("Transfer to Codex", true),
@@ -291,7 +319,7 @@ mod tests {
         };
         assert_eq!(
             flat(&worktree_menu_rows(&i)),
-            s(&[("Launch", true), ("Launch fresh", true)])
+            then_open(&[("Launch", true), ("Launch fresh", true)])
         );
     }
 
@@ -342,6 +370,7 @@ mod tests {
             ..input(Codex, &a)
         };
         let f = flat(&worktree_menu_rows(&i));
+        let f = &f[..f.len() - OPEN.len()];
         assert_eq!(
             f[f.len() - 4..],
             s(&[
@@ -371,6 +400,7 @@ mod tests {
             ..input(Codex, &a)
         };
         let f = flat(&worktree_menu_rows(&i));
+        let f = &f[..f.len() - OPEN.len()];
         assert_eq!(f[f.len() - 3], ("Take over".to_string(), true));
         assert_eq!(f[f.len() - 2], ("Resume driver".to_string(), true));
     }
@@ -383,7 +413,15 @@ mod tests {
             ..input(Claude, &a)
         };
         let rows = worktree_menu_rows(&i);
-        assert!(flat(&rows).iter().all(|(_, enabled)| !enabled));
+        let f = flat(&rows);
+        assert!(f[..f.len() - OPEN.len()]
+            .iter()
+            .all(|(_, enabled)| !enabled));
+        assert_eq!(
+            f[f.len() - OPEN.len()..],
+            s(&OPEN)[..],
+            "opening still works"
+        );
         assert_eq!(
             worktree_item_disabled_reason(M::Transfer(Codex), None, &a, true).as_deref(),
             Some("A transfer is already in progress")

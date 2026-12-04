@@ -2,6 +2,7 @@
 //! (`src/lib/laneState.ts`).
 
 use crate::rail::drive_badge::{drive_menu_items, is_quiet_waiting, DriveMenuItem, LaneDrive};
+use crate::rail::OpenTarget;
 use keitora_surfaces::providers::{cli_title, switch_targets, transfer_targets, ByCli};
 use keitora_surfaces::types::{AttentionKind, CliKind, SessionState, WorktreeSession};
 
@@ -113,6 +114,9 @@ pub enum WorktreeMenuItem {
     /// "Accept dispatched tasks": put the worktree in or out of the dispatch pool (it is
     /// in when `true`).
     DispatchPool(bool),
+    /// "Open folder" / "Open terminal here": hand the worktree's directory to the file
+    /// manager or a new shell window, for any project, without switching to it.
+    Open(OpenTarget),
 }
 
 impl WorktreeMenuItem {
@@ -130,6 +134,8 @@ impl WorktreeMenuItem {
             WorktreeMenuItem::Switch(_) => "switch",
             WorktreeMenuItem::Drive(d) => d.as_str(),
             WorktreeMenuItem::DispatchPool(_) => "dispatch-pool",
+            WorktreeMenuItem::Open(OpenTarget::Folder) => "open-folder",
+            WorktreeMenuItem::Open(OpenTarget::Shell) => "open-terminal",
         }
     }
 }
@@ -213,13 +219,14 @@ impl PendingAction {
 }
 
 /// The lane action a menu entry runs; `None` for focus (it only selects the lane), the
-/// drive entries (they write the task store without touching the pane) and the dispatch
-/// pool toggle (it writes the registry).
+/// drive entries (they write the task store without touching the pane), the dispatch
+/// pool toggle (it writes the registry) and the open entries (they act in place).
 pub fn lane_menu_action(item: WorktreeMenuItem) -> Option<PendingAction> {
     match item {
         WorktreeMenuItem::Focus
         | WorktreeMenuItem::Drive(_)
-        | WorktreeMenuItem::DispatchPool(_) => None,
+        | WorktreeMenuItem::DispatchPool(_)
+        | WorktreeMenuItem::Open(_) => None,
         WorktreeMenuItem::Restart => Some(PendingAction::Restart { fresh: false }),
         WorktreeMenuItem::Fresh => Some(PendingAction::Restart { fresh: true }),
         WorktreeMenuItem::Transfer(to) => Some(PendingAction::Transfer { to }),

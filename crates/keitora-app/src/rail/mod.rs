@@ -239,8 +239,8 @@ impl RailOptions {
     }
 }
 
-/// A lane's open buttons.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+/// A lane's open buttons, and the worktree menu's "Open folder" and "Open terminal here".
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 pub enum OpenTarget {
     Folder,
     Shell,
@@ -1607,6 +1607,8 @@ impl RailView {
         let resolved = g.resolved_name.clone();
         match item {
             WorktreeMenuItem::Focus => self.select_lane(key, name, cx),
+            // Any project, in place: the backend resolves the directory by registry key.
+            WorktreeMenuItem::Open(target) => self.open_lane(key, name, target, cx),
             // The pool toggle writes the registry: the worktrees and the board follow.
             WorktreeMenuItem::DispatchPool(on) => self.dispatch(
                 RailIntent::SetDispatch {
