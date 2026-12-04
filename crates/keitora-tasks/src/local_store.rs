@@ -788,8 +788,10 @@ impl LocalStore {
     }
 
     /// Whether any task is pending on a worktree lane (open and reserved to one), i.e.
-    /// whether the app's lane pump has anything to look at. Cheap; a DB without the
-    /// `tasks` table has none, and a read that fails errs on looking (`true`).
+    /// whether the app's lane pump has anything to look at. Cheap. `false` for a DB
+    /// without the `tasks` table (a GitHub-backed project keeps its tasks remotely, and
+    /// pumping it would cost API calls on every pass); a read that fails errs on
+    /// looking (`true`).
     pub fn has_reserved_tasks(&self) -> bool {
         match table_exists(&self.conn, "tasks") {
             Ok(false) => return false,
