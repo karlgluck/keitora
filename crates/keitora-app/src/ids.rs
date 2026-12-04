@@ -22,10 +22,9 @@ id_fns! {
     group(key) => "group";
     /// A project group's header (the observed wrapper).
     group_head(key) => "group-head";
-    /// The header's clickable toggle, which also carries the project's context menu.
+    /// The header's clickable button (it shows the project's board), which also carries
+    /// the project's context menu.
     group_toggle(key) => "group-toggle";
-    /// The chevron the header's tile turns into on hover (open: pointing down).
-    group_chevron(key) => "group-chevron";
     /// The header's drag grip (the header itself is the drag handle; the grip marks it).
     group_grip(key) => "group-grip";
     /// The header's name, needs-input ring, driven count, work dot, live count, path and
@@ -92,6 +91,13 @@ id_fns! {
     settings_health_dot(row) => "settings-health-dot";
     /// A lane's diff button.
     lane_diff(key, worktree) => "lane-diff";
+    /// A lane's emoji (a button opening the picker), or its "set emoji" button.
+    lane_emoji(key, worktree) => "lane-emoji";
+    /// A lane's emoji picker, and one emoji in it.
+    emoji_picker(key, worktree) => "emoji-picker";
+    emoji_pick(emoji) => "emoji-pick";
+    /// The line counting a group's lanes the emoji filter hides.
+    group_hidden(key) => "group-hidden";
     /// A lane's health glyph (a button).
     lane_health(key, worktree) => "lane-health";
     /// A lane's Ctrl-held number badge.
@@ -193,9 +199,29 @@ pub fn card(id: i64) -> SharedString {
     format!("card:{id}").into()
 }
 
-/// A ready card's `Dispatch ↵` button.
+/// A card's one-click Dispatch button.
 pub fn card_dispatch(id: i64) -> SharedString {
     format!("card-dispatch:{id}").into()
+}
+
+/// A failed card's Retry button.
+pub fn card_retry(id: i64) -> SharedString {
+    format!("card-retry:{id}").into()
+}
+
+/// A merged Ready card's Mark Done button.
+pub fn card_mark_done(id: i64) -> SharedString {
+    format!("card-mark-done:{id}").into()
+}
+
+/// A backlog card's Reopen button.
+pub fn card_reopen(id: i64) -> SharedString {
+    format!("card-reopen:{id}").into()
+}
+
+/// A card in review's PR link.
+pub fn card_pr(id: i64) -> SharedString {
+    format!("card-pr:{id}").into()
 }
 
 /// A card's Claim button.
@@ -213,7 +239,8 @@ pub fn card_caret(id: i64) -> SharedString {
     format!("card-caret:{id}").into()
 }
 
-/// One of a card's badges (`sent`, `queued`, `done`, `blocked`, `more`, `fly`).
+/// One of a card's badges: its state chip (`pending`, `failed`, `sent`, `active`,
+/// `backlog`), `done`, `blocked`, `note` (a pending card's reason) or `fly`.
 pub fn card_badge(id: i64, kind: &str) -> SharedString {
     format!("card-{kind}:{id}").into()
 }
@@ -233,6 +260,10 @@ pub const BOARD_SHOW_DONE: &str = "board-show-done";
 pub const BOARD_NEW: &str = "board-new";
 /// The Done lane's collapse toggle.
 pub const BOARD_DONE_TOGGLE: &str = "board-done-toggle";
+/// The Open lane's backlog toggle.
+pub const BOARD_BACKLOG_TOGGLE: &str = "board-backlog-toggle";
+/// The Ready lane's sort and status filter button.
+pub const BOARD_READY_SORT: &str = "board-ready-sort";
 /// The lifted copy of a dragged card.
 pub const CARD_DRAG_PREVIEW: &str = "card-drag-preview";
 /// The Open lane's tag filter: its trigger (the popover's id), the search field's
@@ -262,6 +293,15 @@ pub const GRID_CAPPED: &str = "grid-capped";
 pub const STAGE_ERROR: &str = "stage-error";
 /// The font size readout shown briefly after a zoom.
 pub const ZOOM_HUD: &str = "zoom-hud";
+/// The sticky note's layer over the stage, the note, its header (the drag handle), its ×
+/// and its text.
+pub const STICKY_NOTE_LAYER: &str = "sticky-note-layer";
+pub const STICKY_NOTE: &str = "sticky-note";
+pub const STICKY_NOTE_HEAD: &str = "sticky-note-head";
+pub const STICKY_NOTE_CLOSE: &str = "sticky-note-close";
+pub const STICKY_NOTE_TEXT: &str = "sticky-note-text";
+/// The TopBar's sticky note toggle.
+pub const TOPBAR_NOTE: &str = "topbar-note";
 
 // The diff view.
 pub const DIFF_VIEW: &str = "diff-view";
@@ -306,6 +346,10 @@ pub const RAIL: &str = "rail";
 pub const RAIL_LIST: &str = "rail-list";
 pub const RAIL_DOCK: &str = "rail-dock";
 pub const ADD_PROJECT: &str = "rail-add";
+/// The top row's worktree sort and emoji filter button.
+pub const RAIL_VIEW_MENU: &str = "rail-view-menu";
+/// The emoji picker's "Remove emoji".
+pub const EMOJI_REMOVE: &str = "emoji-remove";
 pub const DAEMON_CARD: &str = "daemon-card";
 pub const DAEMON_PENDING: &str = "daemon-pending";
 pub const DAEMON_OFFLINE: &str = "daemon-offline";
@@ -375,9 +419,11 @@ pub const INSPECTOR_TOGGLE: &str = "inspector-toggle";
 pub const INSPECTOR_EMPTY: &str = "inspector-empty";
 pub const INSPECTOR_PRIORITY: &str = "inspector-priority";
 pub const INSPECTOR_ACTIVITY: &str = "inspector-activity";
+pub const INSPECTOR_PR: &str = "inspector-pr";
 pub const INSPECTOR_ERROR: &str = "inspector-error";
 pub const INSPECTOR_CLAIM: &str = "inspector-claim";
-pub const INSPECTOR_DONE: &str = "inspector-done";
+pub const INSPECTOR_MARK_DONE: &str = "inspector-mark-done";
+pub const INSPECTOR_REOPEN: &str = "inspector-reopen";
 pub const INSPECTOR_UNCLAIM: &str = "inspector-unclaim";
 pub const INSPECTOR_EDIT: &str = "inspector-edit";
 pub const INSPECTOR_DELETE: &str = "inspector-delete";
@@ -389,11 +435,18 @@ pub const INSPECTOR_CANCEL_DELETE: &str = "inspector-cancel-delete";
 pub fn inspector_dep(id: i64, nth: usize) -> SharedString {
     format!("inspector-dep:{id}:{nth}").into()
 }
+/// The New task form's Project field.
+pub const TASK_FORM_PROJECT: &str = "task-form-project";
 pub const TASK_FORM_TITLE: &str = "task-form-title";
+pub const TASK_FORM_AUTO_TITLE: &str = "task-form-auto-title";
 pub const TASK_FORM_PRIORITY: &str = "task-form-priority";
 pub const TASK_FORM_TAGS: &str = "task-form-tags";
 pub const TASK_FORM_TAGS_INPUT: &str = "task-form-tags-input";
 pub const TASK_FORM_TAG_LIST: &str = "task-form-tag-list";
+pub const TASK_FORM_PR: &str = "task-form-pr";
+pub const TASK_FORM_PR_INPUT: &str = "task-form-pr-input";
+pub const TASK_FORM_BLOCKED_BY: &str = "task-form-blocked-by";
+pub const TASK_FORM_BLOCKED_BY_INPUT: &str = "task-form-blocked-by-input";
 pub const TASK_FORM_DESCRIPTION: &str = "task-form-description";
 pub const TASK_FORM_ERROR: &str = "task-form-error";
 pub const TASK_FORM_CANCEL: &str = "task-form-cancel";
@@ -413,6 +466,7 @@ pub const ADD_PROJECT_IMPORT: &str = "add-project-import";
 pub const ADD_PROJECT_CANCEL: &str = "add-project-cancel";
 pub const ADD_PROJECT_RETRY: &str = "add-project-retry";
 pub const ADD_PROJECT_ERROR: &str = "add-project-error";
+pub const ADD_PROJECT_GIT_INIT: &str = "add-project-git-init";
 // The perf overlay.
 pub const PERF_OVERLAY: &str = "perf-overlay";
 pub const PERF_CLOSE: &str = "perf-close";
@@ -441,6 +495,9 @@ pub const SETTINGS_FONT_RESET: &str = "settings-font-reset";
 pub const SETTINGS_FONT_SIZE: &str = "settings-font-size";
 /// The "Send F6 to terminal" switch.
 pub const SETTINGS_SEND_F6: &str = "settings-send-f6";
+pub const SETTINGS_STICKY_NOTES: &str = "settings-sticky-notes";
+/// The worktree emoji switch.
+pub const SETTINGS_WORKTREE_EMOJI: &str = "settings-worktree-emoji";
 pub const SETTINGS_HEALTH: &str = "settings-health";
 /// The `recently cleared (n)` toggle.
 pub const SETTINGS_HEALTH_CLEARED: &str = "settings-health-cleared";
@@ -458,6 +515,8 @@ pub const SETTINGS_SAVE_PROJECT: &str = "settings-save-project";
 pub const SETTINGS_COMMIT: &str = "settings-commit";
 pub const SETTINGS_USER: &str = "settings-user";
 pub const SETTINGS_SAVE_USER: &str = "settings-save-user";
+/// The User section's switch for the fork's dispatch workflow.
+pub const SETTINGS_DISPATCH_WORKFLOW: &str = "settings-dispatch-workflow";
 /// The Default CLI buttons' group.
 pub const SETTINGS_DEFAULT_CLI: &str = "settings-default-cli-group";
 /// The Active project select's wrapper.

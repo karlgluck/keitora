@@ -471,6 +471,25 @@ fn remove_project_drops_it_and_clears_the_active_one() {
 }
 
 #[test]
+fn park_types_into_a_live_session_only() {
+    let (m, _) = mock("normal");
+    block_on(m.session_park("my-game", "main")).unwrap();
+    assert!(actions(&m).contains(&Action::SessionPark {
+        project: "my-game".into(),
+        worktree: "main".into(),
+    }));
+    block_on(m.session_terminate("my-game", "main")).unwrap();
+    assert!(matches!(
+        block_on(m.session_park("my-game", "main")),
+        Err(BackendError::Unavailable(m)) if m.starts_with("could not park @main")
+    ));
+    assert!(matches!(
+        block_on(m.session_park("my-game", "nope")),
+        Err(BackendError::NotFound(_))
+    ));
+}
+
+#[test]
 fn terminate_then_launch_round_trips_a_session() {
     let (m, _) = mock("normal");
     let mut rx = m.subscribe();
@@ -1215,6 +1234,25 @@ fn onboarding_refuses_what_core_refuses() {
         format!("Path is not a git repository (no .git): {PLAIN_DIR}")
     );
     assert_eq!(keys(&m), before);
+}
+
+#[test]
+fn git_init_lets_a_plain_folder_be_onboarded() {
+    let (m, _) = mock("normal");
+    let err = block_on(m.git_init_folder("D:/repos/nowhere")).unwrap_err();
+    assert_eq!(err.message(), "Path is not a directory: D:/repos/nowhere");
+    let err = block_on(m.git_init_folder(NEW_PROJ)).unwrap_err();
+    assert_eq!(
+        err.message(),
+        format!("Already a git repository: {NEW_PROJ}")
+    );
+    block_on(m.git_init_folder(PLAIN_DIR)).unwrap();
+    assert!(actions(&m).contains(&Action::GitInitFolder {
+        path: PLAIN_DIR.into()
+    }));
+    let added = block_on(m.onboard_project(PLAIN_DIR)).unwrap();
+    assert_eq!(added.name, "scratch");
+    assert!(block_on(m.git_init_folder(PLAIN_DIR)).is_err(), "once only");
 }
 
 #[test]
@@ -2698,4 +2736,61 @@ fn recovery_start_fresh_replaces_the_conversation_once() {
         project: "proj-core".into(),
         worktree: "alpha".into()
     }));
+}
+
+/// Mark Done on a merged Ready card waits for the PR to read as merged, then finishes the
+/// task and parks the worktree it came from.
+#[test]
+fn mark_merged_done_waits_for_the_merge_then_parks() {
+    let (m, _) = mock("normal");
+    let snap = block_on(m.board_snapshot()).unwrap();
+    let t = snap
+        .tasks
+        .iter()
+        .find(|t| t.status == TaskStatus::Active && t.assigned_to.is_some())
+        .expect("an active task")
+        .task
+        .clone();
+    let wt = t.assigned_to.clone().unwrap();
+    let url = "https://github.com/me/proj/pull/42".to_string();
+    let patch = TaskUpdatePatch {
+        pr_url: Some(url.clone()),
+        ..TaskUpdatePatch::default()
+    };
+    block_on(m.task_update(t.id, patch)).unwrap();
+    block_on(m.task_ready(t.id, None)).unwrap();
+    let pr = |merge: &str| PrStatus {
+        url: url.clone(),
+        merge: merge.into(),
+        ci: "no_ci_push".into(),
+    };
+    m.set_pr_status(pr("open"));
+    assert!(matches!(
+        block_on(m.task_mark_merged_done(t.id)),
+        Err(BackendError::Invalid(why)) if why.contains("not merged")
+    ));
+    m.set_pr_status(pr("merged"));
+    let r = block_on(m.task_mark_merged_done(t.id)).unwrap();
+    assert_eq!(r.done.task.status, TaskStatus::Done);
+    assert_eq!(r.worktree.as_deref(), Some(wt.as_str()));
+    assert_eq!(
+        r.park,
+        Some(ParkOutcome::Parked {
+            branch: format!("llm/me/{}-parking", wt.to_lowercase())
+        })
+    );
+    assert!(actions(&m).contains(&Action::TaskMarkMergedDone { id: t.id }));
+}
+
+/// The mock's agent titles a task from its description's first line, and refuses a blank
+/// one.
+#[test]
+fn suggest_title_answers_from_the_description() {
+    let (m, _) = mock("normal");
+    let title = block_on(m.task_suggest_title("Title: \"Fix the login bug.\"\nmore")).unwrap();
+    assert_eq!(title, "Fix the login bug");
+    assert!(matches!(
+        block_on(m.task_suggest_title("  \n")),
+        Err(BackendError::Invalid(_))
+    ));
 }

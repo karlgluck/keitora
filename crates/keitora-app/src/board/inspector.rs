@@ -29,10 +29,12 @@ use keitora_surfaces::{BackendFuture, Tasks};
 use super::card::priority_color;
 use crate::assets::{icon, MONO_FONT, UI_FONT};
 use crate::dialog::frame::{section_label, Button, Size, Tone};
+use crate::dialog::task_form::rules::direct_deps;
 use crate::dialog::{self, task_form};
 use crate::ids;
 use crate::state_file::StateFile;
 use crate::theme::{hsla, RailTheme};
+use gpui_kit::component::tooltip::Tooltip;
 
 /// The panel's width, open and collapsed.
 pub const WIDTH: f32 = 312.;
@@ -48,6 +50,8 @@ pub struct InspectorProps {
     pub project: Option<String>,
     /// Moves on every applied board read: the detail is read again.
     pub revision: u64,
+    /// The project's tags (the backlog's too), offered by the Edit form's Tags field.
+    pub tag_options: Vec<String>,
 }
 
 /// What the inspector asks of the board.
@@ -59,6 +63,8 @@ pub enum InspectorEvent {
     Reload,
     /// The task was deleted: nothing is selected now.
     Deselect,
+    /// Open this task's pull request in the browser.
+    OpenPr(i64),
 }
 
 pub struct InspectorView {
@@ -208,8 +214,21 @@ impl InspectorView {
         self.act(fut, cx);
     }
 
-    /// Edit: the task form on the task's title, priority and description; the board reads
-    /// again once it is saved.
+    /// Run `call` on the selected task as the app (no actor: a human's Mark done or Reopen).
+    fn as_app<T: Send + 'static>(
+        &mut self,
+        call: impl FnOnce(&dyn Tasks, i64) -> BackendFuture<T>,
+        cx: &mut Context<Self>,
+    ) {
+        let Some(id) = self.props.selected else {
+            return;
+        };
+        let fut = call(&*self.tasks, id);
+        self.act(fut, cx);
+    }
+
+    /// Edit: the task form on the task's title, priority, description, tags, PR and
+    /// direct dependencies; the board reads again once it is saved.
     fn edit(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         let Some(d) = self.shown() else {
             return;
@@ -219,11 +238,15 @@ impl InspectorView {
             title: d.task.title.clone(),
             priority: d.task.priority,
             description: d.task.description.clone(),
+            tags: d.task.tags.clone(),
+            pr_url: d.task.pr_url.clone(),
+            blocked_by: direct_deps(&d.deps),
+            tag_options: self.props.tag_options.clone(),
         };
         let host = dialog::Host::for_window(window, cx);
         let saved = task_form::ask(&host, Arc::clone(&self.tasks), seed, cx);
         cx.spawn(async move |this, cx| {
-            if saved.await {
+            if saved.await.is_some() {
                 let _ = this.update(cx, |_, cx| cx.emit(InspectorEvent::Reload));
             }
         })
@@ -267,7 +290,8 @@ impl InspectorView {
         .detach();
     }
 
-    /// The footer: Claim, Done and Unclaim by React's rules, Edit, then Delete (two
+    /// The footer: Claim, Mark done (an active or review task, whoever holds it), Reopen
+    /// (a finished one), Unclaim (the actor's own active task), Edit, then Delete (two
     /// clicks).
     fn footer(&self, d: &TaskDetail, t: &RailTheme, cx: &mut Context<Self>) -> impl IntoElement {
         type Handler = fn(&mut InspectorView, &mut Window, &mut Context<InspectorView>);
@@ -278,10 +302,20 @@ impl InspectorView {
                 v.as_actor(|b, id, a| b.task_claim(id, a), cx)
             }));
         }
-        if on.mine {
-            shown.push((ids::INSPECTOR_DONE, "Done", Tone::Primary, |v, _, cx| {
-                v.as_actor(|b, id, a| b.task_done(id, a), cx)
+        if on.mark_done {
+            shown.push((
+                ids::INSPECTOR_MARK_DONE,
+                "Mark done",
+                Tone::Primary,
+                |v, _, cx| v.as_app(|b, id| b.task_mark_done(id), cx),
+            ));
+        }
+        if on.reopen {
+            shown.push((ids::INSPECTOR_REOPEN, "Reopen", Tone::Ghost, |v, _, cx| {
+                v.as_app(|b, id| b.task_reopen(id), cx)
             }));
+        }
+        if on.mine {
             shown.push((
                 ids::INSPECTOR_UNCLAIM,
                 "Unclaim",
@@ -400,6 +434,8 @@ fn status_color(s: TaskStatus, t: &RailTheme) -> Hsla {
     hsla(match s {
         TaskStatus::Open => t.tx3,
         TaskStatus::Active => t.accent,
+        TaskStatus::Review => t.waiting,
+        TaskStatus::Ready => t.normal,
         TaskStatus::Backlog | TaskStatus::Cancelled => t.offline,
         TaskStatus::Done => t.idle,
     })
@@ -605,6 +641,29 @@ impl Render for InspectorView {
                 cx,
             )
         });
+        // The task's pull request, opened in the browser on a click.
+        let pr = task.pr_url.clone().filter(|u| !u.is_empty()).map(|u| {
+            let id = task.id;
+            field(
+                "PR",
+                div()
+                    .id(ids::INSPECTOR_PR)
+                    .font_family(MONO_FONT)
+                    .text_size(px(12.))
+                    .text_color(hsla(t.accent_text))
+                    .overflow_hidden()
+                    .text_ellipsis()
+                    .whitespace_nowrap()
+                    .cursor_pointer()
+                    .hover(|s| s.underline())
+                    .tooltip(|w, cx| Tooltip::new("Open in the browser").build(w, cx))
+                    .on_click(cx.listener(move |_, _, _, cx| cx.emit(InspectorEvent::OpenPr(id))))
+                    .child(u.clone())
+                    .test_text(u)
+                    .test_support(),
+                cx,
+            )
+        });
         let description = (!task.description.is_empty()).then(|| {
             field(
                 "Description",
@@ -691,6 +750,7 @@ impl Render for InspectorView {
             .children(tags)
             .children(deps)
             .children(branch)
+            .children(pr)
             .children(description)
             .children(activity)
             .children(error);

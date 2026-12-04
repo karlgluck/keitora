@@ -51,6 +51,8 @@ pub struct SettingsWorld {
     pub default_cli: CliKind,
     pub auto_check_updates: bool,
     pub agent_update_check_hours: u32,
+    /// `[fork] dispatch_workflow`: the fork's dispatch workflow is on.
+    pub dispatch_workflow: bool,
 }
 
 impl SettingsWorld {
@@ -73,6 +75,7 @@ impl SettingsWorld {
             default_cli: CliKind::Claude,
             auto_check_updates: true,
             agent_update_check_hours: DEFAULT_AGENT_CHECK_HOURS,
+            dispatch_workflow: true,
         }
     }
 

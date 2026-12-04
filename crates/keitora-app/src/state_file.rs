@@ -6,15 +6,20 @@
 //! placement (`"window"`), the diff view's mode and whitespace toggles (`"diffSbs"`,
 //! `"diffHideWs"`), and two read-only settings set by hand until there is a settings page:
 //! the terminal's history window (`"terminal.snapshot_history_rows"`) and whether the app
-//! checks for its own updates in the background (`"updates.auto_check"`). Nothing else goes
-//! here: the project order belongs to the backend. Each save rewrites only its own key and
+//! checks for its own updates in the background (`"updates.auto_check"`); and whether the
+//! per-worktree sticky notes are on (`"sticky_notes.enabled"`); and how the rail lists
+//! worktrees (`"rail.emoji"`, `"rail.worktree_sort"`, `"rail.hidden_emoji"`); and how the
+//! board's Ready column sorts and filters its cards (`"board.ready_view"`). Nothing else
+//! goes here (a project's worktree order and emoji live on its registry entry): the project order belongs to the backend. Each save rewrites only its own key and
 //! keeps the others.
 //!
 //! The path is injected, so tests write to a temp dir and never touch the real file.
 
 use std::path::{Path, PathBuf};
 
+use crate::board::ready_view::ReadyView;
 use crate::rail::expand::is_stored_expanded;
+use crate::rail::worktree_order::{clean_hidden, RailViewPrefs, WorktreeSort};
 use crate::shell::window_state::rules::SavedWindow;
 use crate::theme::mode::ThemeMode;
 use keitora_terminal::archive::{snapshot_history_rows_from_stored, SNAPSHOT_HISTORY_ROWS_KEY};
@@ -29,6 +34,10 @@ pub const FONT_SIZE_KEY: &str = "termFontSize";
 pub const THEME_KEY: &str = "theme";
 /// The board's "show done" toggle (the earlier TypeScript app's `keitora.board.showDone`).
 pub const SHOW_DONE_KEY: &str = "boardShowDone";
+/// The board's Open-lane backlog toggle.
+pub const SHOW_BACKLOG_KEY: &str = "boardShowBacklog";
+/// The board's Ready column view: its sort and hidden statuses (`ReadyView::to_json`).
+pub const READY_VIEW_KEY: &str = "board.ready_view";
 /// The task inspector collapsed (React's `keitora:inspectorCollapsed`).
 pub const INSPECTOR_COLLAPSED_KEY: &str = "inspectorCollapsed";
 /// The window's saved state (`crate::shell::window_state::rules::SavedWindow`).
@@ -41,6 +50,14 @@ pub const DIFF_HIDE_WS_KEY: &str = "diffHideWs";
 pub const AUTO_CHECK_KEY: &str = "updates.auto_check";
 /// F6 and Shift+F6 go to a focused pane's program instead of moving between regions.
 pub const SEND_F6_KEY: &str = "terminal.send_f6";
+/// Per-worktree sticky notes over the terminal (off unless turned on).
+pub const STICKY_NOTES_KEY: &str = "sticky_notes.enabled";
+/// Worktrees show (and can be given) an emoji (off unless turned on).
+pub const RAIL_EMOJI_KEY: &str = "rail.emoji";
+/// How the rail sorts each project's worktrees (`WorktreeSort::as_str`).
+pub const RAIL_SORT_KEY: &str = "rail.worktree_sort";
+/// The emoji whose worktrees the rail leaves out.
+pub const RAIL_HIDDEN_EMOJI_KEY: &str = "rail.hidden_emoji";
 
 /// What the app draws with, as stored.
 #[derive(Clone, Copy, Debug, PartialEq)]
@@ -154,9 +171,71 @@ impl StateFile {
         self.load_bool(AUTO_CHECK_KEY, true)
     }
 
+    /// Whether the per-worktree sticky notes are on; off when nothing valid is stored.
+    pub fn load_sticky_notes(&self) -> bool {
+        self.load_bool(STICKY_NOTES_KEY, false)
+    }
+
+    /// Store whether the sticky notes are on (the settings drawer's switch).
+    pub fn save_sticky_notes(&self, on: bool) -> std::io::Result<()> {
+        self.save_key(STICKY_NOTES_KEY, serde_json::json!(on))
+    }
+
+    /// How the rail lists worktrees: emoji off, custom order and nothing hidden for what
+    /// isn't validly stored.
+    pub fn load_rail_view(&self) -> RailViewPrefs {
+        let v = self.read_value();
+        let get = |k: &str| v.as_ref().and_then(|v| v.get(k));
+        RailViewPrefs {
+            emoji: bool_at(v.as_ref(), RAIL_EMOJI_KEY, false),
+            worktree_sort: get(RAIL_SORT_KEY)
+                .and_then(serde_json::Value::as_str)
+                .and_then(WorktreeSort::parse)
+                .unwrap_or_default(),
+            hidden_emoji: clean_hidden(
+                get(RAIL_HIDDEN_EMOJI_KEY)
+                    .and_then(serde_json::Value::as_array)
+                    .into_iter()
+                    .flatten()
+                    .filter_map(|e| e.as_str().map(str::to_string)),
+            ),
+        }
+    }
+
+    /// Store whether worktrees carry an emoji (the settings drawer's switch).
+    pub fn save_rail_emoji(&self, on: bool) -> std::io::Result<()> {
+        self.save_key(RAIL_EMOJI_KEY, serde_json::json!(on))
+    }
+
+    /// Store how the rail lists worktrees (its three keys, keeping the others).
+    pub fn save_rail_view(&self, view: &RailViewPrefs) -> std::io::Result<()> {
+        self.save_key(RAIL_EMOJI_KEY, serde_json::json!(view.emoji))?;
+        self.save_key(
+            RAIL_SORT_KEY,
+            serde_json::json!(view.worktree_sort.as_str()),
+        )?;
+        self.save_key(
+            RAIL_HIDDEN_EMOJI_KEY,
+            serde_json::json!(clean_hidden(view.hidden_emoji.iter().cloned())),
+        )
+    }
+
     /// Store whether the app checks for its own updates (the settings drawer's toggle).
     pub fn save_auto_check(&self, on: bool) -> std::io::Result<()> {
         self.save_key(AUTO_CHECK_KEY, serde_json::json!(on))
+    }
+
+    /// The Ready column's stored view; priority order with nothing hidden when nothing
+    /// valid is stored.
+    pub fn load_ready_view(&self) -> ReadyView {
+        self.read_value()
+            .and_then(|v| v.get(READY_VIEW_KEY).and_then(ReadyView::from_json))
+            .unwrap_or_default()
+    }
+
+    /// Store the Ready column's view.
+    pub fn save_ready_view(&self, view: &ReadyView) -> std::io::Result<()> {
+        self.save_key(READY_VIEW_KEY, view.to_json())
     }
 
     /// The board's stored "show done"; off when nothing valid is stored.
@@ -167,6 +246,16 @@ impl StateFile {
     /// Store the board's "show done".
     pub fn save_show_done(&self, on: bool) -> std::io::Result<()> {
         self.save_key(SHOW_DONE_KEY, serde_json::json!(on))
+    }
+
+    /// The Open lane's stored backlog toggle; off when nothing valid is stored.
+    pub fn load_show_backlog(&self) -> bool {
+        self.load_bool(SHOW_BACKLOG_KEY, false)
+    }
+
+    /// Store the Open lane's backlog toggle.
+    pub fn save_show_backlog(&self, on: bool) -> std::io::Result<()> {
+        self.save_key(SHOW_BACKLOG_KEY, serde_json::json!(on))
     }
 
     /// Whether the task inspector is collapsed when no task is selected.
@@ -362,6 +451,31 @@ pub mod tests {
         assert!(!f.load_show_done(), "a non-boolean reads as off");
         StateFile::memory().save_show_done(true).unwrap();
         assert!(!StateFile::memory().load_show_done());
+        assert!(!f.load_show_backlog(), "the backlog toggle is its own key");
+        f.save_show_backlog(true).unwrap();
+        assert!(f.load_show_backlog());
+    }
+
+    #[test]
+    fn the_ready_view_round_trips_and_a_malformed_one_reads_as_the_default() {
+        use crate::board::ready_view::ReadySort;
+        let dir = TempDir::new("ready-view");
+        let f = StateFile::at(dir.file());
+        assert_eq!(f.load_ready_view(), ReadyView::default(), "nothing stored");
+        f.save_show_done(true).unwrap();
+        let v = ReadyView {
+            sort: ReadySort::Status,
+            hidden: vec!["merge".into()],
+        };
+        f.save_ready_view(&v).unwrap();
+        assert_eq!(f.load_ready_view(), v);
+        assert!(f.load_show_done(), "saving it keeps the other keys");
+        std::fs::write(
+            dir.file(),
+            r#"{"board.ready_view": {"sort": "alpha", "hidden": []}}"#,
+        )
+        .unwrap();
+        assert_eq!(f.load_ready_view(), ReadyView::default());
     }
 
     // The history window is read from its own key, clamped, and defaults to 500
@@ -410,6 +524,56 @@ pub mod tests {
         assert_eq!(v[FONT_SIZE_KEY], serde_json::json!(15.0));
         f.save_auto_check(true).unwrap();
         assert!(f.load_auto_check());
+    }
+
+    #[test]
+    fn sticky_notes_are_off_unless_turned_on() {
+        let dir = TempDir::new("sticky-notes");
+        let f = StateFile::at(dir.file());
+        assert!(!f.load_sticky_notes(), "no file");
+        f.save_font_size(15.0).unwrap();
+        f.save_sticky_notes(true).unwrap();
+        assert!(f.load_sticky_notes());
+        let v: serde_json::Value =
+            serde_json::from_str(&std::fs::read_to_string(dir.file()).unwrap()).unwrap();
+        assert_eq!(v[STICKY_NOTES_KEY], serde_json::json!(true));
+        assert_eq!(
+            v[FONT_SIZE_KEY],
+            serde_json::json!(15.0),
+            "the rest is kept"
+        );
+        f.save_sticky_notes(false).unwrap();
+        assert!(!f.load_sticky_notes());
+        assert!(!StateFile::memory().load_sticky_notes());
+    }
+
+    #[test]
+    fn the_rail_view_defaults_off_and_round_trips_beside_the_other_keys() {
+        let dir = TempDir::new("rail-view");
+        let f = StateFile::at(dir.file());
+        assert_eq!(f.load_rail_view(), RailViewPrefs::default());
+        f.save_show_done(true).unwrap();
+        let view = RailViewPrefs {
+            emoji: true,
+            worktree_sort: WorktreeSort::Emoji,
+            hidden_emoji: vec!["💤".into(), " 💤 ".into(), "🔥".into()],
+        };
+        f.save_rail_view(&view).unwrap();
+        assert_eq!(
+            f.load_rail_view(),
+            RailViewPrefs {
+                hidden_emoji: vec!["💤".into(), "🔥".into()],
+                ..view
+            }
+        );
+        assert!(f.load_show_done(), "the other keys are kept");
+        // Junk reads as the defaults.
+        std::fs::write(
+            dir.file(),
+            r#"{"rail.emoji": "yes", "rail.worktree_sort": "sideways", "rail.hidden_emoji": 3}"#,
+        )
+        .unwrap();
+        assert_eq!(f.load_rail_view(), RailViewPrefs::default());
     }
 
     #[test]

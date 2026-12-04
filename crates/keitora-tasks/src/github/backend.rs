@@ -224,6 +224,20 @@ fn tags_from_labels(labels: &[String]) -> Vec<String> {
         .collect()
 }
 
+/// The label edits that turn an issue's current tags into `tags`, as `(adds, removes)`.
+/// Reserved labels are never touched.
+fn tag_label_changes(labels: &[String], tags: &[String]) -> (Vec<String>, Vec<String>) {
+    let current = tags_from_labels(labels);
+    let mut adds: Vec<String> = Vec::new();
+    for t in tags {
+        if !current.contains(t) && !adds.contains(t) {
+            adds.push(t.clone());
+        }
+    }
+    let removes = current.into_iter().filter(|t| !tags.contains(t)).collect();
+    (adds, removes)
+}
+
 // ---------------------------------------------------------------------------
 // GitHubBackend
 // ---------------------------------------------------------------------------
@@ -322,6 +336,8 @@ impl<A: GhApi> GitHubBackend<A> {
             tags: tags_from_labels(&issue.labels),
             branch: meta.branch.clone(),
             pr_url: meta.pr_url.clone(),
+            pending: meta.pending.clone(),
+            last_worktree: None,
             created_at: issue.created_at.clone(),
             updated_at: issue.updated_at.clone(),
         }
@@ -765,6 +781,82 @@ impl<A: GhApi> TaskBackend for GitHubBackend<A> {
         })
     }
 
+    /// The board columns have no review column, so a reviewed task stays "In
+    /// progress" and claimed by its worktree (still in that lane); only the `review`
+    /// log entry records the hand-off. A human closes it with `set_done`.
+    async fn set_review(&self, id: i64, actor: &str) -> BackendResult<Task> {
+        let issue = self.require_issue(id).await?;
+        let assignee = assignee_from_labels(&issue.labels);
+        if assignee.as_deref() != Some(actor) {
+            return Err(BackendError::Conflict(format!(
+                "task #{id} is not assigned to {actor}"
+            )));
+        }
+        let status = self.derive_status(&issue, assignee.as_deref());
+        if status != "active" {
+            return Err(BackendError::Conflict(format!(
+                "task #{id} is {status}, not active"
+            )));
+        }
+        self.append_log(&issue, actor, "review", "").await?;
+        Ok(self.issue_to_task(&issue))
+    }
+
+    async fn force_done(&self, id: i64, actor: &str) -> BackendResult<DoneOutcome> {
+        let issue = self.require_issue(id).await?;
+        let assignee = assignee_from_labels(&issue.labels);
+        match self.derive_status(&issue, assignee.as_deref()).as_str() {
+            "done" => {
+                let unblocked = self.newly_unblocked_by(id).await?;
+                return Ok(DoneOutcome {
+                    task: self.issue_to_task(&issue),
+                    unblocked,
+                });
+            }
+            "cancelled" => {
+                return Err(BackendError::Conflict(format!(
+                    "task #{id} is cancelled; reopen it first"
+                )))
+            }
+            _ => {}
+        }
+        self.set_status(id, "done").await?;
+        self.api.close_issue(&self.project, id, false).await?;
+        self.append_log(&issue, actor, "done", "").await?;
+        let fresh = self.require_issue(id).await?;
+        let unblocked = self.newly_unblocked_by(id).await?;
+        Ok(DoneOutcome {
+            task: self.issue_to_task(&fresh),
+            unblocked,
+        })
+    }
+
+    async fn reopen(&self, id: i64, actor: &str) -> BackendResult<Task> {
+        let issue = self.require_issue(id).await?;
+        let assignee = assignee_from_labels(&issue.labels);
+        let status = self.derive_status(&issue, assignee.as_deref());
+        if !matches!(status.as_str(), "done" | "cancelled" | "backlog") {
+            if status == "open" && assignee.is_none() {
+                return Ok(self.issue_to_task(&issue));
+            }
+            return Err(BackendError::Conflict(format!(
+                "task #{id} is {status}; release it instead"
+            )));
+        }
+        if let Some(holder) = assignee {
+            self.api
+                .remove_label(&self.project, id, &worktree_label(&holder))
+                .await?;
+        }
+        if !matches!(issue.state, IssueState::Open) {
+            self.api.reopen_issue(&self.project, id).await?;
+        }
+        self.set_status(id, "open").await?;
+        self.append_log(&issue, actor, "reopened", "").await?;
+        let fresh = self.require_issue(id).await?;
+        Ok(self.issue_to_task(&fresh))
+    }
+
     /// Dependents newly unblocked once `id` is done, computed from a **single**
     /// board fetch (the trait default does `blocks(id)` + a `get(dep)` per
     /// dependent, each a full `issue_list_all` → O(N²) `gh` calls).
@@ -869,6 +961,12 @@ impl<A: GhApi> TaskBackend for GitHubBackend<A> {
         Ok(())
     }
 
+    async fn ready(&self, _id: i64, _actor: &str, _pending: Option<&str>) -> BackendResult<()> {
+        Err(BackendError::Permanent(
+            "Ready isn't supported by the GitHub task backend yet".to_string(),
+        ))
+    }
+
     async fn update(&self, id: i64, actor: &str, upd: &TaskUpdate) -> BackendResult<()> {
         if upd.is_empty() {
             return Err(BackendError::Conflict("nothing to update".to_string()));
@@ -916,6 +1014,22 @@ impl<A: GhApi> TaskBackend for GitHubBackend<A> {
         if let Some(pr) = &upd.pr_url {
             meta.pr_url = Some(pr.clone());
             changed.push("pr_url");
+        }
+        if let Some(p) = &upd.pending {
+            crate::backend::check_pending(p)?;
+            meta.pending = Some(p.clone()).filter(|p| !p.is_empty());
+            changed.push("pending");
+        }
+        if let Some(tags) = &upd.tags {
+            if let Some(bad) = tags.iter().find(|t| is_reserved_label(t)) {
+                return Err(BackendError::Conflict(format!(
+                    "tag {bad:?} uses a prefix Keitora reserves ({PRIORITY_PREFIX}, {KEITORA_PREFIX})"
+                )));
+            }
+            let (adds, removes) = tag_label_changes(&issue.labels, tags);
+            label_adds.extend(adds);
+            label_removes.extend(removes);
+            changed.push("tags");
         }
         // `status` updates via the patch are applied through the status column.
         let status_update = upd.status.clone();
@@ -1266,6 +1380,31 @@ fn parse_epoch_secs(s: &str) -> Option<i64> {
 // ---------------------------------------------------------------------------
 // Contract suite + Eventual-tier tests (over FakeGitHub).
 // ---------------------------------------------------------------------------
+
+#[cfg(test)]
+mod label_tests {
+    use super::*;
+
+    fn strs(v: &[&str]) -> Vec<String> {
+        v.iter().map(|s| s.to_string()).collect()
+    }
+
+    #[test]
+    fn tag_changes_diff_only_user_labels() {
+        let labels = strs(&["priority:high", "keitora:alpha", "ui", "backend"]);
+        let (adds, removes) = tag_label_changes(&labels, &strs(&["backend", "docs", "docs"]));
+        assert_eq!(adds, strs(&["docs"]));
+        assert_eq!(removes, strs(&["ui"]));
+    }
+
+    #[test]
+    fn clearing_tags_removes_every_user_label() {
+        let labels = strs(&["priority:normal", "ui", "backend"]);
+        let (adds, removes) = tag_label_changes(&labels, &[]);
+        assert!(adds.is_empty());
+        assert_eq!(removes, strs(&["ui", "backend"]));
+    }
+}
 
 #[cfg(test)]
 mod contract_tests {

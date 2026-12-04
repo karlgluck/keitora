@@ -47,9 +47,9 @@ use keitora_surfaces::settings::{
     UserSettingsSave,
 };
 use keitora_surfaces::tasks::{
-    BoardSnapshot, ClaimOutcome, ClaimResult, DepNode, DispatchOutcome, DoneResult, LogEntry,
-    Priority, Reservation, Task, TaskDetail, TaskStatus, TaskUpdatePatch, TaskWithDeps,
-    ALREADY_DISPATCHED,
+    pr_merged, BoardSnapshot, ClaimOutcome, ClaimResult, DepNode, DispatchOutcome, DoneResult,
+    LogEntry, MergedDoneResult, ParkOutcome, Pending, PrStatus, Priority, Reservation, Task,
+    TaskDetail, TaskStatus, TaskUpdatePatch, TaskWithDeps, ALREADY_DISPATCHED,
 };
 use keitora_surfaces::updates::{
     UpdatePhase, UpdateProgress, UpdateProgressEvent, UpdateSnapshot, UpdateStatus,
@@ -73,6 +73,7 @@ use crate::folders;
 use crate::mock_diff::{ChangeSet, DiffRead, DiffWorld};
 use crate::mock_settings::SettingsWorld;
 use crate::scenario::{ProjectFixture, Scenario};
+use keitora_surfaces::card_state;
 use keitora_surfaces::clock::Clock;
 use keitora_surfaces::drive::DriveAction;
 use keitora_surfaces::format::format_utc;
@@ -146,6 +147,7 @@ pub enum ActionKind {
     OpenWorktreeShell,
     RevealProjectRoot,
     SessionTerminate,
+    SessionPark,
     SessionLaunch,
     SessionRestart,
     Transfer,
@@ -168,6 +170,18 @@ pub enum ActionKind {
     DispatchApply,
     TaskClaim,
     TaskRelease,
+    TaskBacklog,
+    TaskReopen,
+    TaskReady,
+    TaskMarkDone,
+    TaskMarkMergedDone,
+    TaskSuggestTitle,
+    TaskAddDep,
+    TaskRemoveDep,
+    SetWorktreeDispatch,
+    SaveStickyNote,
+    SetWorktreeOrder,
+    SetWorktreeEmoji,
     SetDiffBase,
     TaskDone,
     TaskUnclaim,
@@ -175,6 +189,7 @@ pub enum ActionKind {
     TaskDelete,
     TaskNew,
     OnboardProject,
+    GitInitFolder,
     MigrateLegacy,
     DiscoverWorktrees,
     SetWorktrees,
@@ -197,6 +212,7 @@ pub enum ActionKind {
     SaveProjectSettings,
     SaveUserSettings,
     SetSkipPermissions,
+    SetDispatchWorkflow,
     CommitSettingsToProject,
     RevealDaemonLog,
 }
@@ -285,6 +301,52 @@ pub enum Action {
     TaskRelease {
         id: i64,
     },
+    TaskBacklog {
+        id: i64,
+    },
+    TaskReopen {
+        id: i64,
+    },
+    TaskReady {
+        id: i64,
+        pending: Option<Pending>,
+    },
+    TaskMarkDone {
+        id: i64,
+    },
+    TaskMarkMergedDone {
+        id: i64,
+    },
+    TaskSuggestTitle {
+        description: String,
+    },
+    TaskAddDep {
+        id: i64,
+        depends_on: i64,
+    },
+    TaskRemoveDep {
+        id: i64,
+        depends_on: i64,
+    },
+    SetWorktreeDispatch {
+        key: String,
+        worktree: String,
+        dispatch: bool,
+    },
+    SaveStickyNote {
+        key: String,
+        worktree: String,
+        note: keitora_surfaces::StickyNote,
+    },
+    SetWorktreeOrder {
+        key: String,
+        order: Vec<String>,
+    },
+    SetWorktreeEmoji {
+        key: String,
+        worktree: String,
+        emoji: Option<String>,
+    },
     SetDiffBase {
         key: String,
         worktree: String,
@@ -299,6 +361,8 @@ pub enum Action {
         actor: String,
     },
     TaskUpdate {
+        /// The registry key of the project it went to; `None` for the active one.
+        project: Option<String>,
         id: i64,
         patch: TaskUpdatePatch,
     },
@@ -306,12 +370,17 @@ pub enum Action {
         id: i64,
     },
     TaskNew {
+        /// The registry key of the project it went to; `None` for the active one.
+        project: Option<String>,
         title: String,
         description: String,
         priority: Priority,
         tags: Vec<String>,
     },
     OnboardProject {
+        path: String,
+    },
+    GitInitFolder {
         path: String,
     },
     MigrateLegacy,
@@ -374,6 +443,11 @@ pub enum Action {
         project: String,
         worktree: String,
     },
+    /// `/park` typed into a session.
+    SessionPark {
+        project: String,
+        worktree: String,
+    },
     DriveSwapsConfirmedHere,
     DriveSwapReport {
         project: String,
@@ -388,6 +462,9 @@ pub enum Action {
     },
     SetSkipPermissions {
         cli: CliKind,
+        enabled: bool,
+    },
+    SetDispatchWorkflow {
         enabled: bool,
     },
     CommitSettingsToProject,
@@ -421,6 +498,18 @@ impl Action {
             Action::DispatchApply { .. } => ActionKind::DispatchApply,
             Action::TaskClaim { .. } => ActionKind::TaskClaim,
             Action::TaskRelease { .. } => ActionKind::TaskRelease,
+            Action::TaskBacklog { .. } => ActionKind::TaskBacklog,
+            Action::TaskReopen { .. } => ActionKind::TaskReopen,
+            Action::TaskReady { .. } => ActionKind::TaskReady,
+            Action::TaskMarkDone { .. } => ActionKind::TaskMarkDone,
+            Action::TaskMarkMergedDone { .. } => ActionKind::TaskMarkMergedDone,
+            Action::TaskSuggestTitle { .. } => ActionKind::TaskSuggestTitle,
+            Action::TaskAddDep { .. } => ActionKind::TaskAddDep,
+            Action::TaskRemoveDep { .. } => ActionKind::TaskRemoveDep,
+            Action::SetWorktreeDispatch { .. } => ActionKind::SetWorktreeDispatch,
+            Action::SaveStickyNote { .. } => ActionKind::SaveStickyNote,
+            Action::SetWorktreeOrder { .. } => ActionKind::SetWorktreeOrder,
+            Action::SetWorktreeEmoji { .. } => ActionKind::SetWorktreeEmoji,
             Action::SetDiffBase { .. } => ActionKind::SetDiffBase,
             Action::TaskDone { .. } => ActionKind::TaskDone,
             Action::TaskUnclaim { .. } => ActionKind::TaskUnclaim,
@@ -428,6 +517,7 @@ impl Action {
             Action::TaskDelete { .. } => ActionKind::TaskDelete,
             Action::TaskNew { .. } => ActionKind::TaskNew,
             Action::OnboardProject { .. } => ActionKind::OnboardProject,
+            Action::GitInitFolder { .. } => ActionKind::GitInitFolder,
             Action::MigrateLegacy => ActionKind::MigrateLegacy,
             Action::DiscoverWorktrees { .. } => ActionKind::DiscoverWorktrees,
             Action::SetWorktrees { .. } => ActionKind::SetWorktrees,
@@ -450,11 +540,13 @@ impl Action {
             Action::CancelTransfer { .. } => ActionKind::CancelTransfer,
             Action::TransferSettled { .. } => ActionKind::TransferSettled,
             Action::InjectHandoff { .. } => ActionKind::InjectHandoff,
+            Action::SessionPark { .. } => ActionKind::SessionPark,
             Action::DriveSwapsConfirmedHere => ActionKind::DriveSwapsConfirmedHere,
             Action::DriveSwapReport { .. } => ActionKind::DriveSwapReport,
             Action::SaveProjectSettings { .. } => ActionKind::SaveProjectSettings,
             Action::SaveUserSettings { .. } => ActionKind::SaveUserSettings,
             Action::SetSkipPermissions { .. } => ActionKind::SetSkipPermissions,
+            Action::SetDispatchWorkflow { .. } => ActionKind::SetDispatchWorkflow,
             Action::CommitSettingsToProject => ActionKind::CommitSettingsToProject,
             Action::RevealDaemonLog => ActionKind::RevealDaemonLog,
         }
@@ -613,11 +705,15 @@ struct State {
     doctor_reads: u64,
     /// Prompts typed into sessions by dispatches, in order.
     typed: Vec<TypedPrompt>,
+    /// What `pr_statuses` reports, by PR URL (`set_pr_status`); a PR not here can't be read.
+    pr_statuses: BTreeMap<String, PrStatus>,
     /// Injected tasks the agent hasn't claimed yet: ticks left, by `(resolved, id)`.
     claims: BTreeMap<(String, i64), u32>,
     diff: DiffWorld,
     /// A legacy `task-config.json` an import would read (`set_legacy`).
     legacy: Option<String>,
+    /// Known folders `git_init_folder` turned into repositories (normalized roots).
+    git_inited: BTreeSet<String>,
     /// `task_get`'s knobs: held reads (delivered on release), armed failures, the count.
     task_gets: ReadKnobs,
     /// `get_settings`'s knobs, as `task_gets`.
@@ -669,6 +765,8 @@ struct State {
     focus_return: Option<(RecoveryPhase, bool)>,
     /// Queued sessions `recovery_start_fresh` marked to resume as a new conversation.
     recovery_fresh: BTreeSet<(String, String)>,
+    /// Sticky notes by `(registry key, worktree)`.
+    sticky_notes: BTreeMap<(String, String), keitora_surfaces::StickyNote>,
 }
 
 /// The leased perf sampler; the default is inactive with nothing cached.
@@ -850,9 +948,11 @@ impl State {
             board_reads: 0,
             doctor_reads: 0,
             typed: Vec::new(),
+            pr_statuses: BTreeMap::new(),
             claims: BTreeMap::new(),
             diff: DiffWorld::default(),
             legacy: None,
+            git_inited: BTreeSet::new(),
             task_gets: ReadKnobs::default(),
             settings_reads: ReadKnobs::default(),
             update_status: UpdateStatus::Unchecked,
@@ -880,6 +980,7 @@ impl State {
             crashed: false,
             focus_return: None,
             recovery_fresh: BTreeSet::new(),
+            sticky_notes: BTreeMap::new(),
         };
         for p in &mut st.projects {
             p.sync_tasks();
@@ -976,6 +1077,8 @@ impl State {
             db_path: format!("{}/.tasks.db", p.root),
             worktrees: p.worktrees.iter().map(|w| w.name.clone()).collect(),
             backend: p.backend.clone(),
+            worktree_order: p.worktree_order.clone(),
+            worktree_emoji: p.worktree_emoji.clone(),
         }
     }
 
@@ -1057,6 +1160,52 @@ impl State {
         Ok(())
     }
 
+    /// Save project `key`'s custom worktree order, as the registry does: blanks and
+    /// repeats dropped.
+    fn set_worktree_order(&mut self, key: &str, order: Vec<String>) -> BackendResult<()> {
+        let p = self
+            .projects
+            .iter_mut()
+            .find(|p| p.key == key)
+            .ok_or_else(|| BackendError::NotFound(format!("project {key}")))?;
+        let mut seen = std::collections::HashSet::new();
+        p.worktree_order = order
+            .into_iter()
+            .filter(|w| !w.is_empty() && seen.insert(w.clone()))
+            .collect();
+        let order = self.order();
+        self.events.push(Event::ProjectsReordered(order));
+        Ok(())
+    }
+
+    /// Set or clear one worktree's emoji, refusing what the registry refuses.
+    fn set_worktree_emoji(
+        &mut self,
+        key: &str,
+        worktree: &str,
+        emoji: Option<String>,
+    ) -> BackendResult<()> {
+        let p = self
+            .projects
+            .iter_mut()
+            .find(|p| p.key == key)
+            .ok_or_else(|| BackendError::NotFound(format!("project {key}")))?;
+        match emoji.map(|e| e.trim().to_string()) {
+            Some(e) if !keitora_tasks::is_valid_worktree_emoji(&e) => {
+                return Err(BackendError::Invalid(format!("not an emoji: {e:?}")));
+            }
+            Some(e) => {
+                p.worktree_emoji.insert(worktree.to_string(), e);
+            }
+            None => {
+                p.worktree_emoji.remove(worktree);
+            }
+        }
+        let order = self.order();
+        self.events.push(Event::ProjectsReordered(order));
+        Ok(())
+    }
+
     fn set_active(&mut self, key: String) -> BackendResult<()> {
         if self.by_key(&key).is_none() {
             return Err(BackendError::NotFound(format!("project {key}")));
@@ -1111,7 +1260,7 @@ impl State {
                 let f = folders::folder(&root).ok_or_else(|| {
                     BackendError::Invalid(format!("Path is not a directory: {path}"))
                 })?;
-                if !f.git {
+                if !self.is_git(f) {
                     return Err(BackendError::Invalid(format!(
                         "Path is not a git repository (no .git): {path}"
                     )));
@@ -1134,6 +1283,25 @@ impl State {
         Ok(self.summary(p))
     }
 
+    /// Whether known folder `f` holds a `.git`: its own, or one `git_init_folder` made.
+    fn is_git(&self, f: &folders::MockFolder) -> bool {
+        f.git || self.git_inited.contains(f.root)
+    }
+
+    /// `git init` the known folder at `path`, as `keitora_tasks::git::init_repo` refuses
+    /// or accepts it.
+    fn git_init(&mut self, path: &str) -> BackendResult<()> {
+        let f = folders::folder(path)
+            .ok_or_else(|| BackendError::Invalid(format!("Path is not a directory: {path}")))?;
+        if self.is_git(f) {
+            return Err(BackendError::Invalid(format!(
+                "Already a git repository: {path}"
+            )));
+        }
+        self.git_inited.insert(f.root.to_string());
+        Ok(())
+    }
+
     fn migrate(&mut self) -> BackendResult<Option<ProjectSummary>> {
         match self.legacy.take() {
             Some(_) => self.onboard(folders::LEGACY_PROJ.to_string()).map(Some),
@@ -1152,7 +1320,7 @@ impl State {
         let tracked =
             |name: &str| project.is_some_and(|p| p.worktrees.iter().any(|w| w.name == name));
         if let Some(f) = folders::folder(&norm) {
-            if !f.git {
+            if !self.is_git(f) {
                 return Err(BackendError::Failed(format!(
                     "Path is not a git repository (no .git): {root}"
                 )));
@@ -1209,6 +1377,7 @@ impl State {
                     status: WorktreeStatus::Available,
                     cli: CliKind::Claude,
                     terminated: false,
+                    dispatch: true,
                 },
             })
             .collect();
@@ -1243,6 +1412,7 @@ impl State {
             status: WorktreeStatus::Available,
             cli: CliKind::Claude,
             terminated: false,
+            dispatch: true,
         });
         self.events.push(Event::WorktreesChanged);
         Ok(name)
@@ -1266,6 +1436,35 @@ impl State {
         self.recount_sessions();
         self.events.push(Event::SessionsChanged);
         self.events.push(Event::WorktreesChanged);
+        Ok(())
+    }
+
+    /// Park types `/park` into a live session: refused when the worktree's session is
+    /// terminated or offline, as the live panes refuse a session that doesn't run.
+    fn park(&mut self, resolved: &str, worktree: &str) -> BackendResult<()> {
+        let i = self.session_target(resolved, worktree)?;
+        let p = &self.projects[i];
+        let terminated = p
+            .worktrees
+            .iter()
+            .any(|w| w.name == worktree && w.terminated);
+        let live = p
+            .sessions
+            .iter()
+            .any(|s| s.worktree == worktree && s.state != SessionState::Offline);
+        if terminated || !live {
+            return Err(BackendError::Unavailable(format!(
+                "could not park @{worktree}: no session runs there"
+            )));
+        }
+        Ok(())
+    }
+
+    /// Turn the fork's dispatch workflow on or off: the rail and the board re-read.
+    fn set_dispatch_workflow(&mut self, enabled: bool) -> BackendResult<()> {
+        self.settings.dispatch_workflow = enabled;
+        self.events.push(Event::WorktreesChanged);
+        self.events.push(Event::TasksChanged);
         Ok(())
     }
 
@@ -1616,6 +1815,7 @@ impl State {
                 agent_update_check_hours: self
                     .agent_check_hours
                     .unwrap_or(w.agent_update_check_hours),
+                dispatch_workflow: w.dispatch_workflow,
             },
         })
     }
@@ -1847,21 +2047,49 @@ impl State {
                 project: String::new(),
                 tasks: Vec::new(),
                 reservations: Vec::new(),
+                backlog: Vec::new(),
+                failures: Vec::new(),
+                pool: None,
+                dispatch_workflow_off: !self.settings.dispatch_workflow,
             });
         }
-        let p = &self.projects[self.board_idx()?];
-        let tasks: Vec<TaskWithDeps> = p
+        let i = self.board_idx()?;
+        Ok(self.snapshot_of(i))
+    }
+
+    /// The board of project `i`, active or not.
+    fn snapshot_of(&self, i: usize) -> BoardSnapshot {
+        let p = &self.projects[i];
+        let (backlog, tasks): (Vec<TaskWithDeps>, Vec<TaskWithDeps>) = p
             .tasks
             .iter()
             .flatten()
-            .filter(|t| t.status != TaskStatus::Backlog)
             .cloned()
-            .collect();
-        Ok(BoardSnapshot {
+            .partition(|t| t.status == TaskStatus::Backlog);
+        BoardSnapshot {
             project: p.resolved().to_string(),
             tasks,
             reservations: p.reservations.clone(),
-        })
+            backlog,
+            failures: Vec::new(),
+            // No pool without the workflow: every worktree takes dispatches.
+            pool: self.settings.dispatch_workflow.then(|| p.pool()),
+            dispatch_workflow_off: !self.settings.dispatch_workflow,
+        }
+    }
+
+    /// The board of the project registered as `key`, active or not.
+    fn snapshot_in(&self, key: &str) -> BackendResult<BoardSnapshot> {
+        let i = self.idx_by_key(key)?;
+        Ok(self.snapshot_of(i))
+    }
+
+    /// The project a task write goes to: the one registered as `key`, or the board's.
+    fn write_idx(&self, key: Option<&str>) -> BackendResult<usize> {
+        match key {
+            Some(k) => self.idx_by_key(k),
+            None => self.board_idx(),
+        }
     }
 
     fn task(&self, i: usize, id: i64) -> BackendResult<&TaskWithDeps> {
@@ -1913,8 +2141,69 @@ impl State {
         .map(BackendError::Invalid)
     }
 
+    /// The lane a one-click Dispatch of task `id` of project `i` goes to, as the live
+    /// backend picks it (`keitora_tasks::dispatch::auto_pick`), with the Demo's lanes in
+    /// config order and no dispatch history.
+    fn auto_pick(&self, i: usize, id: i64) -> BackendResult<String> {
+        use keitora_tasks::dispatch::{pick_worktree, PoolLane, EMPTY_POOL_REFUSAL};
+        let p = &self.projects[i];
+        let pool = p.pool();
+        let empty = || BackendError::Invalid(EMPTY_POOL_REFUSAL.to_string());
+        if pool.is_empty() {
+            return Err(empty());
+        }
+        let t = self.task(i, id)?;
+        if let Some(here) = t
+            .assigned_to
+            .as_deref()
+            .filter(|a| t.status == TaskStatus::Open && pool.iter().any(|w| w == a))
+        {
+            return Ok(here.to_string());
+        }
+        // A card back from Ready resumes on the worktree it left, when that is in the pool.
+        if let Some(last) = t
+            .last_worktree
+            .as_deref()
+            .filter(|w| pool.iter().any(|p| p == w))
+        {
+            return Ok(last.to_string());
+        }
+        let tasks: Vec<TaskWithDeps> = p.tasks.iter().flatten().cloned().collect();
+        let sent = card_state::sent_ids(&p.reservations);
+        let lanes: Vec<PoolLane> = pool
+            .iter()
+            .map(|w| {
+                let state = p
+                    .sessions
+                    .iter()
+                    .find(|s| s.worktree == *w)
+                    .map(|s| s.state);
+                PoolLane {
+                    worktree: w.clone(),
+                    free: self.connected()
+                        && card_state::lane_hold(&tasks, w, state, &sent).is_none(),
+                    queue_len: card_state::lane_queue(&tasks, w, &sent).len(),
+                    last_dispatched: None,
+                }
+            })
+            .collect();
+        pick_worktree(&lanes)
+            .map(|l| l.worktree.clone())
+            .ok_or_else(empty)
+    }
+
     fn dispatch(&mut self, worktree: &str, id: i64) -> BackendResult<DispatchOutcome> {
         let i = self.board_idx()?;
+        let workflow = self.settings.dispatch_workflow;
+        if !workflow && worktree.is_empty() {
+            return Err(BackendError::Invalid(seam::WORKFLOW_OFF_AUTO.into()));
+        }
+        let picked = if worktree.is_empty() {
+            Some(self.auto_pick(i, id)?)
+        } else {
+            None
+        };
+        let worktree = picked.as_deref().unwrap_or(worktree);
         let resolved = self.projects[i].resolved().to_string();
         let worktrees = &self.projects[i].worktrees;
         // A name outside the configured worktrees is unknown; with none configured, any
@@ -1922,6 +2211,11 @@ impl State {
         let names: Vec<String> = worktrees.iter().map(|w| w.name.clone()).collect();
         if let Some(why) = rules::unknown_worktree_refusal(worktree, &names) {
             return Err(BackendError::Invalid(why));
+        }
+        if workflow && worktrees.iter().any(|w| w.name == worktree && !w.dispatch) {
+            return Err(BackendError::Invalid(
+                keitora_tasks::dispatch::pool_refusal(worktree),
+            ));
         }
         let (terminated, available) = worktrees
             .iter()
@@ -1939,9 +2233,22 @@ impl State {
             return Ok(DispatchOutcome {
                 dispatched: true,
                 reason: Some(ALREADY_DISPATCHED.to_string()),
+                worktree: Some(worktree.to_string()),
             });
         }
-        if let Some(e) = Self::reserve_refusal(t, worktree) {
+        // A card pending (assigned, not yet sent) on another lane moves here.
+        let sent_any = self.projects[i]
+            .reservations
+            .iter()
+            .any(|r| r.task_id == id);
+        let moving = t.status == TaskStatus::Open
+            && !sent_any
+            && t.assigned_to.as_deref().is_some_and(|a| a != worktree);
+        let mut probe = t.clone();
+        if moving {
+            probe.task.assigned_to = None;
+        }
+        if let Some(e) = Self::reserve_refusal(&probe, worktree) {
             return Err(e);
         }
         let title = t.title.clone();
@@ -1952,13 +2259,18 @@ impl State {
             .iter()
             .find(|s| s.worktree == worktree);
         let idle = seam::dispatch_gate(row, live, true, false) == seam::Gate::Go;
-        self.edit_task(i, id, |t| t.task.assigned_to = Some(worktree.to_string()));
+        // A Ready card is reopened as it is reserved.
+        self.edit_task(i, id, |t| {
+            t.task.assigned_to = Some(worktree.to_string());
+            t.task.status = TaskStatus::Open;
+        });
         self.log(i, id, WRITER, "assigned", &format!("to @{worktree}"));
         if !idle {
             self.tasks_changed(i);
             return Ok(DispatchOutcome {
                 dispatched: false,
                 reason: Some(rules::queued_reason(worktree, terminated)),
+                worktree: Some(worktree.to_string()),
             });
         }
         // Inject: the prompt is typed, the agent starts a turn, and it claims the task a
@@ -1988,6 +2300,7 @@ impl State {
         Ok(DispatchOutcome {
             dispatched: true,
             reason: None,
+            worktree: Some(worktree.to_string()),
         })
     }
 
@@ -2032,6 +2345,128 @@ impl State {
         self.forget_dispatch(i, id);
         self.log(i, id, WRITER, "released", "");
         self.tasks_changed(i);
+        Ok(())
+    }
+
+    /// Move task `id` to the backlog: off its lane, never dispatched.
+    fn backlog(&mut self, id: i64) -> BackendResult<()> {
+        let i = self.board_idx()?;
+        self.found(i, id)?;
+        self.edit_task(i, id, |t| {
+            t.task.assigned_to = None;
+            t.task.status = TaskStatus::Backlog;
+        });
+        self.forget_dispatch(i, id);
+        self.log(i, id, WRITER, "status_changed", "backlog");
+        self.tasks_changed(i);
+        Ok(())
+    }
+
+    /// Bring backlog, done or cancelled task `id` back to open, unassigned.
+    fn reopen(&mut self, id: i64) -> BackendResult<()> {
+        let i = self.board_idx()?;
+        let t = self.task(i, id)?;
+        if t.status == TaskStatus::Open && t.assigned_to.is_none() {
+            return Ok(());
+        }
+        if let Some(why) = rules::reopen_refusal(id, t.status.as_str(), t.assigned_to.as_deref()) {
+            return Err(BackendError::Invalid(why));
+        }
+        self.edit_task(i, id, |t| {
+            t.task.assigned_to = None;
+            t.task.status = TaskStatus::Open;
+        });
+        self.log(i, id, WRITER, "status_changed", "open");
+        self.tasks_changed(i);
+        Ok(())
+    }
+
+    /// Move task `id` to Ready: off its lane, remembering the worktree it held, waiting on
+    /// `pending` (`None` keeps what it waited on).
+    fn ready(&mut self, id: i64, pending: Option<Pending>) -> BackendResult<()> {
+        let i = self.board_idx()?;
+        let t = self.task(i, id)?;
+        if let Some(why) = rules::ready_refusal(id, t.status.as_str()) {
+            return Err(BackendError::Invalid(why));
+        }
+        let from = t.assigned_to.clone();
+        self.edit_task(i, id, |t| {
+            let t = &mut t.task;
+            if let Some(w) = t.assigned_to.take() {
+                t.last_worktree = Some(w);
+            }
+            t.status = TaskStatus::Ready;
+            if let Some(p) = pending {
+                t.pending = Some(p.as_str().to_string());
+            }
+        });
+        self.forget_dispatch(i, id);
+        let detail = match from {
+            Some(w) => format!("ready (from @{w})"),
+            None => "ready".to_string(),
+        };
+        self.log(i, id, WRITER, "status_changed", &detail);
+        self.tasks_changed(i);
+        Ok(())
+    }
+
+    /// A human's Mark done: finish task `id` whoever holds it, keeping its assignee.
+    fn mark_done(&mut self, id: i64) -> BackendResult<DoneResult> {
+        let i = self.board_idx()?;
+        let t = self.found(i, id)?;
+        if t.status == TaskStatus::Done {
+            return Ok(DoneResult {
+                task: t.task.clone(),
+                unblocked: Vec::new(),
+            });
+        }
+        if let Some(why) = rules::force_done_refusal(id, t.status.as_str()) {
+            return Err(BackendError::Invalid(why));
+        }
+        self.finish(i, id, WRITER)
+    }
+
+    /// Mark Done on a merged Ready card: refused unless the task's PR reads as merged
+    /// (`set_pr_status`); the worktree it came from is parked on its parking branch.
+    fn mark_merged_done(&mut self, id: i64) -> BackendResult<MergedDoneResult> {
+        let i = self.board_idx()?;
+        let t = self.found(i, id)?;
+        let url = t
+            .pr_url
+            .clone()
+            .filter(|u| !u.is_empty())
+            .ok_or_else(|| BackendError::Invalid(format!("task #{id} has no PR")))?;
+        if !self.pr_statuses.get(&url).is_some_and(pr_merged) {
+            return Err(BackendError::Invalid(format!("{url} is not merged")));
+        }
+        let worktree = t.last_worktree.clone();
+        let done = self.mark_done(id)?;
+        let park = worktree.as_deref().map(|wt| ParkOutcome::Parked {
+            branch: keitora_tasks::park::parking_branch("me", std::path::Path::new(wt)),
+        });
+        Ok(MergedDoneResult {
+            done,
+            worktree,
+            park,
+        })
+    }
+
+    /// Put `worktree` of project `key` in or out of the dispatch pool.
+    fn set_worktree_dispatch(
+        &mut self,
+        key: &str,
+        worktree: &str,
+        dispatch: bool,
+    ) -> BackendResult<()> {
+        let i = self.idx_by_key(key)?;
+        let wt = self.projects[i]
+            .worktrees
+            .iter_mut()
+            .find(|w| w.name == worktree)
+            .ok_or_else(|| BackendError::NotFound(format!("worktree {worktree}")))?;
+        wt.dispatch = dispatch;
+        self.events.push(Event::WorktreesChanged);
+        self.events.push(Event::TasksChanged);
         Ok(())
     }
 
@@ -2149,9 +2584,16 @@ impl State {
                 unblocked: Vec::new(),
             });
         }
-        if let Some(why) = rules::done_refusal(id, t.assigned_to.as_deref(), actor) {
+        if let Some(why) =
+            rules::done_refusal(id, t.status.as_str(), t.assigned_to.as_deref(), actor)
+        {
             return Err(BackendError::Invalid(why));
         }
+        self.finish(i, id, actor)
+    }
+
+    /// Mark task `id` of project `i` done as `actor`, with the open tasks it unblocked.
+    fn finish(&mut self, i: usize, id: i64, actor: &str) -> BackendResult<DoneResult> {
         self.edit_task(i, id, |t| t.task.status = TaskStatus::Done);
         self.forget_dispatch(i, id);
         self.log(i, id, actor, "status_changed", "done");
@@ -2188,12 +2630,20 @@ impl State {
         Ok(())
     }
 
-    fn update(&mut self, id: i64, patch: TaskUpdatePatch) -> BackendResult<()> {
-        let i = self.board_idx()?;
+    fn update(
+        &mut self,
+        project: Option<&str>,
+        id: i64,
+        patch: TaskUpdatePatch,
+    ) -> BackendResult<()> {
+        let i = self.write_idx(project)?;
         if let Some(why) = rules::update_refusal(patch.is_empty()) {
             return Err(BackendError::Invalid(why));
         }
         self.found(i, id)?;
+        if let Some(why) = patch.pending.as_deref().and_then(rules::pending_refusal) {
+            return Err(BackendError::Invalid(why));
+        }
         let fields = patch.fields().join(", ");
         self.edit_task(i, id, |t| {
             let t = &mut t.task;
@@ -2215,8 +2665,63 @@ impl State {
             if let Some(v) = patch.pr_url {
                 t.pr_url = Some(v);
             }
+            if let Some(v) = patch.pending {
+                t.pending = Some(v).filter(|p| !p.is_empty());
+            }
+            if let Some(v) = patch.tags {
+                t.tags = v;
+            }
         });
         self.log(i, id, WRITER, "updated", &fields);
+        self.tasks_changed(i);
+        Ok(())
+    }
+
+    /// Make `id` blocked by `depends_on`, refused as the store refuses: a self-dependency,
+    /// an edge that would close a cycle, or one that already exists.
+    fn add_dep(&mut self, id: i64, depends_on: i64) -> BackendResult<()> {
+        let i = self.board_idx()?;
+        self.found(i, id)?;
+        self.found(i, depends_on)?;
+        if id == depends_on {
+            return Err(BackendError::Invalid(
+                "a task cannot depend on itself".into(),
+            ));
+        }
+        let edges = &self.projects[i].deps;
+        // Would `depends_on` already reach `id`?
+        let mut seen = vec![depends_on];
+        let mut at = 0;
+        while let Some(&t) = seen.get(at) {
+            if t == id {
+                return Err(BackendError::Invalid(
+                    "adding this dependency would create a cycle".into(),
+                ));
+            }
+            for (_, dep) in edges.iter().filter(|(task, _)| *task == t) {
+                if !seen.contains(dep) {
+                    seen.push(*dep);
+                }
+            }
+            at += 1;
+        }
+        if edges.contains(&(id, depends_on)) {
+            return Err(BackendError::Invalid("dependency already exists".into()));
+        }
+        self.projects[i].deps.push((id, depends_on));
+        let detail = format!("added dependency on #{depends_on}");
+        self.log(i, id, WRITER, "updated", &detail);
+        self.tasks_changed(i);
+        Ok(())
+    }
+
+    /// Drop the edge that makes `id` blocked by `depends_on` (none is fine).
+    fn remove_dep(&mut self, id: i64, depends_on: i64) -> BackendResult<()> {
+        let i = self.board_idx()?;
+        self.found(i, id)?;
+        self.projects[i].deps.retain(|e| *e != (id, depends_on));
+        let detail = format!("removed dependency on #{depends_on}");
+        self.log(i, id, WRITER, "updated", &detail);
         self.tasks_changed(i);
         Ok(())
     }
@@ -2239,12 +2744,13 @@ impl State {
 
     fn new_task(
         &mut self,
+        project: Option<&str>,
         title: String,
         description: String,
         priority: Priority,
         tags: Vec<String>,
     ) -> BackendResult<Task> {
-        let i = self.board_idx()?;
+        let i = self.write_idx(project)?;
         let now = self.now_utc();
         let p = &mut self.projects[i];
         let id = p.last_task_id + 1;
@@ -3466,6 +3972,14 @@ impl Demo {
     /// Every prompt a dispatch typed into a session, in order.
     pub fn typed_prompts(&self) -> Vec<TypedPrompt> {
         self.inner.lock().typed.clone()
+    }
+
+    /// What `pr_statuses` reports for the PR at `status.url` from now on.
+    pub fn set_pr_status(&self, status: PrStatus) {
+        self.inner
+            .lock()
+            .pr_statuses
+            .insert(status.url.clone(), status);
     }
 
     /// The board's agent hook: the worktree a task is reserved to claims it, as its

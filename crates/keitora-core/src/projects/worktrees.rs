@@ -154,6 +154,7 @@ mod tests {
             claude_session_id: None,
             antigravity_conversation_id: None,
             diff_base: None,
+            dispatch: None,
         }
     }
 

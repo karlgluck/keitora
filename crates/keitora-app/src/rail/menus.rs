@@ -7,6 +7,8 @@ use crate::board::lane_state::{
     WorktreeMenuItem,
 };
 use crate::rail::drive_badge::{drive_menu_disabled_reason, LaneDrive};
+use crate::rail::worktree_order::{RailViewPrefs, WorktreeSort};
+use crate::rail::OpenTarget;
 use keitora_surfaces::providers::{cli_title, ByCli};
 use keitora_surfaces::types::CliKind;
 
@@ -56,6 +58,7 @@ pub fn worktree_item_label(item: WorktreeMenuItem) -> String {
         WorktreeMenuItem::Focus => "Focus".into(),
         WorktreeMenuItem::Restart => "Restart session".into(),
         WorktreeMenuItem::Fresh => "Start fresh conversation".into(),
+        WorktreeMenuItem::Park => "Park".into(),
         WorktreeMenuItem::Terminate => "Terminate session".into(),
         WorktreeMenuItem::Launch => "Launch".into(),
         WorktreeMenuItem::LaunchFresh => "Launch fresh".into(),
@@ -65,8 +68,16 @@ pub fn worktree_item_label(item: WorktreeMenuItem) -> String {
         WorktreeMenuItem::Drive(D::PauseDriver) => "Pause driver".into(),
         WorktreeMenuItem::Drive(D::ResumeDriver) => "Resume driver".into(),
         WorktreeMenuItem::Drive(D::Release) => "Release".into(),
+        WorktreeMenuItem::DispatchPool(true) => format!("✓ {DISPATCH_POOL_LABEL}"),
+        WorktreeMenuItem::DispatchPool(false) => DISPATCH_POOL_LABEL.into(),
+        WorktreeMenuItem::Open(OpenTarget::Folder) => "Open folder".into(),
+        WorktreeMenuItem::Open(OpenTarget::Shell) => "Open terminal here".into(),
+        WorktreeMenuItem::SetEmoji => "Set emoji…".into(),
     }
 }
+
+/// The dispatch pool toggle's label (checked with a leading `✓`).
+pub const DISPATCH_POOL_LABEL: &str = "Accept dispatched tasks";
 
 /// What the worktree menu is opened on.
 #[derive(Clone, Copy, Debug)]
@@ -83,6 +94,11 @@ pub struct WorktreeMenuInput<'a> {
     pub available: &'a ByCli<bool>,
     /// A transfer or switch is already in flight for this worktree.
     pub transfer_busy: bool,
+    /// Whether the worktree is in the dispatch pool, for the toggle; `None` (an inactive
+    /// project's lane) shows none.
+    pub dispatch: Option<bool>,
+    /// Worktree emoji are on: the menu offers "Set emoji…".
+    pub emoji_on: bool,
 }
 
 /// Why a worktree menu entry is disabled, or `None`.
@@ -108,7 +124,9 @@ pub fn worktree_item_disabled_reason(
 
 /// The worktree menu's rows: a heading naming the lane on an inactive project's lane, then
 /// the entries of `worktree_menu_items`, with a separator after "Focus" and before the
-/// drive entries.
+/// drive entries; after a separator, "Open folder" and "Open terminal here" (any
+/// project's lane); with worktree emoji on, after a separator, "Set emoji…"; and last,
+/// after a separator, the dispatch pool toggle (an active project's lane only).
 pub fn worktree_menu_rows(i: &WorktreeMenuInput<'_>) -> Vec<MenuRow<WorktreeMenuItem>> {
     let mut rows = Vec::new();
     if i.inactive {
@@ -139,14 +157,112 @@ pub fn worktree_menu_rows(i: &WorktreeMenuInput<'_>) -> Vec<MenuRow<WorktreeMenu
             rows.push(MenuRow::Separator);
         }
     }
+    rows.push(MenuRow::Separator);
+    for target in [OpenTarget::Folder, OpenTarget::Shell] {
+        let item = WorktreeMenuItem::Open(target);
+        rows.push(MenuRow::Entry {
+            item,
+            label: worktree_item_label(item),
+            disabled: None,
+            emphasis: Emphasis::Normal,
+        });
+    }
+    if i.emoji_on {
+        let item = WorktreeMenuItem::SetEmoji;
+        rows.push(MenuRow::Separator);
+        rows.push(MenuRow::Entry {
+            item,
+            label: worktree_item_label(item),
+            disabled: None,
+            emphasis: Emphasis::Normal,
+        });
+    }
+    if let Some(on) = i.dispatch.filter(|_| !i.inactive) {
+        let item = WorktreeMenuItem::DispatchPool(on);
+        rows.push(MenuRow::Separator);
+        rows.push(MenuRow::Entry {
+            item,
+            label: worktree_item_label(item),
+            disabled: None,
+            emphasis: Emphasis::Normal,
+        });
+    }
+    rows
+}
+
+/// One entry of the rail's worktree view menu (the button beside "Projects").
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub enum ViewMenuItem {
+    Sort(WorktreeSort),
+    /// Toggle the emoji at this index of the menu's choices.
+    Emoji(usize),
+    /// "No emoji set yet" (always disabled).
+    NoEmoji,
+}
+
+/// The worktree view menu's rows: the sorts (the emoji one only with emoji on), the one in
+/// use checked; then, with emoji on, every emoji in `choices` to show or hide, checked
+/// while shown.
+pub fn view_menu_rows(view: &RailViewPrefs, choices: &[String]) -> Vec<MenuRow<ViewMenuItem>> {
+    let shown = view.effective();
+    let check = |on: bool, label: &str| {
+        if on {
+            format!("✓ {label}")
+        } else {
+            label.to_string()
+        }
+    };
+    let mut rows = vec![MenuRow::Heading {
+        text: "Sort worktrees".into(),
+        title: view.title(),
+    }];
+    for sort in WorktreeSort::ALL {
+        if sort == WorktreeSort::Emoji && !view.emoji {
+            continue;
+        }
+        rows.push(MenuRow::Entry {
+            item: ViewMenuItem::Sort(sort),
+            label: check(sort == shown.worktree_sort, sort.label()),
+            disabled: None,
+            emphasis: Emphasis::Normal,
+        });
+    }
+    if !view.emoji {
+        return rows;
+    }
+    rows.push(MenuRow::Separator);
+    rows.push(MenuRow::Heading {
+        text: "Show".into(),
+        title: "Worktrees with an emoji turned off are hidden".into(),
+    });
+    if choices.is_empty() {
+        rows.push(MenuRow::Entry {
+            item: ViewMenuItem::NoEmoji,
+            label: "No emoji set yet".into(),
+            disabled: Some("Give a worktree an emoji from its menu or its lane".into()),
+            emphasis: Emphasis::Normal,
+        });
+    }
+    for (i, e) in choices.iter().enumerate() {
+        let on = !view.hidden_emoji.contains(e);
+        rows.push(MenuRow::Entry {
+            item: ViewMenuItem::Emoji(i),
+            label: check(on, e),
+            disabled: None,
+            emphasis: Emphasis::Normal,
+        });
+    }
     rows
 }
 
 /// One entry of the project menu.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 pub enum ProjectMenuItem {
+    NewTask,
     NewWorktree,
     Reveal,
+    /// Collapse the project's group, or expand it when collapsed.
+    ToggleOpen,
     CollapseOthers,
     ExpandAll,
     Remove,
@@ -162,12 +278,14 @@ pub fn reveal_label(os: &str) -> &'static str {
 }
 
 /// The project menu's rows: the project's key as a heading (its root as the tooltip),
-/// New worktree… and reveal, then Collapse others and Expand all, then Remove project…,
-/// which the active project can't do.
+/// New task… (on that project, without switching to it), New worktree… and reveal, then
+/// Collapse (Expand while `open` is false), Collapse others and Expand all, then Remove
+/// project…, which the active project can't do.
 pub fn project_menu_rows(
     key: &str,
     root: &str,
     is_active: bool,
+    open: bool,
     os: &str,
 ) -> Vec<MenuRow<ProjectMenuItem>> {
     let entry = |item, label: &str| MenuRow::Entry {
@@ -181,9 +299,14 @@ pub fn project_menu_rows(
             text: key.to_string(),
             title: root.to_string(),
         },
+        entry(ProjectMenuItem::NewTask, "New task…"),
         entry(ProjectMenuItem::NewWorktree, "New worktree…"),
         entry(ProjectMenuItem::Reveal, reveal_label(os)),
         MenuRow::Separator,
+        entry(
+            ProjectMenuItem::ToggleOpen,
+            if open { "Collapse" } else { "Expand" },
+        ),
         entry(ProjectMenuItem::CollapseOthers, "Collapse others"),
         entry(ProjectMenuItem::ExpandAll, "Expand all"),
         MenuRow::Separator,
@@ -199,6 +322,7 @@ pub fn project_menu_rows(
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::board::lane_state::PendingAction;
     use crate::rail::drive_badge::DriveMenuItem;
     use CliKind::*;
     use WorktreeMenuItem as M;
@@ -221,6 +345,8 @@ mod tests {
             drive: None,
             available,
             transfer_busy: false,
+            dispatch: None,
+            emoji_on: false,
         }
     }
 
@@ -241,17 +367,32 @@ mod tests {
         v.iter().map(|(l, e)| (l.to_string(), *e)).collect()
     }
 
+    /// The open entries every lane's menu ends with (an inactive project's lane included).
+    const OPEN: [(&str, bool); 3] = [
+        ("---", false),
+        ("Open folder", true),
+        ("Open terminal here", true),
+    ];
+
+    /// `v` then the open entries.
+    fn then_open(v: &[(&str, bool)]) -> Vec<(String, bool)> {
+        let mut out = s(v);
+        out.extend(s(&OPEN));
+        out
+    }
+
     #[test]
-    fn a_live_claude_lane_offers_restart_moves_and_terminate() {
+    fn a_live_claude_lane_offers_restart_moves_park_and_terminate() {
         let a = avail(true, false);
         let rows = worktree_menu_rows(&input(Claude, &a));
         assert_eq!(
             flat(&rows),
-            s(&[
+            then_open(&[
                 ("Restart session", true),
                 ("Start fresh conversation", true),
                 ("Transfer to Codex", true),
                 ("Switch to Antigravity", false),
+                ("Park", true),
                 ("Terminate session", true),
             ])
         );
@@ -263,6 +404,21 @@ mod tests {
     }
 
     #[test]
+    fn only_claude_offers_park() {
+        let a = avail(true, true);
+        for cli in [Codex, Antigravity] {
+            assert!(worktree_menu_rows(&input(cli, &a))
+                .iter()
+                .all(|r| r.item() != Some(M::Park)));
+        }
+        assert_eq!(
+            worktree_item_disabled_reason(M::Park, None, &a, true).as_deref(),
+            Some("A transfer or switch is in progress")
+        );
+        assert_eq!(lane_menu_action_of(M::Park), Some(PendingAction::Park));
+    }
+
+    #[test]
     fn a_terminated_lane_offers_only_launch() {
         let a = avail(true, true);
         let i = WorktreeMenuInput {
@@ -271,7 +427,7 @@ mod tests {
         };
         assert_eq!(
             flat(&worktree_menu_rows(&i)),
-            s(&[("Launch", true), ("Launch fresh", true)])
+            then_open(&[("Launch", true), ("Launch fresh", true)])
         );
     }
 
@@ -322,6 +478,7 @@ mod tests {
             ..input(Codex, &a)
         };
         let f = flat(&worktree_menu_rows(&i));
+        let f = &f[..f.len() - OPEN.len()];
         assert_eq!(
             f[f.len() - 4..],
             s(&[
@@ -351,6 +508,7 @@ mod tests {
             ..input(Codex, &a)
         };
         let f = flat(&worktree_menu_rows(&i));
+        let f = &f[..f.len() - OPEN.len()];
         assert_eq!(f[f.len() - 3], ("Take over".to_string(), true));
         assert_eq!(f[f.len() - 2], ("Resume driver".to_string(), true));
     }
@@ -363,7 +521,15 @@ mod tests {
             ..input(Claude, &a)
         };
         let rows = worktree_menu_rows(&i);
-        assert!(flat(&rows).iter().all(|(_, enabled)| !enabled));
+        let f = flat(&rows);
+        assert!(f[..f.len() - OPEN.len()]
+            .iter()
+            .all(|(_, enabled)| !enabled));
+        assert_eq!(
+            f[f.len() - OPEN.len()..],
+            s(&OPEN)[..],
+            "opening still works"
+        );
         assert_eq!(
             worktree_item_disabled_reason(M::Transfer(Codex), None, &a, true).as_deref(),
             Some("A transfer is already in progress")
@@ -372,6 +538,108 @@ mod tests {
             worktree_item_disabled_reason(M::Terminate, None, &a, true).as_deref(),
             Some("A transfer or switch is in progress")
         );
+    }
+
+    #[test]
+    fn an_active_lane_ends_with_the_dispatch_pool_toggle() {
+        let a = avail(true, true);
+        let on = WorktreeMenuInput {
+            dispatch: Some(true),
+            ..input(Claude, &a)
+        };
+        let f = flat(&worktree_menu_rows(&on));
+        assert_eq!(
+            f[f.len() - 2..],
+            s(&[("---", false), ("✓ Accept dispatched tasks", true)])[..]
+        );
+        let off = WorktreeMenuInput {
+            dispatch: Some(false),
+            ..input(Claude, &a)
+        };
+        let rows = worktree_menu_rows(&off);
+        assert_eq!(
+            rows.last().and_then(MenuRow::item),
+            Some(M::DispatchPool(false))
+        );
+        assert_eq!(
+            flat(&rows).last().unwrap().0,
+            "Accept dispatched tasks",
+            "unchecked"
+        );
+        // An inactive project's lane has none.
+        let inactive = WorktreeMenuInput {
+            inactive: true,
+            ..on
+        };
+        assert!(worktree_menu_rows(&inactive)
+            .iter()
+            .all(|r| !matches!(r.item(), Some(M::DispatchPool(_)))));
+        assert_eq!(lane_menu_action_of(M::DispatchPool(true)), None);
+    }
+
+    #[test]
+    fn set_emoji_shows_only_with_worktree_emoji_on() {
+        let a = avail(true, true);
+        let off = input(Claude, &a);
+        assert!(worktree_menu_rows(&off)
+            .iter()
+            .all(|r| r.item() != Some(M::SetEmoji)));
+        let on = WorktreeMenuInput {
+            emoji_on: true,
+            dispatch: Some(true),
+            ..input(Claude, &a)
+        };
+        let f = flat(&worktree_menu_rows(&on));
+        assert_eq!(
+            f[f.len() - 4..],
+            s(&[
+                ("---", false),
+                ("Set emoji…", true),
+                ("---", false),
+                ("✓ Accept dispatched tasks", true)
+            ])[..]
+        );
+        assert_eq!(lane_menu_action_of(M::SetEmoji), None);
+    }
+
+    #[test]
+    fn the_view_menu_lists_the_sorts_and_with_emoji_on_the_filter() {
+        let off = RailViewPrefs::default();
+        assert_eq!(
+            flat(&view_menu_rows(&off, &[])),
+            s(&[
+                ("# Sort worktrees", false),
+                ("✓ Custom order", true),
+                ("Alphabetical", true)
+            ])
+        );
+        let on = RailViewPrefs {
+            emoji: true,
+            worktree_sort: WorktreeSort::Emoji,
+            hidden_emoji: vec!["💤".into()],
+        };
+        assert_eq!(
+            flat(&view_menu_rows(&on, &["🔥".to_string(), "💤".to_string()])),
+            s(&[
+                ("# Sort worktrees", false),
+                ("Custom order", true),
+                ("Alphabetical", true),
+                ("✓ By emoji", true),
+                ("---", false),
+                ("# Show", false),
+                ("✓ 🔥", true),
+                ("💤", true)
+            ])
+        );
+        let none = view_menu_rows(&on, &[]);
+        assert_eq!(
+            flat(&none).last().unwrap(),
+            &("No emoji set yet".to_string(), false)
+        );
+    }
+
+    fn lane_menu_action_of(item: WorktreeMenuItem) -> Option<PendingAction> {
+        crate::board::lane_state::lane_menu_action(item)
     }
 
     #[test]
@@ -389,14 +657,16 @@ mod tests {
 
     #[test]
     fn the_project_menu_lists_every_entry_in_order() {
-        let rows = project_menu_rows("proj", "D:/repos/proj", false, "windows");
+        let rows = project_menu_rows("proj", "D:/repos/proj", false, true, "windows");
         assert_eq!(
             flat(&rows),
             s(&[
                 ("# proj", false),
+                ("New task…", true),
                 ("New worktree…", true),
                 ("Show in Explorer", true),
                 ("---", false),
+                ("Collapse", true),
                 ("Collapse others", true),
                 ("Expand all", true),
                 ("---", false),
@@ -411,7 +681,7 @@ mod tests {
 
     #[test]
     fn the_active_project_cannot_be_removed() {
-        let rows = project_menu_rows("my-game", "D:/repos/my-game", true, "linux");
+        let rows = project_menu_rows("my-game", "D:/repos/my-game", true, false, "linux");
         match rows.last() {
             Some(MenuRow::Entry {
                 disabled, emphasis, ..
@@ -422,8 +692,26 @@ mod tests {
             other => panic!("{other:?}"),
         }
         assert!(
-            matches!(&rows[2], MenuRow::Entry { label, .. } if label == "Reveal in file manager")
+            matches!(&rows[3], MenuRow::Entry { label, .. } if label == "Reveal in file manager")
         );
+    }
+
+    #[test]
+    fn a_collapsed_project_offers_expand() {
+        let label = |open| {
+            project_menu_rows("proj", "D:/repos/proj", false, open, "linux")
+                .into_iter()
+                .find_map(|r| match r {
+                    MenuRow::Entry {
+                        item: ProjectMenuItem::ToggleOpen,
+                        label,
+                        ..
+                    } => Some(label),
+                    _ => None,
+                })
+        };
+        assert_eq!(label(true).as_deref(), Some("Collapse"));
+        assert_eq!(label(false).as_deref(), Some("Expand"));
     }
 
     #[test]

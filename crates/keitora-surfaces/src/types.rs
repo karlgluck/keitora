@@ -55,6 +55,14 @@ pub struct WorktreeInfo {
     /// The user terminated this worktree's session: it stays down until launched again.
     #[serde(default)]
     pub terminated: bool,
+    /// In the project's dispatch pool: may receive board and CLI dispatches and be
+    /// auto-picked. Missing reads as in.
+    #[serde(default = "in_pool")]
+    pub dispatch: bool,
+}
+
+fn in_pool() -> bool {
+    true
 }
 
 // ── Sessions ─────────────────────────────────────────────────────────────────
@@ -173,6 +181,13 @@ pub struct ProjectSummary {
     pub db_path: String,
     pub worktrees: Vec<String>,
     pub backend: String,
+    /// The rail's custom worktree order (what a drag sets); empty when unset. Worktrees
+    /// missing from it follow in registry order.
+    #[serde(default)]
+    pub worktree_order: Vec<String>,
+    /// Each worktree's emoji, by worktree name.
+    #[serde(default)]
+    pub worktree_emoji: std::collections::BTreeMap<String, String>,
 }
 
 /// A git worktree found under a project root (`git worktree list`), offered for tracking.
@@ -192,6 +207,20 @@ pub struct WorktreeCandidate {
 pub struct WorktreeEntry {
     pub name: String,
     pub path: String,
+}
+
+/// One worktree's sticky note: free-form text a user leaves themselves about what is going
+/// on there, shown over its terminal. `x`/`y` are px from the stage's top-left corner.
+#[derive(Serialize, Deserialize, Clone, Debug, Default, PartialEq)]
+pub struct StickyNote {
+    #[serde(default)]
+    pub text: String,
+    #[serde(default)]
+    pub visible: bool,
+    #[serde(default)]
+    pub x: f64,
+    #[serde(default)]
+    pub y: f64,
 }
 
 /// A worktree's active (claimed) task.
@@ -840,6 +869,10 @@ pub struct ProjectWorktrees {
     /// The resolved name the list belongs to; `None` before any project is ready.
     pub project: Option<String>,
     pub worktrees: Vec<WorktreeInfo>,
+    /// The fork's dispatch workflow is off (`[fork] dispatch_workflow = false`): there is
+    /// no dispatch pool, so the rail offers no "Accept dispatched tasks".
+    #[serde(default)]
+    pub dispatch_workflow_off: bool,
 }
 
 #[cfg(test)]

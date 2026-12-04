@@ -321,6 +321,35 @@ fn remove_asks_in_place_then_removes(cx: &mut TestAppContext) {
     assert!(r.exists(cx, ids::settings_remove("other-proj")));
 }
 
+/// The dispatch workflow switch persists at once, shows its new state, and a refused set
+/// keeps the old one and says why.
+#[gpui::test]
+fn the_dispatch_workflow_switch_persists_and_flips(cx: &mut TestAppContext) {
+    let r = open_tall(cx);
+    r.mock.clear_log();
+    r.click(cx, ids::SETTINGS_DISPATCH_WORKFLOW);
+    assert_eq!(
+        r.actions(),
+        [Action::SetDispatchWorkflow { enabled: false }]
+    );
+    assert!(r.has_text(cx, "Disabled"));
+    r.mock.clear_log();
+    r.click(cx, ids::SETTINGS_DISPATCH_WORKFLOW);
+    assert_eq!(r.actions(), [Action::SetDispatchWorkflow { enabled: true }]);
+    // Refused: it stays on.
+    r.mock.fail_next(ActionKind::SetDispatchWorkflow);
+    r.click(cx, ids::SETTINGS_DISPATCH_WORKFLOW);
+    let body = r.notice(cx).map(|t| t.body).unwrap_or_default();
+    assert!(body.starts_with("Could not save setting"), "{body}");
+    r.mock.clear_log();
+    r.click(cx, ids::SETTINGS_DISPATCH_WORKFLOW);
+    assert_eq!(
+        r.actions(),
+        [Action::SetDispatchWorkflow { enabled: false }],
+        "still on before this click"
+    );
+}
+
 /// An autonomy toggle persists at once and raises the shared prompt while the stored value
 /// differs from the seeded one; its Restart daemon is the rail's restart.
 #[gpui::test]

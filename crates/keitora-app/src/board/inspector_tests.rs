@@ -3,6 +3,7 @@
 use crate::board::inspector_rows::EMPTY;
 use gpui::TestAppContext;
 use keitora_surfaces::tasks::TaskUpdatePatch;
+use keitora_terminal::opener::Opened;
 
 use super::tests::{open, open_with_state, Rig};
 use crate::focus::View;
@@ -78,6 +79,24 @@ fn a_selected_task_shows_its_sections(cx: &mut TestAppContext) {
     assert!(texts.iter().any(|t| t == "✓") && texts.iter().any(|t| t == "•"));
     // No branch on #21.
     assert!(!texts.iter().any(|t| t == "Branch"));
+}
+
+#[gpui::test]
+fn a_task_s_pr_shows_as_a_link_that_opens_it(cx: &mut TestAppContext) {
+    let r = open(cx, View::Board);
+    r.click(cx, ids::card(21));
+    assert!(!r.exists(cx, ids::INSPECTOR_PR), "no PR yet");
+    let url = "https://example.com/pr/21";
+    let patch = TaskUpdatePatch {
+        pr_url: Some(url.into()),
+        ..Default::default()
+    };
+    futures::executor::block_on(r.mock.keitora().tasks.task_update(21, patch)).unwrap();
+    cx.run_until_parked();
+    assert!(r.shows(cx, "PR") && r.shows(cx, url));
+    r.click(cx, ids::INSPECTOR_PR);
+    let opened = cx.read(|cx| r.shell.read(cx).link_openers().recording.calls());
+    assert_eq!(opened, [Opened::Url(url.into())]);
 }
 
 #[gpui::test]
@@ -216,7 +235,7 @@ fn claim_then_done_on_an_open_task(cx: &mut TestAppContext) {
     let r = open(cx, View::Board);
     r.click(cx, ids::card(18));
     assert!(r.exists(cx, ids::INSPECTOR_CLAIM));
-    assert!(!r.exists(cx, ids::INSPECTOR_DONE));
+    assert!(!r.exists(cx, ids::INSPECTOR_MARK_DONE));
     r.mock.clear_log();
     r.click(cx, ids::INSPECTOR_CLAIM);
     assert_eq!(
@@ -229,16 +248,15 @@ fn claim_then_done_on_an_open_task(cx: &mut TestAppContext) {
     assert!(r.status_shown(cx, "active · @main"));
     assert!(!r.exists(cx, ids::INSPECTOR_CLAIM));
     assert!(r.exists(cx, ids::INSPECTOR_UNCLAIM));
-    r.click(cx, ids::INSPECTOR_DONE);
-    assert_eq!(
-        r.actions().last(),
-        Some(&Action::TaskDone {
-            id: 18,
-            actor: "main".into()
-        })
-    );
+    r.click(cx, ids::INSPECTOR_MARK_DONE);
+    assert_eq!(r.actions().last(), Some(&Action::TaskMarkDone { id: 18 }));
     assert!(r.status_shown(cx, "done · @main"));
     assert!(r.shows(cx, "status_changed"));
+    // Finished: Reopen, back to open and unassigned.
+    assert!(!r.exists(cx, ids::INSPECTOR_MARK_DONE));
+    r.click(cx, ids::INSPECTOR_REOPEN);
+    assert_eq!(r.actions().last(), Some(&Action::TaskReopen { id: 18 }));
+    assert!(r.status_shown(cx, "open · unassigned"));
 }
 
 #[gpui::test]
@@ -260,18 +278,25 @@ fn unclaim_gives_back_the_actor_s_task(cx: &mut TestAppContext) {
 #[gpui::test]
 fn the_footer_offers_only_what_applies(cx: &mut TestAppContext) {
     let r = open(cx, View::Board);
-    // Blocked: no Claim. Another worktree's active task: no Done or Unclaim.
-    for id in [21, 14] {
-        r.click(cx, ids::card(id));
-        for btn in [
-            ids::INSPECTOR_CLAIM,
-            ids::INSPECTOR_DONE,
-            ids::INSPECTOR_UNCLAIM,
-        ] {
-            assert!(!r.exists(cx, btn), "#{id}: {btn}");
-        }
-        assert!(r.exists(cx, ids::INSPECTOR_DELETE), "#{id}");
+    // Blocked: no Claim.
+    r.click(cx, ids::card(21));
+    for btn in [
+        ids::INSPECTOR_CLAIM,
+        ids::INSPECTOR_UNCLAIM,
+        ids::INSPECTOR_REOPEN,
+    ] {
+        assert!(!r.exists(cx, btn), "#21: {btn}");
     }
+    assert!(r.exists(cx, ids::INSPECTOR_DELETE), "#21");
+    // Selecting alpha's active task makes alpha current: it is the actor's own task, so
+    // Unclaim shows, with a human's Mark done.
+    r.click(cx, ids::card(14));
+    for btn in [ids::INSPECTOR_CLAIM, ids::INSPECTOR_REOPEN] {
+        assert!(!r.exists(cx, btn), "#14: {btn}");
+    }
+    assert!(r.exists(cx, ids::INSPECTOR_UNCLAIM), "#14");
+    assert!(r.exists(cx, ids::INSPECTOR_DELETE), "#14");
+    assert!(r.exists(cx, ids::INSPECTOR_MARK_DONE), "#14 is active");
 }
 
 #[gpui::test]

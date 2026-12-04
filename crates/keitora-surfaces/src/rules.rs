@@ -58,9 +58,25 @@ pub fn dispatch_gate(
 pub const TRANSFER_IN_PROGRESS: &str =
     "a transfer or switch is already in progress for this worktree";
 
+/// Why a one-click Dispatch (no worktree named) is refused while the fork's dispatch
+/// workflow is off.
+pub const WORKFLOW_OFF_AUTO: &str = "one-click Dispatch is part of the fork's dispatch \
+     workflow, which is off in Settings; drop the card on a worktree instead";
+
 /// Why a swap report fails for a swap nothing waits for any more (it timed out, or was
 /// answered).
 pub const SWAP_NOT_WAITING: &str = "the swap is no longer waiting for Keitora";
+
+/// How onboarding refuses a folder with no `.git`, before the folder's path.
+pub const NOT_A_GIT_REPO: &str = "Path is not a git repository (no .git): ";
+
+/// The folder an onboarding refusal names when it was refused for having no `.git` (the
+/// add-project dialog then offers to `git init` it); `None` for any other refusal.
+pub fn not_a_git_repo(refusal: &str) -> Option<&str> {
+    refusal
+        .strip_prefix(NOT_A_GIT_REPO)
+        .filter(|path| !path.is_empty())
+}
 
 /// Why a new project order is refused: it must list every project in `have` exactly once.
 pub fn reorder_refusal(order: &[String], have: &[String]) -> Option<String> {
@@ -92,6 +108,16 @@ pub fn switch_with_transcript_refusal(mode: TransferMode, jsonl: Option<&str>) -
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_no_git_refusal_names_its_folder() {
+        assert_eq!(
+            not_a_git_repo("Path is not a git repository (no .git): D:/scratch"),
+            Some("D:/scratch")
+        );
+        assert_eq!(not_a_git_repo("Path is not a directory: D:/scratch"), None);
+        assert_eq!(not_a_git_repo(NOT_A_GIT_REPO), None);
+    }
 
     /// A session row as the rail shows it: `state` written by a present agent.
     fn row(state: SessionState) -> WorktreeSession {

@@ -57,10 +57,19 @@ fn uncached_views_keep_the_focus_layout(cx: &mut TestAppContext) {
     assert_eq!(cached, uncached);
 }
 
-/// The same for the board: its lanes, rows and inspector.
+/// The same for the board: its lanes, rows and inspector, in a window wide enough for
+/// every column (squeezed to nothing, a row's width is no layout to compare).
 #[gpui::test]
 fn uncached_views_keep_the_board_layout(cx: &mut TestAppContext) {
-    let r = open(cx, "normal");
+    let mut r = open_terminals_sized(
+        cx,
+        "normal",
+        StateFile::memory(),
+        gpui::size(gpui::px(1600.), gpui::px(700.)),
+        |term| Terminals::Mock(term.clone()),
+    );
+    r.streams = Some(r.term.clone());
+    r.settle(cx);
     r.switch_view(cx, View::Board);
     let cached = r.layout(cx);
     assert!(r.exists(cx, ids::BOARD));
@@ -354,7 +363,7 @@ impl Rig {
 
     /// The top row's + (Add project).
     fn rail_add(&self, cx: &mut TestAppContext) -> gpui_kit::FocusHandle {
-        cx.read(|cx| self.rail.read(cx).chrome_focus(cx).0)
+        cx.read(|cx| self.rail.read(cx).chrome_focus(cx).0[1].clone())
     }
 
     /// The header handles (toggle, grip, +, ⋯) of the shown lane's group, with its key.

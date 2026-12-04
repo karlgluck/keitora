@@ -25,6 +25,14 @@ use crate::theme::{hsla, RailTheme};
 pub const DEFAULT_CLI_NOTE: &str =
     "Which CLI a worktree launches when it has no explicit CLI of its own.";
 
+/// The dispatch workflow switch's label, and what it turns on and off.
+pub const DISPATCH_WORKFLOW_LABEL: &str = "Dispatch workflow (this fork)";
+pub const DISPATCH_WORKFLOW_NOTE: &str = "On: a dropped card waits on its lane and sends \
+     itself when the lane frees up, cards dispatch in one click to the pool, agents finish \
+     with task review, and paused tasks wait in Ready. Off: dispatch works as in upstream \
+     Keitora: a card is sent only to an idle session and otherwise stays queued until you \
+     dispatch it again, and agents finish with task done.";
+
 pub struct UserSection {
     form: Entity<SettingsForm>,
     stops: Stops,
@@ -227,11 +235,30 @@ impl Render for UserSection {
                     .focus(self.stops.of(ids::SETTINGS_ADD_PROJECT, cx))
                     .on_click(on(&form, |f, cx| f.add_project(cx))),
             );
+        let enabled = f.user.dispatch_workflow;
+        // A switch named by its row's label; its on/off is its state, not its name.
+        let workflow = labeled_row(
+            DISPATCH_WORKFLOW_LABEL,
+            Button::new(
+                ids::SETTINGS_DISPATCH_WORKFLOW,
+                if enabled { "Enabled" } else { "Disabled" },
+                if enabled { Tone::Primary } else { Tone::Ghost },
+            )
+            .bold(false)
+            .a11y(Role::Switch, DISPATCH_WORKFLOW_LABEL)
+            .toggled(enabled)
+            .focus(self.stops.of(ids::SETTINGS_DISPATCH_WORKFLOW, cx))
+            .disabled(f.user.setting_workflow)
+            .on_click(on(&form, |f, cx| f.toggle_dispatch_workflow(cx))),
+            &t,
+        );
         section(ids::SETTINGS_USER)
             .child(section_title(ids::SETTINGS_USER, "User", &t))
             .child(default_cli)
             .child(note(DEFAULT_CLI_NOTE, &t))
             .child(save)
+            .child(workflow)
+            .child(note(DISPATCH_WORKFLOW_NOTE, &t))
             .child(active)
             .child(registered)
             .font_weight(FontWeight::NORMAL)

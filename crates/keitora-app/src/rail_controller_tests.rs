@@ -464,6 +464,25 @@ fn reveal_open_and_stub_calls_toast_only_a_failure() {
 }
 
 #[test]
+fn park_types_into_the_session_and_toasts_only_a_failure() {
+    let mut r = rig("normal");
+    let park = RailIntent::Park {
+        resolved: s("my-game"),
+        worktree: s("main"),
+    };
+    assert_eq!(r.settle(park.clone()), Folded::default());
+    assert!(r.actions().contains(&Action::SessionPark {
+        project: s("my-game"),
+        worktree: s("main"),
+    }));
+    r.mock.fail_next(ActionKind::SessionPark);
+    let f = r.settle(park);
+    let [(tone, body)] = toasts(&f).try_into().unwrap();
+    assert_eq!(tone, ToastKind::Error);
+    assert!(body.starts_with("Could not park main"), "{body}");
+}
+
+#[test]
 fn restart_to_finish_applies_the_returned_deps_and_clears_the_pending_flag() {
     let mut r = rig("offline");
     let mut deps = r.store.snap.deps.clone().unwrap();

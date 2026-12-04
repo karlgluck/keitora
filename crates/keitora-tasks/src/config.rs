@@ -410,9 +410,22 @@ pub struct UserConfig {
     /// Update-check settings. Omitted from TOML when unset.
     #[serde(default, skip_serializing_if = "UpdatesConfig::is_empty")]
     pub updates: UpdatesConfig,
+    /// Switches for behaviour this fork adds on top of upstream Keitora. Omitted from
+    /// TOML when unset.
+    #[serde(default, skip_serializing_if = "ForkConfig::is_empty")]
+    pub fork: ForkConfig,
     /// Registered projects, keyed by name.
     #[serde(default)]
     pub projects: BTreeMap<String, ProjectRef>,
+}
+
+/// Whether `s` is acceptable as a worktree's emoji: one short, single-line, non-blank
+/// token. Not a strict emoji check (sequences and flags vary too much); the UI offers a
+/// palette, this only keeps junk out of the registry.
+pub fn is_valid_worktree_emoji(s: &str) -> bool {
+    !s.is_empty()
+        && s.chars().count() <= 16
+        && !s.chars().any(|c| c.is_whitespace() || c.is_control())
 }
 
 /// The optional `[updates]` table in the user registry: how the app checks for
@@ -496,6 +509,36 @@ impl UpdatesConfig {
             CliKind::Codex => &mut self.agent_skip_codex,
             CliKind::Antigravity => &mut self.agent_skip_antigravity,
         }
+    }
+}
+
+/// The optional `[fork]` table in the user registry: switches for behaviour this fork
+/// adds on top of upstream Keitora, so it can be turned off to run as upstream does.
+///
+/// Example (user config `keitora.toml`):
+/// ```toml
+/// [fork]
+/// dispatch_workflow = false
+/// ```
+#[derive(Debug, Clone, Serialize, Deserialize, Default, PartialEq)]
+pub struct ForkConfig {
+    /// The fork's dispatch workflow: the dispatch pool, pending cards that send
+    /// themselves when their lane frees up, one-click Dispatch, the `review` hand-off
+    /// (agents can't `task done`), and the Ready column. `None` (unset) means on;
+    /// `false` dispatches the way upstream does.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub dispatch_workflow: Option<bool>,
+}
+
+impl ForkConfig {
+    /// True when nothing is configured, so the whole `[fork]` table can be omitted.
+    pub fn is_empty(&self) -> bool {
+        self.dispatch_workflow.is_none()
+    }
+
+    /// Whether the fork's dispatch workflow is on (unset → on).
+    pub fn dispatch_workflow(&self) -> bool {
+        self.dispatch_workflow.unwrap_or(true)
     }
 }
 
@@ -735,6 +778,10 @@ pub struct WorktreeEntry {
     /// ([`ProjectMeta::diff_base`]), then [`DiffBase::Auto`].
     /// Registry-only — never written to the committed `[tasks].worktrees` file.
     pub diff_base: Option<DiffBase>,
+    /// Whether this worktree is in the project's dispatch pool (may receive board /
+    /// CLI dispatches). `None` ⇒ the default: in the pool. See
+    /// [`ProjectConfig::in_dispatch_pool`]. Registry-only.
+    pub dispatch: Option<bool>,
 }
 
 /// What a writer should do with one optional registry field: leave it, set it, or clear it.
@@ -805,6 +852,7 @@ impl WorktreeEntry {
             claude_session_id: None,
             antigravity_conversation_id: None,
             diff_base: None,
+            dispatch: None,
         }
     }
 
@@ -818,6 +866,7 @@ impl WorktreeEntry {
             claude_session_id: None,
             antigravity_conversation_id: None,
             diff_base: None,
+            dispatch: None,
         }
     }
 }
@@ -846,6 +895,8 @@ enum WorktreeEntryRepr {
         antigravity_conversation_id: Option<String>,
         #[serde(default)]
         diff_base: Option<DiffBase>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        dispatch: Option<bool>,
     },
     /// Bare string: `"delta"` → legacy, path-less.
     Name(String),
@@ -863,6 +914,7 @@ impl Serialize for WorktreeEntry {
             || self.claude_session_id.is_some()
             || self.antigravity_conversation_id.is_some()
             || self.diff_base.is_some()
+            || self.dispatch.is_some()
         {
             WorktreeEntryRepr::Table {
                 name: self.name.clone(),
@@ -872,6 +924,7 @@ impl Serialize for WorktreeEntry {
                 claude_session_id: self.claude_session_id.clone(),
                 antigravity_conversation_id: self.antigravity_conversation_id.clone(),
                 diff_base: self.diff_base.clone(),
+                dispatch: self.dispatch,
             }
             .serialize(serializer)
         } else {
@@ -894,6 +947,7 @@ impl<'de> Deserialize<'de> for WorktreeEntry {
                 claude_session_id: None,
                 antigravity_conversation_id: None,
                 diff_base: None,
+                dispatch: None,
             },
             WorktreeEntryRepr::Table {
                 name,
@@ -903,6 +957,7 @@ impl<'de> Deserialize<'de> for WorktreeEntry {
                 claude_session_id,
                 antigravity_conversation_id,
                 diff_base,
+                dispatch,
             } => WorktreeEntry {
                 name,
                 path,
@@ -911,9 +966,16 @@ impl<'de> Deserialize<'de> for WorktreeEntry {
                 claude_session_id,
                 antigravity_conversation_id,
                 diff_base,
+                dispatch,
             },
         })
     }
+}
+
+/// Pure: the dispatch-pool rule for one worktree. An explicit `flag` wins; otherwise
+/// every worktree (the main checkout included) is in the pool.
+pub fn dispatch_pool_default(flag: Option<bool>) -> bool {
+    flag.unwrap_or(true)
 }
 
 /// Merge registry-only fields from existing entries by name (hazard I2).
@@ -932,6 +994,7 @@ fn merge_worktree_registry_fields(
                 || merged.claude_session_id.is_none()
                 || merged.antigravity_conversation_id.is_none()
                 || merged.diff_base.is_none()
+                || merged.dispatch.is_none()
             {
                 if let Some(old) =
                     existing.and_then(|list| list.iter().find(|e| e.name == inc.name))
@@ -951,6 +1014,9 @@ fn merge_worktree_registry_fields(
                     }
                     if merged.diff_base.is_none() {
                         merged.diff_base = old.diff_base.clone();
+                    }
+                    if merged.dispatch.is_none() {
+                        merged.dispatch = old.dispatch;
                     }
                 }
             }
@@ -998,6 +1064,13 @@ pub struct ProjectRef {
     /// Per-machine `[project].diff_base` override (diff-view comparison base).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub diff_base: Option<DiffBase>,
+    /// The rail's custom worktree order (names). Worktrees missing from it follow in
+    /// registry order. Omitted from TOML when empty.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub worktree_order: Vec<String>,
+    /// Each worktree's emoji, by worktree name. Last, being a table. Omitted when empty.
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub worktree_emoji: BTreeMap<String, String>,
 }
 
 impl ProjectRef {
@@ -1005,6 +1078,8 @@ impl ProjectRef {
     /// committed file / scaffold defaults).
     pub fn new(path: PathBuf) -> Self {
         ProjectRef {
+            worktree_order: Vec::new(),
+            worktree_emoji: BTreeMap::new(),
             path,
             worktrees: None,
             db_path: None,
@@ -1197,6 +1272,8 @@ impl UserConfig {
                     entry.codex_dispatch_steps = None;
                     entry.antigravity_dispatch_steps = None;
                     entry.diff_base = None;
+                    entry.worktree_order.clear();
+                    entry.worktree_emoji.clear();
                 }
                 entry.path = path;
             }
@@ -1279,6 +1356,42 @@ impl UserConfig {
                             .cloned()
                             .unwrap_or_else(|| WorktreeEntry::name_only(worktree));
                         entry.diff_base = base.clone();
+                        list.push(entry);
+                    }
+                }
+                pref.worktrees = Some(list);
+                matched = true;
+            }
+        }
+        matched
+    }
+
+    /// Set one worktree's dispatch-pool flag (`dispatch = true|false` on its registry
+    /// entry) for the registered project(s) whose root matches `root`. Like
+    /// [`Self::set_worktree_diff_base_by_root`] it bypasses the carry-forward merge and
+    /// materializes the entry from `current` when the registry list is unset. Returns
+    /// `true` if a project matched; the caller persists the registry.
+    pub fn set_worktree_dispatch_by_root(
+        &mut self,
+        root: &Path,
+        worktree: &str,
+        dispatch: bool,
+        current: &[WorktreeEntry],
+    ) -> bool {
+        let target = canonical_key(root);
+        let mut matched = false;
+        for pref in self.projects.values_mut() {
+            if canonical_key(&pref.path) == target {
+                let mut list = pref.worktrees.clone().unwrap_or_else(|| current.to_vec());
+                match list.iter_mut().find(|e| e.name == worktree) {
+                    Some(e) => e.dispatch = Some(dispatch),
+                    None => {
+                        let mut entry = current
+                            .iter()
+                            .find(|e| e.name == worktree)
+                            .cloned()
+                            .unwrap_or_else(|| WorktreeEntry::name_only(worktree));
+                        entry.dispatch = Some(dispatch);
                         list.push(entry);
                     }
                 }
@@ -1396,6 +1509,47 @@ impl UserConfig {
             .collect();
         next.extend(rest);
         self.project_order = next;
+    }
+
+    /// Replace the custom worktree order of the project registered as `key`. Blank
+    /// names and repeats are dropped (first occurrence wins). Returns `false` when no
+    /// project has that key.
+    pub fn set_worktree_order(&mut self, key: &str, order: Vec<String>) -> bool {
+        let Some(pref) = self.projects.get_mut(key) else {
+            return false;
+        };
+        let mut seen = std::collections::HashSet::new();
+        pref.worktree_order = order
+            .into_iter()
+            .filter(|w| !w.is_empty() && seen.insert(w.clone()))
+            .collect();
+        true
+    }
+
+    /// Set (`Some`) or clear (`None`) one worktree's emoji in the project registered as
+    /// `key`. Errors when no project has that key or the emoji is not acceptable (see
+    /// [`is_valid_worktree_emoji`]).
+    pub fn set_worktree_emoji(
+        &mut self,
+        key: &str,
+        worktree: &str,
+        emoji: Option<String>,
+    ) -> Result<(), String> {
+        let pref = self
+            .projects
+            .get_mut(key)
+            .ok_or_else(|| format!("no project named {key}"))?;
+        match emoji.map(|e| e.trim().to_string()) {
+            Some(e) if !is_valid_worktree_emoji(&e) => Err(format!("not an emoji: {e:?}")),
+            Some(e) => {
+                pref.worktree_emoji.insert(worktree.to_string(), e);
+                Ok(())
+            }
+            None => {
+                pref.worktree_emoji.remove(worktree);
+                Ok(())
+            }
+        }
     }
 
     /// Record the user-level `claude` path (from discovery or an explicit set).
@@ -1688,6 +1842,27 @@ impl ProjectConfig {
             .iter()
             .find(|e| e.name == name)
             .cloned()
+    }
+
+    /// Whether `worktree_name` is in the dispatch pool: may receive board and CLI
+    /// dispatches and be auto-picked. The entry's `dispatch` flag wins; a missing
+    /// flag means `true` for every worktree, the main checkout included. A name with
+    /// no entry is judged by the same default.
+    pub fn in_dispatch_pool(&self, worktree_name: &str) -> bool {
+        let flag = self
+            .worktree_entries()
+            .into_iter()
+            .find(|e| e.name == worktree_name)
+            .and_then(|e| e.dispatch);
+        dispatch_pool_default(flag)
+    }
+
+    /// The effective worktree names that are in the dispatch pool, in config order.
+    pub fn dispatch_pool(&self) -> Vec<String> {
+        self.worktrees()
+            .into_iter()
+            .filter(|w| self.in_dispatch_pool(w))
+            .collect()
     }
 
     /// The effective diff-view base for `worktree_name`: the per-worktree override
@@ -3530,11 +3705,13 @@ impl Config {
             let path = self.worktree_path(&entry.name)?;
             let status = classify_worktree(&path);
             let cli = resolve_cli(Some(&entry), user);
+            let dispatch = self.project.in_dispatch_pool(&entry.name);
             out.push(ResolvedWorktree {
                 name: entry.name,
                 path,
                 status,
                 cli,
+                dispatch,
             });
         }
         Ok(out)
@@ -3580,6 +3757,19 @@ fn worktree_name_of(toplevel: Option<PathBuf>) -> String {
         }
     }
     "unknown".to_string()
+}
+
+/// Set to `1` in the environment of every agent pane Keitora starts, so the CLI can
+/// tell an agent's commands from a human's.
+pub const AGENT_ENV: &str = "KEITORA_AGENT";
+
+/// Whether `lookup` (an env lookup) says the process runs inside a coding agent's
+/// session: a pane Keitora started for an agent ([`AGENT_ENV`]), or a Claude Code
+/// tool call anywhere (`CLAUDECODE`). An empty or `0` value doesn't count.
+pub fn in_agent_session(lookup: impl Fn(&str) -> Option<String>) -> bool {
+    [AGENT_ENV, "CLAUDECODE"]
+        .iter()
+        .any(|k| lookup(k).is_some_and(|v| !v.is_empty() && v != "0"))
 }
 
 /// `git rev-parse --show-toplevel`, run in the current process cwd. Exported so
@@ -3676,6 +3866,25 @@ mod tests {
         assert!(user_config_dir_from(Some(" ".into()), None).is_err());
     }
 
+    #[test]
+    fn agent_session_is_a_keitora_agent_pane_or_a_claude_code_tool_call() {
+        let env = |pairs: &'static [(&'static str, &'static str)]| {
+            move |k: &str| {
+                pairs
+                    .iter()
+                    .find(|(name, _)| *name == k)
+                    .map(|(_, v)| v.to_string())
+            }
+        };
+        assert!(in_agent_session(env(&[("KEITORA_AGENT", "1")])));
+        assert!(in_agent_session(env(&[("CLAUDECODE", "1")])));
+        assert!(!in_agent_session(env(&[])));
+        assert!(!in_agent_session(env(&[
+            ("KEITORA_AGENT", "0"),
+            ("CLAUDECODE", "")
+        ])));
+    }
+
     #[cfg(unix)]
     #[test]
     fn prepend_path_dirs_adds_homebrew_and_dedups() {
@@ -3743,6 +3952,62 @@ mod tests {
     fn git_path_env_none_when_nothing_to_use() {
         // No login PATH and no inherited PATH → set nothing (inherit unchanged).
         assert_eq!(git_path_env(None, None), None);
+    }
+
+    #[test]
+    fn dispatch_pool_default_includes_every_worktree_unless_flagged_off() {
+        assert!(dispatch_pool_default(None));
+        assert!(dispatch_pool_default(Some(true)));
+        assert!(!dispatch_pool_default(Some(false)));
+    }
+
+    #[test]
+    fn in_dispatch_pool_reads_the_entry_flag_and_defaults_every_worktree_in() {
+        let tmp = tempfile::tempdir().unwrap();
+        let root = tmp.path().join("acme");
+        std::fs::create_dir_all(&root).unwrap();
+        let mut pc = ProjectConfig::scaffold(&root);
+        let mut off = WorktreeEntry::new("off", tmp.path().join("off"));
+        off.dispatch = Some(false);
+        pc.effective_worktrees = Some(vec![
+            WorktreeEntry::new("acme", root.clone()),
+            WorktreeEntry::new("feat", tmp.path().join("feat")),
+            off,
+        ]);
+        assert!(pc.in_dispatch_pool("acme"), "main checkout defaults in");
+        assert!(pc.in_dispatch_pool("feat"), "missing flag means in");
+        assert!(
+            pc.in_dispatch_pool("unlisted"),
+            "a name with no entry defaults in"
+        );
+        assert!(!pc.in_dispatch_pool("off"));
+        assert_eq!(
+            pc.dispatch_pool(),
+            vec!["acme".to_string(), "feat".to_string()]
+        );
+        // An explicit flag takes the main checkout out.
+        pc.effective_worktrees.as_mut().unwrap()[0].dispatch = Some(false);
+        assert!(!pc.in_dispatch_pool("acme"));
+    }
+
+    #[test]
+    fn worktree_entry_dispatch_flag_roundtrips_as_table() {
+        #[derive(Serialize, Deserialize)]
+        struct Wrap {
+            list: Vec<WorktreeEntry>,
+        }
+        let mut e = WorktreeEntry::name_only("alpha");
+        e.dispatch = Some(false);
+        let text = toml::to_string(&Wrap {
+            list: vec![e.clone()],
+        })
+        .unwrap();
+        assert!(text.contains("dispatch = false"), "{text}");
+        let back: Wrap = toml::from_str(&text).unwrap();
+        assert_eq!(back.list[0], e);
+        // A table without the key parses to None.
+        let back: Wrap = toml::from_str("list = [{ name = \"x\", path = \"/x\" }]").unwrap();
+        assert_eq!(back.list[0].dispatch, None);
     }
 
     #[test]
@@ -3881,6 +4146,41 @@ mod tests {
         }
         .apply_to(&mut pref);
         assert_eq!(pref.diff_base, None);
+    }
+
+    #[test]
+    fn set_worktree_dispatch_sets_and_materializes() {
+        let root = PathBuf::from("/code/acme");
+        let mut reg = UserConfig::default();
+        reg.register("acme", root.clone());
+        let current = vec![
+            WorktreeEntry::new("acme", "/code/acme"),
+            WorktreeEntry::new("feat", "/code/acme-wt/feat"),
+        ];
+        assert!(reg.set_worktree_dispatch_by_root(&root, "feat", false, &current));
+        assert!(!reg.set_worktree_dispatch_by_root(
+            Path::new("/code/other"),
+            "feat",
+            false,
+            &current
+        ));
+        let find = |reg: &UserConfig, n: &str| {
+            reg.projects["acme"]
+                .worktrees
+                .as_ref()
+                .unwrap()
+                .iter()
+                .find(|e| e.name == n)
+                .unwrap()
+                .clone()
+        };
+        assert_eq!(find(&reg, "feat").dispatch, Some(false));
+        assert_eq!(find(&reg, "acme").dispatch, None);
+        assert!(reg.set_worktree_dispatch_by_root(&root, "acme", true, &current));
+        assert_eq!(find(&reg, "acme").dispatch, Some(true));
+        // A later plain worktree-list write carries the flag forward.
+        assert!(reg.set_project_worktrees_by_root(&root, &current));
+        assert_eq!(find(&reg, "feat").dispatch, Some(false));
     }
 
     #[test]
@@ -4666,6 +4966,87 @@ mod tests {
         assert_eq!(loaded.projects.len(), 3);
     }
 
+    // --- rail: worktree order and emoji ---
+
+    #[test]
+    fn set_worktree_order_drops_blanks_and_repeats() {
+        let mut cfg = registry_of(&["proj"]);
+        assert!(cfg.set_worktree_order("proj", strings(&["bravo", "", "alpha", "bravo"])));
+        assert_eq!(
+            cfg.projects["proj"].worktree_order,
+            strings(&["bravo", "alpha"])
+        );
+        assert!(!cfg.set_worktree_order("gone", strings(&["alpha"])));
+    }
+
+    #[test]
+    fn set_worktree_emoji_sets_replaces_and_clears() {
+        let mut cfg = registry_of(&["proj"]);
+        cfg.set_worktree_emoji("proj", "alpha", Some("🔥".into()))
+            .unwrap();
+        cfg.set_worktree_emoji("proj", "alpha", Some(" 🧪 ".into()))
+            .unwrap();
+        assert_eq!(cfg.projects["proj"].worktree_emoji["alpha"], "🧪");
+        cfg.set_worktree_emoji("proj", "alpha", None).unwrap();
+        assert!(cfg.projects["proj"].worktree_emoji.is_empty());
+    }
+
+    #[test]
+    fn set_worktree_emoji_rejects_junk_and_unknown_projects() {
+        let mut cfg = registry_of(&["proj"]);
+        assert!(cfg
+            .set_worktree_emoji("proj", "alpha", Some("two words".into()))
+            .is_err());
+        assert!(cfg
+            .set_worktree_emoji("proj", "alpha", Some("  ".into()))
+            .is_err());
+        assert!(cfg
+            .set_worktree_emoji("gone", "alpha", Some("🔥".into()))
+            .is_err());
+        assert!(cfg.projects["proj"].worktree_emoji.is_empty());
+    }
+
+    #[test]
+    fn emoji_validation_accepts_sequences_and_flags() {
+        assert!(is_valid_worktree_emoji("👩‍💻"));
+        assert!(is_valid_worktree_emoji("🇯🇵"));
+        assert!(is_valid_worktree_emoji("❤️"));
+        assert!(!is_valid_worktree_emoji(""));
+        assert!(!is_valid_worktree_emoji("a\nb"));
+    }
+
+    #[test]
+    fn reregistering_a_name_at_a_new_path_drops_worktree_order_and_emoji() {
+        let mut cfg = registry_of(&["proj"]);
+        cfg.set_worktree_order("proj", strings(&["alpha"]));
+        cfg.set_worktree_emoji("proj", "alpha", Some("🔥".into()))
+            .unwrap();
+        cfg.register("proj", PathBuf::from("/code/proj"));
+        assert_eq!(cfg.projects["proj"].worktree_order, strings(&["alpha"]));
+        cfg.register("proj", PathBuf::from("/code/other-proj"));
+        assert!(cfg.projects["proj"].worktree_order.is_empty());
+        assert!(cfg.projects["proj"].worktree_emoji.is_empty());
+    }
+
+    #[test]
+    fn worktree_order_and_emoji_round_trip_through_toml() {
+        let tmp = TempDir::new().unwrap();
+        let path = tmp.path().join("keitora/keitora.toml");
+        let mut cfg = registry_of(&["proj", "other-proj"]);
+        cfg.set_worktree_order("proj", strings(&["bravo", "alpha"]));
+        cfg.set_worktree_emoji("proj", "alpha", Some("🔥".into()))
+            .unwrap();
+        cfg.save_to(&path).unwrap();
+
+        let loaded = UserConfig::load_from(&path).unwrap();
+        assert_eq!(
+            loaded.projects["proj"].worktree_order,
+            strings(&["bravo", "alpha"])
+        );
+        assert_eq!(loaded.projects["proj"].worktree_emoji["alpha"], "🔥");
+        assert!(loaded.projects["other-proj"].worktree_order.is_empty());
+    }
+
     #[test]
     fn registry_write_lock_survives_a_panicking_holder() {
         let poisoned = std::thread::spawn(|| {
@@ -5042,6 +5423,31 @@ backoff_secs = [0, 10]
         let got = normalize_db_path(&abs, &root);
         assert!(got.is_absolute());
         assert!(got.ends_with("elsewhere/tasks.db"));
+    }
+
+    // --- fork.dispatch_workflow ---
+
+    #[test]
+    fn fork_dispatch_workflow_defaults_on_and_is_omitted() {
+        let cfg = UserConfig::default();
+        assert!(cfg.fork.dispatch_workflow());
+        let text = toml::to_string(&cfg).unwrap();
+        assert!(!text.contains("[fork]"), "got: {text}");
+    }
+
+    #[test]
+    fn fork_dispatch_workflow_off_round_trips() {
+        let tmp = TempDir::new().unwrap();
+        let path = tmp.path().join("keitora/keitora.toml");
+        let mut cfg = UserConfig::default();
+        cfg.fork.dispatch_workflow = Some(false);
+        cfg.save_to(&path).unwrap();
+        let text = std::fs::read_to_string(&path).unwrap();
+        assert!(text.contains("dispatch_workflow = false"), "got: {text}");
+        assert!(!UserConfig::load_from(&path)
+            .unwrap()
+            .fork
+            .dispatch_workflow());
     }
 
     // --- updates.auto_check ---
@@ -7104,6 +7510,52 @@ idle_shutdown_secs = 60
         assert!(!leftover.exists());
     }
 
+    /// The failure behind an upgrade leaving an old CLI: a running `keitora.exe` can't be
+    /// replaced, only renamed. A running copy of a system exe stands in for it here.
+    #[cfg(windows)]
+    #[test]
+    fn mirror_file_replaces_a_running_dst() {
+        let tmp = TempDir::new().unwrap();
+        let dst = tmp.path().join("bin").join("keitora.exe");
+        std::fs::create_dir_all(dst.parent().unwrap()).unwrap();
+        let system = std::env::var_os("SystemRoot").map(PathBuf::from).unwrap();
+        std::fs::copy(system.join("System32").join("PING.EXE"), &dst).unwrap();
+        let mut running = std::process::Command::new(&dst)
+            .args(["-n", "30", "127.0.0.1"])
+            .stdout(std::process::Stdio::null())
+            .spawn()
+            .unwrap();
+        let src = tmp.path().join("src.exe");
+        std::fs::write(&src, b"NEW BUILD").unwrap();
+
+        let result = mirror_file(&src, &dst);
+        let names: Vec<String> = std::fs::read_dir(dst.parent().unwrap())
+            .unwrap()
+            .flatten()
+            .map(|e| e.file_name().to_string_lossy().into_owned())
+            .collect();
+        let _ = running.kill();
+        let _ = running.wait();
+
+        result.unwrap();
+        assert_eq!(std::fs::read(&dst).unwrap(), b"NEW BUILD");
+        // The running copy was moved aside (it can't be deleted yet); no temp file is left.
+        assert!(
+            names
+                .iter()
+                .all(|n| n == "keitora.exe" || n.starts_with("keitora.exe.old-")),
+            "{names:?}"
+        );
+        assert_eq!(
+            names
+                .iter()
+                .filter(|n| n.starts_with("keitora.exe.old-"))
+                .count(),
+            1,
+            "{names:?}"
+        );
+    }
+
     #[test]
     fn mirror_sweep_spares_recent_moved_aside_copies() {
         // A fresh `.old-*` may be another process's in-flight move-aside: keep it.
@@ -7883,6 +8335,7 @@ owner = "acme-corp"
             claude_session_id: None,
             antigravity_conversation_id: None,
             diff_base: None,
+            dispatch: None,
         };
         let serialized = toml::to_string(&Wrap {
             list: vec![entry.clone()],
@@ -7952,6 +8405,7 @@ owner = "acme-corp"
             claude_session_id: Some("sid-keep".to_string()),
             antigravity_conversation_id: None,
             diff_base: None,
+            dispatch: None,
         }]);
 
         // Incoming edit carries only {name, path} — as the Settings UI would send.
@@ -7988,6 +8442,7 @@ owner = "acme-corp"
             claude_session_id: None,
             antigravity_conversation_id: None,
             diff_base: None,
+            dispatch: None,
         }]);
 
         let incoming = vec![WorktreeEntry {
@@ -7998,6 +8453,7 @@ owner = "acme-corp"
             claude_session_id: None,
             antigravity_conversation_id: None,
             diff_base: None,
+            dispatch: None,
         }];
         reg.set_project_worktrees_by_root(&root, &incoming);
 

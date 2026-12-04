@@ -106,6 +106,7 @@ pub mod map;
 pub mod moved;
 pub(crate) mod overlay;
 pub mod pane_io;
+pub(crate) mod park;
 pub(crate) mod recovery;
 pub(crate) mod resume;
 
@@ -1408,9 +1409,11 @@ impl Sessions {
         // weaker. `launched` is `None` for a plain shell (no agent).
         let (pane, launched, decision) = loop {
             // The pane is made for its agent, whose folder the server puts first on the
-            // pane's `PATH`.
+            // pane's `PATH`; the server also marks it as an agent's. The env is the home's
+            // variables alone, as the server checks it.
             let for_agent = agent.as_ref().map(|a| a.exe.as_path());
-            let pane = self.host.create(&t.dir, &self.pane_env(), for_agent)?;
+            let env = self.pane_env();
+            let pane = self.host.create(&t.dir, &env, for_agent)?;
             keitora_probe_counters::stamps::stamp("host_create");
             // The old pane goes only once the new one passed the server's live gate (the
             // create): a refused relaunch leaves the lane as it was, never empty.
@@ -1430,7 +1433,7 @@ impl Sessions {
             tried.push(launch_error::step_label(&decision));
             // Every agent run leaves its record.
             let args = AgentArgs::launch(cli, &decision, autonomy);
-            self.note_launch(&key, live_launch_record(cli, &args, &self.pane_env()));
+            self.note_launch(&key, live_launch_record(cli, &args, &env));
             match self.run_agent(&pane, a) {
                 Ok(Ran::Up(l)) => break (pane, Some(l), Some(decision)),
                 Ok(Ran::NotSeen { reason, code }) => {

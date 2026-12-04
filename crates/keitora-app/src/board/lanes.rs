@@ -1,22 +1,31 @@
-//! The board's lanes: `buildLanes` (`src/components/board/useBoardLanes.ts`), the lane
-//! header's `laneStatusText` (`LaneHeader.tsx`), `frontReservedByWorktree` (`Board.tsx`)
-//! and `cardDecorators` (`board/cardHelpers.ts`).
+//! The board's lanes: `buildLanes` (`src/components/board/useBoardLanes.ts`) and the lane
+//! header's `laneStatusText` (`LaneHeader.tsx`). What each card shows comes from
+//! `keitora_surfaces::card_state`.
 
-use std::collections::{HashMap, HashSet};
+use std::collections::HashMap;
 
-use keitora_surfaces::tasks::{Reservation, TaskStatus, TaskWithDeps};
+use keitora_surfaces::tasks::{TaskStatus, TaskWithDeps};
 use keitora_surfaces::{SessionState, WorktreeSession};
 
 /// The Open lane's key.
 pub const OPEN_LANE: &str = "open";
 /// The Done lane's key.
 pub const DONE_LANE: &str = "done";
+/// The Ready lane's key. Prefixed so it can't collide with a worktree's name.
+pub const READY_LANE: &str = "@ready";
+
+/// A side lane's key (Open, Ready or Done): any other key is a worktree row's.
+pub fn is_side_lane(key: &str) -> bool {
+    matches!(key, OPEN_LANE | READY_LANE | DONE_LANE)
+}
 
 /// Which kind of lane.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 pub enum LaneKind {
     /// The Open lane: open or active tasks with no known assignee.
     Unassigned,
+    /// Ready tasks: paused on a next step, out of their worktree's lane.
+    Ready,
     Worktree,
     /// Done and cancelled tasks.
     Done,
@@ -46,27 +55,26 @@ impl Lane {
     }
 }
 
-/// A worktree's session state from `sessions`; absent is offline.
-pub fn session_state(sessions: &HashMap<String, WorktreeSession>, worktree: &str) -> SessionState {
-    sessions
-        .get(worktree)
-        .map_or(SessionState::Offline, |s| s.state)
-}
-
-/// Lanes from tasks, worktrees and sessions: Open, then each worktree in
+/// Lanes from tasks, worktrees and sessions: Open, Ready, then each worktree in
 /// `worktree_names` order (offline ones included), then Done.
 ///
-/// - backlog → left out entirely;
+/// - backlog → left out, unless `include_backlog` (the Open lane's backlog toggle): then
+///   in the Open lane, after the open cards;
 /// - done or cancelled → Done;
-/// - assigned to a known worktree → that worktree's lane, active tasks first (the sort
-///   is stable, so the rest keep their order);
+/// - ready → Ready (paused, waiting on its `pending` step);
+/// - assigned to a known worktree → that worktree's lane (a card in review included: it
+///   keeps its lane until a human marks it done), active tasks first, then review (the
+///   sort is stable, so the rest keep their order);
 /// - anything else → Open.
 pub fn build_lanes(
     tasks: &[TaskWithDeps],
     worktree_names: &[String],
     sessions: &HashMap<String, WorktreeSession>,
+    include_backlog: bool,
 ) -> Vec<Lane> {
     let mut unassigned = Vec::new();
+    let mut ready = Vec::new();
+    let mut backlog = Vec::new();
     let mut done = Vec::new();
     let mut by_wt: HashMap<&str, Vec<TaskWithDeps>> = worktree_names
         .iter()
@@ -76,8 +84,13 @@ pub fn build_lanes(
     for t in tasks {
         match t.status {
             TaskStatus::Done | TaskStatus::Cancelled => done.push(t.clone()),
-            TaskStatus::Backlog => {}
-            TaskStatus::Open | TaskStatus::Active => {
+            TaskStatus::Ready => ready.push(t.clone()),
+            TaskStatus::Backlog => {
+                if include_backlog {
+                    backlog.push(t.clone());
+                }
+            }
+            TaskStatus::Open | TaskStatus::Active | TaskStatus::Review => {
                 match t.assigned_to.as_deref().and_then(|a| by_wt.get_mut(a)) {
                     Some(lane) => lane.push(t.clone()),
                     None => unassigned.push(t.clone()),
@@ -86,7 +99,8 @@ pub fn build_lanes(
         }
     }
 
-    let mut lanes = Vec::with_capacity(worktree_names.len() + 2);
+    unassigned.extend(backlog);
+    let mut lanes = Vec::with_capacity(worktree_names.len() + 3);
     let count = unassigned.len();
     lanes.push(Lane {
         key: OPEN_LANE.to_string(),
@@ -97,9 +111,18 @@ pub fn build_lanes(
         count,
         is_empty_offline: false,
     });
+    lanes.push(Lane {
+        key: READY_LANE.to_string(),
+        kind: LaneKind::Ready,
+        label: "Ready".to_string(),
+        count: ready.len(),
+        tasks: ready,
+        session: None,
+        is_empty_offline: false,
+    });
     for n in worktree_names {
         let mut wt_tasks = by_wt.remove(n.as_str()).unwrap_or_default();
-        wt_tasks.sort_by_key(|t| t.status != TaskStatus::Active);
+        wt_tasks.sort_by_key(|t| lane_rank(t.status));
         let session = sessions.get(n).cloned();
         let offline = session
             .as_ref()
@@ -127,7 +150,16 @@ pub fn build_lanes(
     lanes
 }
 
-/// A worktree lane's queue depth: its reserved (open and assigned to it) tasks.
+/// A worktree lane's card order: the active card, then cards in review, then the rest.
+fn lane_rank(status: TaskStatus) -> u8 {
+    match status {
+        TaskStatus::Active => 0,
+        TaskStatus::Review => 1,
+        _ => 2,
+    }
+}
+
+/// A worktree lane's queue depth: its assigned, not-yet-claimed (pending or sent) cards.
 fn queued_count(lane: &Lane) -> usize {
     lane.tasks
         .iter()
@@ -139,79 +171,36 @@ fn queued_count(lane: &Lane) -> usize {
 pub fn lane_status_text(lane: &Lane) -> String {
     match lane.kind {
         LaneKind::Unassigned => return "unassigned · drag to a worktree".to_string(),
+        LaneKind::Ready => return "paused · waiting on a next step".to_string(),
         LaneKind::Done => return "completed".to_string(),
         LaneKind::Worktree => {}
     }
     let q = queued_count(lane);
     match lane.state() {
+        SessionState::Idle if q > 0 => format!("idle · {q} queued"),
         SessionState::Idle => "idle · ready".to_string(),
         SessionState::Busy if q > 0 => format!("busy · {q} queued"),
         SessionState::Busy => "busy".to_string(),
         SessionState::Waiting if q > 0 => format!("waiting · {q} queued"),
         SessionState::Waiting => "waiting".to_string(),
+        SessionState::Offline if q > 0 => format!("offline · {q} pending"),
         SessionState::Offline => "offline".to_string(),
     }
 }
 
-/// Per worktree lane, the id of its front reserved (open and assigned) card: highest
-/// priority, then lowest id. Only that card turns into a live `Dispatch ↵` when its
-/// worktree is idle; the rest stay `queued`.
-pub fn front_reserved_by_worktree(lanes: &[Lane]) -> HashMap<String, i64> {
-    lanes
-        .iter()
-        .filter(|l| l.kind == LaneKind::Worktree)
-        .filter_map(|lane| {
-            lane.tasks
-                .iter()
-                .filter(|t| {
-                    t.status == TaskStatus::Open && t.assigned_to.as_deref() == Some(&lane.key)
-                })
-                .min_by_key(|t| (t.priority.rank(), t.id))
-                .map(|t| (lane.key.clone(), t.id))
-        })
-        .collect()
-}
-
-/// The `(task_id, worktree)` pairs already dispatched (the cards that show `sent ✓`).
-pub fn dispatched_set(reservations: &[Reservation]) -> HashSet<(i64, String)> {
-    reservations
-        .iter()
-        .map(|r| (r.task_id, r.worktree.clone()))
-        .collect()
-}
-
-/// What a worktree lane confers on one of its cards.
-#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
-pub struct CardDecorators {
-    /// The lane's front reserved card, on an idle lane: it shows `Dispatch ↵`.
-    pub is_front_reserved: bool,
-    /// Already dispatched and still reserved here: it shows `sent ✓`.
-    pub already_dispatched: bool,
-}
-
-/// The decorators `lane` confers on `t`. Open and Done never reserve or dispatch, so
-/// both flags are false there.
-pub fn card_decorators(
-    t: &TaskWithDeps,
-    lane: &Lane,
-    front_reserved: &HashMap<String, i64>,
-    sessions: &HashMap<String, WorktreeSession>,
-    dispatched: &HashSet<(i64, String)>,
-) -> CardDecorators {
-    if lane.kind != LaneKind::Worktree {
-        return CardDecorators::default();
-    }
-    CardDecorators {
-        is_front_reserved: front_reserved.get(&lane.key) == Some(&t.id)
-            && session_state(sessions, &lane.key) == SessionState::Idle,
-        already_dispatched: dispatched.contains(&(t.id, lane.key.clone())),
+/// A worktree row's status line: its lane status, or why it takes no tasks.
+pub fn row_status_text(lane: &Lane, in_pool: bool) -> String {
+    if in_pool {
+        lane_status_text(lane)
+    } else {
+        "no dispatch".to_string()
     }
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
-    use keitora_surfaces::tasks::{Priority, Task};
+    use keitora_surfaces::tasks::Task;
 
     fn task(id: i64, status: TaskStatus, assigned_to: Option<&str>) -> TaskWithDeps {
         let mut t = Task::new(id, &format!("Task {id}"), status);
@@ -254,7 +243,7 @@ mod tests {
     }
 
     use SessionState::{Busy, Idle, Offline, Waiting};
-    use TaskStatus::{Active, Backlog, Cancelled, Done, Open};
+    use TaskStatus::{Active, Backlog, Cancelled, Done, Open, Review};
 
     // ── buildLanes ───────────────────────────────────────────────────────────
 
@@ -264,6 +253,7 @@ mod tests {
             &[task(1, Open, Some("wt-a"))],
             &names(&["wt-a", "wt-b"]),
             &no_sessions(),
+            false,
         );
         assert_eq!(ids(lane(&lanes, "wt-a")), [1]);
     }
@@ -274,6 +264,7 @@ mod tests {
             &[task(1, Open, Some("wt-unknown"))],
             &names(&["wt-a"]),
             &no_sessions(),
+            false,
         );
         assert_eq!(ids(kind(&lanes, LaneKind::Unassigned)), [1]);
         assert!(lane(&lanes, "wt-a").tasks.is_empty());
@@ -281,7 +272,12 @@ mod tests {
 
     #[test]
     fn routes_an_unassigned_open_task_to_open() {
-        let lanes = build_lanes(&[task(2, Open, None)], &names(&["wt-a"]), &no_sessions());
+        let lanes = build_lanes(
+            &[task(2, Open, None)],
+            &names(&["wt-a"]),
+            &no_sessions(),
+            false,
+        );
         assert_eq!(kind(&lanes, LaneKind::Unassigned).tasks.len(), 1);
     }
 
@@ -291,13 +287,19 @@ mod tests {
             &[task(1, Backlog, None), task(2, Backlog, Some("wt-a"))],
             &names(&["wt-a"]),
             &no_sessions(),
+            false,
         );
         assert!(lanes.iter().all(|l| l.tasks.is_empty()));
     }
 
     #[test]
     fn routes_done_tasks_to_done() {
-        let lanes = build_lanes(&[task(1, Done, None)], &names(&["wt-a"]), &no_sessions());
+        let lanes = build_lanes(
+            &[task(1, Done, None)],
+            &names(&["wt-a"]),
+            &no_sessions(),
+            false,
+        );
         assert_eq!(ids(kind(&lanes, LaneKind::Done)), [1]);
     }
 
@@ -307,15 +309,16 @@ mod tests {
             &[task(1, Cancelled, None)],
             &names(&["wt-a"]),
             &no_sessions(),
+            false,
         );
         assert_eq!(kind(&lanes, LaneKind::Done).tasks.len(), 1);
     }
 
     #[test]
     fn orders_open_then_worktrees_in_input_order_then_done() {
-        let lanes = build_lanes(&[], &names(&["wt-b", "wt-a"]), &no_sessions());
+        let lanes = build_lanes(&[], &names(&["wt-b", "wt-a"]), &no_sessions(), false);
         let keys: Vec<&str> = lanes.iter().map(|l| l.key.as_str()).collect();
-        assert_eq!(keys, ["open", "wt-b", "wt-a", "done"]);
+        assert_eq!(keys, ["open", "@ready", "wt-b", "wt-a", "done"]);
     }
 
     #[test]
@@ -324,6 +327,7 @@ mod tests {
             &[task(1, Open, Some("wt-z")), task(2, Open, Some("wt-a"))],
             &names(&["wt-z", "wt-a"]),
             &no_sessions(),
+            false,
         );
         let keys: Vec<&str> = lanes.iter().map(|l| l.key.as_str()).collect();
         let pos = |k: &str| keys.iter().position(|x| *x == k).unwrap();
@@ -332,13 +336,18 @@ mod tests {
 
     #[test]
     fn empty_offline_without_a_session() {
-        let lanes = build_lanes(&[], &names(&["wt-a"]), &no_sessions());
+        let lanes = build_lanes(&[], &names(&["wt-a"]), &no_sessions(), false);
         assert!(lane(&lanes, "wt-a").is_empty_offline);
     }
 
     #[test]
     fn empty_offline_with_an_offline_session() {
-        let lanes = build_lanes(&[], &names(&["wt-a"]), &sessions(&[("wt-a", Offline)]));
+        let lanes = build_lanes(
+            &[],
+            &names(&["wt-a"]),
+            &sessions(&[("wt-a", Offline)]),
+            false,
+        );
         assert!(lane(&lanes, "wt-a").is_empty_offline);
     }
 
@@ -348,31 +357,37 @@ mod tests {
             &[task(1, Open, Some("wt-a"))],
             &names(&["wt-a"]),
             &sessions(&[("wt-a", Offline)]),
+            false,
         );
         assert!(!lane(&lanes, "wt-a").is_empty_offline);
     }
 
     #[test]
     fn not_empty_offline_when_idle() {
-        let lanes = build_lanes(&[], &names(&["wt-a"]), &sessions(&[("wt-a", Idle)]));
+        let lanes = build_lanes(&[], &names(&["wt-a"]), &sessions(&[("wt-a", Idle)]), false);
         assert!(!lane(&lanes, "wt-a").is_empty_offline);
     }
 
     #[test]
     fn not_empty_offline_when_busy() {
-        let lanes = build_lanes(&[], &names(&["wt-a"]), &sessions(&[("wt-a", Busy)]));
+        let lanes = build_lanes(&[], &names(&["wt-a"]), &sessions(&[("wt-a", Busy)]), false);
         assert!(!lane(&lanes, "wt-a").is_empty_offline);
     }
 
     #[test]
     fn not_empty_offline_when_waiting() {
-        let lanes = build_lanes(&[], &names(&["wt-a"]), &sessions(&[("wt-a", Waiting)]));
+        let lanes = build_lanes(
+            &[],
+            &names(&["wt-a"]),
+            &sessions(&[("wt-a", Waiting)]),
+            false,
+        );
         assert!(!lane(&lanes, "wt-a").is_empty_offline);
     }
 
     #[test]
     fn open_and_done_are_never_empty_offline() {
-        let lanes = build_lanes(&[], &names(&["wt-a"]), &no_sessions());
+        let lanes = build_lanes(&[], &names(&["wt-a"]), &no_sessions(), false);
         assert!(!kind(&lanes, LaneKind::Unassigned).is_empty_offline);
         assert!(!kind(&lanes, LaneKind::Done).is_empty_offline);
     }
@@ -380,13 +395,13 @@ mod tests {
     #[test]
     fn attaches_the_session_to_its_worktree_lane() {
         let s = sessions(&[("wt-a", Idle)]);
-        let lanes = build_lanes(&[], &names(&["wt-a"]), &s);
+        let lanes = build_lanes(&[], &names(&["wt-a"]), &s, false);
         assert_eq!(lane(&lanes, "wt-a").session.as_ref(), s.get("wt-a"));
     }
 
     #[test]
     fn leaves_the_session_empty_without_one() {
-        let lanes = build_lanes(&[], &names(&["wt-a"]), &no_sessions());
+        let lanes = build_lanes(&[], &names(&["wt-a"]), &no_sessions(), false);
         assert!(lane(&lanes, "wt-a").session.is_none());
     }
 
@@ -400,6 +415,7 @@ mod tests {
             ],
             &names(&["wt-a"]),
             &no_sessions(),
+            false,
         );
         assert_eq!(lane(&lanes, "wt-a").count, 2);
         assert_eq!(kind(&lanes, LaneKind::Unassigned).count, 1);
@@ -415,10 +431,32 @@ mod tests {
             ],
             &names(&["wt-a"]),
             &no_sessions(),
+            false,
         );
         let wt = lane(&lanes, "wt-a");
         assert_eq!(wt.tasks[0].id, 2);
         assert_eq!(wt.tasks[0].status, Active);
+    }
+
+    #[test]
+    fn a_task_in_review_keeps_its_worktree_lane_after_the_active_one() {
+        let lanes = build_lanes(
+            &[
+                task(3, Open, Some("wt-a")),
+                task(2, Review, Some("wt-a")),
+                task(1, Active, Some("wt-a")),
+            ],
+            &names(&["wt-a"]),
+            &no_sessions(),
+            false,
+        );
+        assert_eq!(ids(lane(&lanes, "wt-a")), [1, 2, 3]);
+        assert!(lane(&lanes, DONE_LANE).tasks.is_empty());
+        // Not queued: the lane header counts only its open cards.
+        assert_eq!(
+            lane_status_text(lane(&lanes, "wt-a")),
+            "offline · 1 pending"
+        );
     }
 
     #[test]
@@ -427,6 +465,7 @@ mod tests {
             &[task(1, Open, Some("wt-a")), task(2, Open, Some("wt-a"))],
             &names(&["wt-a"]),
             &no_sessions(),
+            false,
         );
         assert_eq!(ids(lane(&lanes, "wt-a")), [1, 2]);
     }
@@ -437,6 +476,7 @@ mod tests {
             &[task(1, Active, Some("wt-a"))],
             &names(&["wt-a"]),
             &no_sessions(),
+            false,
         );
         assert_eq!(lane(&lanes, "wt-a").tasks[0].id, 1);
     }
@@ -464,6 +504,38 @@ mod tests {
     fn status_of_the_open_lane() {
         let l = mk_lane("open", LaneKind::Unassigned, None, vec![]);
         assert_eq!(lane_status_text(&l), "unassigned · drag to a worktree");
+    }
+
+    #[test]
+    fn status_of_the_ready_lane() {
+        let l = mk_lane(READY_LANE, LaneKind::Ready, None, vec![]);
+        assert_eq!(lane_status_text(&l), "paused · waiting on a next step");
+    }
+
+    #[test]
+    fn puts_ready_tasks_in_the_ready_lane_after_open() {
+        let mut paused = task(1, TaskStatus::Ready, None);
+        paused.task.last_worktree = Some("wt-a".into());
+        let tasks = vec![
+            paused,
+            task(2, TaskStatus::Open, None),
+            task(3, TaskStatus::Active, Some("wt-a")),
+        ];
+        let lanes = build_lanes(&tasks, &names(&["wt-a"]), &no_sessions(), false);
+        let kinds: Vec<LaneKind> = lanes.iter().map(|l| l.kind).collect();
+        assert_eq!(
+            kinds,
+            [
+                LaneKind::Unassigned,
+                LaneKind::Ready,
+                LaneKind::Worktree,
+                LaneKind::Done
+            ]
+        );
+        assert_eq!(ids(lane(&lanes, READY_LANE)), [1]);
+        assert_eq!(ids(lane(&lanes, OPEN_LANE)), [2]);
+        assert_eq!(ids(lane(&lanes, "wt-a")), [3]);
+        assert!(is_side_lane(READY_LANE) && !is_side_lane("wt-a"));
     }
 
     #[test]
@@ -523,126 +595,27 @@ mod tests {
         assert_eq!(lane_status_text(&l), "offline");
     }
 
-    // ── frontReservedByWorktree ──────────────────────────────────────────────
-
-    fn prio(mut t: TaskWithDeps, p: Priority) -> TaskWithDeps {
-        t.task.priority = p;
-        t
+    #[test]
+    fn status_of_an_idle_or_offline_worktree_with_a_queue() {
+        let q = vec![task(1, Open, Some("mywt"))];
+        let l = mk_lane("mywt", LaneKind::Worktree, Some(Idle), q.clone());
+        assert_eq!(lane_status_text(&l), "idle · 1 queued");
+        let l = mk_lane("mywt", LaneKind::Worktree, None, q);
+        assert_eq!(lane_status_text(&l), "offline · 1 pending");
     }
 
     #[test]
-    fn the_front_card_is_the_highest_priority_then_the_lowest_id() {
-        let lanes = build_lanes(
-            &[
-                prio(task(5, Open, Some("wt-a")), Priority::Normal),
-                prio(task(9, Open, Some("wt-a")), Priority::Urgent),
-                prio(task(7, Open, Some("wt-a")), Priority::Urgent),
-                prio(task(3, Open, Some("wt-b")), Priority::Low),
-                prio(task(2, Open, Some("wt-b")), Priority::Low),
-            ],
-            &names(&["wt-a", "wt-b"]),
-            &no_sessions(),
-        );
-        let front = front_reserved_by_worktree(&lanes);
-        assert_eq!(front.get("wt-a"), Some(&7));
-        assert_eq!(front.get("wt-b"), Some(&2));
+    fn a_row_outside_the_pool_says_so() {
+        let l = mk_lane("main", LaneKind::Worktree, Some(Idle), vec![]);
+        assert_eq!(row_status_text(&l, true), "idle · ready");
+        assert_eq!(row_status_text(&l, false), "no dispatch");
     }
 
     #[test]
-    fn the_front_card_ignores_active_and_lanes_without_reservations() {
-        let lanes = build_lanes(
-            &[
-                prio(task(1, Active, Some("wt-a")), Priority::Urgent),
-                prio(task(4, Open, Some("wt-a")), Priority::Low),
-                task(6, Active, Some("wt-b")),
-                prio(task(8, Open, None), Priority::Urgent),
-            ],
-            &names(&["wt-a", "wt-b", "wt-c"]),
-            &no_sessions(),
-        );
-        let front = front_reserved_by_worktree(&lanes);
-        assert_eq!(front.len(), 1, "{front:?}");
-        assert_eq!(front.get("wt-a"), Some(&4));
-    }
-
-    // ── cardDecorators ───────────────────────────────────────────────────────
-
-    #[test]
-    fn the_front_card_on_an_idle_lane_is_ready() {
-        let s = sessions(&[("wt-a", Idle), ("wt-b", Busy)]);
-        let tasks = [
-            task(1, Open, Some("wt-a")),
-            task(2, Open, Some("wt-a")),
-            task(3, Open, Some("wt-b")),
-        ];
-        let lanes = build_lanes(&tasks, &names(&["wt-a", "wt-b"]), &s);
-        let front = front_reserved_by_worktree(&lanes);
-        let none = HashSet::new();
-        let a = lane(&lanes, "wt-a");
-        let b = lane(&lanes, "wt-b");
-        assert!(card_decorators(&a.tasks[0], a, &front, &s, &none).is_front_reserved);
-        // Not the front card.
-        assert!(!card_decorators(&a.tasks[1], a, &front, &s, &none).is_front_reserved);
-        // The front card of a busy lane stays queued.
-        assert!(!card_decorators(&b.tasks[0], b, &front, &s, &none).is_front_reserved);
-    }
-
-    #[test]
-    fn a_reserved_card_is_already_dispatched_only_on_its_own_lane() {
-        let s = sessions(&[("wt-a", Busy)]);
-        let lanes = build_lanes(&[task(1, Open, Some("wt-a"))], &names(&["wt-a"]), &s);
-        let front = front_reserved_by_worktree(&lanes);
-        let sent = dispatched_set(&[
-            Reservation {
-                task_id: 1,
-                worktree: "wt-a".into(),
-            },
-            Reservation {
-                task_id: 2,
-                worktree: "wt-b".into(),
-            },
-        ]);
-        let a = lane(&lanes, "wt-a");
-        let d = card_decorators(&a.tasks[0], a, &front, &s, &sent);
-        assert!(d.already_dispatched && !d.is_front_reserved);
-        // The same id on another lane doesn't count.
-        let other = mk_lane("wt-b", LaneKind::Worktree, Some(Idle), vec![]);
-        let t = task(1, Open, Some("wt-a"));
-        assert!(!card_decorators(&t, &other, &front, &s, &sent).already_dispatched);
-    }
-
-    #[test]
-    fn open_and_done_confer_nothing() {
-        let s = sessions(&[("wt-a", Idle)]);
-        let t = task(1, Open, Some("wt-a"));
-        let mut front = HashMap::new();
-        front.insert("open".to_string(), 1);
-        let sent = dispatched_set(&[Reservation {
-            task_id: 1,
-            worktree: "open".into(),
-        }]);
-        for k in [LaneKind::Unassigned, LaneKind::Done] {
-            let l = mk_lane("open", k, Some(Idle), vec![t.clone()]);
-            assert_eq!(
-                card_decorators(&t, &l, &front, &s, &sent),
-                CardDecorators::default()
-            );
-        }
-    }
-
-    #[test]
-    fn a_missing_session_is_offline_so_never_ready() {
-        let lanes = build_lanes(
-            &[task(1, Open, Some("wt-a"))],
-            &names(&["wt-a"]),
-            &no_sessions(),
-        );
-        let front = front_reserved_by_worktree(&lanes);
-        let a = lane(&lanes, "wt-a");
-        assert_eq!(a.state(), Offline);
-        assert!(
-            !card_decorators(&a.tasks[0], a, &front, &no_sessions(), &HashSet::new())
-                .is_front_reserved
-        );
+    fn shows_backlog_tasks_in_the_open_lane_after_open_ones_when_asked() {
+        let tasks = [task(1, Backlog, None), task(2, Open, None)];
+        let lanes = build_lanes(&tasks, &names(&["wt-a"]), &no_sessions(), true);
+        assert_eq!(ids(kind(&lanes, LaneKind::Unassigned)), [2, 1]);
+        assert!(lane(&lanes, "wt-a").tasks.is_empty());
     }
 }

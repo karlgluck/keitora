@@ -13,7 +13,7 @@ use keitora_surfaces::ManualTimer;
 use super::*;
 use crate::board::store::intents::BoardFolded;
 use crate::board::store::BoardStore;
-use crate::board::QUEUED_TOAST;
+use crate::board::DISPATCH_TOAST;
 use crate::store::{initial_reads, load_all, RailStore};
 use crate::toast::ToastKind;
 
@@ -124,15 +124,22 @@ fn a_claim_then_a_release_reloads_after_each() {
 }
 
 #[test]
-fn an_injected_dispatch_asks_for_a_fly_in_and_a_queued_one_toasts() {
+fn every_dispatch_outcome_is_toasted_and_a_send_flies_in() {
     let mut r = rig();
-    // bravo is idle: the task is injected and flies in.
+    // bravo is idle and #16 is its front card: a drop on its own lane sends it.
     let f = r.settle(BoardIntent::Dispatch {
         worktree: "bravo".into(),
         id: 16,
     });
     assert_eq!(f.fly_in, Some((16, "bravo".to_string())));
-    assert!(f.reload && f.notices.is_empty());
+    assert!(f.reload);
+    let [n] = f.notices.as_slice() else {
+        panic!("one notice: {:?}", f.notices)
+    };
+    let t = n.toast();
+    assert_eq!(t.kind, ToastKind::Success);
+    assert_eq!(t.key.as_deref(), Some(DISPATCH_TOAST));
+    assert_eq!(t.body, "Sent #16 to @bravo");
     assert_eq!(
         r.actions(),
         [Action::DispatchApply {
@@ -140,12 +147,12 @@ fn an_injected_dispatch_asks_for_a_fly_in_and_a_queued_one_toasts() {
             task_id: 16
         }]
     );
-    // main is busy: the task is queued and a keyed toast says so.
+    // main is busy: the task is assigned there, pending, and a keyed toast says why.
     let open = r
         .store
         .tasks()
         .iter()
-        .find(|t| t.status == TaskStatus::Open && t.id != 16)
+        .find(|t| t.status == TaskStatus::Open && t.assigned_to.is_none() && !t.is_blocked())
         .map(|t| t.id)
         .expect("an open task");
     let f = r.settle(BoardIntent::Dispatch {
@@ -158,21 +165,54 @@ fn an_injected_dispatch_asks_for_a_fly_in_and_a_queued_one_toasts() {
     };
     let t = n.toast();
     assert_eq!(t.kind, ToastKind::Info);
-    assert_eq!(t.key.as_deref(), Some(QUEUED_TOAST));
-    assert_eq!(t.body, format!("Queued #{open} — @main busy"));
+    assert_eq!(t.key.as_deref(), Some(DISPATCH_TOAST));
+    assert!(
+        t.body
+            .starts_with(&format!("Assigned #{open} to @main (pending")),
+        "{}",
+        t.body
+    );
+}
+
+#[test]
+fn a_one_click_dispatch_asks_for_no_worktree_and_names_the_picked_one() {
+    let mut r = rig();
+    let f = r.settle(BoardIntent::Dispatch {
+        worktree: String::new(),
+        id: 20,
+    });
+    assert_eq!(
+        r.actions(),
+        [Action::DispatchApply {
+            worktree: String::new(),
+            task_id: 20
+        }]
+    );
+    let [n] = f.notices.as_slice() else {
+        panic!("one notice: {:?}", f.notices)
+    };
+    let body = n.toast().body;
+    r.settle(r.reload());
+    let picked = r.store.task(20).and_then(|t| t.assigned_to.clone());
+    assert!(picked.is_some(), "assigned to the picked lane");
+    assert!(
+        body.contains(&format!("#20 to @{}", picked.unwrap())),
+        "{body}"
+    );
 }
 
 #[test]
 fn a_failed_release_or_dispatch_toasts_and_sets_the_inline_error() {
     let mut r = rig();
-    for (intent, kind) in [
-        (BoardIntent::Release { id: 24 }, ActionKind::TaskRelease),
+    for (intent, kind, prefix) in [
+        (BoardIntent::Release { id: 24 }, ActionKind::TaskRelease, ""),
         (
             BoardIntent::Dispatch {
                 worktree: "bravo".into(),
                 id: 16,
             },
             ActionKind::DispatchApply,
+            "Dispatch refused: ",
         ),
     ] {
         r.mock.fail_next(kind);
@@ -182,9 +222,68 @@ fn a_failed_release_or_dispatch_toasts_and_sets_the_inline_error() {
         };
         let t = n.toast();
         assert_eq!(t.kind, ToastKind::Error);
+        assert!(t.body.starts_with(prefix), "{intent:?}: {}", t.body);
         assert_eq!(Some(t.body.as_str()), r.store.error(), "{intent:?}");
-        assert!(!f.reload && f.fly_in.is_none());
+        assert!(f.fly_in.is_none());
     }
+}
+
+#[test]
+fn a_card_moves_to_the_backlog_and_back() {
+    let mut r = rig();
+    let f = r.settle(BoardIntent::Backlog { id: 20 });
+    assert!(f.reload);
+    assert_eq!(f.notices[0].toast().body, "Moved #20 to the backlog");
+    r.settle(r.reload());
+    assert!(r.store.tasks().iter().all(|t| t.id != 20), "off the board");
+    assert_eq!(
+        r.store.task(20).map(|t| t.status),
+        Some(TaskStatus::Backlog)
+    );
+    let f = r.settle(BoardIntent::Reopen { id: 20 });
+    assert_eq!(f.notices[0].toast().body, "Reopened #20");
+    r.settle(r.reload());
+    assert_eq!(r.store.task(20).map(|t| t.status), Some(TaskStatus::Open));
+    assert_eq!(
+        r.actions(),
+        [
+            Action::TaskBacklog { id: 20 },
+            Action::TaskReopen { id: 20 }
+        ]
+    );
+}
+
+#[test]
+fn a_failed_send_the_read_finds_later_is_toasted_once() {
+    use keitora_surfaces::tasks::{BoardSnapshot, DispatchFailure};
+    let mut r = rig();
+    let project = r.store.inputs().project.clone().unwrap();
+    let snap = |failures: Vec<DispatchFailure>| {
+        BoardDone::Snapshot(Ok(Box::new(BoardSnapshot {
+            project: project.clone(),
+            tasks: Vec::new(),
+            failures,
+            ..Default::default()
+        })))
+    };
+    let fail = DispatchFailure {
+        task_id: 16,
+        worktree: "bravo".into(),
+        reason: "could not send to @bravo; it stays pending".into(),
+        at: "t9".into(),
+    };
+    let f = r.store.settle(r.reload(), snap(vec![fail.clone()]));
+    let [n] = f.notices.as_slice() else {
+        panic!("one notice: {:?}", f.notices)
+    };
+    let t = n.toast();
+    assert_eq!(t.kind, ToastKind::Error);
+    assert_eq!(
+        t.body,
+        "Send failed: #16 → @bravo — could not send to @bravo; it stays pending"
+    );
+    let f = r.store.settle(r.reload(), snap(vec![fail]));
+    assert!(f.notices.is_empty(), "once");
 }
 
 #[test]

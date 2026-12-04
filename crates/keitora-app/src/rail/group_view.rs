@@ -200,6 +200,7 @@ mod tests {
             cli: CliKind::Claude,
             status,
             terminated: false,
+            dispatch: true,
             session_state: None,
             attn: None,
             task: None,
@@ -214,6 +215,7 @@ mod tests {
             },
             stale: false,
             drive: None,
+            emoji: None,
         }
     }
 

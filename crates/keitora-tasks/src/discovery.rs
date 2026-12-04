@@ -323,6 +323,8 @@ fn create_worktree_in(
         path: path.clone(),
         status: classify_worktree(&path),
         cli: crate::config::resolve_cli(None, &user),
+        // A freshly created linked worktree is never the main checkout.
+        dispatch: true,
     })
 }
 
@@ -475,7 +477,7 @@ fn git_ref_exists(root: &Path, refname: &str) -> Result<bool> {
 /// 3. The conventional defaults `main`, then `master`.
 ///
 /// Errors with an actionable message when nothing resolves.
-fn resolve_base_branch(pc: &ProjectConfig) -> Result<String> {
+pub(crate) fn resolve_base_branch(pc: &ProjectConfig) -> Result<String> {
     // 1. Explicit override.
     if let Some(configured) = pc.project.base_branch.as_deref() {
         if git_ref_exists(&pc.root, configured)? {

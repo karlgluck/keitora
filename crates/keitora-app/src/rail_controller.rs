@@ -28,6 +28,8 @@ pub enum RailIntent {
         resolved: String,
         worktree: String,
     },
+    /// Type `/park` into a session (the worktree menu's Park).
+    Park { resolved: String, worktree: String },
     /// Launch a stopped session.
     Launch {
         resolved: String,
@@ -68,6 +70,20 @@ pub enum RailIntent {
     },
     /// Restart the daemon, or restart herdr onto its new binary (`finish`).
     RestartDaemon { finish: bool },
+    /// Put a worktree of project `key` in (`dispatch`) or out of the dispatch pool.
+    SetDispatch {
+        key: String,
+        name: String,
+        dispatch: bool,
+    },
+    /// Save project `key`'s dropped worktree order.
+    SaveWorktreeOrder { key: String, order: Vec<String> },
+    /// Set (`Some`) or clear (`None`) the emoji of worktree `name` in project `key`.
+    SetWorktreeEmoji {
+        key: String,
+        name: String,
+        emoji: Option<String>,
+    },
 }
 
 /// The typed result of an intent's call.
@@ -159,6 +175,9 @@ impl RailController {
                 worktree,
                 fresh,
             } => launched(k.sessions.session_launch(resolved, worktree, *fresh)),
+            RailIntent::Park { resolved, worktree } => {
+                unit(k.sessions.session_park(resolved, worktree))
+            }
             RailIntent::StartFresh { resolved, worktree } => k
                 .sessions
                 .recovery_start_fresh(resolved, worktree)
@@ -219,6 +238,17 @@ impl RailController {
                 .map(|r| Done::Deps(r.map(Box::new)))
                 .boxed(),
             RailIntent::RestartDaemon { finish: false } => unit(k.sessions.daemon_restart()),
+            RailIntent::SetDispatch {
+                key,
+                name,
+                dispatch,
+            } => unit(k.projects.set_worktree_dispatch(key, name, *dispatch)),
+            RailIntent::SaveWorktreeOrder { key, order } => {
+                unit(k.projects.set_worktree_order(key, order))
+            }
+            RailIntent::SetWorktreeEmoji { key, name, emoji } => {
+                unit(k.projects.set_worktree_emoji(key, name, emoji.clone()))
+            }
         };
         async move {
             Settled {

@@ -127,6 +127,54 @@ pub fn the_user_form_and_skip_permissions_read_back(make: Make) {
     assert!(!u.providers.antigravity.autonomy, "only that provider");
 }
 
+/// The fork's dispatch workflow switch reads back and reaches the rail and the board: off,
+/// there is no pool and one-click Dispatch is refused; on again, both return.
+pub fn the_dispatch_workflow_switch_reaches_the_board(make: Make) {
+    let s = make(&World::standard().with_tasks());
+    let b = &s.keitora;
+    assert!(
+        block_on(b.settings.get_settings())
+            .unwrap()
+            .user
+            .dispatch_workflow
+    );
+    assert!(
+        !block_on(b.tasks.board_snapshot())
+            .unwrap()
+            .dispatch_workflow_off
+    );
+    block_on(b.settings.set_dispatch_workflow(false)).unwrap();
+    assert!(
+        !block_on(b.settings.get_settings())
+            .unwrap()
+            .user
+            .dispatch_workflow
+    );
+    let board = block_on(b.tasks.board_snapshot()).unwrap();
+    assert!(
+        board.dispatch_workflow_off && board.pool.is_none(),
+        "{board:?}"
+    );
+    assert!(
+        block_on(b.projects.worktrees())
+            .unwrap()
+            .dispatch_workflow_off
+    );
+    let id = board.tasks.first().expect("the world has tasks").id;
+    assert_eq!(
+        block_on(b.tasks.dispatch_apply("", id)).unwrap_err(),
+        BackendError::Invalid(crate::rules::WORKFLOW_OFF_AUTO.into())
+    );
+    block_on(b.settings.set_dispatch_workflow(true)).unwrap();
+    let board = block_on(b.tasks.board_snapshot()).unwrap();
+    assert!(!board.dispatch_workflow_off && board.pool.is_some());
+    assert!(
+        !block_on(b.projects.worktrees())
+            .unwrap()
+            .dispatch_workflow_off
+    );
+}
+
 /// The deps section's reads answer: the snapshot, a doctor row for herdr, git and each
 /// provider in that order, and a details report naming herdr.
 pub fn the_deps_reads_answer(make: Make) {
@@ -274,6 +322,11 @@ macro_rules! settings_contract {
             $(#[$fakes])?
             fn the_user_form_and_skip_permissions_read_back() {
                 c::settings::the_user_form_and_skip_permissions_read_back(&make);
+            }
+            #[test]
+            $(#[$fakes])?
+            fn the_dispatch_workflow_switch_reaches_the_board() {
+                c::settings::the_dispatch_workflow_switch_reaches_the_board(&make);
             }
             #[test]
             $(#[$fakes])?

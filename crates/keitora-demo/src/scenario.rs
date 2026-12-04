@@ -114,6 +114,12 @@ pub struct ProjectFixture {
     /// The highest task id handed out: new ids never reuse a deleted one.
     #[serde(default)]
     pub last_task_id: i64,
+    /// The rail's custom worktree order (the registry's `worktree_order`).
+    #[serde(default)]
+    pub worktree_order: Vec<String>,
+    /// Each worktree's emoji, by name (the registry's `worktree_emoji`).
+    #[serde(default)]
+    pub worktree_emoji: BTreeMap<String, String>,
 }
 
 fn default_backend() -> String {
@@ -135,6 +141,7 @@ impl ProjectFixture {
                 status: keitora_surfaces::WorktreeStatus::Available,
                 cli: keitora_surfaces::CliKind::Claude,
                 terminated: false,
+                dispatch: true,
             }],
             sessions: Vec::new(),
             active_tasks: Vec::new(),
@@ -147,11 +154,22 @@ impl ProjectFixture {
             deps: Vec::new(),
             logs: BTreeMap::new(),
             last_task_id: 0,
+            worktree_order: Vec::new(),
+            worktree_emoji: BTreeMap::new(),
         }
     }
 
     pub fn resolved(&self) -> &str {
         self.resolved_name.as_deref().unwrap_or(&self.key)
+    }
+
+    /// The worktrees in the dispatch pool, in config order.
+    pub fn pool(&self) -> Vec<String> {
+        self.worktrees
+            .iter()
+            .filter(|w| w.dispatch)
+            .map(|w| w.name.clone())
+            .collect()
     }
 
     /// Derive the rail's view of the task store: `active_tasks` is each worktree's
@@ -389,6 +407,8 @@ fn generated(counts: &[usize], board: bool) -> Scenario {
                 deps: Vec::new(),
                 logs: BTreeMap::new(),
                 last_task_id: 0,
+                worktree_order: Vec::new(),
+                worktree_emoji: BTreeMap::new(),
             };
             for (w, name) in names.iter().enumerate() {
                 let i = base + w;
@@ -409,6 +429,7 @@ fn generated(counts: &[usize], board: bool) -> Scenario {
                     status,
                     cli: [CliKind::Claude, CliKind::Codex, CliKind::Antigravity][i % 3],
                     terminated,
+                    dispatch: true,
                 });
                 if status != WorktreeStatus::Available {
                     continue;
@@ -789,7 +810,7 @@ mod tests {
         let rendered = format!("{:#?}", Scenario::large());
         assert_eq!(
             fnv1a(rendered.as_bytes()),
-            0x46d0_852f_7dc1_aeba,
+            0xdaf4_94a6_6a04_0de2,
             "len {}",
             rendered.len()
         );

@@ -243,16 +243,79 @@ fn a_second_dispatch_of_a_sent_card_is_an_idempotent_noop() {
 }
 
 #[test]
-fn redispatching_a_card_reserved_elsewhere_is_refused() {
+fn a_pending_card_moves_lanes_but_a_sent_one_is_refused() {
     let (m, _) = mock("normal");
+    // #15 waits on @main (not sent): a drop on @bravo moves it there.
+    assert_eq!(task(&m, 15).assigned_to.as_deref(), Some("main"));
+    let out = block_on(m.dispatch_apply("bravo", 15)).unwrap();
+    assert_eq!(out.worktree.as_deref(), Some("bravo"));
+    assert_eq!(task(&m, 15).assigned_to.as_deref(), Some("bravo"));
+    // A sent card stays where it was sent.
     let mut rx = m.subscribe();
-    let msg = refusal(block_on(m.dispatch_apply("bravo", 15)));
-    assert_eq!(msg, "task #15 is already assigned to @main");
-    // Sent cards too.
     let msg = refusal(block_on(m.dispatch_apply("main", 17)));
     assert_eq!(msg, "task #17 is already assigned to @alpha");
-    assert_eq!(task(&m, 15).assigned_to.as_deref(), Some("main"));
     assert!(drain(&mut rx).is_empty(), "a refusal emits nothing");
+}
+
+#[test]
+fn a_one_click_dispatch_picks_the_shortest_queue_and_says_which() {
+    let (m, _) = mock("normal");
+    // No lane is free with nothing pending (@bravo has #16 waiting), so the shortest
+    // queue takes it: @alpha, which holds a sent card, so it waits there.
+    let out = block_on(m.dispatch_apply("", 18)).unwrap();
+    assert_eq!(out.worktree.as_deref(), Some("alpha"));
+    assert!(!out.dispatched);
+    assert_eq!(task(&m, 18).assigned_to.as_deref(), Some("alpha"));
+    assert_eq!(
+        m.action_log().last().unwrap().action,
+        Action::DispatchApply {
+            worktree: String::new(),
+            task_id: 18
+        }
+    );
+}
+
+#[test]
+fn a_one_click_dispatch_keeps_a_pending_card_on_its_lane() {
+    let (m, _) = mock("normal");
+    let out = block_on(m.dispatch_apply("", 15)).unwrap();
+    assert_eq!(out.worktree.as_deref(), Some("main"));
+    assert_eq!(task(&m, 15).assigned_to.as_deref(), Some("main"));
+}
+
+#[test]
+fn a_lane_outside_the_pool_takes_no_dispatch_and_is_never_picked() {
+    let (m, _) = mock("normal");
+    let key = board(&m).project;
+    block_on(m.set_worktree_dispatch(&key, "bravo", false)).unwrap();
+    assert!(!board(&m).pool.unwrap().contains(&"bravo".to_string()));
+    let msg = refusal(block_on(m.dispatch_apply("bravo", 18)));
+    assert_eq!(
+        msg,
+        "@bravo is not in the dispatch pool, so it takes no tasks; add it from its worktree menu"
+    );
+    let out = block_on(m.dispatch_apply("", 18)).unwrap();
+    assert_ne!(out.worktree.as_deref(), Some("bravo"));
+    // Back in.
+    block_on(m.set_worktree_dispatch(&key, "bravo", true)).unwrap();
+    assert!(board(&m).pool.unwrap().contains(&"bravo".to_string()));
+}
+
+#[test]
+fn backlog_and_reopen_move_a_card_off_and_back_onto_the_board() {
+    let (m, _) = mock("normal");
+    block_on(m.task_backlog(15)).unwrap();
+    let b = board(&m);
+    assert!(b.tasks.iter().all(|t| t.id != 15), "off the board");
+    let held = b.backlog.iter().find(|t| t.id == 15).unwrap();
+    assert_eq!(held.status, TaskStatus::Backlog);
+    assert_eq!(held.assigned_to, None, "off its lane");
+    // Never dispatched, never auto-picked.
+    assert!(refusal(block_on(m.dispatch_apply("", 15))).contains("backlog"));
+    block_on(m.task_reopen(15)).unwrap();
+    assert_eq!(task(&m, 15).status, TaskStatus::Open);
+    // Already open and unassigned: nothing to do.
+    block_on(m.task_reopen(15)).unwrap();
 }
 
 #[test]

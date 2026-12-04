@@ -673,14 +673,19 @@ fn a_live_create_for_an_agent_puts_its_folder_first_on_the_pane_path() {
         [
             "KEITORA_PANE=1",
             r"KEITORA_BIN=C:\Users\x\bin\keitora.exe",
+            "KEITORA_AGENT=1",
             &want_path
         ]
     );
-    // A plain shell keeps the server's PATH; a caller's PATH is never taken.
+    // A plain shell keeps the server's PATH and isn't marked as an agent's; a caller's PATH
+    // is never taken.
     r.server
         .create(Path::new(LANE), &real_pane_vars(), None)
         .unwrap();
-    assert!(r.created_env().iter().all(|kv| !kv.starts_with("PATH=")));
+    assert!(r
+        .created_env()
+        .iter()
+        .all(|kv| !kv.starts_with("PATH=") && !kv.starts_with("KEITORA_AGENT=")));
     let mut with_path = real_pane_vars();
     with_path.push(("PATH".into(), r"D:\evil".into()));
     assert!(is_refused(r.server.create(
@@ -688,6 +693,24 @@ fn a_live_create_for_an_agent_puts_its_folder_first_on_the_pane_path() {
         &with_path,
         Some(&exe)
     )));
+}
+
+#[test]
+fn only_the_server_marks_a_pane_as_an_agent_s() {
+    let r = rig();
+    let exe = r.tool("claude.exe");
+    // A caller that sets the marker itself is refused, agent or not: the pane env is the
+    // home's variables alone, and the server adds the marker to an agent's pane.
+    let mut marked = real_pane_vars();
+    marked.push(("KEITORA_AGENT".into(), "1".into()));
+    for agent in [Some(exe.as_path()), None] {
+        assert!(is_refused(r.server.create(Path::new(LANE), &marked, agent)));
+    }
+    r.server
+        .create(Path::new(LANE), &real_pane_vars(), Some(&exe))
+        .unwrap();
+    assert!(r.created_env().contains(&"KEITORA_AGENT=1".to_string()));
+    assert_eq!(AGENT_MARKER, (keitora_tasks::AGENT_ENV, "1"));
 }
 
 #[test]

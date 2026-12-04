@@ -1,6 +1,8 @@
 //! A registered project as the UI lists it.
 
-use keitora_tasks::{ProjectConfig, UserConfig};
+use std::collections::BTreeMap;
+
+use keitora_tasks::{ProjectConfig, ProjectRef, UserConfig};
 use serde::Serialize;
 
 /// The data shape returned to the UI for a registered project. Deliberately not
@@ -24,6 +26,10 @@ pub struct ProjectSummary {
     pub worktrees: Vec<String>,
     /// Backend kind string from `[tasks] backend` (e.g. `"sqlite"`, `"github"`).
     pub backend: String,
+    /// The rail's custom worktree order (registry `worktree_order`); empty when unset.
+    pub worktree_order: Vec<String>,
+    /// Each worktree's emoji, by worktree name (registry `worktree_emoji`).
+    pub worktree_emoji: BTreeMap<String, String>,
 }
 
 /// Build a `ProjectSummary` from a resolved `ProjectConfig`. The registry name is
@@ -38,7 +44,17 @@ pub fn project_summary(pc: &ProjectConfig, active: bool) -> ProjectSummary {
         db_path: pc.tasks.db_path.display().to_string(),
         worktrees: pc.worktrees(),
         backend: pc.tasks.backend.clone(),
+        worktree_order: Vec::new(),
+        worktree_emoji: BTreeMap::new(),
     }
+}
+
+/// `summary` with the rail's per-machine worktree order and emoji from registry entry
+/// `pref`.
+pub fn with_rail_prefs(mut summary: ProjectSummary, pref: &ProjectRef) -> ProjectSummary {
+    summary.worktree_order = pref.worktree_order.clone();
+    summary.worktree_emoji = pref.worktree_emoji.clone();
+    summary
 }
 
 /// The active project, or `None` when none is configured. `None` (not an error)
@@ -69,7 +85,8 @@ pub fn project_summaries(user_cfg: &UserConfig) -> Vec<ProjectSummary> {
             Ok(pc) => pc,
             Err(_) => continue,
         };
-        let mut summary = project_summary(&pc, name == active_name);
+        let pref = &user_cfg.projects[&name];
+        let mut summary = with_rail_prefs(project_summary(&pc, name == active_name), pref);
         // Prefer the registry key as the display name (it is what set_active uses);
         // `resolved_name` keeps the session namespace.
         summary.name = name;
@@ -219,6 +236,8 @@ mod tests {
                 "name",
                 "resolved_name",
                 "root",
+                "worktree_emoji",
+                "worktree_order",
                 "worktrees"
             ]
         );

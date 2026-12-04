@@ -120,6 +120,7 @@ pub(crate) fn snapshot(
             available: found,
             auto_check_updates: user.updates.auto_check(),
             agent_update_check_hours: user.updates.agent_check_hours(),
+            dispatch_workflow: user.fork.dispatch_workflow(),
         },
     })
 }
@@ -224,6 +225,19 @@ pub(crate) fn skip_permissions(s: &State, cli: CliKind, enabled: bool) -> Result
         rules::apply_skip_permissions(user, cli, enabled);
         Ok(())
     })
+}
+
+/// Persist the user-level `[fork] dispatch_workflow` switch. Every dispatch, pump and
+/// board read loads the registry afresh, so it applies at once; the rail and the board are
+/// told, to show or hide the workflow's controls.
+pub(crate) fn dispatch_workflow(s: &State, enabled: bool) -> Result<(), BackendError> {
+    change_registry(s, |user| {
+        user.fork.dispatch_workflow = Some(enabled);
+        Ok(())
+    })?;
+    keitora_core::projects::registry::emit_worktrees_changed(s);
+    s.send(Event::TasksChanged);
+    Ok(())
 }
 
 /// Write the active project's effective settings to its committed `keitora.toml`: surgically

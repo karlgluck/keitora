@@ -25,12 +25,15 @@ mod live_guard;
 mod local_store;
 mod migration;
 mod model;
+pub mod park;
 pub mod path_key;
+pub mod pr_status;
 mod registration;
 mod registry_lossless;
 pub mod rules;
 mod sqlite_backend;
 pub mod status_store;
+pub mod sticky_notes;
 #[cfg(any(test, feature = "live-path-guard"))]
 pub mod test_env;
 pub mod transcript;
@@ -48,20 +51,21 @@ pub use config::unix_spawn_path;
 pub use config::{
     agy_state_dir, bundled_cli, canonical_key, classify_worktree, compare_versions_desc,
     config_path, current_worktree, current_worktree_in, discover_cli, discover_cli_cached,
-    effective_config, find_on_windows_path, git_toplevel, herdr_bin_candidates, herdr_on_path,
-    herdr_release_exes_in, herdr_release_paths, herdr_release_paths_in,
-    herdr_release_paths_with_home, herdr_releases_dir_with_home, herdr_well_known_paths,
-    invalidate_discovery_misses, is_executable_file, is_safe_session_id, keitora_in_path,
-    keitora_on_path, keitora_on_path_fresh, login_path, managed_keitora_bin_dir, mirror_file,
-    mirror_is_stale, project_provider, project_provider_mut, quick_project_name, resolve,
-    resolve_active, resolve_autonomy, resolve_cli, resolve_keitora_path, resolve_provider_path,
+    dispatch_pool_default, effective_config, find_on_windows_path, git_toplevel,
+    herdr_bin_candidates, herdr_on_path, herdr_release_exes_in, herdr_release_paths,
+    herdr_release_paths_in, herdr_release_paths_with_home, herdr_releases_dir_with_home,
+    herdr_well_known_paths, in_agent_session, invalidate_discovery_misses, is_executable_file,
+    is_safe_session_id, is_valid_worktree_emoji, keitora_in_path, keitora_on_path,
+    keitora_on_path_fresh, login_path, managed_keitora_bin_dir, mirror_file, mirror_is_stale,
+    project_provider, project_provider_mut, quick_project_name, resolve, resolve_active,
+    resolve_autonomy, resolve_cli, resolve_keitora_path, resolve_provider_path,
     resolve_skip_permissions, same_file_name, short_path, sort_versions_desc, stamp_from_registry,
     strip_extended_prefix_str, unreserved_project_name, user_config_path, user_provider,
     user_provider_mut, write_atomic, CliConfig, CliKind, Config, DiffBase, DispatchConfig,
-    FieldIntent, HerdrPtyConfig, ProjectConfig, ProjectMeta, ProjectRef, ProjectSettingsPatch,
-    ProviderConfig, ProviderIds, ProviderSpec, PtyConfig, RecoveryConfig, ResolveError, TaskConfig,
-    UpdatesConfig, UserConfig, WorktreeEntry, CLI_COUNT, CONFIG_HOME_ENV, DISCOVER_NONE_TTL,
-    RESERVED_PROJECT_NAME,
+    FieldIntent, ForkConfig, HerdrPtyConfig, ProjectConfig, ProjectMeta, ProjectRef,
+    ProjectSettingsPatch, ProviderConfig, ProviderIds, ProviderSpec, PtyConfig, RecoveryConfig,
+    ResolveError, TaskConfig, UpdatesConfig, UserConfig, WorktreeEntry, AGENT_ENV, CLI_COUNT,
+    CONFIG_HOME_ENV, DISCOVER_NONE_TTL, RESERVED_PROJECT_NAME,
 };
 /// Every `~` path the resolver expanded in this process (test builds only).
 #[cfg(any(test, feature = "live-path-guard"))]
@@ -78,9 +82,9 @@ pub use discovery::{
     set_project_worktrees_at, set_registered_worktrees_at,
 };
 pub use drive::{
-    truncate_bytes, truncate_chars, Baseline, Delivery, Drive, DriveBind, DrivePrompt,
-    DriveRequest, DriveTurn, NewDrivePrompt, NewDriveTurn, PromptDecision, SessionReply,
-    DRIVE_CONFIRM_MAX_AGE_SECS, DRIVE_DDL, DRIVE_DEFAULT_ESCALATE_AFTER_S,
+    qualify_worktree, split_qualified, truncate_bytes, truncate_chars, Baseline, Delivery, Drive,
+    DriveBind, DrivePrompt, DriveRequest, DriveTurn, NewDrivePrompt, NewDriveTurn, PromptDecision,
+    SessionReply, DRIVE_CONFIRM_MAX_AGE_SECS, DRIVE_DDL, DRIVE_DEFAULT_ESCALATE_AFTER_S,
     DRIVE_ESCALATE_AFTER_MAX_S, DRIVE_ESCALATE_AFTER_MIN_S, DRIVE_HOOK_TIMEOUT_S,
     DRIVE_PERMISSION_INPUT_MAX, DRIVE_PROMPT_KINDS, DRIVE_PROMPT_STALE_SLACK_S,
     DRIVE_PROMPT_STATUSES, DRIVE_QUESTION_INPUT_MAX, DRIVE_READ_LINES_DEFAULT,
@@ -99,8 +103,8 @@ pub use migration::{find_legacy_config, legacy_migration_paths, migrate_legacy};
 pub use model::{
     ActiveTask, DepNode, DispatchLogEntry, DispatchRequest, ListFilter, LogEntry, ResolvedWorktree,
     Task, TaskUpdate, TaskWithDeps, WorktreeCandidate, WorktreeSession, WorktreeStatus,
-    DISPATCH_REQUEST_OUTCOMES, DISPATCH_REQUEST_STATUSES, PRIORITIES, SESSION_STATES, STATUSES,
-    TASK_DETAIL_LOG_LIMIT,
+    DISPATCH_REQUEST_OUTCOMES, DISPATCH_REQUEST_STATUSES, PENDING, PRIORITIES, SESSION_STATES,
+    STATUSES, TASK_DETAIL_LOG_LIMIT,
 };
 pub use registration::{register_checked, registered_name, registration_for, Registration};
 pub use registry_lossless::{
@@ -144,6 +148,11 @@ pub(crate) fn row_to_dispatch_log_entry(row: &Row) -> rusqlite::Result<DispatchL
     })
 }
 
+/// A nullable text column with `''` read as unset (a cleared `pending` is stored empty).
+fn non_empty(v: Option<String>) -> Option<String> {
+    v.filter(|s| !s.is_empty())
+}
+
 pub(crate) fn row_to_task(row: &Row) -> rusqlite::Result<Task> {
     let tags_str: String = row.get("tags")?;
     let tags: Vec<String> = serde_json::from_str(&tags_str).unwrap_or_default();
@@ -158,6 +167,8 @@ pub(crate) fn row_to_task(row: &Row) -> rusqlite::Result<Task> {
         tags,
         branch: row.get("branch")?,
         pr_url: row.get("pr_url")?,
+        pending: non_empty(row.get("pending")?),
+        last_worktree: non_empty(row.get("last_worktree")?),
         created_at: row.get("created_at")?,
         updated_at: row.get("updated_at")?,
     })

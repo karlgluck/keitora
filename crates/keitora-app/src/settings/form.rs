@@ -85,6 +85,10 @@ pub struct ProjectFields {
 pub struct UserFields {
     pub default_cli: CliKind,
     pub saving: bool,
+    /// `[fork] dispatch_workflow`, as last saved (or read).
+    pub dispatch_workflow: bool,
+    /// Its set is in flight: clicks wait for it.
+    pub setting_workflow: bool,
     /// The registered project whose Remove asks Confirm / Cancel.
     pub confirm_remove: Option<String>,
     pub active: Entity<ProjectSelect>,
@@ -242,6 +246,8 @@ impl SettingsForm {
             user: UserFields {
                 default_cli: CliKind::Claude,
                 saving: false,
+                dispatch_workflow: true,
+                setting_workflow: false,
                 confirm_remove: None,
                 active,
             },
@@ -443,6 +449,7 @@ impl SettingsForm {
             set_value(&input, &seed.user_path, window, cx);
         }
         self.user.default_cli = s.user.default_cli;
+        self.user.dispatch_workflow = s.user.dispatch_workflow;
         self.user.confirm_remove = None;
         // The first seed is what the running sessions use; a re-seed keeps the prompt.
         if self.autonomy_baseline.is_none() {
@@ -622,6 +629,38 @@ impl SettingsForm {
             });
         })
         .detach();
+    }
+
+    /// The fork's dispatch workflow switch: persisted at once, and applied at once (the rail
+    /// and the board re-read on the backend's events). A click while its set is in flight
+    /// is ignored; a failed set keeps the old value and toasts.
+    pub fn toggle_dispatch_workflow(&mut self, cx: &mut Context<Self>) {
+        if self.snapshot().is_none() || self.user.setting_workflow {
+            return;
+        }
+        let next = !self.user.dispatch_workflow;
+        self.user.setting_workflow = true;
+        let set = self.keitora.settings.set_dispatch_workflow(next);
+        cx.spawn(async move |this, cx| {
+            let ok = match set.await {
+                Ok(()) => true,
+                Err(e) => {
+                    cx.update(|cx| {
+                        toast::failure(cx, Some("Could not save setting"), &e);
+                    });
+                    false
+                }
+            };
+            let _ = this.update(cx, |f, cx| {
+                f.user.setting_workflow = false;
+                if ok {
+                    f.user.dispatch_workflow = next;
+                }
+                cx.notify();
+            });
+        })
+        .detach();
+        cx.notify();
     }
 
     /// The restart prompt's `Restart daemon`: the rail's restart (its pending state and

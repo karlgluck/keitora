@@ -101,6 +101,14 @@ impl Rig {
         self.act(cx, |w, cx| w.click(id, cx));
     }
 
+    /// Open or close a group, as its project menu's Collapse or Expand does (a header
+    /// click shows the board instead).
+    fn toggle(&self, cx: &mut TestAppContext, key: &str) {
+        self.rail.update(cx, |v, cx| v.toggle_group(key, cx));
+        cx.run_until_parked();
+        self.win(cx, |_, _| ());
+    }
+
     fn right_click(&self, cx: &mut TestAppContext, id: impl Into<gpui::ElementId>) {
         let id = id.into();
         self.act(cx, |w, cx| w.right_click(id, cx));
@@ -909,8 +917,8 @@ fn collapse_toggles_and_persists_to_the_state_file(cx: &mut TestAppContext) {
         Some(vec!["my-game".into()])
     );
 
-    // Open another group from its header.
-    r.click(cx, ids::group_head("shared-tools"));
+    // Open another group (its menu's Expand).
+    r.toggle(cx, "shared-tools");
     assert_eq!(r.expanded(cx), ["my-game", "shared-tools"]);
     assert!(r.exists(cx, ids::lane("shared-tools", "main")));
     let p = r.props_of(cx, "shared-tools");
@@ -924,7 +932,7 @@ fn collapse_toggles_and_persists_to_the_state_file(cx: &mut TestAppContext) {
     );
 
     // Close the active one: its lanes go, and only the other stays stored.
-    r.click(cx, ids::group_head("my-game"));
+    r.toggle(cx, "my-game");
     assert!(!r.exists(cx, ids::lane("my-game", "main")));
     assert_eq!(
         StateFile::at(dir.file()).load(),
@@ -941,7 +949,7 @@ fn collapse_toggles_and_persists_to_the_state_file(cx: &mut TestAppContext) {
 fn an_active_project_change_opens_its_group(cx: &mut TestAppContext) {
     let r = open(cx, "normal");
     // Collapse everything, then switch project from a lane of a collapsed group.
-    r.click(cx, ids::group_head("my-game"));
+    r.toggle(cx, "my-game");
     assert!(r.expanded(cx).is_empty());
     r.mock.clear_log();
     r.rail.update(cx, |v, cx| {
@@ -1189,6 +1197,37 @@ fn a_refused_folder_shows_why_and_can_be_retried(cx: &mut TestAppContext) {
 }
 
 #[gpui::test]
+fn a_folder_without_git_can_be_initialized_and_added(cx: &mut TestAppContext) {
+    let r = open(cx, "normal");
+    // Only a no-.git refusal offers git init.
+    r.add_project(cx, Some("D:/repos/nowhere"));
+    r.click(cx, ids::ADD_PROJECT_CHOOSE);
+    assert!(r.exists(cx, ids::ADD_PROJECT_ERROR));
+    assert!(!r.exists(cx, ids::ADD_PROJECT_GIT_INIT));
+    r.click(cx, ids::ADD_PROJECT_CANCEL);
+    r.add_project(cx, Some(PLAIN_DIR));
+    r.click(cx, ids::ADD_PROJECT_CHOOSE);
+    assert!(r.shows(cx, add::GIT_INIT));
+    r.mock.clear_log();
+    r.click(cx, ids::ADD_PROJECT_GIT_INIT);
+    assert_eq!(
+        r.actions()[..2],
+        [
+            Action::GitInitFolder {
+                path: PLAIN_DIR.into()
+            },
+            Action::OnboardProject {
+                path: PLAIN_DIR.into()
+            },
+        ]
+    );
+    // On to the worktree picker, as for any repository.
+    assert!(!r.exists(cx, ids::ADD_PROJECT_ERROR));
+    assert!(r.exists(cx, ids::PICKER));
+    assert!(r.props(cx).iter().any(|p| p.group.key == "scratch"));
+}
+
+#[gpui::test]
 fn a_cancelled_folder_prompt_stays_on_the_entry_step(cx: &mut TestAppContext) {
     let r = open(cx, "normal");
     r.mock.clear_log();
@@ -1323,7 +1362,7 @@ fn the_picker_reads_discovering_while_it_waits(cx: &mut TestAppContext) {
 fn the_worktree_menu_lists_each_lane_states_entries(cx: &mut TestAppContext) {
     let r = open(cx, "normal");
 
-    // A live Claude lane: restart, fresh, the moves (Antigravity isn't installed),
+    // A live Claude lane: restart, fresh, the moves (Antigravity isn't installed), park,
     // terminate.
     r.right_click(cx, ids::lane("my-game", "main"));
     assert!(r.exists(cx, ids::POPUP_MENU), "the menu opens");
@@ -1332,7 +1371,13 @@ fn the_worktree_menu_lists_each_lane_states_entries(cx: &mut TestAppContext) {
         ("Start fresh conversation", true),
         ("Transfer to Codex", true),
         ("Switch to Antigravity", false),
+        ("Park", true),
         ("Terminate session", true),
+        // Every lane can open its folder or a terminal there.
+        ("Open folder", true),
+        ("Open terminal here", true),
+        // The active project's lanes end with the dispatch pool toggle.
+        ("✓ Accept dispatched tasks", true),
     ]);
     assert_eq!(r.menu_rows(cx), main);
     let painted = r.painted_texts(cx);
@@ -1346,23 +1391,39 @@ fn the_worktree_menu_lists_each_lane_states_entries(cx: &mut TestAppContext) {
     r.right_click(cx, ids::lane("my-game", "alpha"));
     let rows = r.menu_rows(cx);
     assert_eq!(rows[2].0, "Transfer to Claude");
-    let tail: Vec<&str> = rows[rows.len() - 3..]
+    let tail: Vec<&str> = rows[rows.len() - 6..]
         .iter()
         .map(|(l, _)| l.as_str())
         .collect();
-    assert_eq!(tail, ["Take over", "Pause driver", "Release"]);
+    assert_eq!(
+        tail,
+        [
+            "Take over",
+            "Pause driver",
+            "Release",
+            "Open folder",
+            "Open terminal here",
+            "✓ Accept dispatched tasks"
+        ]
+    );
     r.press(cx, "escape");
 
     // A terminated lane can only launch.
     r.right_click(cx, ids::lane("my-game", "charlie"));
     assert_eq!(
         r.menu_rows(cx),
-        s(&[("Launch", true), ("Launch fresh", true)])
+        s(&[
+            ("Launch", true),
+            ("Launch fresh", true),
+            ("Open folder", true),
+            ("Open terminal here", true),
+            ("✓ Accept dispatched tasks", true)
+        ])
     );
     r.press(cx, "escape");
 
     // An inactive project's lane leads with a heading and Focus.
-    r.click(cx, ids::group_head("proj"));
+    r.toggle(cx, "proj");
     r.right_click(cx, ids::lane("proj", "bravo"));
     let rows = r.menu_rows(cx);
     assert_eq!(
@@ -1380,6 +1441,122 @@ fn the_worktree_menu_lists_each_lane_states_entries(cx: &mut TestAppContext) {
     r.right_click(cx, ids::lane("proj", "charlie"));
     assert!(!r.exists(cx, ids::POPUP_MENU));
     assert_eq!(r.read(cx, |v| v.last_menu().cloned()), before);
+}
+
+/// The worktree menu's open entries act on another project's lane in place: no switch,
+/// the backend resolves the directory by registry key.
+#[gpui::test]
+fn the_worktree_menu_opens_a_folder_or_terminal_without_switching(cx: &mut TestAppContext) {
+    use crate::board::lane_state::WorktreeMenuItem;
+    use crate::rail::OpenTarget;
+    let r = open(cx, "normal");
+    r.mock.clear_log();
+    for target in [OpenTarget::Folder, OpenTarget::Shell] {
+        cx.update(|cx| {
+            r.rail.update(cx, |v, cx| {
+                v.pick_lane_item("proj", "bravo", WorktreeMenuItem::Open(target), cx)
+            })
+        });
+        cx.run_until_parked();
+    }
+    assert_eq!(
+        r.actions(),
+        [
+            Action::OpenWorktreeFolder {
+                project: "proj".into(),
+                worktree: "bravo".into()
+            },
+            Action::OpenWorktreeShell {
+                project: "proj".into(),
+                worktree: "bravo".into()
+            },
+        ]
+    );
+}
+
+/// With the fork's dispatch workflow off there is no pool: the worktree menu offers no
+/// "Accept dispatched tasks", and turned back on it does again.
+#[gpui::test]
+fn the_pool_toggle_is_gone_while_the_dispatch_workflow_is_off(cx: &mut TestAppContext) {
+    use keitora_surfaces::Settings as _;
+    let r = open(cx, "normal");
+    let has_toggle = |cx: &mut TestAppContext| {
+        r.right_click(cx, ids::lane("my-game", "main"));
+        let rows = r.menu_rows(cx);
+        r.press(cx, "escape");
+        rows.iter()
+            .any(|(l, _)| l.ends_with("Accept dispatched tasks"))
+    };
+    assert!(has_toggle(cx));
+    block_on(r.mock.set_dispatch_workflow(false)).unwrap();
+    cx.run_until_parked();
+    assert!(!has_toggle(cx), "off: no pool");
+    block_on(r.mock.set_dispatch_workflow(true)).unwrap();
+    cx.run_until_parked();
+    assert!(has_toggle(cx), "on again");
+}
+
+/// The worktree menu's pool toggle takes the lane out of the dispatch pool, says so, and
+/// shows unchecked the next time.
+#[gpui::test]
+fn the_dispatch_pool_toggle_takes_a_lane_out_and_back(cx: &mut TestAppContext) {
+    let r = open(cx, "normal");
+    r.mock.clear_log();
+    cx.update(|cx| {
+        r.rail.update(cx, |v, cx| {
+            v.pick_lane_item(
+                "my-game",
+                "bravo",
+                crate::board::lane_state::WorktreeMenuItem::DispatchPool(true),
+                cx,
+            )
+        })
+    });
+    cx.run_until_parked();
+    assert_eq!(
+        r.actions(),
+        [Action::SetWorktreeDispatch {
+            key: "my-game".into(),
+            worktree: "bravo".into(),
+            dispatch: false
+        }]
+    );
+    let shown = cx
+        .read(|cx| crate::toast::shown(cx, crate::toast::Region::Notices))
+        .expect("a toast");
+    assert_eq!(shown.body, "@bravo no longer accepts dispatched tasks");
+    r.right_click(cx, ids::lane("my-game", "bravo"));
+    let rows = r.menu_rows(cx);
+    assert_eq!(
+        rows.last(),
+        Some(&("Accept dispatched tasks".to_string(), true))
+    );
+}
+
+/// The worktree menu's Park types `/park` into the session at once, with no confirm.
+#[gpui::test]
+fn park_types_into_the_lanes_session(cx: &mut TestAppContext) {
+    let r = open(cx, "normal");
+    r.mock.clear_log();
+    cx.update(|cx| {
+        r.rail.update(cx, |v, cx| {
+            v.pick_lane_item(
+                "my-game",
+                "main",
+                crate::board::lane_state::WorktreeMenuItem::Park,
+                cx,
+            )
+        })
+    });
+    cx.run_until_parked();
+    assert!(!r.exists(cx, ids::CONFIRM_OK), "nothing to confirm");
+    assert_eq!(
+        r.actions(),
+        [Action::SessionPark {
+            project: "my-game".into(),
+            worktree: "main".into(),
+        }]
+    );
 }
 
 #[gpui::test]
@@ -1801,8 +1978,10 @@ fn the_project_menu_opens_from_the_more_button_and_returns_focus(cx: &mut TestAp
         r.menu_rows(cx),
         s(&[
             ("# shared-tools", false),
+            ("New task…", true),
             ("New worktree…", true),
             (reveal, true),
+            ("Expand", true),
             ("Collapse others", true),
             ("Expand all", true),
             ("Remove project…", true),
@@ -1822,6 +2001,14 @@ fn the_project_menu_opens_from_the_more_button_and_returns_focus(cx: &mut TestAp
     assert!(!cx.read(|cx| group.read(cx).more_menu_open()));
     let focus = cx.read(|cx| group.read(cx).more_focus().clone());
     r.win(cx, |w, _| assert!(focus.is_focused(w)));
+
+    // Expand, then Collapse, from the button.
+    r.click(cx, ids::group_more("shared-tools"));
+    r.click(cx, crate::menu::item_id("Expand"));
+    assert_eq!(r.expanded(cx), ["my-game", "shared-tools"]);
+    r.click(cx, ids::group_more("shared-tools"));
+    r.click(cx, crate::menu::item_id("Collapse"));
+    assert_eq!(r.expanded(cx), ["my-game"]);
 
     // Collapse others, from the button.
     r.click(cx, ids::group_more("shared-tools"));
@@ -1849,7 +2036,7 @@ fn the_project_menu_opens_from_the_more_button_and_returns_focus(cx: &mut TestAp
 #[gpui::test]
 fn project_menu_actions_reach_the_mock(cx: &mut TestAppContext) {
     let r = open(cx, "normal");
-    r.click(cx, ids::group_head("proj"));
+    r.toggle(cx, "proj");
     r.mock.clear_log();
 
     r.click(cx, ids::group_more("proj"));
@@ -1900,7 +2087,7 @@ fn project_menu_actions_reach_the_mock(cx: &mut TestAppContext) {
 #[gpui::test]
 fn a_declined_removal_removes_nothing(cx: &mut TestAppContext) {
     let r = open(cx, "normal");
-    r.click(cx, ids::group_head("proj"));
+    r.toggle(cx, "proj");
     r.mock.clear_log();
     for decline in [
         |r: &Rig, cx: &mut TestAppContext| r.click(cx, ids::CONFIRM_CANCEL),
@@ -1978,7 +2165,7 @@ fn lane_clicks_select_and_lane_buttons_reach_the_mock(cx: &mut TestAppContext) {
 fn selecting_another_projects_lane_switches_then_selects_once_ready(cx: &mut TestAppContext) {
     let r = open(cx, "normal");
     r.mock.set_cold_ticks(2);
-    r.click(cx, ids::group_head("shared-tools"));
+    r.toggle(cx, "shared-tools");
     r.mock.clear_log();
 
     r.click(cx, ids::lane("shared-tools", "alpha"));
@@ -2008,7 +2195,7 @@ fn selecting_another_projects_lane_switches_then_selects_once_ready(cx: &mut Tes
 fn an_inactive_lanes_menu_action_runs_after_the_switch(cx: &mut TestAppContext) {
     let r = open(cx, "normal");
     r.mock.set_cold_ticks(2);
-    r.click(cx, ids::group_head("proj"));
+    r.toggle(cx, "proj");
     r.mock.clear_log();
 
     // Heading, Focus, then Restart session: two downs.
@@ -2044,7 +2231,7 @@ fn an_inactive_lanes_menu_action_runs_after_the_switch(cx: &mut TestAppContext) 
 
     // A failed switch drops the pending focus.
     r.mock.fail_next(keitora_demo::ActionKind::SetActiveProject);
-    r.click(cx, ids::group_head("other-proj"));
+    r.toggle(cx, "other-proj");
     r.click(cx, ids::lane("other-proj", "main"));
     assert!(r.read(cx, |v| v.store().ui.pending.is_none()));
     assert!(notice(cx).is_some_and(|t| t.kind == ToastKind::Error));
@@ -2073,7 +2260,7 @@ fn holding_ctrl_shows_lane_numbers_and_ctrl_n_selects(cx: &mut TestAppContext) {
     for lane in ["main", "alpha", "bravo", "charlie"] {
         assert!(r.exists(cx, hint(lane)), "{lane}");
     }
-    r.click(cx, ids::group_head("proj"));
+    r.toggle(cx, "proj");
     assert!(!r.exists(cx, ids::lane_hint("proj", "main")));
     let badge = r.win(cx, |w, _| w.find(hint("alpha")).bounds());
     let block = r.win(cx, |w, _| w.find(ids::lane("my-game", "alpha")).bounds());
@@ -2877,8 +3064,8 @@ fn the_open_group_under_the_top_pins_its_header_there(cx: &mut TestAppContext) {
         "{head:?} at {view_top:?}"
     );
     assert!(keys[1..].iter().all(|k| r.pin(cx, k).is_none()));
-    // A click on the pinned header still toggles its group, which unpins it.
-    r.click(cx, ids::group_head(&first));
+    // Collapsing the pinned header's group unpins it.
+    r.toggle(cx, &first);
     assert!(!r.expanded(cx).contains(&first));
     assert_eq!(r.pin(cx, &first), None);
 }
@@ -2938,17 +3125,45 @@ fn scrolling_past_the_bottom_holds_a_pinned_header_still(cx: &mut TestAppContext
 }
 
 #[gpui::test]
-fn every_header_tile_carries_its_chevron(cx: &mut TestAppContext) {
+fn a_header_click_shows_the_projects_board_switching_first(cx: &mut TestAppContext) {
     let r = open(cx, "normal");
-    for key in r.keys(cx) {
-        assert!(r.exists(cx, ids::group_chevron(&key)), "{key}");
+    let shown = Rc::new(RefCell::new(Vec::new()));
+    let sink = shown.clone();
+    let _sub = cx.update(|cx| {
+        cx.subscribe(&r.rail, move |_, ev: &RailEvent, _| {
+            if let RailEvent::ShowBoard { key } = ev {
+                sink.borrow_mut().push(key.clone());
+            }
+        })
+    });
+    // Another project: a quiet switch, then its board once the switch lands.
+    r.mock.set_cold_ticks(2);
+    r.mock.clear_log();
+    let before = r.expanded(cx);
+    r.click(cx, ids::group_head("proj"));
+    assert_eq!(
+        r.actions(),
+        [Action::SetActiveProject { key: "proj".into() }]
+    );
+    assert!(
+        shown.borrow().is_empty(),
+        "nothing until the project is ready"
+    );
+    for _ in 0..2 {
+        r.mock.tick();
+        cx.run_until_parked();
     }
-    // Closing a group keeps its chevron (it turns back to pointing right).
-    let first = r.keys(cx)[0].clone();
-    let open_before = r.expanded(cx).contains(&first);
-    r.click(cx, ids::group_head(&first));
-    assert_ne!(r.expanded(cx).contains(&first), open_before);
-    assert!(r.exists(cx, ids::group_chevron(&first)));
+    assert_eq!(*shown.borrow(), ["proj"]);
+    assert!(r.props_of(cx, "proj").group.is_active);
+    assert!(notice(cx).is_none(), "the switch is quiet");
+    // The click itself never closes a group.
+    assert!(before.iter().all(|k| r.expanded(cx).contains(k)));
+
+    // The active project: its board, with no switch.
+    r.mock.clear_log();
+    r.click(cx, ids::group_head("proj"));
+    assert!(r.actions().is_empty());
+    assert_eq!(*shown.borrow(), ["proj", "proj"]);
 }
 
 // ── Revealing the selected lane ──────────────────────────────────────────────
@@ -3412,9 +3627,11 @@ fn menu_items_are_named(cx: &mut TestAppContext) {
         rows,
         [
             (Role::Heading, "SHARED-TOOLS".to_string()),
+            item("New task…"),
             item("New worktree…"),
             item(reveal),
             (Role::Splitter, String::new()),
+            item("Expand"),
             item("Collapse others"),
             item("Expand all"),
             (Role::Splitter, String::new()),
@@ -3473,7 +3690,8 @@ fn rail_controls_have_roles_names_and_states(cx: &mut TestAppContext) {
         toggle.label(),
         Some(group_aria_label(k, &p.group.summary_stats).as_str())
     );
-    assert_eq!(toggle.expanded(), Some(true));
+    // It shows the board rather than opening the group, so it states no expanded state.
+    assert_eq!(toggle.expanded(), None);
     assert_eq!(toggle.selected(), Some(p.group.is_active));
     for (id, name) in [
         (ids::group_grip(k), labels::reorder(k)),
@@ -3575,8 +3793,11 @@ impl Rig {
     fn stops(&self, cx: &mut TestAppContext) -> Vec<(String, gpui_kit::FocusHandle)> {
         cx.read(|cx| {
             let rail = self.rail.read(cx);
-            let (add, dock) = rail.chrome_focus(cx);
-            let mut out = vec![("add-project".to_string(), add)];
+            let ([view, add], dock) = rail.chrome_focus(cx);
+            let mut out = vec![
+                ("view-menu".to_string(), view),
+                ("add-project".to_string(), add),
+            ];
             for p in rail.store().props() {
                 let k = &p.group.key;
                 let g = rail.group(k).unwrap().read(cx);
@@ -3637,11 +3858,7 @@ fn tab_walks_the_rail_in_reading_order(cx: &mut TestAppContext) {
     }
     assert_eq!(got, want);
     r.press(cx, "tab");
-    assert_eq!(
-        r.focused_stop(cx).as_deref(),
-        Some("add-project"),
-        "it wraps"
-    );
+    assert_eq!(r.focused_stop(cx).as_deref(), Some("view-menu"), "it wraps");
     r.press(cx, "shift-tab");
     assert_eq!(
         r.focused_stop(cx).as_deref(),
@@ -3730,7 +3947,7 @@ fn a_vanished_lane_button_hands_the_keyboard_to_its_toggle(cx: &mut TestAppConte
     });
     r.act(cx, |w, cx| w.focus(&folder, cx));
     assert!(r.win(cx, |w, _| folder.is_focused(w)));
-    r.click(cx, ids::group_toggle(&k)); // collapses it: the lane buttons go
+    r.toggle(cx, &k); // collapses it: the lane buttons go
     assert!(!r.props_of(cx, &k).expanded);
     assert!(
         r.win(cx, |w, _| toggle.is_focused(w)),
@@ -3942,7 +4159,7 @@ fn the_focused_stop_is_named_and_a_lane_button_is_its_toggle(cx: &mut TestAppCon
         key: k.clone(),
         part,
     };
-    let (add, dock) = cx.read(|cx| r.rail.read(cx).chrome_focus(cx));
+    let ([view, add], dock) = cx.read(|cx| r.rail.read(cx).chrome_focus(cx));
     let (header, folder) = cx.read(|cx| {
         let g = r.rail.read(cx).group(&k).unwrap().read(cx);
         (
@@ -3955,6 +4172,8 @@ fn the_focused_stop_is_named_and_a_lane_button_is_its_toggle(cx: &mut TestAppCon
     assert_eq!(r.rail_stop(cx), None, "the rail itself is no stop");
     r.focus_handle(cx, &add);
     assert_eq!(r.rail_stop(cx), Some(RailStop::Add));
+    r.focus_handle(cx, &view);
+    assert_eq!(r.rail_stop(cx), Some(RailStop::View));
     r.focus_handle(cx, &dock[2]);
     assert_eq!(r.rail_stop(cx), Some(RailStop::Dock(DockStop::Shortcuts)));
     for (h, part) in header.iter().zip([
@@ -3975,7 +4194,7 @@ fn the_focused_stop_is_named_and_a_lane_button_is_its_toggle(cx: &mut TestAppCon
 #[gpui::test]
 fn leaving_the_rail_remembers_the_stop(cx: &mut TestAppContext) {
     let r = open(cx, "normal");
-    let (add, _) = cx.read(|cx| r.rail.read(cx).chrome_focus(cx));
+    let ([_, add], _) = cx.read(|cx| r.rail.read(cx).chrome_focus(cx));
     let key = r.keys(cx)[0].clone();
     let more =
         cx.read(|cx| r.rail.read(cx).group(&key).unwrap().read(cx).header_focus()[3].clone());
@@ -4002,7 +4221,7 @@ fn leaving_the_rail_remembers_the_stop(cx: &mut TestAppContext) {
 #[gpui::test]
 fn a_gone_stop_lands_on_the_top_add(cx: &mut TestAppContext) {
     let r = open(cx, "normal");
-    let (add, dock) = cx.read(|cx| r.rail.read(cx).chrome_focus(cx));
+    let ([_, add], dock) = cx.read(|cx| r.rail.read(cx).chrome_focus(cx));
     let land = |cx: &mut TestAppContext, stop: RailStop| {
         r.rail.update(cx, |v, _| v.set_remembered(stop));
         cx.read(|cx| r.rail.read(cx).region_stop(cx))
@@ -4139,4 +4358,199 @@ fn a_terminated_lane_keeps_its_status_block_and_says_so(cx: &mut TestAppContext)
     );
     assert!(r.tooltip_shows(cx, ids::lane_status("my-game", "bravo"), "Terminated"));
     assert!(r.tooltip_shows(cx, ids::lane_name("my-game", "bravo"), "bravo — Terminated"));
+}
+
+// ── Worktree order, emoji and the view ──────────────────────────────────────
+
+impl Rig {
+    fn lane_names(&self, cx: &mut TestAppContext, key: &str) -> Vec<String> {
+        self.props_of(cx, key)
+            .group
+            .lanes
+            .iter()
+            .map(|l| l.name.clone())
+            .collect()
+    }
+
+    fn lane_centre(&self, cx: &mut TestAppContext, key: &str, name: &str) -> Point<Pixels> {
+        self.win(cx, |w, _| w.find(ids::lane(key, name)).bounds().center())
+    }
+
+    fn set_view(&self, cx: &mut TestAppContext, view: RailViewPrefs) {
+        self.rail.update(cx, |r, cx| r.set_rail_view(view, cx));
+        cx.run_until_parked();
+    }
+
+    fn emoji_on(&self, cx: &mut TestAppContext) {
+        self.set_view(
+            cx,
+            RailViewPrefs {
+                emoji: true,
+                ..RailViewPrefs::default()
+            },
+        );
+    }
+
+    fn picker_lane(&self, cx: &mut TestAppContext, key: &str) -> Option<String> {
+        cx.read(|cx| {
+            let g = self.rail.read(cx).group(key).unwrap().read(cx);
+            g.emoji_picker_lane().map(str::to_string)
+        })
+    }
+}
+
+/// Dragging a lane onto another moves it there at once, switches to custom order and
+/// saves the project's new order; the list reporting it settles the dropped order.
+#[gpui::test]
+fn a_lane_dropped_on_another_takes_its_place_and_the_order_is_saved(cx: &mut TestAppContext) {
+    let r = open(cx, "normal");
+    r.set_view(
+        cx,
+        RailViewPrefs {
+            worktree_sort: WorktreeSort::Alpha,
+            ..RailViewPrefs::default()
+        },
+    );
+    let before = r.lane_names(cx, "my-game");
+    assert!(before.len() >= 3, "{before:?}");
+    let (first, last) = (before[0].clone(), before.last().unwrap().clone());
+    let from = r.lane_centre(cx, "my-game", &last);
+    let to = r.lane_centre(cx, "my-game", &first);
+    r.mouse_down(cx, from);
+    r.mouse_drag_to(cx, point(from.x, from.y - px(LIFT)));
+    r.mouse_drag_to(cx, to);
+    let shown = cx.read(|cx| {
+        let g = r.rail.read(cx).group("my-game").unwrap().read(cx);
+        g.lane_drop().map(|(n, after)| (n.to_string(), after))
+    });
+    assert_eq!(
+        shown,
+        Some((first.clone(), false)),
+        "a line above the target"
+    );
+    r.mouse_up(cx, to);
+    cx.run_until_parked();
+    let mut want = before.clone();
+    let moved = want.pop().unwrap();
+    want.insert(0, moved);
+    assert_eq!(r.lane_names(cx, "my-game"), want);
+    assert_eq!(
+        r.read(cx, |v| v.store().rail_view().worktree_sort),
+        WorktreeSort::Custom
+    );
+    assert!(r.actions().contains(&Action::SetWorktreeOrder {
+        key: "my-game".into(),
+        order: want.clone(),
+    }));
+    // The list now carries the order: nothing is held over it.
+    assert!(r.read(cx, |v| v.store().ui.worktree_orders.is_empty()));
+    assert_eq!(r.props_of(cx, "my-game").group.order, want);
+    // The keyboard cycle follows the rail's order.
+    let cycle = r.read(cx, |v| v.store().available_lanes());
+    let shown: Vec<String> = want.iter().filter(|n| cycle.contains(n)).cloned().collect();
+    assert_eq!(cycle, shown);
+}
+
+/// A failed order save puts the list's order back and says why.
+#[gpui::test]
+fn a_failed_lane_order_save_rolls_back(cx: &mut TestAppContext) {
+    let r = open(cx, "normal");
+    let before = r.lane_names(cx, "my-game");
+    let (first, last) = (before[0].clone(), before.last().unwrap().clone());
+    r.mock.fail_next(ActionKind::SetWorktreeOrder);
+    r.rail
+        .update(cx, |v, cx| v.drop_lane("my-game", &last, &first, cx));
+    cx.run_until_parked();
+    assert_eq!(r.lane_names(cx, "my-game"), before);
+    assert!(r.read(cx, |v| v.store().ui.worktree_orders.is_empty()));
+}
+
+/// With emoji on, a lane's agent mark is the emoji button; the picker's pick saves it, the
+/// emoji then takes the mark's place, and hiding it in the view menu filters the lane out.
+#[gpui::test]
+fn an_emoji_is_picked_shown_and_filtered(cx: &mut TestAppContext) {
+    let r = open(cx, "normal");
+    let lane = r.lane_names(cx, "my-game")[0].clone();
+    assert!(
+        !r.exists(cx, ids::lane_emoji("my-game", &lane)),
+        "emoji are off"
+    );
+    r.emoji_on(cx);
+    r.click(cx, ids::lane_emoji("my-game", &lane));
+    assert_eq!(r.picker_lane(cx, "my-game").as_deref(), Some(lane.as_str()));
+    assert!(r.exists(cx, ids::emoji_picker("my-game", &lane)));
+    r.click(cx, ids::emoji_pick("🔥"));
+    assert_eq!(r.picker_lane(cx, "my-game"), None, "a pick closes it");
+    assert!(r.actions().contains(&Action::SetWorktreeEmoji {
+        key: "my-game".into(),
+        worktree: lane.clone(),
+        emoji: Some("🔥".into()),
+    }));
+    let shown = r.props_of(cx, "my-game").group.lanes[0].emoji.clone();
+    assert_eq!(shown.as_deref(), Some("🔥"));
+    assert!(
+        r.exists(cx, ids::lane_emoji("my-game", &lane)),
+        "the set emoji stays the button"
+    );
+    // The view menu lists it; hiding it filters the lane out, and the group says so.
+    let rows = r.read(cx, |v| v.view_menu());
+    assert!(rows.iter().any(|row| matches!(
+        row,
+        MenuRow::Entry { label, .. } if label == "✓ 🔥"
+    )));
+    r.rail
+        .update(cx, |v, cx| v.pick_view_item(ViewMenuItem::Emoji(0), cx));
+    cx.run_until_parked();
+    let g = r.props_of(cx, "my-game").group;
+    assert!(!g.lanes.iter().any(|l| l.name == lane));
+    assert_eq!(g.hidden_lanes, 1);
+    assert!(r.exists(cx, ids::group_hidden("my-game")));
+    assert!(!r.read(cx, |v| v.store().available_lanes()).contains(&lane));
+    // Emoji off: everything shows again.
+    r.rail
+        .update(cx, |v, cx| v.set_worktree_emoji_on(false, cx));
+    cx.run_until_parked();
+    assert_eq!(r.props_of(cx, "my-game").group.hidden_lanes, 0);
+}
+
+/// The worktree menu offers "Set emoji…" only with emoji on, and it opens the picker;
+/// Escape closes it.
+#[gpui::test]
+fn the_worktree_menu_opens_the_emoji_picker(cx: &mut TestAppContext) {
+    let r = open(cx, "normal");
+    let lane = r.lane_names(cx, "my-game")[0].clone();
+    let offers = |r: &Rig, cx: &mut TestAppContext| {
+        r.read(cx, |v| v.store().worktree_menu("my-game", &lane))
+            .unwrap()
+            .iter()
+            .any(|row| row.item() == Some(WorktreeMenuItem::SetEmoji))
+    };
+    assert!(!offers(&r, cx));
+    r.emoji_on(cx);
+    assert!(offers(&r, cx));
+    r.rail.update(cx, |v, cx| {
+        v.pick_lane_item("my-game", &lane, WorktreeMenuItem::SetEmoji, cx)
+    });
+    cx.run_until_parked();
+    r.win(cx, |_, _| ());
+    assert_eq!(r.picker_lane(cx, "my-game").as_deref(), Some(lane.as_str()));
+    r.press(cx, "escape");
+    assert_eq!(r.picker_lane(cx, "my-game"), None);
+}
+
+/// The button beside "Projects" opens the view menu; a sort picked there re-sorts the
+/// lanes.
+#[gpui::test]
+fn the_view_button_opens_the_sort_menu(cx: &mut TestAppContext) {
+    let r = open(cx, "normal");
+    r.click(cx, ids::RAIL_VIEW_MENU);
+    assert!(r.read(cx, |v| v.view_menu_open()));
+    r.rail.update(cx, |v, cx| {
+        v.pick_view_item(ViewMenuItem::Sort(WorktreeSort::Alpha), cx)
+    });
+    cx.run_until_parked();
+    let names = r.lane_names(cx, "my-game");
+    let mut sorted = names.clone();
+    sorted.sort_by(|a, b| crate::rail::worktree_order::natural_cmp(a, b));
+    assert_eq!(names, sorted);
 }

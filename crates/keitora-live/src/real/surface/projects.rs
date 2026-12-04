@@ -5,7 +5,7 @@ use std::sync::Arc;
 use keitora_core::projects::{self, registry};
 use keitora_surfaces::{
     rules, BackendError, BackendFuture, ProjectOverview, ProjectSummary, ProjectWorktrees,
-    WorktreeCandidate, WorktreeEntry,
+    StickyNote, WorktreeCandidate, WorktreeEntry,
 };
 
 use crate::hooks::HookWriter;
@@ -45,6 +45,7 @@ impl keitora_surfaces::Projects for Exec {
             Ok(ProjectWorktrees {
                 project: views.project,
                 worktrees: map_rows(views.worktrees),
+                dispatch_workflow_off: !user.fork.dispatch_workflow(),
             })
         })
     }
@@ -150,6 +151,14 @@ impl keitora_surfaces::Projects for Exec {
         self.job(move |s| setup::onboard(s, &path))
     }
 
+    fn git_init_folder(&self, path: &str) -> BackendFuture<()> {
+        let path = path.to_string();
+        self.job(move |_| {
+            keitora_tasks::git::init_repo(std::path::Path::new(&path))
+                .map_err(BackendError::Invalid)
+        })
+    }
+
     fn detect_legacy(&self) -> BackendFuture<Option<String>> {
         self.job(setup::detect_legacy)
     }
@@ -171,5 +180,68 @@ impl keitora_surfaces::Projects for Exec {
     fn create_worktree(&self, key: &str, name: &str) -> BackendFuture<String> {
         let (key, name) = (key.to_string(), name.to_string());
         self.job(move |s| setup::create_worktree(s, &key, &name))
+    }
+
+    fn set_worktree_dispatch(
+        &self,
+        key: &str,
+        worktree: &str,
+        dispatch: bool,
+    ) -> BackendFuture<()> {
+        let (key, worktree) = (key.to_string(), worktree.to_string());
+        // A write: the poll pass after it pumps the lanes, so a worktree just put in the
+        // pool sends its front pending card at once instead of on the next tick.
+        self.write(move |s| setup::set_worktree_dispatch(s, &key, &worktree, dispatch))
+    }
+
+    fn set_worktree_order(&self, key: &str, order: &[String]) -> BackendFuture<()> {
+        let (key, order) = (key.to_string(), order.to_vec());
+        let poller = Arc::clone(&self.poller);
+        self.job(move |s| {
+            State::require(&s.load()?, &key)?;
+            let registry = s.registry_for_write()?;
+            poller.own_write(s, || {
+                #[allow(clippy::disallowed_methods)] // through registry_for_write
+                registry::set_worktree_order_at(registry, &key, order).map_err(failed)
+            })?;
+            // The project list carries the order: the rail re-reads it.
+            registry::emit_projects_reordered(s);
+            Ok(())
+        })
+    }
+
+    fn set_worktree_emoji(
+        &self,
+        key: &str,
+        worktree: &str,
+        emoji: Option<String>,
+    ) -> BackendFuture<()> {
+        let (key, worktree) = (key.to_string(), worktree.to_string());
+        let poller = Arc::clone(&self.poller);
+        self.job(move |s| {
+            State::require(&s.load()?, &key)?;
+            if let Some(e) = emoji.as_deref() {
+                if !keitora_tasks::is_valid_worktree_emoji(e.trim()) {
+                    return Err(BackendError::Invalid(format!("not an emoji: {e:?}")));
+                }
+            }
+            let registry = s.registry_for_write()?;
+            poller.own_write(s, || {
+                #[allow(clippy::disallowed_methods)] // through registry_for_write
+                registry::set_worktree_emoji_at(registry, &key, &worktree, emoji).map_err(failed)
+            })?;
+            registry::emit_projects_reordered(s);
+            Ok(())
+        })
+    }
+
+    fn sticky_note(&self, key: &str, worktree: &str) -> BackendFuture<Option<StickyNote>> {
+        let (key, worktree) = (key.to_string(), worktree.to_string());
+        self.job(move |s| setup::sticky_note(s, &key, &worktree))
+    }
+
+    fn save_sticky_note(&self, key: &str, worktree: &str, note: StickyNote) -> BackendFuture<()> {
+        let (key, worktree) = (key.to_string(), worktree.to_string());
+        self.job(move |s| setup::save_sticky_note(s, &key, &worktree, note))
     }
 }

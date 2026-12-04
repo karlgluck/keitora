@@ -2,6 +2,7 @@
 //! (`src/lib/laneState.ts`).
 
 use crate::rail::drive_badge::{drive_menu_items, is_quiet_waiting, DriveMenuItem, LaneDrive};
+use crate::rail::OpenTarget;
 use keitora_surfaces::providers::{cli_title, switch_targets, transfer_targets, ByCli};
 use keitora_surfaces::types::{AttentionKind, CliKind, SessionState, WorktreeSession};
 
@@ -104,12 +105,23 @@ pub enum WorktreeMenuItem {
     Focus,
     Restart,
     Fresh,
+    /// "Park": type `/park` into a live Claude session (the other providers have no such
+    /// command).
+    Park,
     Terminate,
     Launch,
     LaunchFresh,
     Transfer(CliKind),
     Switch(CliKind),
     Drive(DriveMenuItem),
+    /// "Accept dispatched tasks": put the worktree in or out of the dispatch pool (it is
+    /// in when `true`).
+    DispatchPool(bool),
+    /// "Open folder" / "Open terminal here": hand the worktree's directory to the file
+    /// manager or a new shell window, for any project, without switching to it.
+    Open(OpenTarget),
+    /// "Set emoji…": open the lane's emoji picker (only while worktree emoji are on).
+    SetEmoji,
 }
 
 impl WorktreeMenuItem {
@@ -120,12 +132,17 @@ impl WorktreeMenuItem {
             WorktreeMenuItem::Focus => "focus",
             WorktreeMenuItem::Restart => "restart",
             WorktreeMenuItem::Fresh => "fresh",
+            WorktreeMenuItem::Park => "park",
             WorktreeMenuItem::Terminate => "terminate",
             WorktreeMenuItem::Launch => "launch",
             WorktreeMenuItem::LaunchFresh => "launch-fresh",
             WorktreeMenuItem::Transfer(_) => "transfer",
             WorktreeMenuItem::Switch(_) => "switch",
             WorktreeMenuItem::Drive(d) => d.as_str(),
+            WorktreeMenuItem::DispatchPool(_) => "dispatch-pool",
+            WorktreeMenuItem::Open(OpenTarget::Folder) => "open-folder",
+            WorktreeMenuItem::Open(OpenTarget::Shell) => "open-terminal",
+            WorktreeMenuItem::SetEmoji => "set-emoji",
         }
     }
 }
@@ -143,8 +160,8 @@ pub fn menu_item_key(item: WorktreeMenuItem) -> String {
 }
 
 /// The worktree context menu for a worktree running `cli`, in order. A terminated session
-/// can only be launched; a live one offers restart, fresh, its transfers, its switches and
-/// terminate. An inactive project's lane leads with focus; a driven lane ends with its
+/// can only be launched; a live one offers restart, fresh, its transfers, its switches,
+/// Park (Claude only, whose `/park` command it types) and terminate. An inactive project's lane leads with focus; a driven lane ends with its
 /// drive entries.
 pub fn worktree_menu_items(
     cli: CliKind,
@@ -170,6 +187,9 @@ pub fn worktree_menu_items(
                 .into_iter()
                 .map(WorktreeMenuItem::Switch),
         );
+        if cli == CliKind::Claude {
+            items.push(WorktreeMenuItem::Park);
+        }
         items.push(WorktreeMenuItem::Terminate);
     }
     items.extend(
@@ -183,13 +203,25 @@ pub fn worktree_menu_items(
 /// The lane action a menu entry (or another surface) asks for.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 pub enum PendingAction {
-    Restart { fresh: bool },
-    Transfer { to: CliKind },
-    Switch { to: CliKind },
+    Restart {
+        fresh: bool,
+    },
+    Transfer {
+        to: CliKind,
+    },
+    Switch {
+        to: CliKind,
+    },
     Terminate,
-    Launch { fresh: bool },
+    /// Type `/park` into the session.
+    Park,
+    Launch {
+        fresh: bool,
+    },
     Diff,
     NewWorktree,
+    /// Show the project's board (a project header click); it names no worktree.
+    Board,
 }
 
 impl PendingAction {
@@ -201,23 +233,31 @@ impl PendingAction {
             PendingAction::Transfer { .. } => "transfer",
             PendingAction::Switch { .. } => "switch",
             PendingAction::Terminate => "terminate",
+            PendingAction::Park => "park",
             PendingAction::Launch { .. } => "launch",
             PendingAction::Diff => "diff",
             PendingAction::NewWorktree => "new-worktree",
+            PendingAction::Board => "board",
         }
     }
 }
 
-/// The lane action a menu entry runs; `None` for focus (it only selects the lane) and the
-/// drive entries (they write the task store without touching the pane).
+/// The lane action a menu entry runs; `None` for focus (it only selects the lane), the
+/// drive entries (they write the task store without touching the pane), the dispatch
+/// pool toggle (it writes the registry) and the open entries (they act in place).
 pub fn lane_menu_action(item: WorktreeMenuItem) -> Option<PendingAction> {
     match item {
-        WorktreeMenuItem::Focus | WorktreeMenuItem::Drive(_) => None,
+        WorktreeMenuItem::Focus
+        | WorktreeMenuItem::Drive(_)
+        | WorktreeMenuItem::DispatchPool(_)
+        | WorktreeMenuItem::Open(_)
+        | WorktreeMenuItem::SetEmoji => None,
         WorktreeMenuItem::Restart => Some(PendingAction::Restart { fresh: false }),
         WorktreeMenuItem::Fresh => Some(PendingAction::Restart { fresh: true }),
         WorktreeMenuItem::Transfer(to) => Some(PendingAction::Transfer { to }),
         WorktreeMenuItem::Switch(to) => Some(PendingAction::Switch { to }),
         WorktreeMenuItem::Terminate => Some(PendingAction::Terminate),
+        WorktreeMenuItem::Park => Some(PendingAction::Park),
         WorktreeMenuItem::Launch => Some(PendingAction::Launch { fresh: false }),
         WorktreeMenuItem::LaunchFresh => Some(PendingAction::Launch { fresh: true }),
     }
@@ -253,15 +293,19 @@ pub fn action_disabled_reason(
     None
 }
 
-/// Why a session-killing entry (restart, start fresh, terminate) is disabled, or `None`:
-/// the pane ignores those while a transfer or switch owns it.
+/// Why an entry that kills or types into the session (restart, start fresh, park,
+/// terminate) is disabled, or `None`: the pane ignores those while a transfer or switch
+/// owns it.
 pub fn session_item_disabled_reason(
     item: WorktreeMenuItem,
     transfer_busy: bool,
 ) -> Option<&'static str> {
     let kills = matches!(
         item,
-        WorktreeMenuItem::Restart | WorktreeMenuItem::Fresh | WorktreeMenuItem::Terminate
+        WorktreeMenuItem::Restart
+            | WorktreeMenuItem::Fresh
+            | WorktreeMenuItem::Park
+            | WorktreeMenuItem::Terminate
     );
     (kills && transfer_busy).then_some("A transfer or switch is in progress")
 }
@@ -448,6 +492,7 @@ mod tests {
                 M::Fresh,
                 M::Transfer(Codex),
                 M::Switch(Antigravity),
+                M::Park,
                 M::Terminate
             ]
         );
@@ -501,6 +546,7 @@ mod tests {
                 M::Fresh,
                 M::Transfer(Codex),
                 M::Switch(Antigravity),
+                M::Park,
                 M::Terminate
             ]
         );
@@ -563,6 +609,7 @@ mod tests {
             lane_menu_action(M::Terminate),
             Some(PendingAction::Terminate)
         );
+        assert_eq!(lane_menu_action(M::Park), Some(PendingAction::Park));
         assert_eq!(
             lane_menu_action(M::Launch),
             Some(PendingAction::Launch { fresh: false })
@@ -605,6 +652,7 @@ mod tests {
             "transfer",
             "switch",
             "terminate",
+            "park",
             "launch",
             "diff",
             "new-worktree",
@@ -678,7 +726,7 @@ mod tests {
     // sessionItemDisabledReason
     #[test]
     fn disables_session_killers_only_while_a_transfer_is_in_flight() {
-        for item in [M::Restart, M::Fresh, M::Terminate] {
+        for item in [M::Restart, M::Fresh, M::Park, M::Terminate] {
             assert_eq!(session_item_disabled_reason(item, false), None);
             assert_eq!(
                 session_item_disabled_reason(item, true),

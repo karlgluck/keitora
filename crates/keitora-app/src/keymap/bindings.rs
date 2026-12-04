@@ -186,6 +186,8 @@ pub enum Command {
     FontDecrease,
     FontReset,
     PerfToggle,
+    /// Show or hide the selected worktree's sticky note.
+    NoteToggle,
     HelpToggle,
     BoardDispatch,
     /// Jump to the `n`th available worktree, 1..=9.
@@ -307,6 +309,15 @@ pub static DEFAULT_BINDINGS: &[Binding] = &[
         true,
         Command::PerfToggle,
     ),
+    // Cmd+Shift+N (Ctrl+Shift+N on Windows/Linux) is no terminal control code, so it is safe
+    // as a global chord.
+    row(
+        "note.toggle",
+        "Cmd+Shift+N",
+        "Show / hide the worktree's sticky note",
+        true,
+        Command::NoteToggle,
+    ),
     row(
         "help.toggle",
         "?",
@@ -319,7 +330,9 @@ pub static DEFAULT_BINDINGS: &[Binding] = &[
         ..row(
             "board.dispatch",
             "d",
-            "Dispatch selected card",
+            // Backlog / reopen lives inside this menu (d, b) rather than on a bare `b`, so
+            // a stray keypress can't shelve the selected card.
+            "Dispatch selected card (menu; d again auto-picks, b backlogs / reopens)",
             false,
             Command::BoardDispatch,
         )
@@ -333,16 +346,18 @@ pub static DEFAULT_BINDINGS: &[Binding] = &[
     select(7, "worktree.select.7", "Cmd+7", "Select worktree 7"),
     select(8, "worktree.select.8", "Cmd+8", "Select worktree 8"),
     select(9, "worktree.select.9", "Cmd+9", "Select worktree 9"),
+    // Not Cmd+Left/Right: on Windows/Linux Cmd is Ctrl, and a global chord there would
+    // take word-jump from every terminal pane (and, on macOS, line start/end from fields).
     row(
         "project.prev",
-        "Cmd+Left",
+        "Cmd+PageUp",
         "Previous project",
         true,
         Command::ProjectPrev,
     ),
     row(
         "project.next",
-        "Cmd+Right",
+        "Cmd+PageDown",
         "Next project",
         true,
         Command::ProjectNext,
@@ -369,6 +384,8 @@ pub struct KeyCtx<'a> {
     pub projects: &'a [String],
     /// The active project's registry key (`""` when none).
     pub active_project: &'a str,
+    /// The sticky notes are on (the settings' switch).
+    pub sticky_notes: bool,
 }
 
 /// What running a binding asks of the app.
@@ -386,6 +403,8 @@ pub enum Effect {
     FontDecrease,
     FontReset,
     TogglePerf,
+    /// Show or hide the selected worktree's sticky note.
+    ToggleStickyNote,
     ToggleHelp,
     /// Toggle the selected card's "Dispatch to…" menu.
     OpenCardMenu,
@@ -411,6 +430,9 @@ impl Command {
             | Command::FontReset
             | Command::PerfToggle
             | Command::HelpToggle => true,
+            Command::NoteToggle => {
+                c.sticky_notes && c.view == ShellView::Focus && c.selected.is_some()
+            }
             Command::BoardDispatch => c.view == ShellView::Board && c.has_selected_card,
             Command::WorktreeSelect(n) => c.available.len() >= usize::from(n),
             Command::ProjectPrev | Command::ProjectNext => c.projects.len() > 1,
@@ -436,6 +458,7 @@ impl Command {
             Command::FontDecrease => Some(Effect::FontDecrease),
             Command::FontReset => Some(Effect::FontReset),
             Command::PerfToggle => Some(Effect::TogglePerf),
+            Command::NoteToggle => Some(Effect::ToggleStickyNote),
             Command::HelpToggle => Some(Effect::ToggleHelp),
             Command::BoardDispatch => Some(Effect::OpenCardMenu),
             Command::WorktreeSelect(n) => usize::from(n)
@@ -672,6 +695,7 @@ mod port_tests {
         has_selected_card: bool,
         projects: Vec<String>,
         active_project: &'static str,
+        sticky_notes: bool,
     }
 
     impl Ctx {
@@ -683,6 +707,7 @@ mod port_tests {
                 has_selected_card: false,
                 projects: Vec::new(),
                 active_project: "",
+                sticky_notes: false,
             }
         }
 
@@ -694,6 +719,7 @@ mod port_tests {
                 has_selected_card: self.has_selected_card,
                 projects: &self.projects,
                 active_project: self.active_project,
+                sticky_notes: self.sticky_notes,
             }
         }
     }
@@ -719,6 +745,37 @@ mod port_tests {
             row("perf.toggle").command.run(&c.get()),
             Some(Effect::TogglePerf)
         );
+    }
+
+    /// `note.toggle` is a global Ctrl/Cmd+Shift+N row that toggles the note of the focused
+    /// worktree while the sticky notes are on.
+    #[test]
+    fn note_toggle_toggles_the_focused_worktree_s_note_when_on() {
+        let b = row("note.toggle");
+        assert!(b.global);
+        assert_eq!(keys_to_keystrokes(b.keys, false), ["ctrl-shift-n"]);
+        let mut c = Ctx::new();
+        c.sticky_notes = true;
+        c.selected = Some("bravo");
+        assert!(b.command.when(&c.get()));
+        assert_eq!(b.command.run(&c.get()), Some(Effect::ToggleStickyNote));
+    }
+
+    /// `note.toggle` is off with the sticky notes off, outside Focus, or with no selection.
+    #[test]
+    fn note_toggle_needs_the_feature_focus_and_a_selection() {
+        let cmd = row("note.toggle").command;
+        let mut c = Ctx::new();
+        c.selected = Some("bravo");
+        assert!(!cmd.when(&c.get()), "the feature is off");
+        c.sticky_notes = true;
+        c.view = ShellView::Grid;
+        assert!(!cmd.when(&c.get()), "grid");
+        c.view = ShellView::Board;
+        assert!(!cmd.when(&c.get()), "board");
+        c.view = ShellView::Focus;
+        c.selected = None;
+        assert!(!cmd.when(&c.get()), "no selection");
     }
 
     /// `diff.open` opens the selected worktree's diff.
@@ -844,7 +901,7 @@ mod table_tests {
         DEFAULT_BINDINGS.iter().map(|b| b.id).collect()
     }
 
-    /// React's 24 rows, in order.
+    /// The table's rows, in order.
     #[test]
     fn the_table_is_reacts_in_order() {
         let mut want = vec![
@@ -859,6 +916,7 @@ mod table_tests {
             "font.decrease",
             "font.reset",
             "perf.toggle",
+            "note.toggle",
             "help.toggle",
             "board.dispatch",
         ];
@@ -880,11 +938,22 @@ mod table_tests {
             ("font.increase", "Cmd+Plus", "Increase font size", true),
             ("font.decrease", "Cmd+Minus", "Decrease font size", true),
             ("font.reset", "Cmd+0", "Reset font size", true),
+            (
+                "note.toggle",
+                "Cmd+Shift+N",
+                "Show / hide the worktree's sticky note",
+                true,
+            ),
             ("help.toggle", "?", "Show keybinding help", false),
-            ("board.dispatch", "d", "Dispatch selected card", false),
+            (
+                "board.dispatch",
+                "d",
+                "Dispatch selected card (menu; d again auto-picks, b backlogs / reopens)",
+                false,
+            ),
             ("worktree.select.7", "Cmd+7", "Select worktree 7", true),
-            ("project.prev", "Cmd+Left", "Previous project", true),
-            ("project.next", "Cmd+Right", "Next project", true),
+            ("project.prev", "Cmd+PageUp", "Previous project", true),
+            ("project.next", "Cmd+PageDown", "Next project", true),
         ];
         for (id, keys, label, global) in cases {
             assert_eq!(
@@ -894,7 +963,7 @@ mod table_tests {
             );
         }
         for r in DEFAULT_BINDINGS {
-            let want = if r.id == "board.dispatch" {
+            let want = if r.id.starts_with("board.") {
                 HelpGroup::Board
             } else {
                 HelpGroup::Global
@@ -911,6 +980,7 @@ mod table_tests {
             has_selected_card: false,
             projects: &[],
             active_project: "",
+            sticky_notes: false,
         }
     }
 
@@ -947,7 +1017,7 @@ mod table_tests {
         assert!(!Command::WorktreePrev.when(&ctx(&[], None)));
     }
 
-    /// Ctrl+Left/Right switch project with more than one, wrapping.
+    /// Ctrl+PageUp/PageDown switch project with more than one, wrapping.
     #[test]
     fn project_cycle_switches_with_two_or_more() {
         let projects = list(&["proj", "other-proj"]);
@@ -1028,8 +1098,8 @@ mod table_tests {
         let k = |keys| keys_to_keystrokes(keys, false);
         assert_eq!(k("Cmd+Up"), ["ctrl-up"]);
         assert_eq!(k("Cmd+Down"), ["ctrl-down"]);
-        assert_eq!(k("Cmd+Left"), ["ctrl-left"]);
-        assert_eq!(k("Cmd+Right"), ["ctrl-right"]);
+        assert_eq!(k("Cmd+PageUp"), ["ctrl-pageup"]);
+        assert_eq!(k("Cmd+PageDown"), ["ctrl-pagedown"]);
         assert_eq!(k("Cmd+Shift+D"), ["ctrl-shift-d"]);
         assert_eq!(k("Cmd+F"), ["ctrl-f"]);
         assert_eq!(k("Shift+PageUp"), ["shift-pageup"]);
@@ -1048,15 +1118,16 @@ mod table_tests {
     #[test]
     fn help_entries_follow_the_table() {
         let entries = help_entries();
-        assert_eq!(entries.len(), 24);
+        assert_eq!(entries.len(), 25);
         assert_eq!(entries.iter().map(|e| e.id).collect::<Vec<_>>(), ids());
         let sections = help_rows(&entries, false);
         assert_eq!(
             sections.iter().map(|s| s.group).collect::<Vec<_>>(),
             [HelpGroup::Global, HelpGroup::Board]
         );
-        assert_eq!(sections[0].rows.len(), 15);
+        assert_eq!(sections[0].rows.len(), 16);
         assert_eq!(sections[1].rows[0].id, "board.dispatch");
         assert_eq!(sections[1].rows[0].chips, [Chip::Key("d".into())]);
+        assert_eq!(sections[1].rows.len(), 1, "no bare b row");
     }
 }
