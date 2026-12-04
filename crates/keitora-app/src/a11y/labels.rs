@@ -79,6 +79,11 @@ pub fn inspector_toggle(collapsed: bool) -> &'static str {
     }
 }
 
+/// One of the inspector's dependency links: `Open task #{id}: {title}`.
+pub fn open_task(id: i64, title: &str) -> String {
+    format!("Open task #{id}: {title}")
+}
+
 /// A terminal pane, so a screen reader says which one has the keyboard: `{worktree}
 /// terminal, {project}` (React's xterm says only "Terminal input"; the GPUI pane names its
 /// lane). A lane key without a project (`main`) is just `{worktree} terminal`.
@@ -119,6 +124,14 @@ mod tests {
         assert_eq!(lane_collapse(false), "Collapse lane");
         assert_eq!(inspector_toggle(true), "Expand inspector");
         assert_eq!(inspector_toggle(false), "Collapse inspector");
+    }
+
+    #[test]
+    fn a_dependency_link_names_its_task() {
+        assert_eq!(
+            open_task(18, "Crash on load"),
+            "Open task #18: Crash on load"
+        );
     }
 
     #[test]

@@ -944,7 +944,7 @@ impl Rig {
         })
     }
 
-    fn press_key(&self, cx: &mut TestAppContext, key: &str) {
+    pub(super) fn press_key(&self, cx: &mut TestAppContext, key: &str) {
         self.win(cx, |w, cx| {
             w.render_frame(cx);
             w.press(key, cx)
