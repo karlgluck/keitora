@@ -91,7 +91,6 @@ use keitora_surfaces::SessionState;
 use keitora_surfaces::{Event, Keitora, Tasks};
 
 use crate::assets::{icon, MONO_FONT, UI_FONT};
-use crate::board::tag_filter::available_tags;
 use crate::dialog::{self, task_form};
 use crate::drag::{autoscroll_step, cancel_orphan_drag, scrolled_offset, AutoScroll};
 use crate::ids;
@@ -594,12 +593,12 @@ impl BoardView {
         self.sync(ch, cx);
     }
 
-    /// "+ New": the task form, offering the project's tags; the board reads again once
-    /// the task is saved.
+    /// "+ New": the task form, offering the project's tags (the backlog's too); the board
+    /// reads again once the task is saved.
     pub fn new_task(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         let host = dialog::Host::for_window(window, cx);
         let seed = task_form::Seed::New {
-            tag_options: available_tags(self.store.tasks()),
+            tag_options: self.store.project_tags(),
         };
         let saved = task_form::ask(&host, Arc::clone(&self.tasks), seed, cx);
         cx.spawn(async move |this, cx| {

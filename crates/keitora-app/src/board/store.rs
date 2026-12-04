@@ -281,8 +281,16 @@ impl BoardStore {
     }
 
     /// The project's tasks, as last read.
+    #[cfg(test)]
     pub fn tasks(&self) -> &[TaskWithDeps] {
         &self.tasks
+    }
+
+    /// Every tag in use on the project's tasks, the backlog's included, as the New task
+    /// form offers them.
+    pub fn project_tags(&self) -> Vec<String> {
+        let all: Vec<TaskWithDeps> = self.tasks.iter().chain(&self.backlog).cloned().collect();
+        available_tags(&all)
     }
 
     /// A task on the board or in the backlog.
@@ -1711,6 +1719,24 @@ mod tests {
         assert!(b.state.reopen && !b.state.drag);
         assert!(s.begin_drag(7).is_none(), "a backlog card isn't dragged");
         assert_eq!(s.open_lane().unwrap().backlog, Some((true, 1)));
+    }
+
+    #[test]
+    fn project_tags_include_the_backlogs() {
+        let tagged = |id, status, tags: &[&str]| {
+            let mut t = task(id, status, None);
+            t.task.tags = tags.iter().map(|s| s.to_string()).collect();
+            t
+        };
+        let mut s = loaded("proj", vec![]);
+        s.apply_snapshot(BoardSnapshot {
+            project: "proj".into(),
+            tasks: vec![tagged(1, TaskStatus::Open, &["ui", "bug"])],
+            backlog: vec![tagged(7, TaskStatus::Backlog, &["backend", "ui"])],
+            ..Default::default()
+        })
+        .unwrap();
+        assert_eq!(s.project_tags(), ["backend", "bug", "ui"]);
     }
 
     #[test]
