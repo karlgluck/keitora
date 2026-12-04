@@ -292,12 +292,25 @@ pub(crate) fn task_update(s: &State, id: i64, patch: TaskUpdatePatch) -> Result<
         status: patch.status.map(|st| st.as_str().to_string()),
         branch: patch.branch,
         pr_url: patch.pr_url,
+        tags: patch.tags,
     };
     if upd.is_empty() {
         return Err(BackendError::Invalid("nothing to update".into()));
     }
     let (store, _) = s.writable_store()?;
     block_on(store.update(id, APP_ACTOR, &upd)).map_err(err)
+}
+
+/// Make `id` blocked by `depends_on`, as the app.
+pub(crate) fn task_add_dep(s: &State, id: i64, depends_on: i64) -> Result<(), BackendError> {
+    let (store, _) = s.writable_store()?;
+    block_on(store.add_dep(id, depends_on, APP_ACTOR)).map_err(err)
+}
+
+/// Drop the edge that makes `id` blocked by `depends_on`, as the app.
+pub(crate) fn task_remove_dep(s: &State, id: i64, depends_on: i64) -> Result<(), BackendError> {
+    let (store, _) = s.writable_store()?;
+    block_on(store.remove_dep(id, depends_on, APP_ACTOR)).map_err(err)
 }
 
 pub(crate) fn task_claim(s: &State, id: i64, actor: &str) -> Result<ClaimResult, BackendError> {

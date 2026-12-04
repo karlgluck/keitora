@@ -73,6 +73,18 @@ impl Tasks for Demo {
         )
     }
 
+    fn task_add_dep(&self, id: i64, depends_on: i64) -> BackendFuture<()> {
+        self.act(Action::TaskAddDep { id, depends_on }, move |st| {
+            st.add_dep(id, depends_on)
+        })
+    }
+
+    fn task_remove_dep(&self, id: i64, depends_on: i64) -> BackendFuture<()> {
+        self.act(Action::TaskRemoveDep { id, depends_on }, move |st| {
+            st.remove_dep(id, depends_on)
+        })
+    }
+
     fn task_done(&self, id: i64, actor: &str) -> BackendFuture<DoneResult> {
         let actor = actor.to_string();
         self.act(

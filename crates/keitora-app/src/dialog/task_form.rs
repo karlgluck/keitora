@@ -1,7 +1,12 @@
 //! The task form (`TaskFormDialog.tsx`): New task from the board, Edit task from the
-//! inspector. Title (with the focus), Priority (a select), Tags (new tasks only: a
-//! comma-separated field with the project's tags offered under it, `TagInput.tsx`) and
-//! Description (several lines).
+//! inspector. Title (with the focus), Priority (a select), Tags (a comma-separated field
+//! with the project's tags offered under it, `TagInput.tsx`), Blocked by (edit only: the
+//! ids of the tasks this one depends on) and Description (several lines).
+//!
+//! An edit saves the fields, the tags only when they changed, then the dependency edges
+//! as a diff: removals first, so swapping one blocker for another never trips the cycle
+//! check on an edge that is about to go. A refusal part-way leaves what applied (the board
+//! follows the change events) and shows the error.
 //!
 //! As React's has no `<form>`, Enter never submits: it is a newline in the description,
 //! picks a highlighted tag, opens the priority list, and does nothing in the title. Only
@@ -18,7 +23,8 @@ use std::future::Future;
 use std::sync::Arc;
 
 use crate::dialog::task_form::rules::{
-    apply_tag, current_token, parse_tags, tag_suggestions, validate_title, FormMode,
+    apply_tag, current_token, dep_changes, format_task_ids, parse_tags, parse_task_ids, same_tags,
+    tag_suggestions, validate_title, FormMode,
 };
 use gpui_kit::base::TestTextExt;
 use gpui_kit::component::input::{
@@ -39,7 +45,7 @@ use super::frame::{
     error_line, footer, frame, on, section_label, Button, Frame, Tone, CARD_RADIUS, CHIP_RADIUS,
 };
 use super::{Ctl, Host, Keys, Reply};
-use crate::assets::UI_FONT;
+use crate::assets::{MONO_FONT, UI_FONT};
 use crate::ids;
 use crate::theme::{hsla, RailTheme};
 
@@ -61,12 +67,16 @@ const PRIORITIES: [Priority; 4] = [
 pub enum Seed {
     /// A new task; the project's tags are offered in the Tags field.
     New { tag_options: Vec<String> },
-    /// An existing task's title, priority and description.
+    /// An existing task's fields, tags and direct dependencies; the project's tags are
+    /// offered in the Tags field.
     Edit {
         id: i64,
         title: String,
         priority: Priority,
         description: String,
+        tags: Vec<String>,
+        blocked_by: Vec<i64>,
+        tag_options: Vec<String>,
     },
 }
 
@@ -115,13 +125,21 @@ pub fn ask(
 
 type PriorityState = SelectState<SearchableVec<&'static str>>;
 
+/// What an edit started from: the save diffs against it.
+struct Editing {
+    id: i64,
+    tags: Vec<String>,
+    blocked_by: Vec<i64>,
+    /// The "Blocked by" field.
+    field: Entity<InputState>,
+}
+
 pub struct Form {
     /// The task an edit saves to (none for a new task).
-    edit: Option<i64>,
+    edit: Option<Editing>,
     title: Entity<InputState>,
     priority: Entity<PriorityState>,
-    /// New tasks only.
-    tags: Option<Entity<InputState>>,
+    tags: Entity<InputState>,
     description: Entity<TextareaState>,
     tag_options: Vec<String>,
     /// The project's tags to offer for the field as it is now.
@@ -148,12 +166,13 @@ impl Form {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) -> Self {
-        let (edit, title, priority, description, tag_options) = match seed {
+        let (edit, title, priority, description, tags, tag_options) = match seed {
             Seed::New { tag_options } => (
                 None,
                 String::new(),
                 Priority::Normal,
                 String::new(),
+                Vec::new(),
                 tag_options,
             ),
             Seed::Edit {
@@ -161,7 +180,31 @@ impl Form {
                 title,
                 priority,
                 description,
-            } => (Some(id), title, priority, description, Vec::new()),
+                tags,
+                blocked_by,
+                tag_options,
+            } => {
+                let shown = format_task_ids(&blocked_by);
+                let field = cx.new(|cx| {
+                    InputState::new(window, cx)
+                        .placeholder("#12, #15")
+                        .default_value(shown)
+                });
+                let editing = Editing {
+                    id,
+                    tags: tags.clone(),
+                    blocked_by,
+                    field,
+                };
+                (
+                    Some(editing),
+                    title,
+                    priority,
+                    description,
+                    tags,
+                    tag_options,
+                )
+            }
         };
         let title = cx.new(|cx| {
             InputState::new(window, cx)
@@ -178,13 +221,14 @@ impl Form {
                 .placeholder("Details, exit criteria…")
                 .default_value(description)
         });
-        let mut subs = Vec::new();
-        let tags = edit.is_none().then(|| {
-            let tags = cx.new(|cx| InputState::new(window, cx).placeholder("ui, backend"));
-            subs.push(cx.subscribe(&tags, |f, _, ev: &InputEvent, cx| f.tags_event(ev, cx)));
-            tags
+        let shown_tags = tags.join(", ");
+        let tags = cx.new(|cx| {
+            InputState::new(window, cx)
+                .placeholder("ui, backend")
+                .default_value(shown_tags)
         });
-        let suggestions = tag_suggestions(&tag_options, "");
+        let subs = vec![cx.subscribe(&tags, |f, _, ev: &InputEvent, cx| f.tags_event(ev, cx))];
+        let suggestions = tag_suggestions(&tag_options, &tags.read(cx).value());
         Form {
             edit,
             title,
@@ -214,10 +258,7 @@ impl Form {
     }
 
     fn tags_value(&self, cx: &App) -> String {
-        self.tags
-            .as_ref()
-            .map(|t| t.read(cx).value().to_string())
-            .unwrap_or_default()
+        self.tags.read(cx).value().to_string()
     }
 
     /// Work the suggestions out again from the field (after an edit or a pick).
@@ -267,9 +308,7 @@ impl Form {
 
     /// Put `tag` in place of the one being typed; the list stays open for the next.
     fn pick(&mut self, tag: &str, window: &mut Window, cx: &mut Context<Self>) {
-        let Some(field) = self.tags.clone() else {
-            return;
-        };
+        let field = self.tags.clone();
         let next = apply_tag(&self.tags_value(cx), tag);
         field.update(cx, |s, cx| s.replace_all(next, window, cx));
         self.list_open = true;
@@ -311,22 +350,40 @@ impl Form {
             .and_then(|v| PRIORITIES.iter().find(|p| p.as_str() == *v).copied())
             .unwrap_or_default();
         let description = self.description.read(cx).value().trim().to_string();
-        let save = match self.edit {
+        let tags = parse_tags(&self.tags_value(cx));
+        let save = match &self.edit {
             None => {
-                let tags = parse_tags(&self.tags_value(cx));
                 let fut = self.tasks.task_new(&title, &description, priority, tags);
                 cx.background_executor()
                     .spawn(async move { fut.await.map(|_| ()) })
             }
-            Some(id) => {
+            Some(e) => {
+                let (next, invalid) = parse_task_ids(&e.field.read(cx).value());
+                if !invalid.is_empty() {
+                    self.err = Some(format!("Not a task id: {}", invalid.join(", ")).into());
+                    cx.notify();
+                    return;
+                }
+                let id = e.id;
+                let (add, remove) = dep_changes(&e.blocked_by, &next);
                 let patch = TaskUpdatePatch {
                     title: Some(title),
                     description: Some(description),
                     priority: Some(priority),
+                    tags: (!same_tags(&e.tags, &tags)).then_some(tags),
                     ..Default::default()
                 };
-                let fut = self.tasks.task_update(id, patch);
-                cx.background_executor().spawn(fut)
+                let tasks = Arc::clone(&self.tasks);
+                cx.background_executor().spawn(async move {
+                    tasks.task_update(id, patch).await?;
+                    for dep in remove {
+                        tasks.task_remove_dep(id, dep).await?;
+                    }
+                    for dep in add {
+                        tasks.task_add_dep(id, dep).await?;
+                    }
+                    Ok(())
+                })
             }
         };
         self.busy = true;
@@ -362,8 +419,20 @@ impl Render for Form {
         let this = cx.weak_entity();
         let ctl = self.ctl.clone();
         let field = |id: &'static str| div().id(id).flex().flex_col().gap(px(6.)).test_support();
+        let blocked_by = self.edit.as_ref().map(|e| {
+            field(ids::TASK_FORM_BLOCKED_BY)
+                .child(section_label("Blocked by", Some("(task ids)"), 0., cx))
+                .child(
+                    div()
+                        .id(ids::TASK_FORM_BLOCKED_BY_INPUT)
+                        .font_family(MONO_FONT)
+                        .child(Input::new(&e.field))
+                        .test_support(),
+                )
+        });
         let tags =
-            self.tags.clone().map(|input| {
+            {
+                let input = self.tags.clone();
                 let shown = self.list_shown();
                 let list = shown.then(|| {
                     let highlight = self.highlight;
@@ -459,7 +528,7 @@ impl Render for Form {
                             }))
                             .test_support(),
                     )
-            });
+            };
         div()
             .flex()
             .flex_col()
@@ -476,7 +545,8 @@ impl Render for Form {
                     .child(section_label("Priority", None, 0., cx))
                     .child(Select::new(&self.priority)),
             )
-            .children(tags)
+            .child(tags)
+            .children(blocked_by)
             .child(
                 field(ids::TASK_FORM_DESCRIPTION)
                     .child(section_label("Description", None, 0., cx))

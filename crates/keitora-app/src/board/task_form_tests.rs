@@ -214,15 +214,13 @@ fn edit_saves_the_title_priority_and_description(cx: &mut TestAppContext) {
     assert!(r.form_open(cx));
     for t in [
         "Edit task",
-        "Update this task. (Tags are set at creation.)",
+        "Update this task's details, tags and dependencies.",
+        "Tags",
+        "Blocked by",
         "Save",
     ] {
         assert!(r.shows_text(cx, t), "{t}");
     }
-    assert!(
-        !r.exists(cx, ids::TASK_FORM_TAGS),
-        "tags are set at creation"
-    );
     // The title is filled in; add to its end.
     r.press(cx, "end");
     r.type_text(cx, " now");
@@ -264,4 +262,107 @@ fn the_description_takes_enter_as_a_newline(cx: &mut TestAppContext) {
         [Action::TaskNew { description, .. }] => assert_eq!(description, "one\ntwo"),
         a => panic!("{a:?}"),
     }
+}
+
+impl Rig {
+    /// Open the Edit form on task `id` from the inspector.
+    fn edit_form(&self, cx: &mut TestAppContext, id: i64) {
+        cx.update(|cx| cx.set_reduce_motion(true));
+        self.click(cx, ids::card(id));
+        self.click(cx, ids::INSPECTOR_EDIT);
+        assert!(self.form_open(cx));
+    }
+
+    /// Clear the field under `id` (clicked for the focus) and type `text` into it.
+    fn retype(&self, cx: &mut TestAppContext, id: &'static str, text: &str) {
+        self.click(cx, id);
+        self.press(cx, "end");
+        for _ in 0..40 {
+            self.press(cx, "backspace");
+        }
+        self.type_text(cx, text);
+    }
+}
+
+#[gpui::test]
+fn edit_fills_in_the_task_s_tags_and_blockers(cx: &mut TestAppContext) {
+    let r = open(cx, View::Board);
+    r.edit_form(cx, 21);
+    assert!(r.exists(cx, ids::TASK_FORM_BLOCKED_BY));
+    // Seeded with its tags and its blocker: saving untouched leaves both alone.
+    r.mock.clear_log();
+    r.click(cx, ids::TASK_FORM_SUBMIT);
+    match r.actions().as_slice() {
+        [Action::TaskUpdate { id: 21, patch }] => assert_eq!(patch.tags, None),
+        a => panic!("{a:?}"),
+    }
+}
+
+#[gpui::test]
+fn edit_saves_new_tags_and_swaps_a_blocker_removals_first(cx: &mut TestAppContext) {
+    let r = open(cx, View::Board);
+    r.edit_form(cx, 21);
+    r.retype(cx, ids::TASK_FORM_TAGS_INPUT, "bug, ui");
+    r.press(cx, "escape");
+    r.retype(cx, ids::TASK_FORM_BLOCKED_BY_INPUT, "#17 20");
+    r.mock.clear_log();
+    r.click(cx, ids::TASK_FORM_SUBMIT);
+    let acts = r.actions();
+    match acts.as_slice() {
+        [Action::TaskUpdate { id: 21, patch }, rest @ ..] => {
+            assert_eq!(patch.tags, Some(vec!["bug".into(), "ui".into()]));
+            assert_eq!(
+                rest,
+                [
+                    Action::TaskRemoveDep {
+                        id: 21,
+                        depends_on: 18
+                    },
+                    Action::TaskAddDep {
+                        id: 21,
+                        depends_on: 17
+                    },
+                    Action::TaskAddDep {
+                        id: 21,
+                        depends_on: 20
+                    },
+                ]
+            );
+        }
+        a => panic!("{a:?}"),
+    }
+    assert!(!r.form_open(cx));
+}
+
+#[gpui::test]
+fn edit_names_a_blocker_that_is_not_a_task_id(cx: &mut TestAppContext) {
+    let r = open(cx, View::Board);
+    r.edit_form(cx, 21);
+    r.retype(cx, ids::TASK_FORM_BLOCKED_BY_INPUT, "#18, abc");
+    r.mock.clear_log();
+    r.click(cx, ids::TASK_FORM_SUBMIT);
+    assert!(r.shows_text(cx, "Not a task id: abc"));
+    assert!(r.form_open(cx));
+    assert_eq!(r.actions(), []);
+}
+
+#[gpui::test]
+fn edit_shows_a_refused_cycle_and_stays_open(cx: &mut TestAppContext) {
+    let r = open(cx, View::Board);
+    // 18 is what 21 waits on: 18 waiting on 21 closes a loop.
+    r.edit_form(cx, 18);
+    r.retype(cx, ids::TASK_FORM_BLOCKED_BY_INPUT, "21");
+    r.mock.clear_log();
+    r.click(cx, ids::TASK_FORM_SUBMIT);
+    assert!(r.form_open(cx));
+    assert!(r.shows_text(cx, "adding this dependency would create a cycle"));
+    let kinds: Vec<_> = r.actions().iter().map(Action::kind).collect();
+    assert_eq!(
+        kinds,
+        [
+            ActionKind::TaskUpdate,
+            ActionKind::TaskRemoveDep,
+            ActionKind::TaskAddDep
+        ]
+    );
 }

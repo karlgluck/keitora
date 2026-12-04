@@ -464,6 +464,7 @@ impl BoardView {
             actor: inputs.actor.clone(),
             project: inputs.project.clone(),
             revision: self.store.revision(),
+            tag_options: self.store.project_tags(),
         };
         self.inspector.update(cx, |v, cx| v.set_props(props, cx));
     }

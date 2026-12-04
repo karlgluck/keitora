@@ -38,6 +38,14 @@ impl keitora_surfaces::Tasks for Exec {
         self.write(move |s| tasks::task_update(s, id, patch))
     }
 
+    fn task_add_dep(&self, id: i64, depends_on: i64) -> BackendFuture<()> {
+        self.write(move |s| tasks::task_add_dep(s, id, depends_on))
+    }
+
+    fn task_remove_dep(&self, id: i64, depends_on: i64) -> BackendFuture<()> {
+        self.write(move |s| tasks::task_remove_dep(s, id, depends_on))
+    }
+
     fn task_done(&self, id: i64, actor: &str) -> BackendFuture<DoneResult> {
         let actor = actor.to_string();
         self.write(move |s| tasks::task_done(s, id, &actor))

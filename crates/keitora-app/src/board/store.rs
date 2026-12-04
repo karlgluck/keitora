@@ -289,8 +289,7 @@ impl BoardStore {
     /// Every tag in use on the project's tasks, the backlog's included, as the New task
     /// form offers them.
     pub fn project_tags(&self) -> Vec<String> {
-        let all: Vec<TaskWithDeps> = self.tasks.iter().chain(&self.backlog).cloned().collect();
-        available_tags(&all)
+        available_tags(self.tasks.iter().chain(&self.backlog))
     }
 
     /// A task on the board or in the backlog.

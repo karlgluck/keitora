@@ -27,6 +27,11 @@ pub trait Tasks: Send + Sync {
     ) -> BackendFuture<Task>;
     /// Set the patch's fields; an empty patch is refused.
     fn task_update(&self, id: i64, patch: TaskUpdatePatch) -> BackendFuture<()>;
+    /// Make `id` blocked by `depends_on`. Refused for a self-dependency, a cycle or an
+    /// edge that already exists.
+    fn task_add_dep(&self, id: i64, depends_on: i64) -> BackendFuture<()>;
+    /// Drop the edge that makes `id` blocked by `depends_on`.
+    fn task_remove_dep(&self, id: i64, depends_on: i64) -> BackendFuture<()>;
     /// Finish `actor`'s task, with the open tasks that no longer wait on anything. Already
     /// done is fine, whoever asks.
     fn task_done(&self, id: i64, actor: &str) -> BackendFuture<DoneResult>;

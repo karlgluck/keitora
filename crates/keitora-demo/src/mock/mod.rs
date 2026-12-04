@@ -172,6 +172,8 @@ pub enum ActionKind {
     TaskBacklog,
     TaskReopen,
     TaskMarkDone,
+    TaskAddDep,
+    TaskRemoveDep,
     SetWorktreeDispatch,
     SetDiffBase,
     TaskDone,
@@ -298,6 +300,14 @@ pub enum Action {
     },
     TaskMarkDone {
         id: i64,
+    },
+    TaskAddDep {
+        id: i64,
+        depends_on: i64,
+    },
+    TaskRemoveDep {
+        id: i64,
+        depends_on: i64,
     },
     SetWorktreeDispatch {
         key: String,
@@ -443,6 +453,8 @@ impl Action {
             Action::TaskBacklog { .. } => ActionKind::TaskBacklog,
             Action::TaskReopen { .. } => ActionKind::TaskReopen,
             Action::TaskMarkDone { .. } => ActionKind::TaskMarkDone,
+            Action::TaskAddDep { .. } => ActionKind::TaskAddDep,
+            Action::TaskRemoveDep { .. } => ActionKind::TaskRemoveDep,
             Action::SetWorktreeDispatch { .. } => ActionKind::SetWorktreeDispatch,
             Action::SetDiffBase { .. } => ActionKind::SetDiffBase,
             Action::TaskDone { .. } => ActionKind::TaskDone,
@@ -2389,8 +2401,60 @@ impl State {
             if let Some(v) = patch.pr_url {
                 t.pr_url = Some(v);
             }
+            if let Some(v) = patch.tags {
+                t.tags = v;
+            }
         });
         self.log(i, id, WRITER, "updated", &fields);
+        self.tasks_changed(i);
+        Ok(())
+    }
+
+    /// Make `id` blocked by `depends_on`, refused as the store refuses: a self-dependency,
+    /// an edge that would close a cycle, or one that already exists.
+    fn add_dep(&mut self, id: i64, depends_on: i64) -> BackendResult<()> {
+        let i = self.board_idx()?;
+        self.found(i, id)?;
+        self.found(i, depends_on)?;
+        if id == depends_on {
+            return Err(BackendError::Invalid(
+                "a task cannot depend on itself".into(),
+            ));
+        }
+        let edges = &self.projects[i].deps;
+        // Would `depends_on` already reach `id`?
+        let mut seen = vec![depends_on];
+        let mut at = 0;
+        while let Some(&t) = seen.get(at) {
+            if t == id {
+                return Err(BackendError::Invalid(
+                    "adding this dependency would create a cycle".into(),
+                ));
+            }
+            for (_, dep) in edges.iter().filter(|(task, _)| *task == t) {
+                if !seen.contains(dep) {
+                    seen.push(*dep);
+                }
+            }
+            at += 1;
+        }
+        if edges.contains(&(id, depends_on)) {
+            return Err(BackendError::Invalid("dependency already exists".into()));
+        }
+        self.projects[i].deps.push((id, depends_on));
+        let detail = format!("added dependency on #{depends_on}");
+        self.log(i, id, WRITER, "updated", &detail);
+        self.tasks_changed(i);
+        Ok(())
+    }
+
+    /// Drop the edge that makes `id` blocked by `depends_on` (none is fine).
+    fn remove_dep(&mut self, id: i64, depends_on: i64) -> BackendResult<()> {
+        let i = self.board_idx()?;
+        self.found(i, id)?;
+        self.projects[i].deps.retain(|e| *e != (id, depends_on));
+        let detail = format!("removed dependency on #{depends_on}");
+        self.log(i, id, WRITER, "updated", &detail);
         self.tasks_changed(i);
         Ok(())
     }

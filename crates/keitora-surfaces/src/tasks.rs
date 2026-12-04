@@ -206,6 +206,8 @@ pub struct TaskUpdatePatch {
     pub status: Option<TaskStatus>,
     pub branch: Option<String>,
     pub pr_url: Option<String>,
+    /// Replaces the task's whole tag set (`Some(vec![])` clears it).
+    pub tags: Option<Vec<String>>,
 }
 
 impl TaskUpdatePatch {
@@ -218,6 +220,7 @@ impl TaskUpdatePatch {
             ("status", self.status.is_some()),
             ("branch", self.branch.is_some()),
             ("pr_url", self.pr_url.is_some()),
+            ("tags", self.tags.is_some()),
         ];
         set.into_iter()
             .filter(|(_, on)| *on)
@@ -406,6 +409,12 @@ mod tests {
         };
         assert_eq!(p.fields(), ["title", "description", "priority"]);
         assert!(!p.is_empty());
+        // Clearing the tags is a change too.
+        let clear = TaskUpdatePatch {
+            tags: Some(Vec::new()),
+            ..Default::default()
+        };
+        assert_eq!(clear.fields(), ["tags"]);
     }
 
     #[test]

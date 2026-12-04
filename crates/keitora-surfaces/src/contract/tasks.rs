@@ -120,6 +120,36 @@ pub fn update_patches_and_refuses_empty(make: Make) {
     )));
 }
 
+/// An update replaces the task's whole tag set; an empty set clears it.
+pub fn update_replaces_the_tags(make: Make) {
+    let s = make(&tasks_world());
+    let b = &s.keitora;
+    let tags = |v: &[&str]| TaskUpdatePatch {
+        tags: Some(v.iter().map(|t| t.to_string()).collect()),
+        ..Default::default()
+    };
+    block_on(b.tasks.task_update(1, tags(&["ui", "docs"]))).unwrap();
+    let mut got = task_of(b, 1).tags.clone();
+    got.sort();
+    assert_eq!(got, ["docs", "ui"]);
+    block_on(b.tasks.task_update(1, tags(&[]))).unwrap();
+    assert!(task_of(b, 1).tags.is_empty());
+}
+
+/// Dependencies can be dropped and added after creation; a self-dependency, a cycle and
+/// a duplicate edge are refused.
+pub fn deps_are_edited_and_refuse_cycles(make: Make) {
+    let s = make(&tasks_world());
+    let b = &s.keitora;
+    block_on(b.tasks.task_remove_dep(2, 1)).unwrap();
+    assert!(task_of(b, 2).blocked_by.is_empty());
+    block_on(b.tasks.task_add_dep(2, 1)).unwrap();
+    assert_eq!(task_of(b, 2).blocked_by, [1]);
+    assert!(is_invalid(block_on(b.tasks.task_add_dep(2, 1))), "dup");
+    assert!(is_invalid(block_on(b.tasks.task_add_dep(1, 1))), "self");
+    assert!(is_invalid(block_on(b.tasks.task_add_dep(1, 2))), "cycle");
+}
+
 /// A blocked task can't be claimed; finishing its blocker unblocks it; a re-claim by the
 /// owner is idempotent; only the owner finishes a task.
 pub fn claim_then_done_unblocks(make: Make) {
@@ -409,6 +439,14 @@ macro_rules! tasks_contract {
             #[test]
             fn update_patches_and_refuses_empty() {
                 c::tasks::update_patches_and_refuses_empty(&make);
+            }
+            #[test]
+            fn update_replaces_the_tags() {
+                c::tasks::update_replaces_the_tags(&make);
+            }
+            #[test]
+            fn deps_are_edited_and_refuse_cycles() {
+                c::tasks::deps_are_edited_and_refuse_cycles(&make);
             }
             #[test]
             fn claim_then_done_unblocks() {

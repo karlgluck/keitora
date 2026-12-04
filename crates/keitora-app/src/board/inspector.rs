@@ -29,6 +29,7 @@ use keitora_surfaces::{BackendFuture, Tasks};
 use super::card::priority_color;
 use crate::assets::{icon, MONO_FONT, UI_FONT};
 use crate::dialog::frame::{section_label, Button, Size, Tone};
+use crate::dialog::task_form::rules::direct_deps;
 use crate::dialog::{self, task_form};
 use crate::ids;
 use crate::state_file::StateFile;
@@ -48,6 +49,8 @@ pub struct InspectorProps {
     pub project: Option<String>,
     /// Moves on every applied board read: the detail is read again.
     pub revision: u64,
+    /// The project's tags (the backlog's too), offered by the Edit form's Tags field.
+    pub tag_options: Vec<String>,
 }
 
 /// What the inspector asks of the board.
@@ -221,8 +224,8 @@ impl InspectorView {
         self.act(fut, cx);
     }
 
-    /// Edit: the task form on the task's title, priority and description; the board reads
-    /// again once it is saved.
+    /// Edit: the task form on the task's title, priority, description, tags and direct
+    /// dependencies; the board reads again once it is saved.
     fn edit(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         let Some(d) = self.shown() else {
             return;
@@ -232,6 +235,9 @@ impl InspectorView {
             title: d.task.title.clone(),
             priority: d.task.priority,
             description: d.task.description.clone(),
+            tags: d.task.tags.clone(),
+            blocked_by: direct_deps(&d.deps),
+            tag_options: self.props.tag_options.clone(),
         };
         let host = dialog::Host::for_window(window, cx);
         let saved = task_form::ask(&host, Arc::clone(&self.tasks), seed, cx);
