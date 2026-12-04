@@ -38,6 +38,15 @@ pub fn send_failed_key(id: i64) -> String {
     format!("board-send-failed:{id}")
 }
 
+/// The toast line of a Mark done, naming the tasks it unblocked.
+pub fn marked_done(id: i64, unblocked: &[i64]) -> String {
+    if unblocked.is_empty() {
+        return format!("Marked #{id} done");
+    }
+    let freed: Vec<String> = unblocked.iter().map(|u| format!("#{u}")).collect();
+    format!("Marked #{id} done; unblocked {}", freed.join(", "))
+}
+
 /// The toast of a failed send the board's read found.
 pub fn failure_toast(f: &keitora_surfaces::tasks::DispatchFailure) -> Toast {
     Toast::error(format!(
@@ -57,9 +66,7 @@ impl BoardStore {
                     ..BoardBegun::default()
                 };
             }
-            BoardIntent::Claim { .. } | BoardIntent::MarkDone { .. }
-                if self.inputs.actor.is_none() =>
-            {
+            BoardIntent::Claim { .. } if self.inputs.actor.is_none() => {
                 return BoardBegun::default();
             }
             BoardIntent::Claim { id, .. }
@@ -67,7 +74,7 @@ impl BoardStore {
             | BoardIntent::Dispatch { id, .. }
             | BoardIntent::Backlog { id }
             | BoardIntent::Reopen { id }
-            | BoardIntent::MarkDone { id, .. } => *id,
+            | BoardIntent::MarkDone { id } => *id,
         };
         // A second call for a task while one is in flight is ignored.
         if !self.inflight.insert(id) {
@@ -144,9 +151,12 @@ impl BoardStore {
                 self.inflight.remove(&id);
                 self.moved(r, format!("Reopened #{id}"), &mut f);
             }
-            (BoardIntent::MarkDone { id, .. }, BoardDone::MarkedDone(r)) => {
+            (BoardIntent::MarkDone { id }, BoardDone::MarkedDone(r)) => {
                 self.inflight.remove(&id);
-                self.moved(r, format!("Marked #{id} done"), &mut f);
+                let line = r
+                    .as_ref()
+                    .map_or_else(|_| String::new(), |u| marked_done(id, u));
+                self.moved(r.map(drop), line, &mut f);
             }
             // A result never meets another intent's kind (the controller pairs them).
             _ => {}

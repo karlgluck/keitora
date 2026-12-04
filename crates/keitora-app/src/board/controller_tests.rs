@@ -341,27 +341,40 @@ fn a_reload_applies_its_snapshot_and_a_failed_one_shows_its_error() {
     assert_eq!(r.store.error(), Some("x"));
 }
 
-/// Mark done (a card in review's button) finishes the task as the actor, toasts and reads
-/// the board again; without an actor it never runs.
+/// Mark done finishes a task whoever holds it (as the app, never the CLI), keeping its
+/// assignee, toasts what it unblocked and reads the board again; Reopen brings it back.
 #[test]
-fn mark_done_finishes_the_task_as_the_actor() {
+fn mark_done_finishes_another_worktree_s_task_and_reopen_brings_it_back() {
     let mut r = rig();
-    r.settle(claim(20));
+    // Claimed by another worktree than the board's actor.
+    r.settle(BoardIntent::Claim {
+        id: 20,
+        actor: "alpha".into(),
+    });
     r.settle(r.reload());
     r.mock.clear_log();
-    let f = r.settle(BoardIntent::MarkDone {
-        id: 20,
-        actor: "main".into(),
-    });
+    let f = r.settle(BoardIntent::MarkDone { id: 20 });
     assert!(f.reload);
-    assert_eq!(
-        r.actions(),
-        [Action::TaskDone {
-            id: 20,
-            actor: "main".into()
-        }]
-    );
+    assert_eq!(r.actions(), [Action::TaskMarkDone { id: 20 }]);
     r.settle(r.reload());
-    assert_eq!(r.status(20), TaskStatus::Done);
+    let t = r.store.task(20).expect("the task");
+    assert_eq!(
+        (t.status, t.assigned_to.as_deref()),
+        (TaskStatus::Done, Some("alpha"))
+    );
     assert!(!r.store.in_flight(20));
+    r.settle(BoardIntent::Reopen { id: 20 });
+    r.settle(r.reload());
+    let t = r.store.task(20).expect("the task");
+    assert_eq!(
+        (t.status, t.assigned_to.as_deref()),
+        (TaskStatus::Open, None)
+    );
+}
+
+#[test]
+fn a_mark_done_toast_names_what_it_unblocked() {
+    use crate::board::store::intents::marked_done;
+    assert_eq!(marked_done(4, &[]), "Marked #4 done");
+    assert_eq!(marked_done(4, &[7, 9]), "Marked #4 done; unblocked #7, #9");
 }

@@ -132,4 +132,8 @@ impl Tasks for Demo {
     fn task_reopen(&self, id: i64) -> BackendFuture<()> {
         self.act(Action::TaskReopen { id }, move |st| st.reopen(id))
     }
+
+    fn task_mark_done(&self, id: i64) -> BackendFuture<DoneResult> {
+        self.act(Action::TaskMarkDone { id }, move |st| st.mark_done(id))
+    }
 }

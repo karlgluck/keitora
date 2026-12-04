@@ -351,13 +351,15 @@ pub struct MenuTarget {
     pub separator_before: bool,
 }
 
-/// The backlog entry a card's menu offers.
+/// The backlog entry a card's menu offers, or a finished card's Reopen.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum BacklogItem {
     /// "Move to backlog" (an open or pending card).
     Move,
     /// "Reopen from backlog".
     Reopen,
+    /// "Reopen": a done or cancelled card back to open, unassigned.
+    ReopenFinished,
 }
 
 impl BacklogItem {
@@ -365,6 +367,15 @@ impl BacklogItem {
         match self {
             BacklogItem::Move => BACKLOG_ITEM,
             BacklogItem::Reopen => REOPEN_ITEM,
+            BacklogItem::ReopenFinished => REOPEN_FINISHED_ITEM,
+        }
+    }
+
+    /// The key that does the same on the selected card (`b`), if any.
+    pub fn key_hint(self) -> Option<&'static str> {
+        match self {
+            BacklogItem::Move | BacklogItem::Reopen => Some("b"),
+            BacklogItem::ReopenFinished => None,
         }
     }
 }
@@ -384,14 +395,19 @@ pub struct DispatchMenuModel {
     pub targets: Vec<MenuTarget>,
     /// "Release to Open" is offered.
     pub release: bool,
-    /// "Move to backlog" or "Reopen from backlog".
+    /// "Mark done": an active card or one in review, which a human finishes.
+    pub mark_done: bool,
+    /// "Move to backlog", "Reopen from backlog", or a finished card's "Reopen".
     pub backlog: Option<BacklogItem>,
+    /// A done or cancelled card: the menu offers only Reopen, under no label.
+    pub finished: bool,
 }
 
 impl DispatchMenuModel {
-    /// A separator goes above Release and the backlog entry.
+    /// A separator goes above Mark done, Release and the backlog entry (not when they lead
+    /// a finished card's menu).
     pub fn tail_separator(&self) -> bool {
-        self.release || self.backlog.is_some()
+        !self.finished && (self.mark_done || self.release || self.backlog.is_some())
     }
 }
 
@@ -410,6 +426,10 @@ pub const RELEASE_ITEM: &str = "Release to Open";
 /// The backlog items.
 pub const BACKLOG_ITEM: &str = "Move to backlog";
 pub const REOPEN_ITEM: &str = "Reopen from backlog";
+/// A done or cancelled card's menu entry.
+pub const REOPEN_FINISHED_ITEM: &str = "Reopen";
+/// An active or review card's menu entry: a human finishes it.
+pub const MARK_DONE_ITEM: &str = "Mark done";
 
 /// The menu for `card` showing `shown`, over the board's `worktree_names`, the dispatch
 /// `pool` (`None`: every worktree) and the lane rules' context.
@@ -463,21 +483,26 @@ pub fn dispatch_menu_targets(
         }
     }
     let terminal = card.status.is_terminal();
-    // Active and review cards belong to their worktree's lane: neither goes to the backlog.
+    // Active and review cards belong to their worktree's lane: they offer Mark done, not
+    // the backlog. Finished cards offer only Reopen.
     let in_lane = matches!(card.status, TaskStatus::Active | TaskStatus::Review);
     DispatchMenuModel {
-        blocked,
+        blocked: blocked && !terminal,
         empty_pool: dispatchable && pool_lanes.is_empty(),
         auto: dispatchable && !pool_lanes.is_empty(),
         targets,
         release: !terminal && card.assigned_to.is_some(),
-        backlog: if backlog {
+        mark_done: in_lane,
+        backlog: if terminal {
+            Some(BacklogItem::ReopenFinished)
+        } else if backlog {
             Some(BacklogItem::Reopen)
-        } else if !terminal && !in_lane {
+        } else if !in_lane {
             Some(BacklogItem::Move)
         } else {
             None
         },
+        finished: terminal,
     }
 }
 
@@ -926,7 +951,7 @@ mod tests {
             None,
             &ctx,
         );
-        assert!(m.targets.is_empty() && m.release);
+        assert!(m.targets.is_empty() && m.release && m.mark_done);
         assert_eq!(m.backlog, None, "an active card can't go to the backlog");
         let r = card(3, TaskStatus::Review, Some("a"));
         let m = menu(
@@ -938,8 +963,26 @@ mod tests {
             None,
             &ctx,
         );
-        assert!(m.targets.is_empty() && !m.auto && m.release);
+        assert!(m.targets.is_empty() && !m.auto && m.release && m.mark_done);
         assert_eq!(m.backlog, None, "a card in review keeps its lane");
+        assert!(m.tail_separator());
+    }
+
+    #[test]
+    fn a_finished_card_offers_reopen_only() {
+        let ctx = Ctx::new(&[("a", Idle)], &[], &[]);
+        for status in [TaskStatus::Done, TaskStatus::Cancelled] {
+            let mut c = card(4, status, Some("a"));
+            c.blocked_by = vec![9];
+            let m = menu(&c, &Shown::Done, &["a"], None, &ctx);
+            assert!(m.finished && m.targets.is_empty() && !m.auto && !m.release);
+            assert!(!m.mark_done && !m.blocked && !m.empty_pool);
+            assert_eq!(m.backlog, Some(BacklogItem::ReopenFinished));
+            assert!(!m.tail_separator(), "Reopen leads the menu");
+        }
+        assert_eq!(BacklogItem::ReopenFinished.label(), "Reopen");
+        assert_eq!(BacklogItem::ReopenFinished.key_hint(), None);
+        assert_eq!(BacklogItem::Move.key_hint(), Some("b"));
     }
 
     #[test]

@@ -76,4 +76,8 @@ impl keitora_surfaces::Tasks for Exec {
     fn task_reopen(&self, id: i64) -> BackendFuture<()> {
         self.write(move |s| tasks::task_reopen(s, id))
     }
+
+    fn task_mark_done(&self, id: i64) -> BackendFuture<DoneResult> {
+        self.write(move |s| tasks::task_mark_done(s, id))
+    }
 }

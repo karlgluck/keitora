@@ -73,7 +73,7 @@ use std::time::Duration;
 use crate::board::card_nav::{LaneKind, Move, NavBoard, NavCard, NavLane};
 use crate::board::dispatch_menu::{
     BacklogItem, Decision, DispatchMenuModel, AUTO_HINT, AUTO_ITEM, BLOCKED_NOTE,
-    DISPATCH_MENU_LABEL, EMPTY_POOL_NOTE, RELEASE_ITEM,
+    DISPATCH_MENU_LABEL, EMPTY_POOL_NOTE, MARK_DONE_ITEM, RELEASE_ITEM,
 };
 use crate::board::lanes::{DONE_LANE, OPEN_LANE};
 use crate::rail::drop::VSpan;
@@ -552,10 +552,10 @@ impl BoardView {
         }
     }
 
-    /// Mark a task in review done: the human's step once the agent's work is reviewed.
+    /// A human's Mark done: finish a task whoever holds it (an active card, or one in
+    /// review once its agent's work is reviewed).
     pub fn mark_done(&mut self, id: i64, cx: &mut Context<Self>) {
-        let actor = self.store.inputs().actor.clone().unwrap_or_default();
-        self.act(BoardIntent::MarkDone { id, actor }, cx);
+        self.act(BoardIntent::MarkDone { id }, cx);
     }
 
     /// `b`: move the selected card to the backlog, or reopen it (nothing for a done card).
@@ -811,11 +811,11 @@ impl BoardView {
         }
     }
 
-    /// "Move to backlog" or "Reopen from backlog".
+    /// "Move to backlog", "Reopen from backlog", or a finished card's "Reopen".
     pub fn menu_backlog(&mut self, id: i64, item: BacklogItem, cx: &mut Context<Self>) {
         match item {
             BacklogItem::Move => self.backlog(id, cx),
-            BacklogItem::Reopen => self.reopen(id, cx),
+            BacklogItem::Reopen | BacklogItem::ReopenFinished => self.reopen(id, cx),
         }
     }
 
@@ -1275,19 +1275,23 @@ fn dispatch_menu(
     cx: &mut App,
 ) -> PopupMenu {
     let t = RailTheme::of(cx);
-    let mut menu = menu.min_w(px(200.)).item(
-        PopupMenuItem::element(move |_, _| {
-            let label = DISPATCH_MENU_LABEL.to_uppercase();
-            div()
-                .text_size(px(10.))
-                .text_color(hsla(t.tx3))
-                .child(label.clone())
-                .test_text(label)
-        })
-        .accessibility_label(DISPATCH_MENU_LABEL.to_uppercase())
-        .accessibility_role(gpui_kit::Role::Heading)
-        .disabled(true),
-    );
+    let mut menu = menu.min_w(px(200.));
+    // A finished card's menu offers only Reopen: nothing to dispatch to.
+    if !model.finished {
+        menu = menu.item(
+            PopupMenuItem::element(move |_, _| {
+                let label = DISPATCH_MENU_LABEL.to_uppercase();
+                div()
+                    .text_size(px(10.))
+                    .text_color(hsla(t.tx3))
+                    .child(label.clone())
+                    .test_text(label)
+            })
+            .accessibility_label(DISPATCH_MENU_LABEL.to_uppercase())
+            .accessibility_role(gpui_kit::Role::Heading)
+            .disabled(true),
+        );
+    }
     if model.blocked {
         menu = menu.item(
             PopupMenuItem::element(move |_, _| {
@@ -1409,6 +1413,35 @@ fn dispatch_menu(
     if model.tail_separator() {
         menu = menu.separator();
     }
+    if model.mark_done {
+        let board = board.clone();
+        menu = menu.item(
+            PopupMenuItem::element(move |_, _| {
+                div()
+                    .id(menu_item_id(MARK_DONE_ITEM))
+                    .w_full()
+                    .flex()
+                    .items_center()
+                    .gap(px(8.))
+                    .text_size(px(11.5))
+                    .text_color(hsla(t.accent_text))
+                    .child(
+                        div()
+                            .flex_none()
+                            .size(px(6.))
+                            .rounded_full()
+                            .bg(hsla(t.idle)),
+                    )
+                    .child(MARK_DONE_ITEM)
+                    .test_support()
+                    .test_text(MARK_DONE_ITEM)
+            })
+            .accessibility_label(MARK_DONE_ITEM)
+            .on_click(move |_, _, cx| {
+                let _ = board.update(cx, |b, cx| b.mark_done(id, cx));
+            }),
+        );
+    }
     if model.release {
         let board = board.clone();
         menu = menu.item(
@@ -1459,13 +1492,13 @@ fn dispatch_menu(
                             .bg(hsla(t.tx3)),
                     )
                     .child(label)
-                    .child(
+                    .children(item.key_hint().map(|key| {
                         div()
                             .ml_auto()
                             .text_size(px(10.))
                             .text_color(hsla(t.tx3))
-                            .child("b"),
-                    )
+                            .child(key)
+                    }))
                     .test_support()
                     .test_text(label)
             })

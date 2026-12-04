@@ -314,10 +314,8 @@ fn backlog_and_reopen_move_a_card_off_and_back_onto_the_board() {
     assert!(refusal(block_on(m.dispatch_apply("", 15))).contains("backlog"));
     block_on(m.task_reopen(15)).unwrap();
     assert_eq!(task(&m, 15).status, TaskStatus::Open);
-    assert_eq!(
-        refusal(block_on(m.task_reopen(15))),
-        "task #15 is open, not in the backlog"
-    );
+    // Already open and unassigned: nothing to do.
+    block_on(m.task_reopen(15)).unwrap();
 }
 
 #[test]

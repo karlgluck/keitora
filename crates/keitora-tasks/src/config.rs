@@ -7309,6 +7309,52 @@ idle_shutdown_secs = 60
         assert!(!leftover.exists());
     }
 
+    /// The failure behind an upgrade leaving an old CLI: a running `keitora.exe` can't be
+    /// replaced, only renamed. A running copy of a system exe stands in for it here.
+    #[cfg(windows)]
+    #[test]
+    fn mirror_file_replaces_a_running_dst() {
+        let tmp = TempDir::new().unwrap();
+        let dst = tmp.path().join("bin").join("keitora.exe");
+        std::fs::create_dir_all(dst.parent().unwrap()).unwrap();
+        let system = std::env::var_os("SystemRoot").map(PathBuf::from).unwrap();
+        std::fs::copy(system.join("System32").join("PING.EXE"), &dst).unwrap();
+        let mut running = std::process::Command::new(&dst)
+            .args(["-n", "30", "127.0.0.1"])
+            .stdout(std::process::Stdio::null())
+            .spawn()
+            .unwrap();
+        let src = tmp.path().join("src.exe");
+        std::fs::write(&src, b"NEW BUILD").unwrap();
+
+        let result = mirror_file(&src, &dst);
+        let names: Vec<String> = std::fs::read_dir(dst.parent().unwrap())
+            .unwrap()
+            .flatten()
+            .map(|e| e.file_name().to_string_lossy().into_owned())
+            .collect();
+        let _ = running.kill();
+        let _ = running.wait();
+
+        result.unwrap();
+        assert_eq!(std::fs::read(&dst).unwrap(), b"NEW BUILD");
+        // The running copy was moved aside (it can't be deleted yet); no temp file is left.
+        assert!(
+            names
+                .iter()
+                .all(|n| n == "keitora.exe" || n.starts_with("keitora.exe.old-")),
+            "{names:?}"
+        );
+        assert_eq!(
+            names
+                .iter()
+                .filter(|n| n.starts_with("keitora.exe.old-"))
+                .count(),
+            1,
+            "{names:?}"
+        );
+    }
+
     #[test]
     fn mirror_sweep_spares_recent_moved_aside_copies() {
         // A fresh `.old-*` may be another process's in-flight move-aside: keep it.

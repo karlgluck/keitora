@@ -12,7 +12,10 @@ use std::collections::HashMap;
 use std::rc::Rc;
 use std::time::Duration;
 
-use crate::board::dispatch_menu::{Decision, AUTO_ITEM, BACKLOG_ITEM, BLOCKED_NOTE, RELEASE_ITEM};
+use crate::board::dispatch_menu::{
+    Decision, AUTO_ITEM, BACKLOG_ITEM, BLOCKED_NOTE, MARK_DONE_ITEM, RELEASE_ITEM,
+    REOPEN_FINISHED_ITEM,
+};
 use gpui::{
     point, Modifiers, MouseButton, MouseDownEvent, MouseMoveEvent, MouseUpEvent, PlatformInput,
     Point, TestAppContext,
@@ -1220,7 +1223,7 @@ fn shift_f10_opens_the_menu_and_escape_gives_the_cards_the_keyboard_back(cx: &mu
 }
 
 #[gpui::test]
-fn a_done_card_opens_no_menu(cx: &mut TestAppContext) {
+fn a_done_card_s_menu_offers_only_reopen(cx: &mut TestAppContext) {
     let r = open(cx, View::Board);
     r.click(cx, ids::BOARD_SHOW_DONE);
     let done = cx.read(|cx| {
@@ -1236,10 +1239,38 @@ fn a_done_card_opens_no_menu(cx: &mut TestAppContext) {
     r.click(cx, ids::card(done));
     assert_eq!(r.selected(cx), Some(done));
     r.press(cx, "d");
-    assert_eq!(r.menu_open(cx), None, "no caret, no menu");
-    r.press(cx, "shift-f10");
-    assert_eq!(r.menu_open(cx), None);
-    assert!(r.cards_focused(cx), "the keyboard stays");
+    assert_eq!(r.menu_open(cx), Some(done));
+    assert!(r.exists(cx, menu_item_id(REOPEN_FINISHED_ITEM)));
+    assert!(!r.exists(cx, menu_item_id(RELEASE_ITEM)));
+    assert!(!r.exists(cx, menu_item_id(MARK_DONE_ITEM)));
+    r.mock.clear_log();
+    r.click(cx, menu_item_id(REOPEN_FINISHED_ITEM));
+    assert_eq!(r.actions(), [Action::TaskReopen { id: done }]);
+}
+
+/// An active card's menu offers Mark done: the app finishes it, whoever holds it.
+#[gpui::test]
+fn an_active_card_s_menu_offers_mark_done(cx: &mut TestAppContext) {
+    let r = open(cx, View::Board);
+    let active = cx.read(|cx| {
+        r.board
+            .read(cx)
+            .store()
+            .rows()
+            .iter()
+            .flat_map(|row| row.cards.iter())
+            .find(|c| c.content.state.phase == crate::board::card::Phase::Active)
+            .map(|c| c.id)
+    });
+    let Some(active) = active else {
+        panic!("the scenario has an active task");
+    };
+    r.click(cx, ids::card(active));
+    r.press(cx, "d");
+    assert_eq!(r.menu_open(cx), Some(active));
+    r.mock.clear_log();
+    r.click(cx, menu_item_id(MARK_DONE_ITEM));
+    assert_eq!(r.actions(), [Action::TaskMarkDone { id: active }]);
 }
 
 #[gpui::test]

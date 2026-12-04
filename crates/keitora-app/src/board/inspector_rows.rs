@@ -12,21 +12,29 @@ pub const CONFIRM_DELETE: &str = "Confirm delete?";
 pub struct Actions {
     /// Open, unblocked, and someone to claim it as.
     pub claim: bool,
-    /// Active and the actor's own: Done and Unclaim.
+    /// Active and the actor's own: Unclaim.
     pub mine: bool,
-    /// In review, and someone to act as: Mark done (anyone may, once it is reviewed).
+    /// Active or in review: Mark done, a human's, whoever holds it (the app finishes it).
     pub mark_done: bool,
+    /// Done or cancelled: Reopen, back to open and unassigned.
+    pub reopen: bool,
 }
 
-/// The footer's actions for `task`, acting as `actor` (the rail's selected worktree).
+/// The footer's actions for `task`, acting as `actor` (the rail's selected worktree). Mark
+/// done and Reopen need no actor: the app acts.
 pub fn actions(task: &TaskWithDeps, actor: Option<&str>) -> Actions {
+    let finish = Actions {
+        mark_done: matches!(task.status, TaskStatus::Active | TaskStatus::Review),
+        reopen: task.status.is_terminal(),
+        ..Actions::default()
+    };
     let Some(actor) = actor else {
-        return Actions::default();
+        return finish;
     };
     Actions {
         claim: task.status == TaskStatus::Open && task.blocked_by.is_empty(),
         mine: task.status == TaskStatus::Active && task.assigned_to.as_deref() == Some(actor),
-        mark_done: task.status == TaskStatus::Review,
+        ..finish
     }
 }
 
@@ -139,7 +147,7 @@ mod tests {
     }
 
     #[test]
-    fn done_and_unclaim_need_the_actor_s_own_active_task() {
+    fn unclaim_needs_the_actor_s_own_active_task() {
         let mine = task(TaskStatus::Active, Some("alpha"), &[]);
         assert!(actions(&mine, Some("alpha")).mine);
         assert!(!actions(&mine, Some("bravo")).mine);
@@ -148,13 +156,25 @@ mod tests {
     }
 
     #[test]
-    fn anyone_marks_a_task_in_review_done() {
-        let review = task(TaskStatus::Review, Some("alpha"), &[]);
-        let on = actions(&review, Some("bravo"));
-        assert!(on.mark_done && !on.mine && !on.claim);
-        assert!(actions(&review, Some("alpha")).mark_done);
-        assert!(!actions(&review, None).mark_done);
-        assert!(!actions(&task(TaskStatus::Active, Some("alpha"), &[]), Some("alpha")).mark_done);
+    fn a_human_marks_an_active_or_review_task_done_and_reopens_a_finished_one() {
+        for status in [TaskStatus::Active, TaskStatus::Review] {
+            let t = task(status, Some("alpha"), &[]);
+            for actor in [Some("alpha"), Some("bravo"), None] {
+                let on = actions(&t, actor);
+                assert!(
+                    on.mark_done && !on.reopen && !on.claim,
+                    "{status:?} {actor:?}"
+                );
+            }
+        }
+        for status in [TaskStatus::Done, TaskStatus::Cancelled] {
+            let on = actions(&task(status, Some("alpha"), &[]), None);
+            assert!(on.reopen && !on.mark_done, "{status:?}");
+        }
+        for status in [TaskStatus::Open, TaskStatus::Backlog] {
+            let on = actions(&task(status, None, &[]), Some("alpha"));
+            assert!(!on.reopen && !on.mark_done, "{status:?}");
+        }
     }
 
     #[test]

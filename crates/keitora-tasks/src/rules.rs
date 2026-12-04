@@ -97,6 +97,24 @@ pub fn review_refusal(
     (status != "active").then(|| format!("task #{id} is {status}, not active"))
 }
 
+/// Why a human may not mark task `id` (in `status`) done whoever holds it (the board's Mark
+/// done): a cancelled task is reopened first. (An already-done task is no refusal; the
+/// caller answers it before asking.)
+pub fn force_done_refusal(id: i64, status: &str) -> Option<String> {
+    (status == "cancelled").then(|| format!("task #{id} is cancelled; reopen it first"))
+}
+
+/// Why task `id` (in `status`, held by `assigned_to`) may not be reopened: only a done,
+/// cancelled or backlog task goes back to open; an assigned or working one is released
+/// instead. (An open, unassigned task is no refusal; the caller answers it before asking.)
+pub fn reopen_refusal(id: i64, status: &str, assigned_to: Option<&str>) -> Option<String> {
+    if matches!(status, "done" | "cancelled" | "backlog") {
+        return None;
+    }
+    let on = assigned_to.map(|w| format!(" on @{w}")).unwrap_or_default();
+    Some(format!("task #{id} is {status}{on}; release it instead"))
+}
+
 /// Why `actor` may not unclaim task `id`: only its owner may.
 pub fn unclaim_refusal(id: i64, assigned_to: Option<&str>, actor: &str) -> Option<String> {
     (assigned_to != Some(actor)).then(|| format!("task #{id} is not assigned to @{actor}"))
@@ -273,6 +291,32 @@ mod tests {
         assert_eq!(
             review_refusal(5, "done", Some("alpha"), "alpha").as_deref(),
             Some("task #5 is done, not active")
+        );
+    }
+
+    #[test]
+    fn a_human_finishes_anything_but_a_cancelled_task() {
+        for status in ["open", "active", "review", "backlog"] {
+            assert_eq!(force_done_refusal(5, status), None, "{status}");
+        }
+        assert_eq!(
+            force_done_refusal(5, "cancelled").as_deref(),
+            Some("task #5 is cancelled; reopen it first")
+        );
+    }
+
+    #[test]
+    fn only_a_finished_or_backlog_task_reopens() {
+        for status in ["done", "cancelled", "backlog"] {
+            assert_eq!(reopen_refusal(5, status, Some("alpha")), None, "{status}");
+        }
+        assert_eq!(
+            reopen_refusal(5, "active", Some("alpha")).as_deref(),
+            Some("task #5 is active on @alpha; release it instead")
+        );
+        assert_eq!(
+            reopen_refusal(5, "open", None).as_deref(),
+            Some("task #5 is open; release it instead")
         );
     }
 

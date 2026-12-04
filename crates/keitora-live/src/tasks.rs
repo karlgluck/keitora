@@ -351,20 +351,21 @@ pub(crate) fn task_backlog(s: &State, id: i64) -> Result<(), BackendError> {
     Ok(())
 }
 
-/// Bring a backlog task back to `open`. Refused for a task not in the backlog.
+/// Bring a backlog, done or cancelled task back to `open`, unassigned. Refused (in the
+/// store's words) for any other task.
 pub(crate) fn task_reopen(s: &State, id: i64) -> Result<(), BackendError> {
     let (store, _) = s.writable_store()?;
-    let status = block_on(store.require(id)).map_err(err)?.status;
-    if status != "backlog" {
-        return Err(BackendError::Invalid(format!(
-            "task #{id} is {status}, not in the backlog"
-        )));
-    }
-    let upd = TaskUpdate {
-        status: Some("open".to_string()),
-        ..TaskUpdate::default()
-    };
-    block_on(store.update(id, APP_ACTOR, &upd)).map_err(err)
+    block_on(store.reopen(id, APP_ACTOR)).map_err(err).map(drop)
+}
+
+/// A human's Mark done: finish the task whoever holds it, as the app.
+pub(crate) fn task_mark_done(s: &State, id: i64) -> Result<DoneResult, BackendError> {
+    let (store, _) = s.writable_store()?;
+    let done = block_on(store.force_done(id, APP_ACTOR)).map_err(err)?;
+    Ok(DoneResult {
+        task: map(&done.task)?,
+        unblocked: done.unblocked,
+    })
 }
 
 pub(crate) fn task_delete(s: &State, id: i64) -> Result<(), BackendError> {

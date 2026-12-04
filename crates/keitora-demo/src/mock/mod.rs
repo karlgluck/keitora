@@ -171,6 +171,7 @@ pub enum ActionKind {
     TaskRelease,
     TaskBacklog,
     TaskReopen,
+    TaskMarkDone,
     SetWorktreeDispatch,
     SetDiffBase,
     TaskDone,
@@ -293,6 +294,9 @@ pub enum Action {
         id: i64,
     },
     TaskReopen {
+        id: i64,
+    },
+    TaskMarkDone {
         id: i64,
     },
     SetWorktreeDispatch {
@@ -438,6 +442,7 @@ impl Action {
             Action::TaskRelease { .. } => ActionKind::TaskRelease,
             Action::TaskBacklog { .. } => ActionKind::TaskBacklog,
             Action::TaskReopen { .. } => ActionKind::TaskReopen,
+            Action::TaskMarkDone { .. } => ActionKind::TaskMarkDone,
             Action::SetWorktreeDispatch { .. } => ActionKind::SetWorktreeDispatch,
             Action::SetDiffBase { .. } => ActionKind::SetDiffBase,
             Action::TaskDone { .. } => ActionKind::TaskDone,
@@ -2143,20 +2148,39 @@ impl State {
         Ok(())
     }
 
-    /// Bring backlog task `id` back to open.
+    /// Bring backlog, done or cancelled task `id` back to open, unassigned.
     fn reopen(&mut self, id: i64) -> BackendResult<()> {
         let i = self.board_idx()?;
         let t = self.task(i, id)?;
-        if t.status != TaskStatus::Backlog {
-            return Err(BackendError::Invalid(format!(
-                "task #{id} is {}, not in the backlog",
-                t.status.as_str()
-            )));
+        if t.status == TaskStatus::Open && t.assigned_to.is_none() {
+            return Ok(());
         }
-        self.edit_task(i, id, |t| t.task.status = TaskStatus::Open);
+        if let Some(why) = rules::reopen_refusal(id, t.status.as_str(), t.assigned_to.as_deref()) {
+            return Err(BackendError::Invalid(why));
+        }
+        self.edit_task(i, id, |t| {
+            t.task.assigned_to = None;
+            t.task.status = TaskStatus::Open;
+        });
         self.log(i, id, WRITER, "status_changed", "open");
         self.tasks_changed(i);
         Ok(())
+    }
+
+    /// A human's Mark done: finish task `id` whoever holds it, keeping its assignee.
+    fn mark_done(&mut self, id: i64) -> BackendResult<DoneResult> {
+        let i = self.board_idx()?;
+        let t = self.found(i, id)?;
+        if t.status == TaskStatus::Done {
+            return Ok(DoneResult {
+                task: t.task.clone(),
+                unblocked: Vec::new(),
+            });
+        }
+        if let Some(why) = rules::force_done_refusal(id, t.status.as_str()) {
+            return Err(BackendError::Invalid(why));
+        }
+        self.finish(i, id, WRITER)
     }
 
     /// Put `worktree` of project `key` in or out of the dispatch pool.
@@ -2297,6 +2321,11 @@ impl State {
         {
             return Err(BackendError::Invalid(why));
         }
+        self.finish(i, id, actor)
+    }
+
+    /// Mark task `id` of project `i` done as `actor`, with the open tasks it unblocked.
+    fn finish(&mut self, i: usize, id: i64, actor: &str) -> BackendResult<DoneResult> {
         self.edit_task(i, id, |t| t.task.status = TaskStatus::Done);
         self.forget_dispatch(i, id);
         self.log(i, id, actor, "status_changed", "done");

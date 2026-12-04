@@ -293,9 +293,30 @@ pub fn backlog_and_reopen(make: Make) {
     assert!(is_invalid(block_on(b.tasks.dispatch_apply("alpha", 1))));
     block_on(b.tasks.task_reopen(1)).unwrap();
     assert_eq!(task_of(b, 1).status, TaskStatus::Open);
+    // Already open and unassigned: nothing to do.
+    block_on(b.tasks.task_reopen(1)).unwrap();
     assert!(
-        is_invalid(block_on(b.tasks.task_reopen(1))),
-        "not in the backlog"
+        is_invalid(block_on(b.tasks.task_reopen(3))),
+        "an active task is released, not reopened"
+    );
+}
+
+/// A human's Mark done finishes another worktree's task, keeping its assignee; Reopen then
+/// puts it back to open, unassigned.
+pub fn mark_done_then_reopen(make: Make) {
+    let s = make(&tasks_world());
+    let b = &s.keitora;
+    let done = block_on(b.tasks.task_mark_done(3)).unwrap();
+    assert_eq!(done.task.status, TaskStatus::Done);
+    assert_eq!(done.task.assigned_to.as_deref(), Some("alpha"));
+    assert_eq!(task_of(b, 3).status, TaskStatus::Done);
+    // Already done: fine.
+    block_on(b.tasks.task_mark_done(3)).unwrap();
+    block_on(b.tasks.task_reopen(3)).unwrap();
+    let t = task_of(b, 3);
+    assert_eq!(
+        (t.status, t.assigned_to.as_deref()),
+        (TaskStatus::Open, None)
     );
 }
 
@@ -424,6 +445,10 @@ macro_rules! tasks_contract {
             #[test]
             fn backlog_and_reopen() {
                 c::tasks::backlog_and_reopen(&make);
+            }
+            #[test]
+            fn mark_done_then_reopen() {
+                c::tasks::mark_done_then_reopen(&make);
             }
             #[test]
             fn no_active_project_has_an_empty_board() {

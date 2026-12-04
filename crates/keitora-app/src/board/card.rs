@@ -14,9 +14,10 @@
 //! review: the human's step once its agent's work is reviewed. Buttons stop the press, so
 //! they never select the card or start a drag.
 //!
-//! A card that isn't terminal (nor in the backlog or in review) is a drag source (GPUI's `on_drag`, lifting a
-//! [`CardPreview`]) and has a caret that opens its "Dispatch to…" menu. While dragged it
-//! stays in place at 40%. The open menu is drawn by the card that owns it, anchored
+//! A card that isn't terminal (nor in the backlog or in review) is a drag source (GPUI's
+//! `on_drag`, lifting a [`CardPreview`]). Every card has a caret that opens its menu:
+//! "Dispatch to…", plus Mark done on an active or review card; a done or cancelled card's
+//! offers only Reopen. While dragged a card stays in place at 40%. The open menu is drawn by the card that owns it, anchored
 //! under its caret, from the board's [`MenuSlot`].
 //!
 //! **Cost.** GPUI redraws the whole window on every pointer move of a drag and on every
@@ -124,11 +125,11 @@ pub struct CardState {
     pub retry: bool,
     /// Reopen: a backlog card.
     pub reopen: bool,
-    /// Mark done: a card in review, and someone to act as.
+    /// Mark done: a card in review (a human finishes it, whoever holds it).
     pub mark_done: bool,
     pub claim: bool,
     pub release: bool,
-    /// Not terminal: it has the menu caret.
+    /// It has the menu caret (every card: a finished one's menu offers Reopen).
     pub caret: bool,
     /// Neither terminal, in the backlog nor in review: it can be dragged.
     pub drag: bool,
@@ -168,10 +169,10 @@ pub fn card_state(t: &TaskWithDeps, c: &CardContext, shown: &Shown) -> CardState
         dispatch: free && phase == Phase::Open && c.can_dispatch,
         retry: on_lane && phase == Phase::Failed,
         reopen: backlog,
-        mark_done: review && c.actor,
+        mark_done: review,
         claim: free && c.actor,
         release: on_lane,
-        caret: !terminal,
+        caret: true,
         drag: !terminal && !backlog && !review,
     }
 }
@@ -1480,13 +1481,14 @@ mod tests {
     }
 
     #[test]
-    fn a_terminal_card_has_no_caret_and_no_drag() {
+    fn a_terminal_card_has_a_caret_but_no_drag() {
         let done = card_state(
             &task(3, TaskStatus::Done, None),
             &ctx("done", false),
             &Shown::Done,
         );
-        assert!(!done.caret && !done.drag && done.terminal);
+        // Its caret opens a menu that offers Reopen.
+        assert!(done.caret && !done.drag && done.terminal);
         let open = card_state(
             &task(1, TaskStatus::Open, None),
             &ctx("open", false),
@@ -1607,13 +1609,13 @@ mod tests {
         let mut moved = t.clone();
         moved.task.branch = Some("feat/y".into());
         assert!(!c.matches(&moved, s, &shown, None));
-        // Without an actor: nothing to press, nor a PR without one.
+        // Mark done needs no actor (the app finishes it); no PR, no PR button.
         let mut no_actor = ctx("alpha", true);
         no_actor.actor = false;
         t.task.pr_url = None;
         let c = content(&t, &no_actor, &shown);
-        assert!(c.buttons().is_empty());
-        assert_eq!(c.state.primary(), None);
+        assert_eq!(c.buttons(), [MARK_DONE]);
+        assert_eq!(c.state.primary(), Some(Primary::MarkDone));
     }
 
     // stateChip

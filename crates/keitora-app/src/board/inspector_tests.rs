@@ -216,7 +216,7 @@ fn claim_then_done_on_an_open_task(cx: &mut TestAppContext) {
     let r = open(cx, View::Board);
     r.click(cx, ids::card(18));
     assert!(r.exists(cx, ids::INSPECTOR_CLAIM));
-    assert!(!r.exists(cx, ids::INSPECTOR_DONE));
+    assert!(!r.exists(cx, ids::INSPECTOR_MARK_DONE));
     r.mock.clear_log();
     r.click(cx, ids::INSPECTOR_CLAIM);
     assert_eq!(
@@ -229,16 +229,15 @@ fn claim_then_done_on_an_open_task(cx: &mut TestAppContext) {
     assert!(r.status_shown(cx, "active · @main"));
     assert!(!r.exists(cx, ids::INSPECTOR_CLAIM));
     assert!(r.exists(cx, ids::INSPECTOR_UNCLAIM));
-    r.click(cx, ids::INSPECTOR_DONE);
-    assert_eq!(
-        r.actions().last(),
-        Some(&Action::TaskDone {
-            id: 18,
-            actor: "main".into()
-        })
-    );
+    r.click(cx, ids::INSPECTOR_MARK_DONE);
+    assert_eq!(r.actions().last(), Some(&Action::TaskMarkDone { id: 18 }));
     assert!(r.status_shown(cx, "done · @main"));
     assert!(r.shows(cx, "status_changed"));
+    // Finished: Reopen, back to open and unassigned.
+    assert!(!r.exists(cx, ids::INSPECTOR_MARK_DONE));
+    r.click(cx, ids::INSPECTOR_REOPEN);
+    assert_eq!(r.actions().last(), Some(&Action::TaskReopen { id: 18 }));
+    assert!(r.status_shown(cx, "open · unassigned"));
 }
 
 #[gpui::test]
@@ -260,18 +259,20 @@ fn unclaim_gives_back_the_actor_s_task(cx: &mut TestAppContext) {
 #[gpui::test]
 fn the_footer_offers_only_what_applies(cx: &mut TestAppContext) {
     let r = open(cx, View::Board);
-    // Blocked: no Claim. Another worktree's active task: no Done or Unclaim.
+    // Blocked: no Claim. Another worktree's active task: no Unclaim, but a human's Mark
+    // done.
     for id in [21, 14] {
         r.click(cx, ids::card(id));
         for btn in [
             ids::INSPECTOR_CLAIM,
-            ids::INSPECTOR_DONE,
             ids::INSPECTOR_UNCLAIM,
+            ids::INSPECTOR_REOPEN,
         ] {
             assert!(!r.exists(cx, btn), "#{id}: {btn}");
         }
         assert!(r.exists(cx, ids::INSPECTOR_DELETE), "#{id}");
     }
+    assert!(r.exists(cx, ids::INSPECTOR_MARK_DONE), "#14 is active");
 }
 
 #[gpui::test]

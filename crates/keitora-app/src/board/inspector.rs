@@ -208,6 +208,19 @@ impl InspectorView {
         self.act(fut, cx);
     }
 
+    /// Run `call` on the selected task as the app (no actor: a human's Mark done or Reopen).
+    fn as_app<T: Send + 'static>(
+        &mut self,
+        call: impl FnOnce(&dyn Tasks, i64) -> BackendFuture<T>,
+        cx: &mut Context<Self>,
+    ) {
+        let Some(id) = self.props.selected else {
+            return;
+        };
+        let fut = call(&*self.tasks, id);
+        self.act(fut, cx);
+    }
+
     /// Edit: the task form on the task's title, priority and description; the board reads
     /// again once it is saved.
     fn edit(&mut self, window: &mut Window, cx: &mut Context<Self>) {
@@ -267,8 +280,9 @@ impl InspectorView {
         .detach();
     }
 
-    /// The footer: Claim, Mark done (a task in review), Done and Unclaim by React's rules,
-    /// Edit, then Delete (two clicks).
+    /// The footer: Claim, Mark done (an active or review task, whoever holds it), Reopen
+    /// (a finished one), Unclaim (the actor's own active task), Edit, then Delete (two
+    /// clicks).
     fn footer(&self, d: &TaskDetail, t: &RailTheme, cx: &mut Context<Self>) -> impl IntoElement {
         type Handler = fn(&mut InspectorView, &mut Window, &mut Context<InspectorView>);
         let on = actions(&d.task, self.props.actor.as_deref());
@@ -283,13 +297,15 @@ impl InspectorView {
                 ids::INSPECTOR_MARK_DONE,
                 "Mark done",
                 Tone::Primary,
-                |v, _, cx| v.as_actor(|b, id, a| b.task_done(id, a), cx),
+                |v, _, cx| v.as_app(|b, id| b.task_mark_done(id), cx),
             ));
         }
-        if on.mine {
-            shown.push((ids::INSPECTOR_DONE, "Done", Tone::Primary, |v, _, cx| {
-                v.as_actor(|b, id, a| b.task_done(id, a), cx)
+        if on.reopen {
+            shown.push((ids::INSPECTOR_REOPEN, "Reopen", Tone::Ghost, |v, _, cx| {
+                v.as_app(|b, id| b.task_reopen(id), cx)
             }));
+        }
+        if on.mine {
             shown.push((
                 ids::INSPECTOR_UNCLAIM,
                 "Unclaim",

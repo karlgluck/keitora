@@ -51,6 +51,12 @@ pub trait Tasks: Send + Sync {
     /// Move a task to the backlog: off its lane, hidden from the board unless the backlog
     /// is shown, never dispatched or auto-picked.
     fn task_backlog(&self, id: i64) -> BackendFuture<()>;
-    /// Bring a backlog task back to `open`. Refused for a task not in the backlog.
+    /// Bring a backlog, done or cancelled task back to `open`, unassigned. Refused for any
+    /// other task (release it instead).
     fn task_reopen(&self, id: i64) -> BackendFuture<()>;
+    /// A human's Mark done from the board or the Inspector: finish the task whoever holds
+    /// it, keeping its assignee as the record of who did the work, with the open tasks that
+    /// no longer wait on anything. The app acts, never the CLI, so the agent-session
+    /// refusal doesn't apply. Already done is fine; a cancelled task is refused.
+    fn task_mark_done(&self, id: i64) -> BackendFuture<DoneResult>;
 }
