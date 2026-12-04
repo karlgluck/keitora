@@ -496,18 +496,66 @@ fn tab_and_copy_resolve_as_the_root_and_the_pane_say(cx: &mut TestAppContext) {
     assert_ne!(field, "root::Tab", "an Input keeps Tab");
 }
 
-/// In a text field Ctrl+Left/Right move by word (the Input's deeper binding wins); outside
-/// one they switch project. (On macOS the project chord is Cmd+Left.)
+/// Ctrl+PageUp/PageDown (Cmd on macOS) switch project from every shell stack, a pane and a
+/// text field included; with Shift, or bare, they are not the project chord.
 #[gpui::test]
-fn word_movement_wins_in_a_text_field(cx: &mut TestAppContext) {
+fn project_chords_are_ctrl_page_up_and_down_everywhere(cx: &mut TestAppContext) {
     setup(cx);
     let prev = Some(name(Box::new(PrevProject)));
-    let left = main_mod("left");
-    assert_eq!(resolve(cx, RAIL, &left), prev);
-    assert_eq!(resolve(cx, PANE, &left), prev);
-    if !cfg!(target_os = "macos") {
-        let field = resolve(cx, SEARCH_FIELD, &left);
-        assert!(field.is_some() && field != prev, "{field:?}");
+    let next = Some(name(Box::new(NextProject)));
+    for stack in [RAIL, PANE, BOARD, TAG_FIELD, SEARCH_FIELD] {
+        assert_eq!(resolve(cx, stack, &main_mod("pageup")), prev, "{stack:?}");
+        assert_eq!(resolve(cx, stack, &main_mod("pagedown")), next, "{stack:?}");
+        for k in [main_mod("shift-pageup"), typed("pagedown", None)] {
+            let got = resolve(cx, stack, &k);
+            assert!(got != prev && got != next, "{k:?} in {stack:?}: {got:?}");
+        }
+    }
+}
+
+/// Ctrl+Left/Right are left to the focused pane (word jump in the shell) and text field
+/// (word movement): no global chord takes them.
+#[gpui::test]
+fn ctrl_left_right_are_left_to_panes_and_fields(cx: &mut TestAppContext) {
+    setup(cx);
+    for k in ["left", "right"] {
+        assert_eq!(resolve(cx, PANE, &main_mod(k)), None, "{k}");
+        assert_eq!(resolve(cx, RAIL, &main_mod(k)), None, "{k}");
+        if !cfg!(target_os = "macos") {
+            let field = resolve(cx, SEARCH_FIELD, &main_mod(k));
+            assert!(field.is_some(), "the field moves by word: {k}");
+        }
+    }
+}
+
+/// No shell-wide chord (a global row or an addition) takes the common text and terminal
+/// editing keys: Ctrl with word/line movement, deletion, the clipboard and undo letters,
+/// or the shell's control keys; Ctrl+Shift with selection, redo and a Linux terminal's
+/// copy/paste. Ctrl+Up/Down are left out: they are the worktree cycle.
+#[test]
+fn global_chords_never_take_editing_keys() {
+    let mut taken = Vec::new();
+    for key in ["left", "right", "home", "end", "backspace", "delete"]
+        .into_iter()
+        .map(str::to_string)
+        .chain("acvxzyfdrlwukeh".chars().map(|c| c.to_string()))
+    {
+        taken.push(format!("ctrl-{key}"));
+        taken.push(format!("cmd-{key}"));
+    }
+    for key in ["left", "right", "home", "end", "z", "c", "v"] {
+        taken.push(format!("ctrl-shift-{key}"));
+        taken.push(format!("cmd-shift-{key}"));
+    }
+    let mut shell_keys: Vec<&str> = DEFAULT_BINDINGS
+        .iter()
+        .map(|row| gpui_binding(row.command))
+        .filter(|g| g.context == SHELL)
+        .flat_map(|g| g.keystrokes.iter().copied())
+        .collect();
+    shell_keys.extend(ADDITIONS.iter().flat_map(|a| a.keystrokes.iter().copied()));
+    for k in shell_keys {
+        assert!(!taken.iter().any(|t| t == k), "a global chord takes {k}");
     }
 }
 

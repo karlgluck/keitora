@@ -355,16 +355,18 @@ pub static DEFAULT_BINDINGS: &[Binding] = &[
     select(7, "worktree.select.7", "Cmd+7", "Select worktree 7"),
     select(8, "worktree.select.8", "Cmd+8", "Select worktree 8"),
     select(9, "worktree.select.9", "Cmd+9", "Select worktree 9"),
+    // Not Cmd+Left/Right: on Windows/Linux Cmd is Ctrl, and a global chord there would
+    // take word-jump from every terminal pane (and, on macOS, line start/end from fields).
     row(
         "project.prev",
-        "Cmd+Left",
+        "Cmd+PageUp",
         "Previous project",
         true,
         Command::ProjectPrev,
     ),
     row(
         "project.next",
-        "Cmd+Right",
+        "Cmd+PageDown",
         "Next project",
         true,
         Command::ProjectNext,
@@ -921,8 +923,8 @@ mod table_tests {
                 false,
             ),
             ("worktree.select.7", "Cmd+7", "Select worktree 7", true),
-            ("project.prev", "Cmd+Left", "Previous project", true),
-            ("project.next", "Cmd+Right", "Next project", true),
+            ("project.prev", "Cmd+PageUp", "Previous project", true),
+            ("project.next", "Cmd+PageDown", "Next project", true),
         ];
         for (id, keys, label, global) in cases {
             assert_eq!(
@@ -985,7 +987,7 @@ mod table_tests {
         assert!(!Command::WorktreePrev.when(&ctx(&[], None)));
     }
 
-    /// Ctrl+Left/Right switch project with more than one, wrapping.
+    /// Ctrl+PageUp/PageDown switch project with more than one, wrapping.
     #[test]
     fn project_cycle_switches_with_two_or_more() {
         let projects = list(&["proj", "other-proj"]);
@@ -1075,8 +1077,8 @@ mod table_tests {
         let k = |keys| keys_to_keystrokes(keys, false);
         assert_eq!(k("Cmd+Up"), ["ctrl-up"]);
         assert_eq!(k("Cmd+Down"), ["ctrl-down"]);
-        assert_eq!(k("Cmd+Left"), ["ctrl-left"]);
-        assert_eq!(k("Cmd+Right"), ["ctrl-right"]);
+        assert_eq!(k("Cmd+PageUp"), ["ctrl-pageup"]);
+        assert_eq!(k("Cmd+PageDown"), ["ctrl-pagedown"]);
         assert_eq!(k("Cmd+Shift+D"), ["ctrl-shift-d"]);
         assert_eq!(k("Cmd+F"), ["ctrl-f"]);
         assert_eq!(k("Shift+PageUp"), ["shift-pageup"]);

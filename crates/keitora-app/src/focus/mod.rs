@@ -27,7 +27,7 @@
 //! every keymap action's listener goes through [`FocusShell::run_command`], which reads the
 //! rail, the board and the view into the model's `KeyCtx` and applies what the binding's
 //! rule asks for. Ctrl+Up/Down cycle the active project's lanes (the view stays), Ctrl+1..9
-//! pick one and show Focus, Ctrl+Left/Right switch project in registry order, Ctrl+Shift+D
+//! pick one and show Focus, Ctrl+PageUp/PageDown switch project in registry order, Ctrl+Shift+D
 //! opens the selected lane's diff, `d` the selected card's menu. Mid-switch the lane and
 //! diff chords do nothing. While the help is open it keeps the keyboard: whatever a chord
 //! shows under it is where closing it gives the keyboard back.

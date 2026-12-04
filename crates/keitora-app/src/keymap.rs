@@ -154,8 +154,8 @@ pub fn gpui_binding(cmd: Command) -> GpuiBinding {
             let i = usize::from(n.clamp(1, 9)) - 1;
             bound(SELECT_KEYS[i], SHELL, SELECT_ACTIONS[i])
         }
-        Command::ProjectPrev => bound(keys![chord!("left")], SHELL, || Box::new(PrevProject)),
-        Command::ProjectNext => bound(keys![chord!("right")], SHELL, || Box::new(NextProject)),
+        Command::ProjectPrev => bound(keys![chord!("pageup")], SHELL, || Box::new(PrevProject)),
+        Command::ProjectNext => bound(keys![chord!("pagedown")], SHELL, || Box::new(NextProject)),
     }
 }
 
