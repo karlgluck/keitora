@@ -22,9 +22,6 @@ pub enum BoardIntent {
     Backlog { id: i64 },
     /// Bring a backlog task back to Open.
     Reopen { id: i64 },
-    /// A human's Mark done: finish a task whoever holds it (an active card, or one in
-    /// review once its work is reviewed).
-    MarkDone { id: i64 },
 }
 
 /// The typed result of a board intent's call.
@@ -37,8 +34,6 @@ pub enum BoardDone {
     Dispatched(Result<DispatchOutcome, BackendError>),
     Backlogged(Result<(), BackendError>),
     Reopened(Result<(), BackendError>),
-    /// The tasks it unblocked.
-    MarkedDone(Result<Vec<i64>, BackendError>),
 }
 
 #[derive(Clone)]
@@ -75,10 +70,6 @@ impl BoardController {
                 .boxed(),
             BoardIntent::Backlog { id } => b.task_backlog(*id).map(BoardDone::Backlogged).boxed(),
             BoardIntent::Reopen { id } => b.task_reopen(*id).map(BoardDone::Reopened).boxed(),
-            BoardIntent::MarkDone { id } => b
-                .task_mark_done(*id)
-                .map(|r| BoardDone::MarkedDone(r.map(|d| d.unblocked)))
-                .boxed(),
         };
         async move { (intent, done.await) }.boxed()
     }

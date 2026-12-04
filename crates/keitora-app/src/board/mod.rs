@@ -73,7 +73,7 @@ use std::time::Duration;
 use crate::board::card_nav::{LaneKind, Move, NavBoard, NavCard, NavLane};
 use crate::board::dispatch_menu::{
     BacklogItem, Decision, DispatchMenuModel, AUTO_HINT, AUTO_ITEM, BLOCKED_NOTE,
-    DISPATCH_MENU_LABEL, EMPTY_POOL_NOTE, MARK_DONE_ITEM, RELEASE_ITEM,
+    DISPATCH_MENU_LABEL, EMPTY_POOL_NOTE, RELEASE_ITEM,
 };
 use crate::board::lanes::{DONE_LANE, OPEN_LANE};
 use crate::rail::drop::VSpan;
@@ -553,12 +553,6 @@ impl BoardView {
         }
     }
 
-    /// A human's Mark done: finish a task whoever holds it (an active card, or one in
-    /// review once its agent's work is reviewed).
-    pub fn mark_done(&mut self, id: i64, cx: &mut Context<Self>) {
-        self.act(BoardIntent::MarkDone { id }, cx);
-    }
-
     /// `b`: move the selected card to the backlog, or reopen it (nothing for a done card).
     pub fn backlog_selected(&mut self, cx: &mut Context<Self>) {
         let Some(t) = self.store.selected().and_then(|id| self.store.task(id)) else {
@@ -955,8 +949,8 @@ impl BoardView {
     }
 
     /// Enter on the selected card: what its visible primary action does (one-click
-    /// Dispatch on an open card, Retry on a failed one, Reopen on a backlog one, Mark done
-    /// on one in review, Claim where Claim shows), else nothing. Release is never on Enter (it stays in the menu).
+    /// Dispatch on an open card, Retry on a failed one, Reopen on a backlog one, Claim
+    /// where Claim shows), else nothing. Release is never on Enter (it stays in the menu).
     fn enter_selected(&mut self, cx: &mut Context<Self>) {
         let Some(id) = self.store.selected() else {
             return;
@@ -965,7 +959,6 @@ impl BoardView {
             Some(Primary::Dispatch) => self.dispatch_auto(id, cx),
             Some(Primary::Retry) => self.dispatch_in_place(id, cx),
             Some(Primary::Reopen) => self.reopen(id, cx),
-            Some(Primary::MarkDone) => self.mark_done(id, cx),
             Some(Primary::Claim) => self.claim(id, cx),
             None => {}
         }
@@ -1414,35 +1407,6 @@ fn dispatch_menu(
     if model.tail_separator() {
         menu = menu.separator();
     }
-    if model.mark_done {
-        let board = board.clone();
-        menu = menu.item(
-            PopupMenuItem::element(move |_, _| {
-                div()
-                    .id(menu_item_id(MARK_DONE_ITEM))
-                    .w_full()
-                    .flex()
-                    .items_center()
-                    .gap(px(8.))
-                    .text_size(px(11.5))
-                    .text_color(hsla(t.accent_text))
-                    .child(
-                        div()
-                            .flex_none()
-                            .size(px(6.))
-                            .rounded_full()
-                            .bg(hsla(t.idle)),
-                    )
-                    .child(MARK_DONE_ITEM)
-                    .test_support()
-                    .test_text(MARK_DONE_ITEM)
-            })
-            .accessibility_label(MARK_DONE_ITEM)
-            .on_click(move |_, _, cx| {
-                let _ = board.update(cx, |b, cx| b.mark_done(id, cx));
-            }),
-        );
-    }
     if model.release {
         let board = board.clone();
         menu = menu.item(
@@ -1556,7 +1520,6 @@ fn card_hooks(
         dispatch: run(BoardView::dispatch_auto),
         retry: run(BoardView::dispatch_in_place),
         reopen: run(BoardView::reopen),
-        mark_done: run(BoardView::mark_done),
         open_pr: run(BoardView::open_pr),
         menu,
         drag,

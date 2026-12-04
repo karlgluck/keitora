@@ -162,7 +162,7 @@ the task.
 
 An agent finishes by pushing its branch, opening a PR and running `task review` with the PR's URL
 (the current branch is recorded too): the task keeps its worktree's lane on the board, showing its
-branch and PR, until a human marks it done there (card menu or Inspector) or with `task done`.
+branch and PR, until a human marks it done in the Inspector or with `task done`.
 `task reopen` brings a done task back to open. Inside an agent session
 `task done` refuses without `--force`, so a habit or an old prompt can't skip the review.
 

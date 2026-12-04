@@ -395,8 +395,6 @@ pub struct DispatchMenuModel {
     pub targets: Vec<MenuTarget>,
     /// "Release to Open" is offered.
     pub release: bool,
-    /// "Mark done": an active card or one in review, which a human finishes.
-    pub mark_done: bool,
     /// "Move to backlog", "Reopen from backlog", or a finished card's "Reopen".
     pub backlog: Option<BacklogItem>,
     /// A done or cancelled card: the menu offers only Reopen, under no label.
@@ -404,10 +402,10 @@ pub struct DispatchMenuModel {
 }
 
 impl DispatchMenuModel {
-    /// A separator goes above Mark done, Release and the backlog entry (not when they lead
-    /// a finished card's menu).
+    /// A separator goes above Release and the backlog entry (not when they lead a finished
+    /// card's menu).
     pub fn tail_separator(&self) -> bool {
-        !self.finished && (self.mark_done || self.release || self.backlog.is_some())
+        !self.finished && (self.release || self.backlog.is_some())
     }
 }
 
@@ -428,8 +426,6 @@ pub const BACKLOG_ITEM: &str = "Move to backlog";
 pub const REOPEN_ITEM: &str = "Reopen from backlog";
 /// A done or cancelled card's menu entry.
 pub const REOPEN_FINISHED_ITEM: &str = "Reopen";
-/// An active or review card's menu entry: a human finishes it.
-pub const MARK_DONE_ITEM: &str = "Mark done";
 
 /// The menu for `card` showing `shown`, over the board's `worktree_names`, the dispatch
 /// `pool` (`None`: every worktree) and the lane rules' context.
@@ -483,8 +479,8 @@ pub fn dispatch_menu_targets(
         }
     }
     let terminal = card.status.is_terminal();
-    // Active and review cards belong to their worktree's lane: they offer Mark done, not
-    // the backlog. Finished cards offer only Reopen.
+    // Active and review cards belong to their worktree's lane, so they can't go to the
+    // backlog (Mark done lives in the Inspector). Finished cards offer only Reopen.
     let in_lane = matches!(card.status, TaskStatus::Active | TaskStatus::Review);
     DispatchMenuModel {
         blocked: blocked && !terminal,
@@ -492,7 +488,6 @@ pub fn dispatch_menu_targets(
         auto: dispatchable && !pool_lanes.is_empty(),
         targets,
         release: !terminal && card.assigned_to.is_some(),
-        mark_done: in_lane,
         backlog: if terminal {
             Some(BacklogItem::ReopenFinished)
         } else if backlog {
@@ -951,7 +946,7 @@ mod tests {
             None,
             &ctx,
         );
-        assert!(m.targets.is_empty() && m.release && m.mark_done);
+        assert!(m.targets.is_empty() && m.release);
         assert_eq!(m.backlog, None, "an active card can't go to the backlog");
         let r = card(3, TaskStatus::Review, Some("a"));
         let m = menu(
@@ -963,7 +958,7 @@ mod tests {
             None,
             &ctx,
         );
-        assert!(m.targets.is_empty() && !m.auto && m.release && m.mark_done);
+        assert!(m.targets.is_empty() && !m.auto && m.release);
         assert_eq!(m.backlog, None, "a card in review keeps its lane");
         assert!(m.tail_separator());
     }
@@ -976,7 +971,7 @@ mod tests {
             c.blocked_by = vec![9];
             let m = menu(&c, &Shown::Done, &["a"], None, &ctx);
             assert!(m.finished && m.targets.is_empty() && !m.auto && !m.release);
-            assert!(!m.mark_done && !m.blocked && !m.empty_pool);
+            assert!(!m.blocked && !m.empty_pool);
             assert_eq!(m.backlog, Some(BacklogItem::ReopenFinished));
             assert!(!m.tail_separator(), "Reopen leads the menu");
         }

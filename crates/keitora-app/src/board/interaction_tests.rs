@@ -13,8 +13,7 @@ use std::rc::Rc;
 use std::time::Duration;
 
 use crate::board::dispatch_menu::{
-    Decision, AUTO_ITEM, BACKLOG_ITEM, BLOCKED_NOTE, MARK_DONE_ITEM, RELEASE_ITEM,
-    REOPEN_FINISHED_ITEM,
+    Decision, AUTO_ITEM, BACKLOG_ITEM, BLOCKED_NOTE, RELEASE_ITEM, REOPEN_FINISHED_ITEM,
 };
 use gpui::{
     point, Modifiers, MouseButton, MouseDownEvent, MouseMoveEvent, MouseUpEvent, PlatformInput,
@@ -1242,15 +1241,17 @@ fn a_done_card_s_menu_offers_only_reopen(cx: &mut TestAppContext) {
     assert_eq!(r.menu_open(cx), Some(done));
     assert!(r.exists(cx, menu_item_id(REOPEN_FINISHED_ITEM)));
     assert!(!r.exists(cx, menu_item_id(RELEASE_ITEM)));
-    assert!(!r.exists(cx, menu_item_id(MARK_DONE_ITEM)));
+    assert!(!r.exists(cx, menu_item_id(MARK_DONE)));
     r.mock.clear_log();
     r.click(cx, menu_item_id(REOPEN_FINISHED_ITEM));
     assert_eq!(r.actions(), [Action::TaskReopen { id: done }]);
 }
 
-/// An active card's menu offers Mark done: the app finishes it, whoever holds it.
+/// Mark done is the Inspector's: an active card's menu doesn't offer it.
+const MARK_DONE: &str = "Mark done";
+
 #[gpui::test]
-fn an_active_card_s_menu_offers_mark_done(cx: &mut TestAppContext) {
+fn no_card_offers_mark_done(cx: &mut TestAppContext) {
     let r = open(cx, View::Board);
     let active = cx.read(|cx| {
         r.board
@@ -1268,9 +1269,8 @@ fn an_active_card_s_menu_offers_mark_done(cx: &mut TestAppContext) {
     r.click(cx, ids::card(active));
     r.press(cx, "d");
     assert_eq!(r.menu_open(cx), Some(active));
-    r.mock.clear_log();
-    r.click(cx, menu_item_id(MARK_DONE_ITEM));
-    assert_eq!(r.actions(), [Action::TaskMarkDone { id: active }]);
+    assert!(r.exists(cx, menu_item_id(RELEASE_ITEM)));
+    assert!(!r.exists(cx, menu_item_id(MARK_DONE)));
 }
 
 #[gpui::test]

@@ -208,11 +208,6 @@ pub fn card_reopen(id: i64) -> SharedString {
     format!("card-reopen:{id}").into()
 }
 
-/// A card in review's Mark done button.
-pub fn card_mark_done(id: i64) -> SharedString {
-    format!("card-mark-done:{id}").into()
-}
-
 /// A card in review's PR link.
 pub fn card_pr(id: i64) -> SharedString {
     format!("card-pr:{id}").into()

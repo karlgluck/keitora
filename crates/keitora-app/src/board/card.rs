@@ -10,15 +10,15 @@
 //! one gets the brighter accent, a failed one the urgent border. Its actions are what its
 //! state allows: Dispatch (one click, the backend picks a pool worktree) and Claim on an
 //! open card, Retry on a failed one, Release on a reserved one (on hover unless it
-//! failed), Reopen on a backlog card, Mark done (and its PR, when it has one) on a card in
-//! review: the human's step once its agent's work is reviewed. Buttons stop the press, so
-//! they never select the card or start a drag.
+//! failed), Reopen on a backlog card, and a card in review's PR, when it has one. Mark done
+//! lives in the Inspector, not on the card. Buttons stop the press, so they never select
+//! the card or start a drag.
 //!
 //! A card that isn't terminal (nor in the backlog or in review) is a drag source (GPUI's
 //! `on_drag`, lifting a [`CardPreview`]). Every card has a caret that opens its menu:
-//! "Dispatch to…", plus Mark done on an active or review card; a done or cancelled card's
-//! offers only Reopen. While dragged a card stays in place at 40%. The open menu is drawn by the card that owns it, anchored
-//! under its caret, from the board's [`MenuSlot`].
+//! "Dispatch to…"; a done or cancelled card's offers only Reopen. While dragged a card
+//! stays in place at 40%. The open menu is drawn by the card that owns it, anchored under
+//! its caret, from the board's [`MenuSlot`].
 //!
 //! **Cost.** GPUI redraws the whole window on every pointer move of a drag and on every
 //! focus change, and a redraw renders every card again, cached views or not. So a card
@@ -125,8 +125,6 @@ pub struct CardState {
     pub retry: bool,
     /// Reopen: a backlog card.
     pub reopen: bool,
-    /// Mark done: a card in review (a human finishes it, whoever holds it).
-    pub mark_done: bool,
     pub claim: bool,
     pub release: bool,
     /// It has the menu caret (every card: a finished one's menu offers Reopen).
@@ -169,7 +167,6 @@ pub fn card_state(t: &TaskWithDeps, c: &CardContext, shown: &Shown) -> CardState
         dispatch: free && phase == Phase::Open && c.can_dispatch,
         retry: on_lane && phase == Phase::Failed,
         reopen: backlog,
-        mark_done: review,
         claim: free && c.actor,
         release: on_lane,
         caret: true,
@@ -268,7 +265,6 @@ pub struct CardIds {
     pub dispatch: SharedString,
     pub retry: SharedString,
     pub reopen: SharedString,
-    pub mark_done: SharedString,
     pub pr: SharedString,
     pub claim: SharedString,
     pub release: SharedString,
@@ -371,7 +367,6 @@ impl CardContent {
                 dispatch: when(state.dispatch, ids::card_dispatch),
                 retry: when(state.retry, ids::card_retry),
                 reopen: when(state.reopen, ids::card_reopen),
-                mark_done: when(state.mark_done, ids::card_mark_done),
                 pr: when(pr_url.is_some(), ids::card_pr),
                 claim: when(state.claim, ids::card_claim),
                 release: when(state.release, ids::card_release),
@@ -439,9 +434,6 @@ impl CardContent {
         } else if s.reopen {
             out.push("Reopen");
         } else if s.phase == Phase::Review {
-            if s.mark_done {
-                out.push(MARK_DONE);
-            }
             if self.pr_url.is_some() {
                 out.push(PR);
             }
@@ -457,8 +449,6 @@ impl CardContent {
     }
 }
 
-/// A card in review's button: the human's step.
-pub const MARK_DONE: &str = "Mark done";
 /// A card in review's PR link.
 pub const PR: &str = "PR ↗";
 
@@ -676,8 +666,6 @@ pub struct CardHooks {
     pub retry: CardHook,
     /// Bring a backlog card back to Open.
     pub reopen: CardHook,
-    /// Mark a card in review done.
-    pub mark_done: CardHook,
     /// Open a card in review's PR.
     pub open_pr: CardHook,
     /// The caret: open (or close) the card's menu.
@@ -718,14 +706,12 @@ pub struct CardLook {
 }
 
 /// A card's visible primary action, what Enter does on it: Dispatch on an open card (one
-/// click), Retry on a failed one, Reopen on a backlog one, Mark done on one in review,
-/// else Claim where Claim shows.
+/// click), Retry on a failed one, Reopen on a backlog one, else Claim where Claim shows.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Primary {
     Dispatch,
     Retry,
     Reopen,
-    MarkDone,
     Claim,
 }
 
@@ -737,8 +723,6 @@ impl CardState {
             Some(Primary::Retry)
         } else if self.reopen {
             Some(Primary::Reopen)
-        } else if self.mark_done {
-            Some(Primary::MarkDone)
         } else if self.claim {
             Some(Primary::Claim)
         } else {
@@ -753,7 +737,6 @@ pub fn enter_hint(s: &CardState) -> Option<&'static str> {
         Some(Primary::Dispatch) => Some("Enter dispatches"),
         Some(Primary::Retry) => Some("send failed, Enter retries"),
         Some(Primary::Reopen) => Some("in the backlog, Enter reopens"),
-        Some(Primary::MarkDone) => Some("in review, Enter marks it done"),
         Some(Primary::Claim) => Some("Enter claims"),
         None => match s.phase {
             Phase::Pending => Some("pending"),
@@ -1004,7 +987,6 @@ pub fn task_card(
                 "Dispatch" => (c.ids.dispatch.clone(), true, hooks.dispatch.clone()),
                 "Retry" => (c.ids.retry.clone(), true, hooks.retry.clone()),
                 "Reopen" => (c.ids.reopen.clone(), false, hooks.reopen.clone()),
-                MARK_DONE => (c.ids.mark_done.clone(), true, hooks.mark_done.clone()),
                 PR => (c.ids.pr.clone(), false, hooks.open_pr.clone()),
                 "Claim" => (c.ids.claim.clone(), false, hooks.claim.clone()),
                 _ => (c.ids.release.clone(), false, hooks.release.clone()),
@@ -1576,10 +1558,10 @@ mod tests {
         assert_eq!(&*c.ids.reopen, "card-reopen:1");
     }
 
-    /// A card in review stays on its lane: no drag, no dispatch or claim; it offers Mark
-    /// done (Enter's action) and its PR, and shows its branch under its title.
+    /// A card in review stays on its lane: no drag, no dispatch or claim; it offers its PR
+    /// and shows its branch under its title. Mark done is the Inspector's.
     #[test]
-    fn a_card_in_review_offers_mark_done_and_its_pr_and_stays_put() {
+    fn a_card_in_review_offers_its_pr_and_stays_put() {
         let mut t = task(4, TaskStatus::Review, Some("alpha"));
         t.task.branch = Some("feat/x".into());
         t.task.pr_url = Some("https://example.com/pr/4".into());
@@ -1588,14 +1570,13 @@ mod tests {
         };
         let s = card_state(&t, &ctx("alpha", true), &shown);
         assert_eq!(s.phase, Phase::Review);
-        assert!(s.mark_done && s.caret && !s.drag && !s.claim && !s.dispatch && !s.release);
-        assert_eq!(s.primary(), Some(Primary::MarkDone));
-        assert_eq!(enter_hint(&s), Some("in review, Enter marks it done"));
+        assert!(s.caret && !s.drag && !s.claim && !s.dispatch && !s.release);
+        assert_eq!(s.primary(), None);
+        assert_eq!(enter_hint(&s), Some("in review"));
         let c = content(&t, &ctx("alpha", true), &shown);
-        assert_eq!(c.buttons(), [MARK_DONE, PR]);
+        assert_eq!(c.buttons(), [PR]);
         assert_eq!(c.note.as_deref(), Some("feat/x"));
         assert_eq!(&*c.ids.badge, "card-review:4");
-        assert_eq!(&*c.ids.mark_done, "card-mark-done:4");
         assert_eq!(&*c.ids.pr, "card-pr:4");
         assert_eq!(
             state_chip(&shown),
@@ -1609,13 +1590,10 @@ mod tests {
         let mut moved = t.clone();
         moved.task.branch = Some("feat/y".into());
         assert!(!c.matches(&moved, s, &shown, None));
-        // Mark done needs no actor (the app finishes it); no PR, no PR button.
-        let mut no_actor = ctx("alpha", true);
-        no_actor.actor = false;
+        // No PR, no button at all.
         t.task.pr_url = None;
-        let c = content(&t, &no_actor, &shown);
-        assert_eq!(c.buttons(), [MARK_DONE]);
-        assert_eq!(c.state.primary(), Some(Primary::MarkDone));
+        let c = content(&t, &ctx("alpha", true), &shown);
+        assert!(c.buttons().is_empty());
     }
 
     // stateChip
