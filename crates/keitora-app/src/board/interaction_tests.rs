@@ -591,7 +591,10 @@ fn the_caret_opens_the_menu_in_tiers_and_a_pick_dispatches(cx: &mut TestAppConte
     );
     let texts = r.texts(cx);
     assert!(texts.contains(&"DISPATCH TO…".to_string()));
-    assert!(texts.contains(&"Dispatch auto-pick".to_string()), "first");
+    assert!(
+        texts.contains(&"Dispatch auto-pick · Shift+D".to_string()),
+        "first"
+    );
     assert_eq!(
         targets(&texts),
         [
@@ -634,6 +637,29 @@ fn the_menus_dispatch_entry_lets_the_backend_pick(cx: &mut TestAppContext) {
     assert!(!r.open_ids(cx).contains(&20), "it went to a lane");
 }
 
+/// Enter on the menu's entry dispatches once and nothing else: the key doesn't reach the
+/// card underneath (a card is picked up by the pointer only), so no drag starts.
+#[gpui::test]
+fn enter_in_the_dispatch_menu_starts_no_card_drag(cx: &mut TestAppContext) {
+    let r = open(cx, View::Board);
+    r.board.update(cx, |b, cx| b.select(20, cx));
+    r.press(cx, "d");
+    assert_eq!(r.menu_open(cx), Some(20));
+    r.mock.clear_log();
+    // The first item is the one-click Dispatch.
+    r.press(cx, "down");
+    r.press(cx, "enter");
+    assert_eq!(
+        r.actions(),
+        [Action::DispatchApply {
+            worktree: String::new(),
+            task_id: 20
+        }]
+    );
+    assert_eq!(r.menu_open(cx), None, "a pick closes it");
+    assert!(!r.dragging(cx));
+}
+
 /// The "Dispatch to…" menu's rows reach assistive technology named: the heading a
 /// `Heading`, each target a menu item named by its text, the offline target disabled.
 #[gpui::test]
@@ -670,7 +696,7 @@ fn the_dispatch_menu_rows_are_named(cx: &mut TestAppContext) {
     assert_eq!(
         items,
         [
-            ("Dispatch auto-pick", false),
+            ("Dispatch auto-pick · Shift+D", false),
             ("@bravo → pending (idle)", false),
             ("@main → pending (busy)", false),
             ("@alpha → pending (waiting)", false),
@@ -688,7 +714,7 @@ fn a_blocked_card_says_so_and_a_pending_card_offers_a_retry_and_release(cx: &mut
     let texts = r.texts(cx);
     assert!(texts.contains(&BLOCKED_NOTE.to_string()));
     assert!(targets(&texts).is_empty());
-    assert!(!texts.contains(&"Dispatch auto-pick".to_string()));
+    assert!(!texts.contains(&"Dispatch auto-pick · Shift+D".to_string()));
     // The caret again closes it.
     r.click(cx, ids::card_caret(21));
     assert_eq!(r.menu_open(cx), None);

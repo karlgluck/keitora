@@ -397,7 +397,8 @@ pub const BLOCKED_NOTE: &str = "Blocked — resolve deps first";
 pub const EMPTY_POOL_NOTE: &str = "No worktree is in the dispatch pool";
 /// The one-click entry, and its hint.
 pub const AUTO_ITEM: &str = "Dispatch";
-pub const AUTO_HINT: &str = "auto-pick";
+/// Shift+D runs the same auto-pick from the board without opening the menu.
+pub const AUTO_HINT: &str = "auto-pick · Shift+D";
 /// The release item.
 pub const RELEASE_ITEM: &str = "Release to Open";
 /// The backlog items.
