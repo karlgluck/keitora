@@ -1062,15 +1062,6 @@ impl Sessions {
         pane_env(&self.paths)
     }
 
-    /// A new pane's env: [`pane_env`], plus the agent marker on a pane made for an agent.
-    fn pane_env_for(&self, agent: bool) -> Vec<(String, OsString)> {
-        let mut env = self.pane_env();
-        if agent {
-            env.push(agent_marker());
-        }
-        env
-    }
-
     /// Close `key`/`wt`'s pane, if it has one, then forget it.
     fn close(&self, key: &str, wt: &str) -> Result<(), BackendError> {
         if let Some(b) = self.map.get(key, wt) {
@@ -1418,9 +1409,10 @@ impl Sessions {
         // weaker. `launched` is `None` for a plain shell (no agent).
         let (pane, launched, decision) = loop {
             // The pane is made for its agent, whose folder the server puts first on the
-            // pane's `PATH`.
+            // pane's `PATH`; the server also marks it as an agent's. The env is the home's
+            // variables alone, as the server checks it.
             let for_agent = agent.as_ref().map(|a| a.exe.as_path());
-            let env = self.pane_env_for(for_agent.is_some());
+            let env = self.pane_env();
             let pane = self.host.create(&t.dir, &env, for_agent)?;
             keitora_probe_counters::stamps::stamp("host_create");
             // The old pane goes only once the new one passed the server's live gate (the
@@ -1830,13 +1822,6 @@ fn session_key(t: &Target, wt: &str) -> SessionKey {
         project: t.resolved.clone(),
         worktree: wt.to_string(),
     }
-}
-
-/// The variable marking a pane as an agent's ([`keitora_tasks::AGENT_ENV`]): the
-/// `keitora` CLI reads it to keep agents from marking tasks done. Agent panes only; a
-/// plain shell pane is the user's.
-pub(crate) fn agent_marker() -> (String, OsString) {
-    (keitora_tasks::AGENT_ENV.to_string(), OsString::from("1"))
 }
 
 /// Every pane's env: the home's variables (the pane keeps the server's `PATH`).

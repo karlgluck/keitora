@@ -190,6 +190,11 @@ pub struct HomeScope {
 /// there; this build types only absolute, vetted programs, and sets it too.
 pub const NO_CWD_EXE: (&str, &str) = ("NoDefaultCurrentDirectoryInExePath", "1");
 
+/// The variable (and value) [`Server::create`] puts on every pane it makes for an agent:
+/// [`keitora_tasks::AGENT_ENV`], which the `keitora` CLI reads to refuse what only a human
+/// may do.
+pub const AGENT_MARKER: (&str, &str) = (keitora_tasks::AGENT_ENV, "1");
+
 /// A home's reads of the live machine, for the live gate ([`crate::server::gate::lane_gate`]).
 #[derive(Clone)]
 pub struct LiveGate {
@@ -819,7 +824,16 @@ pub fn check_pane_env(
     home: &ServerHome,
     env: &[(String, OsString)],
 ) -> Result<Vec<(String, String)>, ServerError> {
-    let fixed = &home.pane_vars;
+    check_pane_env_against(&home.pane_vars, env)
+}
+
+/// [`check_pane_env`] against a home's variables `fixed`: `env` holds exactly those, each
+/// with its value. Anything a pane carries besides them (the agent marker, an update pane's
+/// [`NO_CWD_EXE`]) is the server's to add, never the caller's.
+pub(crate) fn check_pane_env_against(
+    fixed: &[(String, OsString)],
+    env: &[(String, OsString)],
+) -> Result<Vec<(String, String)>, ServerError> {
     let mut out: Vec<(String, String)> = Vec::new();
     for (k, v) in env {
         let Some((key, want)) = fixed.iter().find(|(f, _)| f.eq_ignore_ascii_case(k)) else {
@@ -2190,6 +2204,7 @@ impl Server {
     /// - A vetted `agent` ([`check_live_agent_path`]) puts its folder first on the pane's
     ///   `PATH`, before the server's own ([`agent_pane_path`]); the caller's `env` never sets
     ///   `PATH`.
+    /// - An `agent` pane also carries [`AGENT_MARKER`], which the caller's `env` never sets.
     /// - With a managed CLI folder ([`CliDir`]), that folder goes first on every pane's
     ///   `PATH` (a plain shell's too), ahead of an agent's folder.
     ///
@@ -2224,6 +2239,11 @@ impl Server {
         let mut env = check_pane_env(&self.home, env)?;
         if update_pane && !self.home.by_peers() {
             env.push((NO_CWD_EXE.0.into(), NO_CWD_EXE.1.into()));
+        }
+        // A pane made for an agent carries the marker the `keitora` CLI reads to tell an
+        // agent's commands from a human's; a plain shell is the user's.
+        if agent.is_some() {
+            env.push((AGENT_MARKER.0.into(), AGENT_MARKER.1.into()));
         }
         let live_agent = match agent {
             None => None,

@@ -346,9 +346,20 @@ fn a_launch_runs_the_cli_in_the_worktree_with_the_home_s_pane_env() {
     assert!(env
         .iter()
         .all(|(k, _)| k != "PATH" && !k.starts_with("HERDR_")));
-    // An agent's pane carries the marker the `keitora` CLI reads (a shell's doesn't: see
-    // `real_projects_open_a_shell_in_any_worktree_and_run_nothing_else`).
-    assert_eq!(get(keitora_tasks::AGENT_ENV), OsString::from("1"));
+    // The env is exactly the home's pane variables, as the server checks it: the agent
+    // marker the `keitora` CLI reads is the server's to add, so a launch's env never
+    // carries a variable the server would refuse.
+    assert!(env.iter().all(|(k, _)| k != keitora_tasks::AGENT_ENV));
+    let fixed: Vec<(String, OsString)> = home_of(&sb)
+        .server_lanes()
+        .unwrap()
+        .pane_vars
+        .iter()
+        .map(|(k, v)| (k.to_string(), v.clone()))
+        .collect();
+    if let Err(e) = crate::server::lifecycle::check_pane_env_against(&fixed, &env) {
+        panic!("the server would refuse the launch's pane env: {e}");
+    }
     // Bound for the pane source, live in the store, idle and confirmed on the rail.
     let binding = b.session_map().unwrap().get("proj", W).unwrap();
     assert_eq!((binding.pane_id.as_str(), binding.gen), ("p1", 1));
