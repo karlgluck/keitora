@@ -305,6 +305,8 @@ pub fn diff_file(path: &str) -> SharedString {
 pub const RAIL: &str = "rail";
 pub const RAIL_LIST: &str = "rail-list";
 pub const RAIL_DOCK: &str = "rail-dock";
+/// The handle on the rail's right edge that drags its width.
+pub const RAIL_RESIZE: &str = "rail-resize";
 pub const ADD_PROJECT: &str = "rail-add";
 pub const DAEMON_CARD: &str = "daemon-card";
 pub const DAEMON_PENDING: &str = "daemon-pending";
