@@ -407,3 +407,102 @@ fn a_late_delete_leaves_a_newer_selection_alone(cx: &mut TestAppContext) {
         1
     );
 }
+
+// ── Dependency links ─────────────────────────────────────────────────────────
+
+impl Rig {
+    fn selected_card(&self, cx: &mut TestAppContext) -> Option<i64> {
+        cx.read(|cx| self.board.read(cx).store().selected())
+    }
+}
+
+#[gpui::test]
+fn a_dependency_opens_its_task_on_a_click(cx: &mut TestAppContext) {
+    let r = open(cx, View::Board);
+    r.click(cx, ids::card(21));
+    r.click(cx, ids::inspector_dep(18, 0));
+    assert_eq!(r.selected_card(cx), Some(18));
+    assert_eq!(r.inspected(cx), Some(18));
+    assert!(r.shows(cx, "#18") && r.shows(cx, "Crash on level load"));
+    // #18's own dependency is listed now, and opens in turn.
+    r.click(cx, ids::inspector_dep(9, 0));
+    assert_eq!(r.selected_card(cx), Some(9));
+    assert_eq!(r.inspected(cx), Some(9));
+}
+
+#[gpui::test]
+fn a_done_dependency_turns_show_done_on_to_show_its_card(cx: &mut TestAppContext) {
+    let r = open(cx, View::Board);
+    assert!(!r.exists(cx, ids::card(9)), "show done is off");
+    r.click(cx, ids::card(21));
+    r.click(cx, ids::inspector_dep(9, 0));
+    assert!(cx.read(|cx| r.board.read(cx).store().show_done()));
+    assert!(r.exists(cx, ids::card(9)));
+    assert_eq!(r.selected_card(cx), Some(9));
+    assert_eq!(r.inspected(cx), Some(9));
+}
+
+#[gpui::test]
+fn a_backlog_dependency_turns_the_backlog_on(cx: &mut TestAppContext) {
+    let r = open(cx, View::Board);
+    futures::executor::block_on(r.mock.keitora().tasks.task_add_dep(22, 23)).unwrap();
+    cx.run_until_parked();
+    assert!(!r.exists(cx, ids::card(23)), "the backlog is hidden");
+    r.click(cx, ids::card(22));
+    r.click(cx, ids::inspector_dep(23, 0));
+    assert!(cx.read(|cx| r.board.read(cx).store().show_backlog()));
+    assert!(r.exists(cx, ids::card(23)));
+    assert_eq!(r.selected_card(cx), Some(23));
+    assert_eq!(r.inspected(cx), Some(23));
+}
+
+#[gpui::test]
+fn an_archived_dependency_shows_in_the_inspector_off_the_board(cx: &mut TestAppContext) {
+    let r = open(cx, View::Board);
+    r.mock.archive_task("my-game", 9).unwrap();
+    cx.run_until_parked();
+    r.click(cx, ids::card(18));
+    r.click(cx, ids::inspector_dep(9, 0));
+    assert_eq!(r.selected_card(cx), Some(9));
+    assert_eq!(r.inspected(cx), Some(9));
+    assert!(r.shows(cx, "Add the MyGameEditor target"));
+    assert!(!r.exists(cx, ids::card(9)), "no card: it's archived");
+    // A board read keeps it selected and inspected.
+    let revision = |cx: &mut TestAppContext| cx.read(|cx| r.board.read(cx).store().revision());
+    let before = revision(cx);
+    r.mock
+        .edit_task_title("my-game", 20, "Tidy the logs")
+        .unwrap();
+    cx.run_until_parked();
+    assert!(revision(cx) > before, "the board read again");
+    assert_eq!(r.selected_card(cx), Some(9));
+    assert_eq!(r.inspected(cx), Some(9));
+    // A card click moves on as usual.
+    r.click(cx, ids::card(20));
+    assert_eq!(r.inspected(cx), Some(20));
+}
+
+#[gpui::test]
+fn a_dependency_is_a_named_link_that_tab_reaches_and_enter_opens(cx: &mut TestAppContext) {
+    use gpui_kit::Role;
+    let r = open(cx, View::Board);
+    r.click(cx, ids::card(21));
+    let link = ids::inspector_dep(18, 0);
+    let s = r.snapshot(cx, link.clone());
+    assert_eq!(
+        (s.role(), s.label()),
+        (Some(Role::Link), Some("Open task #18: Crash on level load"))
+    );
+    let mut reached = false;
+    for _ in 0..80 {
+        r.press_key(cx, "tab");
+        if r.snapshot(cx, link.clone()).focused() == Some(true) {
+            reached = true;
+            break;
+        }
+    }
+    assert!(reached, "Tab reaches the link");
+    r.press_key(cx, "enter");
+    assert_eq!(r.selected_card(cx), Some(18));
+    assert_eq!(r.inspected(cx), Some(18));
+}

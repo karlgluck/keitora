@@ -252,6 +252,7 @@ impl BoardView {
             InspectorEvent::Reload => this.reload(cx),
             InspectorEvent::Deselect => this.deselect(cx),
             InspectorEvent::OpenPr(id) => this.open_pr(*id, cx),
+            InspectorEvent::OpenTask(id) => this.open_task(*id, cx),
         });
         store.set_inputs(rail.read(cx).store().board_inputs());
         let rail_sub = cx.subscribe(&rail, |this, rail, ev: &RailEvent, cx| {
@@ -599,6 +600,31 @@ impl BoardView {
     /// that worktree current, as a click on the row does.
     pub fn select(&mut self, id: i64, cx: &mut Context<Self>) {
         let ch = self.store.select(Some(id));
+        self.selected(ch, id, cx);
+    }
+
+    /// Open task `id` from the inspector (a dependency link): turn on what hides its card
+    /// (the backlog, show done, a collapsed Done lane), select it as a click would, and
+    /// scroll its card into view. A task the board doesn't list (archived) is selected all
+    /// the same: the inspector reads and shows it.
+    pub fn open_task(&mut self, id: i64, cx: &mut Context<Self>) {
+        let uncover = self.store.uncover(id);
+        if uncover.backlog {
+            self.toggle_show_backlog(cx);
+        }
+        if uncover.done {
+            self.toggle_show_done(cx);
+        }
+        if uncover.expand_done {
+            self.toggle_done_collapsed(cx);
+        }
+        let ch = self.store.open(id);
+        self.selected(ch, id, cx);
+        self.reveal(id, cx);
+    }
+
+    /// Card `id` was just selected: draw, and make its worktree row current.
+    fn selected(&mut self, ch: BoardChanges, id: i64, cx: &mut Context<Self>) {
         self.sync(ch, cx);
         let names = &self.store.inputs().worktree_names;
         let worktree = self

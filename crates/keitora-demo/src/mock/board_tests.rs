@@ -621,6 +621,22 @@ fn a_detail_carries_the_dependency_tree_and_the_activity() {
 }
 
 #[test]
+fn an_archived_task_leaves_the_board_but_still_reads() {
+    let (m, _) = mock("normal");
+    let mut rx = m.subscribe();
+    // #9 is done: it archives, off the board, and `task_get` still finds it.
+    m.archive_task("my-game", 9).unwrap();
+    assert!(drain(&mut rx).contains(&Event::TasksChanged));
+    assert!(!board(&m).tasks.iter().any(|t| t.id == 9));
+    assert_eq!(block_on(m.task_get(9)).unwrap().unwrap().task.id, 9);
+    // An unfinished task doesn't archive; a reopened one comes back.
+    assert!(m.archive_task("my-game", 18).is_err());
+    assert!(m.archive_task("nope", 9).is_err());
+    block_on(m.task_reopen(9)).unwrap();
+    assert!(board(&m).tasks.iter().any(|t| t.id == 9));
+}
+
+#[test]
 fn task_gets_can_be_held_failed_and_counted() {
     let (m, _) = mock("normal");
     m.fail_next_task_get();

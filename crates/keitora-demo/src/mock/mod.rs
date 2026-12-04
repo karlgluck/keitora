@@ -716,6 +716,10 @@ struct State {
     git_inited: BTreeSet<String>,
     /// `task_get`'s knobs: held reads (delivered on release), armed failures, the count.
     task_gets: ReadKnobs,
+    /// Finished tasks past the archive window, by project key and task id: the board's
+    /// read leaves them out (as the real backend's `archive_days` does), `task_get` still
+    /// finds them.
+    archived: BTreeSet<(String, i64)>,
     /// `get_settings`'s knobs, as `task_gets`.
     settings_reads: ReadKnobs,
     update_status: UpdateStatus,
@@ -954,6 +958,7 @@ impl State {
             legacy: None,
             git_inited: BTreeSet::new(),
             task_gets: ReadKnobs::default(),
+            archived: BTreeSet::new(),
             settings_reads: ReadKnobs::default(),
             update_status: UpdateStatus::Unchecked,
             update_phase: UpdatePhase::Idle,
@@ -2064,6 +2069,7 @@ impl State {
             .tasks
             .iter()
             .flatten()
+            .filter(|t| !(t.status.is_terminal() && self.archived.contains(&(p.key.clone(), t.id))))
             .cloned()
             .partition(|t| t.status == TaskStatus::Backlog);
         BoardSnapshot {
@@ -4037,6 +4043,26 @@ impl Demo {
                 .ok_or_else(|| BackendError::NotFound(format!("project {key}")))?;
             st.task(i, id)?;
             st.edit_task(i, id, |t| t.task.title = title.to_string());
+            st.tasks_changed(i);
+            Ok(())
+        })
+    }
+
+    /// Archive task `id` of the project registered as `key`, as the real backend does a
+    /// task finished longer ago than `archive_days`: the board's read leaves it out, but
+    /// `task_get` still finds it. Only a finished (done or cancelled) task archives; sends
+    /// `TasksChanged`.
+    pub fn archive_task(&self, key: &str, id: i64) -> Result<(), BackendError> {
+        self.inner.mutate(|st| {
+            let i = st
+                .projects
+                .iter()
+                .position(|p| p.key == key)
+                .ok_or_else(|| BackendError::NotFound(format!("project {key}")))?;
+            if !st.task(i, id)?.status.is_terminal() {
+                return Err(BackendError::Invalid(format!("task {id} isn't finished")));
+            }
+            st.archived.insert((key.to_string(), id));
             st.tasks_changed(i);
             Ok(())
         })
