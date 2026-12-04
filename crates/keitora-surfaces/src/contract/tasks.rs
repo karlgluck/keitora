@@ -181,7 +181,6 @@ pub fn release_reopens(make: Make) {
 pub fn release_clears_a_sent_mark(make: Make) {
     let s = make(&tasks_world().without_server());
     let b = &s.keitora;
-    in_pool(b, "proj");
     block_on(b.tasks.task_release(6)).unwrap();
     assert!(block_on(b.tasks.board_snapshot())
         .unwrap()
@@ -223,7 +222,6 @@ pub fn dispatch_without_a_server_queues(make: Make) {
 pub fn dispatch_refuses_blocked_assigned_or_unknown(make: Make) {
     let s = make(&tasks_world().without_server());
     let b = &s.keitora;
-    in_pool(b, "proj");
     assert!(
         is_invalid(block_on(b.tasks.dispatch_apply("alpha", 2))),
         "blocked"
@@ -247,19 +245,16 @@ pub fn dispatch_refuses_blocked_assigned_or_unknown(make: Make) {
     assert_eq!(again.reason.as_deref(), Some(ALREADY_DISPATCHED));
 }
 
-/// Put the main checkout (`proj`, which starts outside it) in the dispatch pool.
-fn in_pool(b: &Keitora, worktree: &str) {
-    block_on(b.projects.set_worktree_dispatch("proj", worktree, true)).unwrap();
-}
-
-/// The main checkout starts outside the dispatch pool; a lane outside it takes no dispatch
-/// and is never auto-picked, and the board says which lanes are in.
+/// Every worktree starts in the dispatch pool, the main checkout included; a lane taken
+/// out takes no dispatch and is never auto-picked, and the board says which lanes are in.
 pub fn dispatch_honours_the_pool(make: Make) {
     let s = make(&tasks_world().without_server());
     let b = &s.keitora;
     let pool = |b: &Keitora| block_on(b.tasks.board_snapshot()).unwrap().pool.unwrap();
-    assert!(!pool(b).contains(&"proj".to_string()), "{:?}", pool(b));
+    assert!(pool(b).contains(&"proj".to_string()), "{:?}", pool(b));
     assert!(pool(b).contains(&"alpha".to_string()), "{:?}", pool(b));
+    block_on(b.projects.set_worktree_dispatch("proj", "proj", false)).unwrap();
+    assert!(!pool(b).contains(&"proj".to_string()), "{:?}", pool(b));
     match block_on(b.tasks.dispatch_apply("proj", 1)) {
         Err(BackendError::Invalid(m)) => assert!(m.contains("not in the dispatch pool"), "{m}"),
         other => panic!("a lane outside the pool: {other:?}"),
@@ -268,12 +263,13 @@ pub fn dispatch_honours_the_pool(make: Make) {
     let out = block_on(b.tasks.dispatch_apply("", 1)).unwrap();
     let picked = out.worktree.clone().expect("the picked lane");
     assert!(pool(b).contains(&picked), "{picked}");
+    assert_ne!(picked, "proj");
     assert_eq!(task_of(b, 1).assigned_to.as_deref(), Some(picked.as_str()));
-    // In and out again.
+    // Out and in again.
     block_on(b.projects.set_worktree_dispatch("proj", "alpha", false)).unwrap();
     assert!(!pool(b).contains(&"alpha".to_string()));
     assert!(is_invalid(block_on(b.tasks.dispatch_apply("alpha", 1))));
-    in_pool(b, "alpha");
+    block_on(b.projects.set_worktree_dispatch("proj", "alpha", true)).unwrap();
     assert!(pool(b).contains(&"alpha".to_string()));
 }
 

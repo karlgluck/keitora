@@ -180,6 +180,8 @@ impl keitora_surfaces::Projects for Exec {
         dispatch: bool,
     ) -> BackendFuture<()> {
         let (key, worktree) = (key.to_string(), worktree.to_string());
-        self.job(move |s| setup::set_worktree_dispatch(s, &key, &worktree, dispatch))
+        // A write: the poll pass after it pumps the lanes, so a worktree just put in the
+        // pool sends its front pending card at once instead of on the next tick.
+        self.write(move |s| setup::set_worktree_dispatch(s, &key, &worktree, dispatch))
     }
 }

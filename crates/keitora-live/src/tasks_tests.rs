@@ -379,8 +379,6 @@ mod launched {
             tuning,
         );
         block_on(b.wait_for_sessions()).unwrap();
-        // The main checkout starts outside the dispatch pool; here it takes dispatches.
-        block_on(b.set_worktree_dispatch(KEY, MAIN, true)).unwrap();
         // The world's card sent to MAIN and never claimed would hold its lane.
         block_on(b.task_release(6)).unwrap();
         Rig { b, host, sb }
@@ -603,6 +601,31 @@ mod launched {
         let out = block_on(r.b.dispatch_apply("", 1)).unwrap();
         assert_eq!(out.worktree.as_deref(), Some(MAIN), "{out:?}");
         assert!(out.dispatched, "{out:?}");
+    }
+
+    #[test]
+    fn a_lane_put_back_in_the_pool_sends_its_front_card_at_once() {
+        let r = rig();
+        r.running(MAIN, Some(SessionState::Busy));
+        let out = block_on(r.b.dispatch_apply(MAIN, 1)).unwrap();
+        assert!(!out.dispatched, "busy: {out:?}");
+        // Out of the pool while it goes idle: nothing is sent.
+        block_on(r.b.set_worktree_dispatch(KEY, MAIN, false)).unwrap();
+        r.sb.write_hook(KEY, MAIN, SessionState::Idle).unwrap();
+        r.b.poll_sessions_once();
+        assert!(r.typed().is_empty(), "{:?}", r.typed());
+        // Back in: the pending card goes out with the toggle, not on a later tick.
+        block_on(r.b.set_worktree_dispatch(KEY, MAIN, true)).unwrap();
+        assert_eq!(
+            r.typed().len(),
+            2,
+            "one line and its Enter: {:?}",
+            r.typed()
+        );
+        assert_eq!(
+            r.last_log(1, MAIN),
+            Some(("dispatched".into(), String::new()))
+        );
     }
 
     #[test]
@@ -851,7 +874,7 @@ mod launched {
 // It launches agents, which start on Windows only for now.
 #[cfg(any(windows, target_os = "macos"))]
 mod real_projects {
-    use keitora_surfaces::{Projects as _, Sessions as _, Tasks as _};
+    use keitora_surfaces::{Sessions as _, Tasks as _};
     use std::sync::Arc;
 
     use futures::executor::block_on;
@@ -957,8 +980,6 @@ mod real_projects {
             None => crate::real::tests::quiet_sessions(home, opener, parts),
         };
         block_on(b.wait_for_sessions()).unwrap();
-        // The main checkout starts outside the dispatch pool; here it takes dispatches.
-        block_on(b.set_worktree_dispatch(KEY, MAIN, true)).unwrap();
         // The world's card sent to MAIN and never claimed would hold its lane.
         block_on(b.task_release(6)).unwrap();
         Rig { b, host, sb }

@@ -153,7 +153,7 @@ agent is idle, has no active task, and nothing sent to it is still unclaimed) an
 front of the lane. Until then it is pending there, and the app sends it by itself later (dispatch
 never starts an agent). Without `--worktree` the app picks a lane from the dispatch pool: an idle
 one first (the least recently dispatched), else the one with the shortest queue. A worktree's
-menu in the app takes it in or out of the pool; the project's main checkout starts out of it. A
+menu in the app takes it in or out of the pool; every worktree starts in it. A
 backlog task is never dispatched. The app picks up requests for any project in its registry,
 active or not (see [When a request isn't picked up](#when-a-request-isnt-picked-up)). Add
 `--until-claimed` to keep waiting, within `--wait`, until the agent in that worktree has claimed

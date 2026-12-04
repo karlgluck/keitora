@@ -28,12 +28,7 @@ impl Scenario {
                         } else {
                             format!("D:/repos/{}-wt/{}", p.key, w.name)
                         };
-                        // The main checkout starts outside the dispatch pool, as the
-                        // live registry reads a worktree entry with no `dispatch` flag.
-                        json!({
-                            "name": w.name, "path": path, "status": w.status, "cli": "claude",
-                            "dispatch": i != 0,
-                        })
+                        json!({ "name": w.name, "path": path, "status": w.status, "cli": "claude" })
                     })
                     .collect();
                 let drives = world.drives_of(&p.key);

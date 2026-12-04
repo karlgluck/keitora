@@ -393,6 +393,27 @@ fn a_lane_outside_the_pool_refuses_drops_and_leaves_the_menu(cx: &mut TestAppCon
     assert!(t.iter().all(|t| !t.starts_with("@bravo")), "{t:?}");
 }
 
+/// The rail's pool toggle shows on the board at once: the lane reads "no dispatch" when
+/// it goes out and its status comes back when it goes in, with no reload asked for.
+#[gpui::test]
+fn the_rail_s_pool_toggle_shows_on_the_board_at_once(cx: &mut TestAppContext) {
+    use crate::board::lane_state::WorktreeMenuItem;
+    let r = open(cx, View::Board);
+    assert!(!r.texts(cx).contains(&"no dispatch".to_string()));
+    let toggle = |cx: &mut TestAppContext, on: bool| {
+        cx.update(|cx| {
+            r.rail.update(cx, |v, cx| {
+                v.pick_lane_item("my-game", "bravo", WorktreeMenuItem::DispatchPool(on), cx)
+            })
+        });
+        cx.run_until_parked();
+    };
+    toggle(cx, true);
+    assert!(r.texts(cx).contains(&"no dispatch".to_string()));
+    toggle(cx, false);
+    assert!(!r.texts(cx).contains(&"no dispatch".to_string()));
+}
+
 #[gpui::test]
 fn escape_cancels_a_drag(cx: &mut TestAppContext) {
     let r = open(cx, View::Board);
