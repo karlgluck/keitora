@@ -46,6 +46,7 @@ pub mod pane;
 pub mod pane_overlays;
 #[cfg(any(test, feature = "perf"))]
 pub mod probe;
+pub mod rail_resize;
 pub mod topbar;
 pub mod transfer_phase;
 
@@ -65,8 +66,9 @@ use crate::focus::transfer_phase::{transfer_overlay_view, EntryPhase};
 use gpui_kit::base::TestTextExt;
 use gpui_kit::prelude::*;
 use gpui_kit::{
-    div, px, App, Context, Entity, FocusHandle, Modifiers, ModifiersChangedEvent, MouseButton,
-    Render, Role, ScrollHandle, StyleRefinement, Subscription, Task, TestSupportExt, Window,
+    div, px, App, ClickEvent, Context, DragMoveEvent, Entity, FocusHandle, Modifiers,
+    ModifiersChangedEvent, MouseButton, Render, Role, ScrollHandle, StyleRefinement, Subscription,
+    Task, TestSupportExt, Window,
 };
 use keitora_surfaces::keys::transfer_key;
 use keitora_surfaces::Keitora;
@@ -83,6 +85,7 @@ use crate::config::RAIL_WIDTH;
 use crate::deps_ctl::DepsController;
 use crate::dialog::agent_update::AgentUpdate;
 use crate::diff::{DiffEvent, DiffView};
+use crate::focus::rail_resize::{clamp_rail_width, RailResize, RailResizeGhost, HANDLE_WIDTH};
 use crate::help::{HelpEvent, HelpOverlay};
 use crate::ids;
 use crate::keymap::bindings::{Command, Effect, KeyCtx};
@@ -442,6 +445,10 @@ pub struct FocusShell {
     theme_pinned: bool,
     metrics: MetricsSource,
     state: StateFile,
+    /// The rail's width as dragged (kept in range for the window when drawn).
+    rail_width: f32,
+    /// The rail's handle is being dragged; the width is saved when it ends.
+    rail_resizing: bool,
     /// "Send F6 to terminal": read at startup, updated by the drawer's switch.
     send_f6: bool,
     clip_dir: PathBuf,
@@ -642,6 +649,8 @@ impl FocusShell {
             theme: opts.theme,
             theme_pinned: opts.theme_pinned,
             metrics: opts.metrics,
+            rail_width: opts.state.load_rail_width().unwrap_or(RAIL_WIDTH),
+            rail_resizing: false,
             state: opts.state,
             send_f6: opts.send_f6,
             clip_dir: opts.clip_dir,
@@ -1623,6 +1632,36 @@ impl FocusShell {
         self.theme
     }
 
+    /// Follow the rail's handle to `x`, the pointer's distance from the window's left edge
+    /// (the rail's left edge).
+    fn drag_rail(&mut self, x: f32, window: &Window, cx: &mut Context<Self>) {
+        let width = clamp_rail_width(x, f32::from(window.viewport_size().width));
+        self.rail_resizing = true;
+        if width != self.rail_width {
+            self.rail_width = width;
+            cx.notify();
+        }
+    }
+
+    /// The rail's drag ended (wherever it was released): save the width.
+    fn end_rail_drag(&mut self, _: &mut Window, _: &mut Context<Self>) {
+        self.rail_resizing = false;
+        self.save_rail_width();
+    }
+
+    /// Put the rail back to its default width (a double-click on its handle).
+    fn reset_rail_width(&mut self, cx: &mut Context<Self>) {
+        self.rail_width = RAIL_WIDTH;
+        self.save_rail_width();
+        cx.notify();
+    }
+
+    fn save_rail_width(&self) {
+        if let Err(e) = self.state.save_rail_width(self.rail_width) {
+            eprintln!("keitora-app: could not save the rail's width: {e}");
+        }
+    }
+
     /// Apply a zoom to every pane, show the readout, and save it.
     pub fn zoom(&mut self, zoom: FontZoom, cx: &mut Context<Self>) {
         self.set_font_size(zoom_font_size(self.font_size, zoom), cx);
@@ -2358,6 +2397,9 @@ impl Render for FocusShell {
             self.renders += 1;
         }
         crate::startup_phases::stamp_first_root_render();
+        // A rail drag ends with no drop target: save its width once GPUI's drag is gone.
+        crate::drag::cancel_orphan_drag(self, window, cx, |v| v.rail_resizing, Self::end_rail_drag);
+        let rail_width = clamp_rail_width(self.rail_width, f32::from(window.viewport_size().width));
         self.a11y = crate::a11y::uncached(window, cx);
         let t = *RailTheme::of(cx);
         let shell = cx.weak_entity();
@@ -2508,10 +2550,35 @@ impl Render for FocusShell {
                 // view that re-renders.
                 .child(
                     div()
-                        .w(px(RAIL_WIDTH))
+                        .relative()
+                        .w(px(rail_width))
                         .h_full()
                         .flex_none()
-                        .child(self.rail.clone()),
+                        .child(self.rail.clone())
+                        // The handle straddles the rail's right border.
+                        .child(
+                            div()
+                                .id(ids::RAIL_RESIZE)
+                                .absolute()
+                                .top_0()
+                                .bottom_0()
+                                .right(px(-HANDLE_WIDTH / 2.0))
+                                .w(px(HANDLE_WIDTH))
+                                .cursor_col_resize()
+                                .when(self.rail_resizing, |d| d.bg(hsla(t.line)))
+                                .hover(|s| s.bg(hsla(t.line)))
+                                .on_drag(RailResize, |_, _, _, cx| cx.new(|_| RailResizeGhost))
+                                .on_drag_move(cx.listener(
+                                    |this, e: &DragMoveEvent<RailResize>, window, cx| {
+                                        this.drag_rail(f32::from(e.event.position.x), window, cx)
+                                    },
+                                ))
+                                .on_click(cx.listener(|this, e: &ClickEvent, _, cx| {
+                                    if e.click_count() == 2 {
+                                        this.reset_rail_width(cx);
+                                    }
+                                })),
+                        ),
                 )
                 .child(match (self.view, &self.board) {
                     (View::Board, Some(board)) => div()
