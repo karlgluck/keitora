@@ -1132,6 +1132,72 @@ fn input_only_reaches_a_running_pane(cx: &mut TestAppContext) {
 
 // ── Zoom ─────────────────────────────────────────────────────────────────────
 
+/// The rail's width as laid out.
+fn rail_width(r: &Rig, cx: &mut TestAppContext) -> f32 {
+    r.win(cx, |w, cx| {
+        w.render_frame(cx);
+        f32::from(w.find(ids::RAIL).bounds().size.width)
+    })
+}
+
+#[gpui::test]
+fn the_rail_is_resized_from_its_edge_and_keeps_its_width(cx: &mut TestAppContext) {
+    use crate::config::RAIL_WIDTH;
+    let dir = TempDir::new("rail-width");
+    let state = StateFile::at(dir.file());
+    let r = open_with(cx, "normal", state.clone());
+    r.settle(cx);
+    assert_eq!(rail_width(&r, cx), RAIL_WIDTH);
+
+    // A drag on the handle widens the rail; the width is saved when it ends.
+    let y = px(400.);
+    r.down(cx, point(px(RAIL_WIDTH), y));
+    for x in [RAIL_WIDTH + 10.0, 380.0, 420.0] {
+        r.move_to(cx, point(px(x), y), true);
+    }
+    assert_eq!(rail_width(&r, cx), 420.0);
+    r.up(cx, point(px(420.), y));
+    cx.run_until_parked();
+    assert_eq!(state.load_rail_width(), Some(420.0));
+
+    // A drag past the minimum stops there.
+    r.down(cx, point(px(420.), y));
+    for x in [400.0, 200.0, 50.0] {
+        r.move_to(cx, point(px(x), y), true);
+    }
+    r.up(cx, point(px(50.), y));
+    cx.run_until_parked();
+    let min = super::rail_resize::RAIL_MIN_WIDTH;
+    assert_eq!(rail_width(&r, cx), min);
+    assert_eq!(state.load_rail_width(), Some(min));
+
+    // A double-click on the handle puts the default back (a click's count is its
+    // release's).
+    let at = point(px(min), y);
+    r.down(cx, at);
+    r.up(cx, at);
+    r.down_with(cx, at, MouseButton::Left, 2, no_mods());
+    let up = MouseUpEvent {
+        button: MouseButton::Left,
+        position: at,
+        modifiers: no_mods(),
+        click_count: 2,
+    };
+    r.dispatch(cx, up.to_platform_input());
+    assert_eq!(rail_width(&r, cx), RAIL_WIDTH);
+    assert_eq!(state.load_rail_width(), Some(RAIL_WIDTH));
+}
+
+#[gpui::test]
+fn a_saved_rail_width_is_used_at_startup(cx: &mut TestAppContext) {
+    let dir = TempDir::new("rail-width-startup");
+    let state = StateFile::at(dir.file());
+    state.save_rail_width(400.0).unwrap();
+    let r = open_with(cx, "normal", state);
+    r.settle(cx);
+    assert_eq!(rail_width(&r, cx), 400.0);
+}
+
 #[gpui::test]
 fn zoom_changes_the_metrics_and_resizes(cx: &mut TestAppContext) {
     let dir = TempDir::new("zoom");

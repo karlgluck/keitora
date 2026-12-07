@@ -345,6 +345,8 @@ pub fn diff_file(path: &str) -> SharedString {
 pub const RAIL: &str = "rail";
 pub const RAIL_LIST: &str = "rail-list";
 pub const RAIL_DOCK: &str = "rail-dock";
+/// The handle on the rail's right edge that drags its width.
+pub const RAIL_RESIZE: &str = "rail-resize";
 pub const ADD_PROJECT: &str = "rail-add";
 /// The top row's worktree sort and emoji filter button.
 pub const RAIL_VIEW_MENU: &str = "rail-view-menu";

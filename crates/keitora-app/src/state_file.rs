@@ -58,6 +58,8 @@ pub const RAIL_EMOJI_KEY: &str = "rail.emoji";
 pub const RAIL_SORT_KEY: &str = "rail.worktree_sort";
 /// The emoji whose worktrees the rail leaves out.
 pub const RAIL_HIDDEN_EMOJI_KEY: &str = "rail.hidden_emoji";
+/// The rail's width, dragged from its right edge.
+pub const RAIL_WIDTH_KEY: &str = "railWidth";
 
 /// What the app draws with, as stored.
 #[derive(Clone, Copy, Debug, PartialEq)]
@@ -266,6 +268,16 @@ impl StateFile {
     /// Store the inspector's collapse preference.
     pub fn save_inspector_collapsed(&self, on: bool) -> std::io::Result<()> {
         self.save_key(INSPECTOR_COLLAPSED_KEY, serde_json::json!(on))
+    }
+
+    /// The rail's dragged width; `None` when nothing valid is stored (the default applies).
+    pub fn load_rail_width(&self) -> Option<f32> {
+        crate::focus::rail_resize::rail_width_from_stored(self.read_value()?.get(RAIL_WIDTH_KEY))
+    }
+
+    /// Store the rail's width.
+    pub fn save_rail_width(&self, width: f32) -> std::io::Result<()> {
+        self.save_key(RAIL_WIDTH_KEY, serde_json::json!(width))
     }
 
     /// The window's saved position, size, maximised state and monitor; `None` when
@@ -596,6 +608,16 @@ pub mod tests {
         assert!(!f.load_appearance().send_f6);
         StateFile::memory().save_send_f6(true).unwrap();
         assert!(!StateFile::memory().load_appearance().send_f6);
+    }
+
+    #[test]
+    fn the_rail_width_round_trips() {
+        let dir = TempDir::new("rail-width");
+        let f = StateFile::at(dir.file());
+        assert_eq!(f.load_rail_width(), None, "nothing stored yet");
+        f.save_rail_width(420.0).unwrap();
+        assert_eq!(f.load_rail_width(), Some(420.0));
+        assert_eq!(StateFile::memory().load_rail_width(), None);
     }
 
     #[test]
