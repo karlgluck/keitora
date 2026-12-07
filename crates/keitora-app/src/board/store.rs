@@ -267,6 +267,9 @@ pub struct BoardStore {
     loaded_for: Option<String>,
     error: Option<String>,
     selected: Option<i64>,
+    /// The selected task when the board doesn't list it (an archived one, opened from a
+    /// dependency link): a read keeps it selected rather than dropping it.
+    off_board: Option<i64>,
     show_done: bool,
     show_backlog: bool,
     /// How the Ready lane sorts and filters its cards.
@@ -292,6 +295,17 @@ pub struct BoardStore {
     ready: Option<SideLane>,
     done: Option<SideLane>,
     rows: Vec<RowProps>,
+}
+
+/// What [`BoardStore::uncover`] says to turn on so a card shows.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct Uncover {
+    /// Turn the backlog toggle on.
+    pub backlog: bool,
+    /// Turn show done on.
+    pub done: bool,
+    /// Expand the collapsed Done lane.
+    pub expand_done: bool,
 }
 
 impl BoardStore {
@@ -454,6 +468,7 @@ impl BoardStore {
                 extras.workflow_off,
             );
             self.selected = None;
+            self.off_board = None;
             self.error = None;
             self.fly_in = None;
             self.drag = None;
@@ -496,7 +511,10 @@ impl BoardStore {
         );
         self.loaded_for = Some(snap.project);
         self.revision += 1;
-        if self.selected.is_some_and(|id| self.task(id).is_none()) {
+        if self
+            .selected
+            .is_some_and(|id| self.task(id).is_none() && self.off_board != Some(id))
+        {
             self.selected = None;
         }
         if self.menu.is_some_and(|id| self.task(id).is_none()) {
@@ -535,11 +553,46 @@ impl BoardStore {
 
     /// Select a card (`None` clears): only the old and the new card's lanes change.
     pub fn select(&mut self, id: Option<i64>) -> BoardChanges {
+        if self.off_board != id {
+            self.off_board = None;
+        }
         if self.selected == id {
             return BoardChanges::default();
         }
         let old = std::mem::replace(&mut self.selected, id);
         self.patch_flags(&[old, id])
+    }
+
+    /// Open task `id` from elsewhere (a dependency link): select it, and keep it selected
+    /// across reads when the board doesn't list it (the inspector still reads it).
+    pub fn open(&mut self, id: i64) -> BoardChanges {
+        let ch = self.select(Some(id));
+        if self.task(id).is_none() {
+            self.off_board = Some(id);
+        }
+        ch
+    }
+
+    /// What has to be turned on for task `id`'s card to show: the backlog toggle for a
+    /// backlog task (never while the dispatch workflow is off: it has no backlog toggle),
+    /// show done (and the Done lane expanded) for a finished one. Nothing for a task the
+    /// board doesn't list.
+    pub fn uncover(&self, id: i64) -> Uncover {
+        let Some(t) = self.task(id) else {
+            return Uncover::default();
+        };
+        match t.status {
+            TaskStatus::Backlog => Uncover {
+                backlog: !self.show_backlog && !self.workflow_off,
+                ..Uncover::default()
+            },
+            TaskStatus::Done | TaskStatus::Cancelled => Uncover {
+                done: !self.show_done,
+                expand_done: self.done_collapsed,
+                ..Uncover::default()
+            },
+            _ => Uncover::default(),
+        }
     }
 
     pub fn set_show_done(&mut self, on: bool) -> BoardChanges {
@@ -1697,6 +1750,72 @@ mod tests {
         s.select(Some(1));
         s.apply_snapshot(snap("proj", vec![])).unwrap();
         assert_eq!(s.selected(), None);
+    }
+
+    #[test]
+    fn a_task_opened_off_the_board_stays_selected_across_reads() {
+        let mut s = loaded("proj", vec![task(1, TaskStatus::Open, None)]);
+        // #7 isn't on the board (archived): opened, it stays selected through a read.
+        s.open(7);
+        assert_eq!(s.selected(), Some(7));
+        s.apply_snapshot(snap("proj", vec![task(1, TaskStatus::Open, None)]))
+            .unwrap();
+        assert_eq!(s.selected(), Some(7));
+        // Selecting a card ends that: a later read no longer keeps #7.
+        s.select(Some(1));
+        s.select(Some(7));
+        s.apply_snapshot(snap("proj", vec![task(1, TaskStatus::Open, None)]))
+            .unwrap();
+        assert_eq!(s.selected(), None);
+        // A listed task opened is selected like a click.
+        s.open(1);
+        s.apply_snapshot(snap("proj", vec![])).unwrap();
+        assert_eq!(s.selected(), None, "it went: forgotten");
+    }
+
+    #[test]
+    fn uncover_turns_on_what_hides_a_card() {
+        let mut s = BoardStore::new(false);
+        s.set_inputs(inputs("proj", Some("main")));
+        let mut sn = snap(
+            "proj",
+            vec![
+                task(1, TaskStatus::Open, None),
+                task(2, TaskStatus::Done, None),
+                task(3, TaskStatus::Cancelled, None),
+            ],
+        );
+        sn.backlog = vec![task(4, TaskStatus::Backlog, None)];
+        s.apply_snapshot(sn.clone()).unwrap();
+        let none = Uncover::default();
+        assert_eq!(s.uncover(1), none);
+        assert_eq!(s.uncover(9), none, "not on the board");
+        assert_eq!(
+            s.uncover(4),
+            Uncover {
+                backlog: true,
+                ..none
+            }
+        );
+        let done = Uncover { done: true, ..none };
+        assert_eq!(s.uncover(2), done);
+        assert_eq!(s.uncover(3), done);
+        s.set_show_done(true);
+        s.toggle_done_collapsed();
+        assert_eq!(
+            s.uncover(2),
+            Uncover {
+                expand_done: true,
+                ..none
+            }
+        );
+        s.set_show_backlog(true);
+        assert_eq!(s.uncover(4), none);
+        // Without the dispatch workflow there is no backlog toggle to turn on.
+        s.set_show_backlog(false);
+        sn.dispatch_workflow_off = true;
+        s.apply_snapshot(sn).unwrap();
+        assert_eq!(s.uncover(4), none);
     }
 
     #[test]

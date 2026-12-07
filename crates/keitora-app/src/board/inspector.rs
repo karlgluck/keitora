@@ -12,7 +12,7 @@
 
 use std::sync::Arc;
 
-use crate::a11y::labels;
+use crate::a11y::{labels, Stops};
 use crate::board::inspector_rows::{
     actions, activity_text, dep_marker, priority_label, short_time, status_line, DepMarker,
     ACTIVITY, CONFIRM_DELETE, EMPTY,
@@ -65,6 +65,8 @@ pub enum InspectorEvent {
     Deselect,
     /// Open this task's pull request in the browser.
     OpenPr(i64),
+    /// Open this task (a dependency's link): select it on the board and inspect it.
+    OpenTask(i64),
 }
 
 pub struct InspectorView {
@@ -84,6 +86,8 @@ pub struct InspectorView {
     state: StateFile,
     /// The collapse toggle: a keyboard stop.
     toggle_focus: FocusHandle,
+    /// The dependency links' keyboard stops (made afresh for each task shown).
+    dep_stops: Stops,
 }
 
 impl EventEmitter<InspectorEvent> for InspectorView {}
@@ -102,6 +106,7 @@ impl InspectorView {
             pref,
             state,
             toggle_focus: cx.focus_handle().tab_stop(true),
+            dep_stops: Stops::default(),
         }
     }
 
@@ -147,6 +152,7 @@ impl InspectorView {
         if selection {
             // A primed delete never carries over to another task.
             self.confirm_delete = false;
+            self.dep_stops = Stops::default();
             self.set_collapsed(self.props.selected.is_none() && self.pref, cx);
         }
         if reread {
@@ -477,7 +483,8 @@ impl Render for InspectorView {
                 .into_any_element();
         }
         let panel = panel.w(px(WIDTH));
-        let Some(d) = self.shown() else {
+        // The fields, not `shown()`: the dependency links take their stops meanwhile.
+        let Some(d) = self.props.selected.and(self.detail.as_ref()) else {
             let text: SharedString = self.err.clone().unwrap_or_else(|| EMPTY.into()).into();
             return panel
                 .child(
@@ -574,61 +581,78 @@ impl Render for InspectorView {
             )
         });
         let mut listed = std::collections::HashMap::new();
-        let deps = (!d.deps.is_empty()).then(|| {
-            field(
-                "Dependencies",
-                div().flex().flex_col().children(d.deps.iter().map(|dep| {
-                    // A node reached by two paths is listed twice (as the store lists it).
-                    let seen = listed.entry(dep.id).or_insert(0usize);
-                    let nth = *seen;
-                    *seen += 1;
-                    let marker = dep_marker(dep, task);
-                    let color = hsla(match marker {
-                        DepMarker::Done => t.idle,
-                        DepMarker::Blocking => t.urgent,
-                        DepMarker::Other => t.tx3,
-                    });
-                    div()
-                        .id(ids::inspector_dep(dep.id, nth))
-                        .flex()
-                        .items_center()
-                        .gap(px(8.))
-                        .py(px(4.))
-                        .text_size(px(12.))
-                        .text_color(hsla(t.tx2))
-                        .child(
-                            div()
-                                .text_color(color)
-                                .child(marker.glyph())
-                                .test_text(marker.glyph()),
-                        )
-                        .child(
-                            div()
-                                .font_family(MONO_FONT)
-                                .text_color(hsla(t.tx3))
-                                .child(format!("#{}", dep.id)),
-                        )
-                        .child(
-                            div()
-                                .min_w_0()
-                                .overflow_hidden()
-                                .text_ellipsis()
-                                .whitespace_nowrap()
-                                .child(dep.title.clone())
-                                .test_text(dep.title.clone()),
-                        )
-                        .child(
-                            div()
-                                .ml_auto()
-                                .flex_none()
-                                .text_color(hsla(t.tx3))
-                                .child(format!("({})", dep.status.as_str())),
-                        )
-                        .test_support()
-                })),
-                cx,
-            )
-        });
+        let deps =
+            (!d.deps.is_empty()).then(|| {
+                field(
+                    "Dependencies",
+                    div().flex().flex_col().children(d.deps.iter().map(|dep| {
+                        // A node reached by two paths is listed twice (as the store lists it).
+                        let seen = listed.entry(dep.id).or_insert(0usize);
+                        let nth = *seen;
+                        *seen += 1;
+                        let marker = dep_marker(dep, task);
+                        let color = hsla(match marker {
+                            DepMarker::Done => t.idle,
+                            DepMarker::Blocking => t.urgent,
+                            DepMarker::Other => t.tx3,
+                        });
+                        let row = ids::inspector_dep(dep.id, nth);
+                        let stop = self.dep_stops.of(row.clone(), cx);
+                        let dep_id = dep.id;
+                        let tip: SharedString = format!("Open task #{dep_id}").into();
+                        // A link to the dependency: a click (or Enter on it) opens that task.
+                        div()
+                            .id(row)
+                            .role(Role::Link)
+                            .aria_label(labels::open_task(dep_id, &dep.title))
+                            .rounded(px(4.))
+                            .cursor_pointer()
+                            .hover(|s| s.bg(hsla(t.bg3)))
+                            .tooltip(move |w, cx| Tooltip::new(tip.clone()).build(w, cx))
+                            .on_click(cx.listener(move |_, _, _, cx| {
+                                cx.emit(InspectorEvent::OpenTask(dep_id))
+                            }))
+                            .flex()
+                            .items_center()
+                            .gap(px(8.))
+                            .py(px(4.))
+                            .text_size(px(12.))
+                            .text_color(hsla(t.tx2))
+                            .child(
+                                div()
+                                    .text_color(color)
+                                    .child(marker.glyph())
+                                    .test_text(marker.glyph()),
+                            )
+                            .child(
+                                div()
+                                    .font_family(MONO_FONT)
+                                    .text_color(hsla(t.tx3))
+                                    .child(format!("#{}", dep.id)),
+                            )
+                            .child(
+                                div()
+                                    .min_w_0()
+                                    .overflow_hidden()
+                                    .text_ellipsis()
+                                    .whitespace_nowrap()
+                                    .text_color(hsla(t.accent_text))
+                                    .child(dep.title.clone())
+                                    .test_text(dep.title.clone()),
+                            )
+                            .child(
+                                div()
+                                    .ml_auto()
+                                    .flex_none()
+                                    .text_color(hsla(t.tx3))
+                                    .child(format!("({})", dep.status.as_str())),
+                            )
+                            .test_support()
+                            .map(|d| crate::a11y::tab_stop(d, &stop, hsla(t.accent_text)))
+                    })),
+                    cx,
+                )
+            });
         let branch = task.branch.clone().map(|br| {
             field(
                 "Branch",
