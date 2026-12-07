@@ -148,8 +148,13 @@ fn run(mut cmd: std::process::Command, input: String) -> Result<(bool, String, S
 pub const NO_DESCRIPTION: &str = "Write a description first";
 
 /// Ask the agent `cli` (at `exe`) for a title for a task with `description`. Blocks until
-/// the agent answers or [`TIMEOUT`] passes.
-pub fn suggest_title(cli: CliKind, exe: &str, description: &str) -> Result<String, String> {
+/// the agent answers or [`TIMEOUT`] passes. `tools` gives the `PATH` it runs on.
+pub fn suggest_title(
+    cli: CliKind,
+    exe: &str,
+    description: &str,
+    tools: Option<&crate::run::ToolEnv>,
+) -> Result<String, String> {
     if description.trim().is_empty() {
         return Err(NO_DESCRIPTION.to_string());
     }
@@ -165,7 +170,7 @@ pub fn suggest_title(cli: CliKind, exe: &str, description: &str) -> Result<Strin
     let args = title_args(cli, &out_s);
     let argv: Vec<&str> = args.iter().map(String::as_str).collect();
     let mut cmd = cli_command(exe, &argv);
-    let (base, sep) = base_spawn_path();
+    let (base, sep) = base_spawn_path(tools);
     if let Some(path) = path_for_exe(exe, base.as_deref(), sep) {
         cmd.env("PATH", path);
     }
@@ -219,6 +224,7 @@ mod tests {
             "/nowhere/claude",
             " 
  ",
+            None,
         )
         .unwrap_err();
         assert_eq!(err, NO_DESCRIPTION);

@@ -4440,9 +4440,9 @@ dependencies = [
  "keitora-live",
  "keitora-probe",
  "keitora-probe-counters",
- "keitora-stream",
  "keitora-surfaces",
  "keitora-tasks",
+ "keitora-term",
  "keitora-terminal",
  "keitora-test-home",
  "keitora-updater",
@@ -4487,6 +4487,8 @@ version = "0.1.0"
 dependencies = [
  "chrono",
  "clap",
+ "dirs 6.0.0",
+ "keitora-core",
  "keitora-tasks",
  "serde_json",
  "tempfile",
@@ -4502,6 +4504,7 @@ dependencies = [
  "flate2",
  "keitora-probe-counters",
  "keitora-tasks",
+ "libc",
  "log",
  "nix 0.29.0",
  "notify 6.1.1",
@@ -4543,9 +4546,9 @@ dependencies = [
  "futures",
  "keitora-core",
  "keitora-live",
- "keitora-stream",
  "keitora-surfaces",
  "keitora-tasks",
+ "keitora-term",
  "keitora-terminal",
  "keitora-test-home",
  "libc",
@@ -4569,9 +4572,9 @@ dependencies = [
  "keitora-live",
  "keitora-probe",
  "keitora-probe-counters",
- "keitora-stream",
  "keitora-surfaces",
  "keitora-tasks",
+ "keitora-term",
  "keitora-terminal",
  "keitora-test-home",
  "serde",
@@ -4593,9 +4596,9 @@ dependencies = [
  "keitora-demo",
  "keitora-live",
  "keitora-probe-counters",
- "keitora-stream",
  "keitora-surfaces",
  "keitora-tasks",
+ "keitora-term",
  "keitora-terminal",
  "keitora-test-home",
  "libc",
@@ -4631,14 +4634,16 @@ dependencies = [
  "keitora-surfaces",
  "keitora-test-home",
  "serde_json",
+ "tempfile",
 ]
 
 [[package]]
 name = "keitora-probe"
 version = "0.1.0"
 dependencies = [
+ "keitora-core",
  "keitora-live",
- "keitora-stream",
+ "keitora-term",
  "keitora-terminal",
  "serde",
  "serde_json",
@@ -4654,24 +4659,13 @@ dependencies = [
 ]
 
 [[package]]
-name = "keitora-stream"
-version = "0.1.0"
-dependencies = [
- "bincode",
- "keitora-probe-counters",
- "serde",
- "tokio",
- "windows-sys 0.61.2",
-]
-
-[[package]]
 name = "keitora-surfaces"
 version = "0.1.0"
 dependencies = [
  "async-channel",
  "futures",
- "keitora-stream",
  "keitora-tasks",
+ "keitora-term",
  "keitora-terminal",
  "serde",
  "serde_json",
@@ -4701,19 +4695,30 @@ dependencies = [
 ]
 
 [[package]]
-name = "keitora-terminal"
+name = "keitora-term"
 version = "0.1.0"
 dependencies = [
  "alacritty_terminal",
- "async-channel",
- "futures",
- "keitora-stream",
+ "bincode",
+ "keitora-probe-counters",
  "regex",
  "serde",
+ "tokio",
+ "url",
+ "windows-sys 0.61.2",
+]
+
+[[package]]
+name = "keitora-terminal"
+version = "0.1.0"
+dependencies = [
+ "async-channel",
+ "futures",
+ "keitora-term",
+ "regex",
  "serde_json",
  "tempfile",
  "unicode-width",
- "url",
 ]
 
 [[package]]

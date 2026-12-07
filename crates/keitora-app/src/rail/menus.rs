@@ -10,6 +10,7 @@ use crate::rail::drive_badge::{drive_menu_disabled_reason, LaneDrive};
 use crate::rail::worktree_order::{RailViewPrefs, WorktreeSort};
 use crate::rail::OpenTarget;
 use keitora_surfaces::providers::{cli_title, ByCli};
+use keitora_surfaces::rules;
 use keitora_surfaces::types::CliKind;
 
 /// How an entry's label is drawn.
@@ -280,11 +281,12 @@ pub fn reveal_label(os: &str) -> &'static str {
 /// The project menu's rows: the project's key as a heading (its root as the tooltip),
 /// New task… (on that project, without switching to it), New worktree… and reveal, then
 /// Collapse (Expand while `open` is false), Collapse others and Expand all, then Remove
-/// project…, which the active project can't do.
+/// project…, disabled with the seam's reason when it would be refused (`active` is the
+/// active project's registry key).
 pub fn project_menu_rows(
     key: &str,
     root: &str,
-    is_active: bool,
+    active: Option<&str>,
     open: bool,
     os: &str,
 ) -> Vec<MenuRow<ProjectMenuItem>> {
@@ -313,7 +315,7 @@ pub fn project_menu_rows(
         MenuRow::Entry {
             item: ProjectMenuItem::Remove,
             label: "Remove project…".into(),
-            disabled: is_active.then(|| "Switch to another project first".to_string()),
+            disabled: rules::remove_project_refusal(key, active),
             emphasis: Emphasis::Danger,
         },
     ]
@@ -657,7 +659,7 @@ mod tests {
 
     #[test]
     fn the_project_menu_lists_every_entry_in_order() {
-        let rows = project_menu_rows("proj", "D:/repos/proj", false, true, "windows");
+        let rows = project_menu_rows("proj", "D:/repos/proj", Some("my-game"), true, "windows");
         assert_eq!(
             flat(&rows),
             s(&[
@@ -681,7 +683,13 @@ mod tests {
 
     #[test]
     fn the_active_project_cannot_be_removed() {
-        let rows = project_menu_rows("my-game", "D:/repos/my-game", true, false, "linux");
+        let rows = project_menu_rows(
+            "my-game",
+            "D:/repos/my-game",
+            Some("my-game"),
+            false,
+            "linux",
+        );
         match rows.last() {
             Some(MenuRow::Entry {
                 disabled, emphasis, ..
@@ -699,7 +707,7 @@ mod tests {
     #[test]
     fn a_collapsed_project_offers_expand() {
         let label = |open| {
-            project_menu_rows("proj", "D:/repos/proj", false, open, "linux")
+            project_menu_rows("proj", "D:/repos/proj", None, open, "linux")
                 .into_iter()
                 .find_map(|r| match r {
                     MenuRow::Entry {

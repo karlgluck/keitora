@@ -141,7 +141,7 @@ pub fn from_json(url: &str, json: &str) -> Result<PrStatus, String> {
 pub async fn fetch(url: &str) -> Result<PrStatus, String> {
     let (owner, repo, number) =
         parse_pr_url(url).ok_or_else(|| format!("not a GitHub pull request URL: {url}"))?;
-    let out = crate::github::transport::gh_command()
+    let out = crate::spawn::gh_command()
         .args(["api", "graphql", "-f"])
         .arg(format!("query={QUERY}"))
         .arg("-F")

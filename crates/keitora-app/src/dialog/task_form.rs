@@ -53,6 +53,7 @@ use super::frame::{
 };
 use super::{Ctl, Host, Keys, Reply};
 use crate::assets::{MONO_FONT, UI_FONT};
+use crate::board::controller::BoardController;
 use crate::board::tag_filter::available_tags;
 use crate::ids;
 use crate::theme::{hsla, RailTheme};
@@ -128,7 +129,7 @@ pub struct Saved {
 /// Open the form; `Some` once the task was saved.
 pub fn ask(
     host: &Host,
-    tasks: Arc<dyn Tasks>,
+    controller: BoardController,
     seed: Seed,
     cx: &mut App,
 ) -> impl Future<Output = Option<Saved>> {
@@ -139,7 +140,7 @@ pub fn ask(
             let mode = seed.mode();
             let keys = Keys::new();
             let k = keys.clone();
-            let form = cx.new(|cx| Form::new(tasks, seed, reply, ctl.clone(), k, window, cx));
+            let form = cx.new(|cx| Form::new(controller, seed, reply, ctl.clone(), k, window, cx));
             let focus = form.read(cx).title.read(cx).focus_handle(cx);
             keys.open_dialog(window, cx, move |dialog, _, cx| {
                 let f = Frame::new(mode.title(), WIDTH).description(form.read(cx).description());
@@ -214,7 +215,7 @@ pub struct Form {
 
 impl Form {
     fn new(
-        tasks: Arc<dyn Tasks>,
+        controller: BoardController,
         seed: Seed,
         reply: Reply<Saved>,
         ctl: Ctl,
@@ -351,7 +352,7 @@ impl Form {
             busy: false,
             titling: false,
             err: None,
-            tasks,
+            tasks: controller.tasks(),
             reply,
             ctl,
             keys,

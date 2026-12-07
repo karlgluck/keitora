@@ -11,7 +11,7 @@ use std::time::{Duration, Instant};
 use gpui_kit::{AsyncApp, Context, Entity, Subscription};
 use keitora_probe::inject::{self, Injected};
 use keitora_probe::typing::{GridPos, TypingRun};
-use keitora_terminal::model::TermModel;
+use keitora_term::model::TermModel;
 use keitora_terminal::pane_status::Status;
 
 use super::frame_trace::{DrawStamps, FrameTrace};
@@ -92,6 +92,13 @@ pub fn typing_start(model: &TermModel) -> Option<GridPos> {
     (text.ends_with('>') && col == text.chars().count()).then_some(GridPos { row, col })
 }
 
+/// Whether `model` shows a row with `marker` and sits at a bare prompt: [`has_row`] and
+/// [`at_prompt`] on a model, for an observer that sees it applied.
+#[cfg(feature = "perf")]
+pub fn shows_at_prompt(model: &TermModel, marker: &str) -> bool {
+    model.find_output_row(marker).is_some() && typing_start(model).is_some()
+}
+
 #[cfg(feature = "perf")]
 pub fn at_prompt(pane: &Entity<TerminalPane>, cx: &mut AsyncApp) -> bool {
     pane.read_with(cx, |p, _| typing_start(p.model()).is_some())
@@ -124,8 +131,8 @@ pub async fn show_lane(
     (project, worktree): (&str, &str),
     cx: &mut AsyncApp,
 ) -> bool {
-    let rail = shell.read_with(cx, |s, _| s.rail().clone());
-    rail.update(cx, |r, cx| r.select_lane(project, worktree, cx));
+    let model = shell.read_with(cx, |s, _| s.model().clone());
+    model.update(cx, |m, cx| m.select_lane(project, worktree, cx));
     let want = format!("{project}/{worktree}");
     wait_for(cx, wake, SWITCH_TIMEOUT, |cx| {
         shell.read_with(cx, |s, _| {
@@ -415,7 +422,9 @@ pub fn has_row(pane: &Entity<TerminalPane>, cx: &mut AsyncApp, marker: &str) -> 
 pub fn eligible_lanes(shell: &Entity<FocusShell>, cx: &mut AsyncApp) -> Vec<(String, String)> {
     let rail = shell.read_with(cx, |s, _| s.rail().clone());
     let shown = shell.read_with(cx, |s, _| s.target().lane.as_ref().map(|l| l.key.clone()));
-    rail.read_with(cx, |r, _| eligible_in(r.store().props(), shown.as_deref()))
+    rail.read_with(cx, |r, cx| {
+        eligible_in(r.model().read(cx).store().props(), shown.as_deref())
+    })
 }
 
 /// [`eligible_lanes`] over given groups, `shown` being the shown lane's key.

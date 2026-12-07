@@ -14,9 +14,10 @@ use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
 use keitora_core::herdr_bundle::{bundled_dir_for, bundled_or_pinned, BUNDLED_EXE_NAME};
-use keitora_core::run::RunSettings;
+use keitora_core::run::{Homes, RunSettings};
 
 use super::lifecycle::{Server, ServerHome, StopFound};
+use super::paths::ServerPaths;
 use super::{ServerOps, ServerSettings};
 
 /// The exit code of a stop that stopped the server or found none.
@@ -45,6 +46,18 @@ pub fn installed_server(
     ))
 }
 
+/// The paths of the server an installed app runs on `homes`, as another process names them
+/// (the perf harness's guards keep clear of it): the Run settings' herdr home and sockets.
+/// Only the home and sockets are meant to be read: `bin` is the Run settings' own herdr
+/// when they name one, else empty, since the bundled build sits beside the installed app,
+/// which another process can't locate.
+pub fn installed_server_paths(homes: &Homes) -> ServerPaths {
+    ServerPaths::new(
+        super::platform::current(),
+        &ServerSettings::from_homes(homes, Path::new("")),
+    )
+}
+
 /// Stop the home's server for an install: see the module doc. `exe` is the running app.
 pub fn stop_installed(settings: &RunSettings, pin: Option<PathBuf>, exe: Option<&Path>) -> i32 {
     let server = match installed_server(settings, pin, exe) {
@@ -57,7 +70,12 @@ pub fn stop_installed(settings: &RunSettings, pin: Option<PathBuf>, exe: Option<
             }
         },
     };
-    stop_on(server, settings.spawn_env.pairs(), real_ops())
+    stop_on(
+        super::platform::current(),
+        server,
+        settings.spawn_env.pairs(),
+        real_ops(),
+    )
 }
 
 /// On a Mac, the home's server when no build is there to name it: one may still run from a
@@ -83,9 +101,10 @@ fn real_ops() -> Option<Arc<dyn ServerOps>> {
     None
 }
 
-/// Stop the server `server` describes, through `ops` (`None`: this platform starts none, so
-/// there is nothing to stop), with the app's child environment `vars`.
+/// Stop the server `server` describes, by `rules`, through `ops` (`None`: this platform
+/// starts none, so there is nothing to stop), with the app's child environment `vars`.
 pub fn stop_on(
+    rules: &'static dyn super::platform::PlatformRules,
     server: ServerSettings,
     vars: &[(OsString, OsString)],
     ops: Option<Arc<dyn ServerOps>>,
@@ -94,7 +113,7 @@ pub fn stop_on(
         eprintln!("keitora-app: this build starts no terminal server here; nothing to stop");
         return STOPPED;
     };
-    let home = match ServerHome::to_stop(server, vars) {
+    let home = match ServerHome::to_stop(rules, server, vars) {
         Ok(home) => home,
         Err(e) => {
             eprintln!("keitora-app: no terminal server to stop ({e})");

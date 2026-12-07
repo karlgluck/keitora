@@ -4,7 +4,7 @@
 //! sections per group in table order, the nine worktree-select chords collapsed into one
 //! row, and `keys` strings in React's notation (`Cmd+Shift+P`) split into key chips.
 
-use crate::rail::attention::ShellView;
+use crate::model::View;
 
 /// A help section.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -373,7 +373,7 @@ pub fn binding(id: &str) -> Option<&'static Binding> {
 /// What the rules read (React's `KeyCtx` data; its callbacks are [`Effect`]s).
 #[derive(Clone, Copy, Debug)]
 pub struct KeyCtx<'a> {
-    pub view: ShellView,
+    pub view: View,
     /// The selected worktree of the active project.
     pub selected: Option<&'a str>,
     /// The active project's available worktrees, in rail order.
@@ -410,8 +410,8 @@ pub enum Effect {
     OpenCardMenu,
 }
 
-fn terminal_view(view: ShellView) -> bool {
-    matches!(view, ShellView::Focus | ShellView::Grid)
+fn terminal_view(view: View) -> bool {
+    matches!(view, View::Focus | View::Grid)
 }
 
 impl Command {
@@ -430,10 +430,8 @@ impl Command {
             | Command::FontReset
             | Command::PerfToggle
             | Command::HelpToggle => true,
-            Command::NoteToggle => {
-                c.sticky_notes && c.view == ShellView::Focus && c.selected.is_some()
-            }
-            Command::BoardDispatch => c.view == ShellView::Board && c.has_selected_card,
+            Command::NoteToggle => c.sticky_notes && c.view == View::Focus && c.selected.is_some(),
+            Command::BoardDispatch => c.view == View::Board && c.has_selected_card,
             Command::WorktreeSelect(n) => c.available.len() >= usize::from(n),
             Command::ProjectPrev | Command::ProjectNext => c.projects.len() > 1,
         }
@@ -689,7 +687,7 @@ mod port_tests {
 
     /// A context with nothing selected, no worktrees and no projects, in Focus.
     struct Ctx {
-        view: ShellView,
+        view: View,
         selected: Option<&'static str>,
         available: Vec<String>,
         has_selected_card: bool,
@@ -701,7 +699,7 @@ mod port_tests {
     impl Ctx {
         fn new() -> Self {
             Ctx {
-                view: ShellView::Focus,
+                view: View::Focus,
                 selected: None,
                 available: Vec::new(),
                 has_selected_card: false,
@@ -769,11 +767,11 @@ mod port_tests {
         c.selected = Some("bravo");
         assert!(!cmd.when(&c.get()), "the feature is off");
         c.sticky_notes = true;
-        c.view = ShellView::Grid;
+        c.view = View::Grid;
         assert!(!cmd.when(&c.get()), "grid");
-        c.view = ShellView::Board;
+        c.view = View::Board;
         assert!(!cmd.when(&c.get()), "board");
-        c.view = ShellView::Focus;
+        c.view = View::Focus;
         c.selected = None;
         assert!(!cmd.when(&c.get()), "no selection");
     }
@@ -795,10 +793,10 @@ mod port_tests {
         let c = Ctx::new();
         assert!(!cmd.when(&c.get()));
         let mut c = Ctx::new();
-        c.view = ShellView::Board;
+        c.view = View::Board;
         c.selected = Some("bravo");
         assert!(!cmd.when(&c.get()));
-        c.view = ShellView::Grid;
+        c.view = View::Grid;
         assert!(cmd.when(&c.get()));
     }
 
@@ -864,7 +862,7 @@ mod port_tests {
         assert!(binding("view.grid").is_none());
     }
 
-    const VIEWS: [ShellView; 3] = [ShellView::Focus, ShellView::Grid, ShellView::Board];
+    const VIEWS: [View; 3] = [View::Focus, View::Grid, View::Board];
 
     fn listed_never_on(id: &str) {
         let b = row(id);
@@ -974,7 +972,7 @@ mod table_tests {
 
     fn ctx<'a>(available: &'a [String], selected: Option<&'a str>) -> KeyCtx<'a> {
         KeyCtx {
-            view: ShellView::Focus,
+            view: View::Focus,
             selected,
             available,
             has_selected_card: false,
@@ -1051,7 +1049,7 @@ mod table_tests {
         assert!(!Command::BoardDispatch.when(&c));
         c.has_selected_card = true;
         assert!(!Command::BoardDispatch.when(&c));
-        c.view = ShellView::Board;
+        c.view = View::Board;
         assert!(Command::BoardDispatch.when(&c));
         assert_eq!(Command::BoardDispatch.run(&c), Some(Effect::OpenCardMenu));
     }
@@ -1078,7 +1076,7 @@ mod table_tests {
         let mut c = ctx(&[], None);
         assert!(Command::SearchOpen.when(&c));
         assert_eq!(Command::SearchOpen.run(&c), None);
-        c.view = ShellView::Board;
+        c.view = View::Board;
         assert!(!Command::SearchOpen.when(&c));
     }
 

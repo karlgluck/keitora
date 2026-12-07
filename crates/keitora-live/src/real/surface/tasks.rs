@@ -152,9 +152,9 @@ impl keitora_surfaces::Tasks for Exec {
         }
         let agent = self.job(tasks::title_agent);
         async move {
-            let (cli, exe) = agent.await?;
+            let (cli, exe, tools) = agent.await?;
             off_worker("keitora-auto-title", move || {
-                keitora_core::auto_title::suggest_title(cli, &exe, &description)
+                keitora_core::auto_title::suggest_title(cli, &exe, &description, tools.as_ref())
                     .map_err(keitora_surfaces::BackendError::Failed)
             })
             .await

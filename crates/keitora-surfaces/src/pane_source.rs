@@ -32,7 +32,7 @@ use std::time::Duration;
 use futures::future::{select, Either};
 use futures::stream::BoxStream;
 use futures::StreamExt;
-use keitora_stream::{PaneId, StreamPort};
+use keitora_term::stream::{PaneId, StreamPort};
 use keitora_terminal::source::{
     ready, PaneEvent, PaneHandle, PaneSize, Pending, Readiness, SourceError, StreamTarget,
     TerminalSource,
@@ -343,6 +343,10 @@ impl TerminalSource for PaneSource {
             None => b.generation > lanes.attached.get(lane).copied().unwrap_or(0),
         }
     }
+
+    fn launch_pending(&self, lane: &str) -> bool {
+        lane_key(lane).is_some_and(|(key, wt)| self.shared.feed.pending(key, wt))
+    }
 }
 
 /// A feed over a fixed map the caller changes by hand: the Demo world's sessions, and the
@@ -442,7 +446,7 @@ pub mod contract {
     use super::*;
     use crate::timer::ManualTimer;
     use futures::executor::block_on;
-    use keitora_stream::{Link, LinkError, Size};
+    use keitora_term::stream::{Link, LinkError, Size};
 
     /// A feed under test, and the hands that change it, as its owner changes it.
     pub trait FeedRig {

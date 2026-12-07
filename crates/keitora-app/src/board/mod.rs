@@ -5,8 +5,8 @@
 //! the rail's selection moves while it shows. A click on a row outside its cards makes
 //! that worktree current, as Cmd+Up/Down does; the board stays up.
 //!
-//! `BoardView` owns the `BoardStore`, reads the rail's inputs (the active project, its
-//! worktrees and sessions, and the actor) whenever the rail reports them changed, and
+//! `BoardView` owns the `BoardStore`, reads its inputs (the active project, its worktrees
+//! and sessions, and the actor) from the App model whenever the model reports them changed, and
 //! reads the board itself when the view is entered and on every `TasksChanged` while it
 //! shows. It draws the header itself; each side lane (`lane::SideLaneView`) and each
 //! worktree row (`row::RowView`) is its own cached entity, notified only when its props
@@ -67,6 +67,7 @@ pub mod row;
 pub mod selection_sync;
 pub mod store;
 pub mod tag_filter;
+pub mod task_calls;
 
 #[cfg(test)]
 mod inspector_tests;
@@ -81,7 +82,6 @@ mod tests;
 
 use std::collections::{HashMap, HashSet};
 use std::rc::Rc;
-use std::sync::Arc;
 use std::time::{Duration, Instant};
 
 use crate::board::card_nav::{LaneKind, Move, NavBoard, NavCard, NavLane};
@@ -106,17 +106,17 @@ use gpui_kit::{
 };
 use keitora_surfaces::tasks::Pending;
 use keitora_surfaces::SessionState;
-use keitora_surfaces::{Event, Keitora, Tasks};
+use keitora_surfaces::{Event, Keitora};
 
 use crate::assets::{icon, MONO_FONT, UI_FONT};
 use crate::dialog::{self, task_form};
 use crate::drag::{autoscroll_step, cancel_orphan_drag, scrolled_offset, AutoScroll};
 use crate::focus::links::{LinkOpeners, PaneLinkOpener, Request};
 use crate::ids;
-use crate::rail::{RailEvent, RailView};
+use crate::model::{AppModel, ModelEvent};
 use crate::state_file::StateFile;
 use crate::theme::{hsla, BoardColors, RailTheme};
-use keitora_terminal::opener::Opener;
+use keitora_term::links::Opener;
 
 use card::{CardDrag, CardHooks, CardPreview, CardView, MenuSlot, Primary, WindowMeasure};
 use controller::{BoardController, BoardDone, BoardIntent};
@@ -168,9 +168,8 @@ pub const PR_TICK: Duration = Duration::from_secs(60);
 
 pub struct BoardView {
     store: BoardStore,
-    /// Handed to the task form, which calls the task store itself.
-    tasks: Arc<dyn Tasks>,
-    /// Runs the board's intents; the store folds their results.
+    /// Runs the board's intents (the store folds their results) and the inspector's and
+    /// task form's task calls.
     controller: BoardController,
     state: StateFile,
     rows: HashMap<SharedString, Entity<RowView>>,
@@ -222,10 +221,10 @@ pub struct BoardView {
     inspector: Entity<InspectorView>,
     /// The run's link opener: a card in review opens its PR through it.
     links: LinkOpeners,
-    /// The rail: the New task form lists its projects, in its order.
-    rail: WeakEntity<RailView>,
+    /// The app model: the New task form lists its projects, in its order.
+    model: WeakEntity<AppModel>,
     _inspector_sub: Subscription,
-    _rail_sub: Subscription,
+    _model_sub: Subscription,
     _events: Task<()>,
     /// Looks the Ready cards' PRs up again every [`PR_TICK`].
     _pr_tick: Task<()>,
@@ -233,7 +232,7 @@ pub struct BoardView {
 
 impl BoardView {
     pub fn new(
-        rail: Entity<RailView>,
+        model: Entity<AppModel>,
         keitora: Keitora,
         state: StateFile,
         links: LinkOpeners,
@@ -242,10 +241,10 @@ impl BoardView {
         let mut store = BoardStore::new(state.load_show_done());
         store.set_show_backlog(state.load_show_backlog());
         store.set_ready_view(state.load_ready_view());
-        let tasks = Arc::clone(&keitora.tasks);
+        let controller = BoardController::new(keitora);
         let inspector = {
-            let (tasks, state) = (Arc::clone(&tasks), state.clone());
-            cx.new(|cx| InspectorView::new(tasks, state, cx))
+            let (controller, state) = (controller.clone(), state.clone());
+            cx.new(|cx| InspectorView::new(controller, state, cx))
         };
         let inspector_sub = cx.subscribe(&inspector, |this, _, ev: &InspectorEvent, cx| match ev {
             InspectorEvent::Resized => cx.notify(),
@@ -253,11 +252,15 @@ impl BoardView {
             InspectorEvent::Deselect => this.deselect(cx),
             InspectorEvent::OpenPr(id) => this.open_pr(*id, cx),
             InspectorEvent::OpenTask(id) => this.open_task(*id, cx),
+            InspectorEvent::Claim(id) => this.claim(*id, cx),
         });
-        store.set_inputs(rail.read(cx).store().board_inputs());
-        let rail_sub = cx.subscribe(&rail, |this, rail, ev: &RailEvent, cx| {
-            if *ev == RailEvent::Board {
-                let inputs = rail.read(cx).store().board_inputs();
+        store.set_inputs(model.read(cx).store().board_inputs());
+        let model_sub = cx.subscribe(&model, |this, model, ev: &ModelEvent, cx| {
+            if let ModelEvent::Changed { slices, .. } = ev {
+                if !slices.board {
+                    return;
+                }
+                let inputs = model.read(cx).store().reported_board_inputs().clone();
                 let moved = inputs.actor != this.store.inputs().actor;
                 let ch = this.store.set_inputs(inputs);
                 this.sync(ch, cx);
@@ -269,7 +272,6 @@ impl BoardView {
                 }
             }
         });
-        let controller = BoardController::new(keitora);
         let mut events = controller.subscribe();
         let pump = cx.spawn(async move |this, cx| {
             while let Some(ev) = events.next().await {
@@ -286,7 +288,7 @@ impl BoardView {
         let cards_focus = cx.focus_handle().tab_stop(true);
         let hooks = Rc::new(card_hooks(
             weak.clone(),
-            rail.downgrade(),
+            model.downgrade(),
             menu_slot.clone(),
             cards_focus.clone(),
         ));
@@ -311,7 +313,6 @@ impl BoardView {
         };
         let mut view = BoardView {
             store,
-            tasks,
             controller,
             state,
             rows: HashMap::new(),
@@ -343,8 +344,8 @@ impl BoardView {
             inspector,
             links,
             _inspector_sub: inspector_sub,
-            rail: rail.downgrade(),
-            _rail_sub: rail_sub,
+            model: model.downgrade(),
+            _model_sub: model_sub,
             _events: pump,
             _pr_tick: pr_tick,
         };
@@ -635,8 +636,8 @@ impl BoardView {
             .map(str::to_string);
         if let Some(worktree) = worktree {
             let _ = self
-                .rail
-                .update(cx, |r, cx| r.select_available_lane(&worktree, cx));
+                .model
+                .update(cx, |m, cx| m.select_available_lane(&worktree, cx));
         }
     }
 
@@ -827,10 +828,10 @@ impl BoardView {
     /// is toasted.
     pub fn new_task_on(&mut self, key: Option<&str>, window: &mut Window, cx: &mut Context<Self>) {
         let (projects, active) = self
-            .rail
+            .model
             .upgrade()
-            .map(|r| {
-                let store = r.read(cx).store();
+            .map(|m| {
+                let store = m.read(cx).store();
                 let keys: Vec<String> = store.keys().map(str::to_string).collect();
                 (keys, store.active_key())
             })
@@ -848,7 +849,7 @@ impl BoardView {
             tag_options: self.store.project_tags(),
             target,
         };
-        let saved = task_form::ask(&host, Arc::clone(&self.tasks), seed, cx);
+        let saved = task_form::ask(&host, self.controller.clone(), seed, cx);
         cx.spawn(async move |this, cx| {
             let Some(saved) = saved.await else {
                 return;
@@ -1878,7 +1879,7 @@ enum CardLane {
 /// click goes to the rail, whose selection the board follows).
 fn card_hooks(
     board: WeakEntity<BoardView>,
-    rail: WeakEntity<RailView>,
+    model: WeakEntity<AppModel>,
     menu_slot: MenuSlot,
     cards_focus: FocusHandle,
 ) -> CardHooks {
@@ -1918,7 +1919,7 @@ fn card_hooks(
         drag,
         menu_slot,
         select_worktree: Rc::new(move |name: &str, cx: &mut App| {
-            let _ = rail.update(cx, |r, cx| r.select_available_lane(name, cx));
+            let _ = model.update(cx, |m, cx| m.select_available_lane(name, cx));
         }),
         cards_focus,
     }
@@ -1968,7 +1969,7 @@ impl Render for BoardView {
             self,
             window,
             cx,
-            |b| b.store.drag().is_some(),
+            |b, _| b.store.drag().is_some(),
             Self::cancel_drag,
         );
         // Menu work that needs the window: a rebuild, or the keyboard back from a menu

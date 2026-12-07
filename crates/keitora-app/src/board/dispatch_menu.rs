@@ -573,7 +573,7 @@ pub fn dispatch_menu_targets(
 mod tests {
     use super::*;
     use crate::board::lanes::DONE_LANE;
-    use keitora_surfaces::tasks::Task;
+    use keitora_surfaces::tasks::{Task, TaskStatus};
     use SessionState::{Busy, Idle, Offline, Waiting};
 
     fn card(id: i64, status: TaskStatus, assigned_to: Option<&str>) -> TaskWithDeps {
@@ -825,6 +825,9 @@ mod tests {
         );
     }
 
+    /// The backend reserves an open card to the worktree that already holds it (an
+    /// idempotent no-op), so its own lane takes it as any other lane would; another lane
+    /// is refused.
     #[test]
     fn a_card_in_review_goes_to_ready_not_open() {
         let ctx = Ctx::new(&[], &[], &[]);

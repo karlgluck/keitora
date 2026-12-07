@@ -8,6 +8,7 @@ use keitora_core::run::DataLayout;
 use super::*;
 use crate::server::agent::*;
 use crate::server::isolation::{client_socket_for, CpuSample, ExitWaiter, Peer};
+use crate::server::platform::WindowsRules;
 
 const BIN: &str = r"C:\Program Files\Keitora\herdr\keitora-herdr.exe";
 const PID: u32 = 4242;
@@ -71,6 +72,7 @@ fn home_spec<'a>(
     vars: &'a [(OsString, OsString)],
 ) -> LiveShellSpec<'a> {
     LiveShellSpec {
+        rules: &WindowsRules,
         server: settings_in(data),
         data_dir: data,
         allowed: vec![root.join("repos"), root.join("repos").join("proj")],
@@ -660,10 +662,10 @@ fn an_overlap_is_seen_through_a_short_name() {
     let long = tmp.path().join("a long folder name");
     std::fs::create_dir_all(long.join("inner")).unwrap();
     let short = PathBuf::from(keitora_tasks::short_path(&long.to_string_lossy()));
-    assert!(overlaps(&short, &long.join("inner")));
-    assert!(overlaps(&long.join("inner"), &short));
-    assert!(overlaps(&short, &long));
-    assert!(!overlaps(&short, &tmp.path().join("other")));
+    assert!(overlaps(&WindowsRules, &short, &long.join("inner")));
+    assert!(overlaps(&WindowsRules, &long.join("inner"), &short));
+    assert!(overlaps(&WindowsRules, &short, &long));
+    assert!(!overlaps(&WindowsRules, &short, &tmp.path().join("other")));
 }
 
 #[test]
@@ -675,6 +677,7 @@ fn the_home_refuses_live_homes_and_a_relative_data_folder() {
         ServerHome::live_shell(
             quiet_gate,
             LiveShellSpec {
+                rules: &WindowsRules,
                 live,
                 ..home_spec(&sb.root, &data, &v)
             },
@@ -728,6 +731,7 @@ fn the_home_refuses_overlapping_the_bundled_folder() {
         assert!(is_refused(ServerHome::live_shell(
             quiet_gate,
             LiveShellSpec {
+                rules: &WindowsRules,
                 server: ServerSettings {
                     bin,
                     ..settings_in(&data)
@@ -744,7 +748,7 @@ fn the_home_refuses_overlapping_the_bundled_folder() {
 fn the_allowlist_reads_each_shape() {
     use ServerCall::*;
     fn c<'a>(a: &[&'a str]) -> Option<ServerCall<'a>> {
-        classify_call(a).ok()
+        classify_call(&WindowsRules, a).ok()
     }
     assert_eq!(c(&["status", "server", "--json"]), Some(Status));
     assert_eq!(c(&["pane", "list"]), Some(List));
@@ -808,7 +812,7 @@ fn the_allowlist_reads_each_shape() {
         &["agent", "list", "--all"],
         &["agent", "list", "p1"],
     ] {
-        assert!(classify_call(bad).is_err(), "{bad:?}");
+        assert!(classify_call(&WindowsRules, bad).is_err(), "{bad:?}");
     }
 }
 
@@ -816,7 +820,7 @@ fn the_allowlist_reads_each_shape() {
 fn the_allowlist_reads_the_pane_io_shapes() {
     use ServerCall::*;
     fn c<'a>(a: &[&'a str]) -> Option<ServerCall<'a>> {
-        classify_call(a).ok()
+        classify_call(&WindowsRules, a).ok()
     }
     assert_eq!(
         c(&["pane", "send-text", "p1", "hello there"]),
@@ -860,8 +864,8 @@ fn the_allowlist_reads_the_pane_io_shapes() {
         Some(SendText { .. })
     ));
     // Past plain text's rules, a paste chunk: markers at its ends, `\n` between, 12 KiB.
-    let start = keitora_terminal::paste::BRACKET_START;
-    let end = keitora_terminal::paste::BRACKET_END;
+    let start = keitora_term::paste::BRACKET_START;
+    let end = keitora_term::paste::BRACKET_END;
     let over_plain = "x".repeat(SEND_TEXT_MAX + 1);
     let whole = format!("{start}a\nb{end}");
     let opening = format!("{start}-a\n");
@@ -903,9 +907,9 @@ fn the_allowlist_reads_the_pane_io_shapes() {
             "--multiline-needs-bracketed-paste",
         ],
     ] {
-        assert!(classify_call(bad).is_err(), "{bad:?}");
+        assert!(classify_call(&WindowsRules, bad).is_err(), "{bad:?}");
     }
-    let over_chunk = "x".repeat(keitora_terminal::paste::PASTE_CHUNK_MAX + 1);
+    let over_chunk = "x".repeat(keitora_term::stream::herdr_paste::PASTE_CHUNK_MAX + 1);
     let inner_marker = format!("a{start}b");
     let leading_end = format!("{end}a");
     for bad in [
@@ -946,7 +950,7 @@ fn the_allowlist_reads_the_pane_io_shapes() {
         &["pane", "process-info", "--pane", "-p1"],
         &["pane", "process-info", "--pane", "p1", "x"],
     ] {
-        assert!(classify_call(bad).is_err(), "{bad:?}");
+        assert!(classify_call(&WindowsRules, bad).is_err(), "{bad:?}");
     }
 }
 
@@ -1377,7 +1381,7 @@ fn an_agent_prompt_goes_on_stdin_to_this_servers_pane_only() {
     assert!(is_refused(server.agent_prompt("p99", "x")));
     assert!(is_refused(server.agent_prompt(&pane, "a\x1b[201~")));
     assert!(is_refused(server.agent_prompt(&pane, "  ")));
-    let over = "x".repeat(keitora_terminal::paste::PASTE_TEXT_MAX + 1);
+    let over = "x".repeat(keitora_term::stream::herdr_paste::PASTE_TEXT_MAX + 1);
     assert!(is_refused(server.agent_prompt(&pane, &over)));
     assert!(fake.calls().is_empty());
 }
@@ -1387,8 +1391,8 @@ fn a_paste_chunk_goes_to_this_servers_pane_only() {
     let (_sb, fake, server, pane) = started_with_pane();
     let chunk = format!(
         "{}a\nb{}",
-        keitora_terminal::paste::BRACKET_START,
-        keitora_terminal::paste::BRACKET_END
+        keitora_term::paste::BRACKET_START,
+        keitora_term::paste::BRACKET_END
     );
     server.paste_chunk(&pane, &chunk).unwrap();
     assert_eq!(
@@ -1516,6 +1520,27 @@ fn process_info_without_its_object_is_an_error_and_an_empty_list_is_empty() {
 }
 
 #[test]
+fn each_labeled_call_is_counted_as_one_herdr_spawn() {
+    use keitora_probe_counters::{Counter, Registry};
+    let (_sb, _fake, server, _pane) = started_with_pane();
+    let reg = Registry::new();
+    let q = Duration::from_secs(5);
+    for _ in 0..3 {
+        server
+            .call_labeled_probed(&reg, &["pane", "list"], "pane list", q)
+            .unwrap();
+    }
+    assert_eq!(reg.counter(Counter::HerdrSpawn), 3);
+    // A call refused by the ownership check never runs, so it is not counted.
+    server.stop().unwrap();
+    let before = reg.counter(Counter::HerdrSpawn);
+    assert!(server
+        .call_labeled_probed(&reg, &["pane", "list"], "pane list", q)
+        .is_err());
+    assert_eq!(reg.counter(Counter::HerdrSpawn), before);
+}
+
+#[test]
 fn close_and_list_reach_only_this_servers_panes() {
     let (sb, fake, server, pane) = started_with_pane();
     // A pane some other client made on the server is never listed or closed.
@@ -1590,7 +1615,7 @@ fn stop_of_a_server_that_already_exited_just_ends_the_job() {
 
 #[test]
 fn the_stream_port_opens_only_this_servers_terminals() {
-    use keitora_stream::{LinkError, PaneId, Size};
+    use keitora_term::stream::{LinkError, PaneId, Size};
     let (_sb, _fake, server, _pane) = started_with_pane();
     let port = server.stream_port();
     let foreign = port.open(&PaneId("t9".into()), Size::new(80, 24), 0);
@@ -1772,6 +1797,7 @@ fn live_spec<'a>(
     vars: &'a [(OsString, OsString)],
 ) -> LiveShellSpec<'a> {
     LiveShellSpec {
+        rules: &WindowsRules,
         server: settings_in(data),
         data_dir: data,
         allowed,
@@ -1862,6 +1888,7 @@ fn a_home_refuses_pane_variables_it_doesnt_know_or_without_the_marker() {
         let r = ServerHome::live_shell(
             quiet_gate,
             LiveShellSpec {
+                rules: &WindowsRules,
                 pane_vars: bad.clone(),
                 ..live_spec(&dir.path().join("data"), vec![PathBuf::from(LANE)], &vars)
             },
@@ -1963,6 +1990,7 @@ fn pane_env_carrier_is_set_after_the_scrub() {
     let home = ServerHome::live_shell(
         quiet_gate,
         LiveShellSpec {
+            rules: &WindowsRules,
             server: ServerSettings {
                 pane_env: PaneEnv::Process,
                 ..settings_in(&data)
@@ -2115,6 +2143,7 @@ fn the_live_gate_is_made_only_for_a_home_that_passes_its_own_checks() {
     let refused_homes = [
         live_spec(&data, Vec::new(), &vars),
         LiveShellSpec {
+            rules: &WindowsRules,
             live: &live_home,
             ..live_spec(Path::new(r"D:\live\data"), vec![PathBuf::from(LANE)], &vars)
         },
@@ -2220,6 +2249,7 @@ fn server_living(life: ServerLife) -> (Sb, Arc<Fake>, Server) {
     let home = ServerHome::live_shell(
         quiet_gate,
         LiveShellSpec {
+            rules: &WindowsRules,
             server: ServerSettings {
                 life,
                 ..settings_in(&data)
@@ -2445,7 +2475,7 @@ fn installed_in(data: &Path) -> ServerSettings {
 /// A fake OS for the installed server in `data` (its pipes and markers as `fake` sets
 /// them), and the exit code of the installer's stop on it.
 fn installer_fake(data: &Path) -> Arc<Fake> {
-    let home = ServerHome::to_stop(installed_in(data), &vars()).unwrap();
+    let home = ServerHome::to_stop(&WindowsRules, installed_in(data), &vars()).unwrap();
     Fake::new(&home)
 }
 
@@ -2454,13 +2484,18 @@ fn stop_installed_returns_zero_when_nothing_runs() {
     let sb = test_home();
     let fake = installer_fake(&sb.data());
     let ops: Arc<dyn ServerOps> = fake.clone();
-    let code = crate::server::installed::stop_on(installed_in(&sb.data()), &vars(), Some(ops));
+    let code = crate::server::installed::stop_on(
+        &WindowsRules,
+        installed_in(&sb.data()),
+        &vars(),
+        Some(ops),
+    );
     assert_eq!(code, crate::server::installed::STOPPED);
     let log = fake.log();
     assert!(log.is_empty(), "nothing read but the pipes: {log:?}");
     // A platform that starts no server has nothing to stop.
     assert_eq!(
-        crate::server::installed::stop_on(installed_in(&sb.data()), &vars(), None),
+        crate::server::installed::stop_on(&WindowsRules, installed_in(&sb.data()), &vars(), None),
         0
     );
 }
@@ -2469,12 +2504,16 @@ fn stop_installed_returns_zero_when_nothing_runs() {
 fn stop_installed_stops_a_detached_server_another_run_left() {
     let sb = test_home();
     let fake = installer_fake(&sb.data());
-    let home = ServerHome::to_stop(installed_in(&sb.data()), &vars()).unwrap();
+    let home = ServerHome::to_stop(&WindowsRules, installed_in(&sb.data()), &vars()).unwrap();
     let probe = Server::new(home, fake.clone());
     running_detached(&fake, &probe);
     let ops: Arc<dyn ServerOps> = fake.clone();
-    let code =
-        crate::server::installed::stop_on(installed_in(&sb.data()), &vars(), Some(ops.clone()));
+    let code = crate::server::installed::stop_on(
+        &WindowsRules,
+        installed_in(&sb.data()),
+        &vars(),
+        Some(ops.clone()),
+    );
     assert_eq!(code, 0);
     let log = fake.log();
     assert!(log.iter().any(|l| l == "run server stop"), "{log:?}");
@@ -2490,11 +2529,16 @@ fn stop_installed_returns_one_when_stop_fails() {
     // Something answers the home's pipes that isn't the bundled build: never ended.
     let sb = test_home();
     let fake = installer_fake(&sb.data());
-    let home = ServerHome::to_stop(installed_in(&sb.data()), &vars()).unwrap();
+    let home = ServerHome::to_stop(&WindowsRules, installed_in(&sb.data()), &vars()).unwrap();
     running_detached(&fake, &Server::new(home, fake.clone()));
     *fake.image.lock().unwrap() = r"C:\Users\x\.herdr\bin\herdr.exe".into();
     let ops: Arc<dyn ServerOps> = fake.clone();
-    let code = crate::server::installed::stop_on(installed_in(&sb.data()), &vars(), Some(ops));
+    let code = crate::server::installed::stop_on(
+        &WindowsRules,
+        installed_in(&sb.data()),
+        &vars(),
+        Some(ops),
+    );
     assert_eq!(code, crate::server::installed::NOT_STOPPED);
     let log = fake.log();
     assert!(!log.iter().any(|l| l.starts_with("kill")), "{log:?}");
@@ -2591,6 +2635,7 @@ fn a_test_home_launch_hands_the_server_only_test_home_homes() {
     let home = ServerHome::live_shell(
         quiet_gate,
         LiveShellSpec {
+            rules: &WindowsRules,
             server: ServerSettings::from_homes(homes, Path::new(BIN)),
             data_dir: &homes.data_dir,
             allowed: vec![lane],

@@ -186,9 +186,12 @@ de-risks "beautiful" before any Rust/PTY work.
   `[pty] herdr_bin`. Floor is herdr 0.9.5 / protocol 22: an older herdr gets an upgrade prompt, a protocol
   mismatch refuses panes. An upgrade installs side by side and restarts once, so live sessions resume. git,
   claude and codex are reported, not installed. Code: `src-tauri/src/deps/`.
-  **2026-10-11 note:** when herdr is recovered, sessions are resumed up to `[recovery] resume_concurrency`
-  (default 3) at a time, and each pane unlocks as soon as its own session is back. The run drops to one at a
-  time after the first agent-startup timeout or early exit. A session can be **terminated** from the rail's
+  **2026-10-11 note:** when herdr is recovered, sessions are resumed up to `[pty.herdr.recovery] resume_concurrency`
+  (default 6) at a time, and each pane unlocks as soon as its own session is back. The run drops to one at a
+  time after the first agent-startup timeout or early exit. **2026-12-06:** the resume runs on a bounded
+  pool beside user launches instead of ahead of them. A user launch is admitted while sessions resume and
+  claims its lane first, the active project resumes first, and focusing a lane moves it up the queue. A
+  session can be **terminated** from the rail's
   right-click menu. It stays down across restarts, is skipped by recovery, and comes back only through
   **Launch** or **Launch fresh**. The flag is kept in `session_flags` in the resume DB.
 - Read loop per PTY in a Rust thread → emit `pty://output/<wt>`; xterm renders (webgl addon for perf).
@@ -265,8 +268,8 @@ keitora/
     keitora-surfaces/     the Surface traits, the Keitora handle, seam rules, contract suites
     keitora-live/         every Surface over a home: sessions, the herdr server, flows
     keitora-demo/         the Demo world (in memory, JSON scenarios)
-    keitora-terminal/     the terminal model, render state, pane attach, paste
-    keitora-stream/       the keitora-herdr byte-stream client
+    keitora-terminal/     the app's pane crate: pane source, status, themes
+    keitora-term/         the terminal model and the keitora-herdr byte-stream client
     keitora-core/         domain logic and Run settings
     keitora-tasks/        the task store, registry, rules (shared by the CLI and the app)
     keitora-cli/          the `keitora` CLI

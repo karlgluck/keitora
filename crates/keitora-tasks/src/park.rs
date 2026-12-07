@@ -47,7 +47,7 @@ pub fn merged_pr_from_json(json: &str) -> Result<Option<MergedPr>, String> {
 
 /// Look up the PR at `url` with `gh`: its head when merged, `None` when not.
 pub async fn merged_pr(url: &str) -> Result<Option<MergedPr>, String> {
-    let out = crate::github::transport::gh_command()
+    let out = crate::spawn::gh_command()
         .args(["pr", "view", url, "--json", "state,headRefName,headRefOid"])
         .output()
         .await

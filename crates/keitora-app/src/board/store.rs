@@ -1919,7 +1919,7 @@ mod tests {
     }
 
     #[test]
-    fn refused_cards_are_invalid_everywhere_but_open() {
+    fn refused_cards_are_invalid_everywhere_the_store_refuses() {
         let mut s = drag_board();
         // Pending on main: a retry there, a move to alpha (free) or bravo; Open releases.
         s.begin_drag(2).unwrap();

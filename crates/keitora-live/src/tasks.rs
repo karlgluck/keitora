@@ -506,14 +506,23 @@ pub(crate) fn merged_pr(url: &str) -> Result<keitora_tasks::park::MergedPr, Back
 /// The agent that writes a task's title and its executable: the user's default CLI
 /// (Claude for Antigravity), as the active project or the registry configures it, else as
 /// the home finds it.
-pub(crate) fn title_agent(s: &State) -> Result<(keitora_tasks::CliKind, String), BackendError> {
+pub(crate) fn title_agent(
+    s: &State,
+) -> Result<
+    (
+        keitora_tasks::CliKind,
+        String,
+        Option<keitora_core::run::ToolEnv>,
+    ),
+    BackendError,
+> {
     let user = s.load()?;
     let cli = keitora_core::auto_title::title_cli(user.default_cli);
     let project = active_config(&s.view, &user);
     keitora_tasks::resolve_provider_path(cli, project.as_ref(), &user)
         .filter(|p| !p.trim().is_empty())
         .or_else(|| s.discover()(cli))
-        .map(|exe| (cli, exe))
+        .map(|exe| (cli, exe, s.tool_env()))
         .ok_or_else(|| BackendError::Unavailable(format!("{} was not found", cli.spec().binary)))
 }
 

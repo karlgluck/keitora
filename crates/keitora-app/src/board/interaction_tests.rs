@@ -443,6 +443,25 @@ fn the_rail_s_pool_toggle_shows_on_the_board_at_once(cx: &mut TestAppContext) {
     assert!(!r.texts(cx).contains(&"no dispatch".to_string()));
 }
 
+/// A card dropped on the worktree that already holds it is applied as the store allows
+/// (the backend's idempotent re-apply), and stays where it is.
+#[gpui::test]
+fn a_drop_on_its_own_assignee_reapplies_it(cx: &mut TestAppContext) {
+    let r = open(cx, View::Board);
+    r.mock.clear_log();
+    r.drag_drop(cx, 16, "bravo");
+    assert_eq!(
+        r.actions(),
+        [Action::DispatchApply {
+            worktree: "bravo".into(),
+            task_id: 16
+        }]
+    );
+    assert!(!r.dragging(cx));
+    assert_eq!(r.row_ids(cx, "bravo"), [16, 24]);
+    assert!(!r.exists(cx, ids::BOARD_ERROR));
+}
+
 #[gpui::test]
 fn escape_cancels_a_drag(cx: &mut TestAppContext) {
     let r = open(cx, View::Board);
@@ -869,13 +888,13 @@ fn an_open_menu_follows_its_targets_and_a_stale_pick_does_nothing(cx: &mut TestA
     r.press(cx, "d");
     assert!(targets(&r.texts(cx)).contains(&"@bravo → send now".to_string()));
     // bravo goes offline while the menu is open.
-    let mut sessions = cx.read(|cx| r.rail.read(cx).store().snap.sessions.clone());
+    let mut sessions = cx.read(|cx| r.model.read(cx).store().snap.sessions.clone());
     for s in &mut sessions {
         if s.worktree == "bravo" {
             s.state = keitora_surfaces::SessionState::Offline;
         }
     }
-    r.rail.update(cx, |rail, cx| {
+    r.model.update(cx, |rail, cx| {
         rail.apply(vec![crate::store::Update::Sessions(sessions)], cx)
     });
     cx.run_until_parked();
@@ -1431,8 +1450,10 @@ fn rows_offset(r: &Rig, cx: &mut TestAppContext) -> f32 {
 
 /// Select `name` in the rail as Ctrl+Up/Down does: the view stays.
 fn rail_select(r: &Rig, cx: &mut TestAppContext, name: &str) {
-    r.rail
-        .update(cx, |rail, cx| rail.select_active_lane(name, false, cx));
+    r.rail.update(cx, |rail, cx| {
+        let model = rail.model().clone();
+        model.update(cx, |m, cx| m.select_active_lane(name, false, cx));
+    });
     cx.run_until_parked();
     r.draw(cx);
     r.draw(cx);
@@ -1500,7 +1521,14 @@ fn clicking_a_worktree_row_makes_it_current_and_the_board_stays(cx: &mut TestApp
         "the clicked row is current"
     );
     assert_eq!(
-        cx.read(|cx| r.rail.read(cx).store().focus_target().worktree),
+        cx.read(|cx| r
+            .rail
+            .read(cx)
+            .model()
+            .read(cx)
+            .store()
+            .focus_target()
+            .worktree),
         Some("bravo".to_string()),
         "the rail followed"
     );
@@ -1524,7 +1552,14 @@ fn clicking_a_card_selects_it_and_makes_its_worktree_current(cx: &mut TestAppCon
         "bravo's card click made bravo current"
     );
     assert_eq!(
-        cx.read(|cx| r.rail.read(cx).store().focus_target().worktree),
+        cx.read(|cx| r
+            .rail
+            .read(cx)
+            .model()
+            .read(cx)
+            .store()
+            .focus_target()
+            .worktree),
         Some("bravo".to_string()),
         "the rail followed"
     );
@@ -1541,7 +1576,10 @@ fn moving_to_a_worktree_selects_the_first_card_in_its_row(cx: &mut TestAppContex
     let r = open(cx, View::Board);
     let selected = |cx: &mut TestAppContext| cx.read(|cx| r.board.read(cx).store().selected());
     let go = |cx: &mut TestAppContext, name: &str| {
-        cx.update(|cx| r.rail.update(cx, |v, cx| v.select_available_lane(name, cx)));
+        cx.update(|cx| {
+            let model = r.rail.read(cx).model().clone();
+            model.update(cx, |m, cx| m.select_available_lane(name, cx))
+        });
         cx.run_until_parked();
     };
     go(cx, "alpha");

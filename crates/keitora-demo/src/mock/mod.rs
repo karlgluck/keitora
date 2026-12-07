@@ -722,6 +722,8 @@ struct State {
     archived: BTreeSet<(String, i64)>,
     /// `get_settings`'s knobs, as `task_gets`.
     settings_reads: ReadKnobs,
+    /// `worktree_activity`'s knobs, as `task_gets`.
+    activity_reads: ReadKnobs,
     update_status: UpdateStatus,
     update_phase: UpdatePhase,
     update_progress: Option<UpdateProgress>,
@@ -960,6 +962,7 @@ impl State {
             task_gets: ReadKnobs::default(),
             archived: BTreeSet::new(),
             settings_reads: ReadKnobs::default(),
+            activity_reads: ReadKnobs::default(),
             update_status: UpdateStatus::Unchecked,
             update_phase: UpdatePhase::Idle,
             update_progress: None,
@@ -1231,17 +1234,10 @@ impl State {
 
     fn remove(&mut self, key: String) -> BackendResult<()> {
         let i = self.idx_by_key(&key)?;
-        self.projects.remove(i);
-        if self.active.as_deref() == Some(key.as_str()) {
-            // As the real registry does: removing the active project leaves none active.
-            self.active = None;
-            self.ready = None;
-            self.cold_left = 0;
-            let summary = self.current();
-            self.events.push(Event::ProjectChanged(summary));
-            self.events.push(Event::WorktreesChanged);
-            self.events.push(Event::SessionsChanged);
+        if let Some(why) = seam::remove_project_refusal(&key, self.active.as_deref()) {
+            return Err(BackendError::Invalid(why));
         }
+        self.projects.remove(i);
         let order = self.order();
         self.events.push(Event::ProjectsReordered(order));
         self.recount_sessions();
@@ -2137,14 +2133,7 @@ impl State {
 
     /// The store's refusal for reserving `t` to `worktree`.
     fn reserve_refusal(t: &TaskWithDeps, worktree: &str) -> Option<BackendError> {
-        rules::reserve_refusal(
-            t.id,
-            t.status.as_str(),
-            t.assigned_to.as_deref(),
-            &t.blocked_by,
-            worktree,
-        )
-        .map(BackendError::Invalid)
+        t.reserve_refusal(worktree).map(BackendError::Invalid)
     }
 
     /// The lane a one-click Dispatch of task `id` of project `i` goes to, as the live
@@ -2341,7 +2330,7 @@ impl State {
     fn release(&mut self, id: i64) -> BackendResult<()> {
         let i = self.board_idx()?;
         let t = self.task(i, id)?;
-        if let Some(why) = rules::release_refusal(id, t.status.as_str()) {
+        if let Some(why) = t.release_refusal() {
             return Err(BackendError::Invalid(why));
         }
         self.edit_task(i, id, |t| {
@@ -3904,6 +3893,41 @@ impl Demo {
         self.inner.lock().settings_reads.reads
     }
 
+    /// Hold every later `worktree_activity` read: each is answered from the state at the
+    /// call but delivered only on [`release_activity_reads`](Self::release_activity_reads),
+    /// in call order.
+    pub fn hold_activity_reads(&self) {
+        self.inner.lock().activity_reads.holding = true;
+    }
+
+    /// Deliver the held `worktree_activity` reads and stop holding.
+    pub fn release_activity_reads(&self) {
+        let held = {
+            let mut st = self.inner.lock();
+            st.activity_reads.holding = false;
+            std::mem::take(&mut st.activity_reads.held)
+        };
+        for tx in held {
+            let _ = tx.send(());
+        }
+    }
+
+    /// Make the next `worktree_activity` read fail.
+    pub fn fail_next_activity_read(&self) {
+        self.inner.lock().activity_reads.fail += 1;
+    }
+
+    /// How many `worktree_activity` reads were made.
+    pub fn activity_reads(&self) -> u32 {
+        self.inner.lock().activity_reads.reads
+    }
+
+    /// Announce that a worktree's workflow selection changed, as the real backend does
+    /// when a background discovery finds a different `WORKFLOW_STATE.json`.
+    pub fn announce_activity_changed(&self) {
+        self.inner.emit(vec![Event::ActivityChanged]);
+    }
+
     /// Make the next `kind` call fail (stackable: each call arms one more failure).
     pub fn fail_next(&self, kind: ActionKind) {
         *self.inner.lock().fail_next.entry(kind).or_insert(0) += 1;
@@ -4458,6 +4482,35 @@ impl Demo {
     fn read<T: Send + 'static>(&self, f: impl FnOnce(&State) -> T) -> BackendFuture<T> {
         let v = f(&self.inner.lock());
         future::ready(Ok(v)).boxed()
+    }
+
+    /// A read gated by the [`ReadKnobs`] `knobs` picks out: counted, failed with an
+    /// injected `what` error when a failure is armed, else answered by `f` from the state
+    /// at the call; delivered at once, or on release while the knobs are holding.
+    fn gated_read<T: Send + 'static>(
+        &self,
+        knobs: impl FnOnce(&mut State) -> &mut ReadKnobs,
+        what: &str,
+        f: impl FnOnce(&State) -> BackendResult<T>,
+    ) -> BackendFuture<T> {
+        let (hold, v) = {
+            let mut st = self.inner.lock();
+            let (fail, hold) = knobs(&mut st).begin();
+            let v = if fail {
+                Err(BackendError::Failed(format!("injected failure: {what}")))
+            } else {
+                f(&st)
+            };
+            (hold, v)
+        };
+        match hold {
+            None => future::ready(v).boxed(),
+            Some(rx) => async move {
+                let _ = rx.await;
+                v
+            }
+            .boxed(),
+        }
     }
 
     fn try_read<T: Send + 'static>(

@@ -37,6 +37,7 @@ use super::pane::{PaneObserver, TerminalPane};
 use super::probe::{eligible_lanes, open_load_panes, typing_start, TypingProbe, Wake};
 use super::{FocusOptions, FocusShell, Terminals, HUD_TIME, MAX_PANES};
 use crate::ids;
+use crate::model::AppModel;
 use crate::rail::{RailOptions, RailView};
 use crate::state_file::tests::TempDir;
 use crate::state_file::StateFile;
@@ -57,6 +58,7 @@ struct Rig {
     handle: AnyWindowHandle,
     shell: Entity<FocusShell>,
     rail: Entity<RailView>,
+    model: Entity<AppModel>,
     mock: Demo,
     /// The mock's timer: delayed backend calls finish when it advances, and its script
     /// driver steps on it.
@@ -130,6 +132,10 @@ fn open_terminals_sized(
     let terminals = terminals(&term);
     let clip = TempDir::new("clip");
     let clip_dir = clip.0.join("clip");
+    let model =
+        cx.update(|cx| cx.new(|cx| AppModel::new(rail_keitora, opts.store(clock), &opts, cx)));
+    let rail_model = model.clone();
+    let shell_model = model.clone();
     let (handle, shell) = cx.update(|cx| {
         gpui_kit::open_window(
             WindowOptions {
@@ -142,8 +148,7 @@ fn open_terminals_sized(
             cx,
             |window, cx| {
                 let rail = cx.new(|cx| {
-                    let store = opts.store(clock);
-                    let mut rail = RailView::new(rail_keitora, store, opts, cx);
+                    let mut rail = RailView::new(rail_model, cx);
                     rail.attach(window, cx);
                     rail
                 });
@@ -165,7 +170,7 @@ fn open_terminals_sized(
                 crate::toast::host(window, cx);
                 crate::updates::init(updater, cx);
                 crate::pane_overlay_store::init(overlay_keitora, overlay_clock, cx);
-                cx.new(|cx| FocusShell::new(rail, focus, window, cx))
+                cx.new(|cx| FocusShell::new(shell_model, rail, focus, window, cx))
             },
         )
         .unwrap()
@@ -179,6 +184,7 @@ fn open_terminals_sized(
         handle,
         shell,
         rail,
+        model,
         mock,
         timer,
         term,
@@ -475,7 +481,8 @@ fn a_lane_shown_under_an_open_dialog_leaves_it_the_keyboard(cx: &mut TestAppCont
     r.settle(cx);
     assert!(r.exists(cx, ids::CONFIRM_OK));
     // An attention toast's click (or any backend event) shows another lane meanwhile.
-    r.rail.update(cx, |v, cx| v.jump_to("my-game", "alpha", cx));
+    r.model
+        .update(cx, |v, cx| v.jump_to("my-game", "alpha", cx));
     r.settle(cx);
     assert_eq!(r.visible_lane(cx).as_deref(), Some(ALPHA));
     let pane = r.read_pane(cx, |p| p.focus_handle().clone());
@@ -525,7 +532,7 @@ fn a_fifth_lane_closes_the_least_recently_used_and_the_mock_reattaches(cx: &mut 
     assert_eq!(cx.read(|cx| r.shell.read(cx).lanes()).len(), MAX_PANES);
     // A lane of another project: the rail switches project, then shows it.
     cx.update(|cx| {
-        r.rail
+        r.model
             .update(cx, |v, cx| v.select_lane("shared-tools", "main", cx))
     });
     cx.run_until_parked();
@@ -541,7 +548,7 @@ fn a_fifth_lane_closes_the_least_recently_used_and_the_mock_reattaches(cx: &mut 
 
     // Back to main: the mock kept its output, so the pane says it reattached.
     cx.update(|cx| {
-        r.rail
+        r.model
             .update(cx, |v, cx| v.select_lane("my-game", "main", cx))
     });
     cx.run_until_parked();
@@ -854,6 +861,7 @@ struct Sessions {
     mock: MockSource,
     running: std::sync::atomic::AtomicBool,
     newer: std::sync::atomic::AtomicBool,
+    pending: std::sync::atomic::AtomicBool,
     opens: std::sync::atomic::AtomicUsize,
     changes: std::sync::Mutex<
         std::collections::HashMap<String, futures::channel::mpsc::UnboundedSender<()>>,
@@ -917,6 +925,9 @@ impl TerminalSource for Sessions {
     fn wants_reopen(&self, _lane: &str) -> bool {
         self.newer.load(std::sync::atomic::Ordering::SeqCst)
     }
+    fn launch_pending(&self, _lane: &str) -> bool {
+        self.pending.load(std::sync::atomic::Ordering::SeqCst)
+    }
 }
 
 #[gpui::test]
@@ -948,6 +959,70 @@ fn a_session_backed_pane_opens_again_when_a_newer_session_runs(cx: &mut TestAppC
     assert_eq!(sessions.opens(), before + 2);
     // Never a relaunch: the backend's session isn't restarted by the pane.
     assert_eq!(cx.read(|cx| pane.read(cx).relaunches()), 0);
+}
+
+/// A session-backed pane running on a launched lane, and the count of opens so far.
+fn running_session_pane(
+    cx: &mut TestAppContext,
+) -> (
+    Arc<Sessions>,
+    Rig,
+    gpui::Entity<TerminalPane>,
+    String,
+    usize,
+) {
+    let sessions = Arc::new(Sessions::default());
+    let src = sessions.clone();
+    let r = open_terminals(cx, "normal", StateFile::memory(), move |_| {
+        Terminals::Live(src.clone())
+    });
+    r.settle(cx);
+    let pane = r.visible(cx).unwrap();
+    let lane = cx.read(|cx| pane.read(cx).lane().to_string());
+    sessions.change(&lane, true);
+    cx.run_until_parked();
+    assert_ne!(cx.read(|cx| pane.read(cx).status()), Status::SpawnFailed);
+    let opens = sessions.opens();
+    (sessions, r, pane, lane, opens)
+}
+
+#[gpui::test]
+fn a_stream_ending_during_a_pending_launch_attaches_again(cx: &mut TestAppContext) {
+    let (sessions, r, pane, lane, before) = running_session_pane(cx);
+    sessions
+        .pending
+        .store(true, std::sync::atomic::Ordering::SeqCst);
+    sessions.mock.exit(&lane);
+    r.settle(cx);
+    assert_ne!(cx.read(|cx| pane.read(cx).status()), Status::Ended);
+    assert_eq!(sessions.opens(), before + 1);
+    assert_eq!(cx.read(|cx| pane.read(cx).relaunches()), 0);
+}
+
+#[gpui::test]
+fn a_pane_takes_no_input_while_its_launch_is_pending(cx: &mut TestAppContext) {
+    use std::sync::atomic::Ordering::SeqCst;
+    let (sessions, _r, pane, _lane, _before) = running_session_pane(cx);
+    let send =
+        |cx: &mut TestAppContext| cx.update(|cx| pane.update(cx, |p, cx| p.send_text("x", cx)));
+    sessions.pending.store(true, SeqCst);
+    assert!(!cx.read(|cx| pane.read(cx).input_allowed()));
+    assert!(
+        !send(cx),
+        "a quit typed mid-launch would read as a failed resume"
+    );
+    sessions.pending.store(false, SeqCst);
+    assert!(cx.read(|cx| pane.read(cx).input_allowed()));
+    assert!(send(cx));
+}
+
+#[gpui::test]
+fn a_stream_ending_with_no_launch_pending_shows_ended(cx: &mut TestAppContext) {
+    let (sessions, r, pane, lane, before) = running_session_pane(cx);
+    sessions.mock.exit(&lane);
+    r.settle(cx);
+    assert_eq!(cx.read(|cx| pane.read(cx).status()), Status::Ended);
+    assert_eq!(sessions.opens(), before);
 }
 
 #[gpui::test]
@@ -1310,7 +1385,7 @@ fn an_evicted_panes_requests_no_longer_reach_the_shell(cx: &mut TestAppContext) 
         r.click(cx, ids::lane("my-game", lane));
     }
     cx.update(|cx| {
-        r.rail
+        r.model
             .update(cx, |v, cx| v.select_lane("shared-tools", "main", cx))
     });
     cx.run_until_parked();
@@ -1363,7 +1438,7 @@ fn rail_updates_never_re_render_the_cached_pane(cx: &mut TestAppContext) {
     // Open and close groups, and let the mock world tick: the rail re-renders, the
     // terminal (same bounds, not notified) does not.
     for key in ["proj", "shared-tools", "proj"] {
-        cx.update(|cx| r.rail.update(cx, |v, cx| v.toggle_group(key, cx)));
+        cx.update(|cx| r.model.update(cx, |v, cx| v.toggle_group(key, cx)));
         r.frame(cx);
     }
     for _ in 0..3 {
@@ -1450,7 +1525,7 @@ impl Rig {
 }
 
 fn block(text: &str) -> String {
-    keitora_terminal::paste::paste_block(text).unwrap()
+    keitora_term::paste::paste_block(text).unwrap()
 }
 
 #[gpui::test]
@@ -1631,7 +1706,7 @@ fn a_paste_is_bracketed_only_while_the_terminal_asks_for_it(cx: &mut TestAppCont
         vec![MockCall::Bytes(b"echo cd\r".to_vec())]
     );
     // Over the cap once stripped and bracketed: refused, never sent.
-    let big = format!("\x1b[A{}", "x".repeat(keitora_terminal::paste::PASTE_LIMIT));
+    let big = format!("\x1b[A{}", "x".repeat(keitora_term::paste::PASTE_LIMIT));
     let from = r.n_calls(MAIN);
     cx.update(|cx| pane.update(cx, |p, cx| p.paste_text(&big, cx)));
     r.catch_up(cx);
@@ -1715,7 +1790,7 @@ fn a_ready_gate_without_its_marker_fails_the_pane(cx: &mut TestAppContext) {
 fn a_paste_over_the_cap_is_refused_with_a_toast(cx: &mut TestAppContext) {
     let r = open(cx, "normal");
     r.activate(cx);
-    let big = "x".repeat(keitora_terminal::paste::PASTE_LIMIT);
+    let big = "x".repeat(keitora_term::paste::PASTE_LIMIT);
     cx.write_to_clipboard(ClipboardItem::new_string(big));
     let from = r.n_calls(MAIN);
     r.paste(cx);
@@ -2045,7 +2120,7 @@ impl Rig {
     fn wait_model(
         &self,
         cx: &mut TestAppContext,
-        done: impl Fn(&keitora_terminal::model::TermModel) -> bool,
+        done: impl Fn(&keitora_term::model::TermModel) -> bool,
     ) {
         let start = Instant::now();
         loop {
@@ -2180,7 +2255,7 @@ fn the_live_pill_shows_while_the_view_is_scrolled_back(cx: &mut TestAppContext) 
 #[cfg(windows)]
 #[gpui::test]
 fn a_held_cursor_is_painted_at_its_deadline_without_more_output(cx: &mut TestAppContext) {
-    use keitora_terminal::cursor_hold::MAX_HOLD;
+    use keitora_term::cursor_hold::MAX_HOLD;
     let r = open(cx, "normal");
     let before = r.read_pane(cx, |p| p.model().cursor());
     assert!(before.0 > 0, "the prompt is below the top row");
@@ -2228,7 +2303,7 @@ struct Batches(std::cell::Cell<u32>);
 
 #[cfg(windows)]
 impl PaneObserver for Batches {
-    fn model_applied(&self, _: &keitora_terminal::model::TermModel, _: Instant, _: u64) {
+    fn model_applied(&self, _: &keitora_term::model::TermModel, _: Instant, _: u64) {
         self.0.set(self.0.get() + 1);
     }
 }
@@ -2365,9 +2440,9 @@ fn eligible_lanes_filters_terminated_and_typed(cx: &mut TestAppContext) {
     assert!(!keys.contains(&MAIN.to_string()), "{keys:?}");
     assert_eq!(keys[..2], [ALPHA.to_string(), "my-game/bravo".to_string()]);
     // No terminated or missing lane is offered.
-    let rail = r.rail.clone();
+    let model = r.model.clone();
     let (terminated, offered_terminated) = cx.read(|cx| {
-        let props = rail.read(cx).store().props().to_vec();
+        let props = model.read(cx).store().props().to_vec();
         let terminated: Vec<String> = props
             .iter()
             .flat_map(|p| {
@@ -2384,7 +2459,7 @@ fn eligible_lanes_filters_terminated_and_typed(cx: &mut TestAppContext) {
     });
     assert!(!offered_terminated, "{terminated:?} in {keys:?}");
     // The pure filter, with nothing shown, offers the shown lane too.
-    let all = cx.read(|cx| super::probe::eligible_in(rail.read(cx).store().props(), None));
+    let all = cx.read(|cx| super::probe::eligible_in(model.read(cx).store().props(), None));
     assert_eq!(all.len(), lanes.len() + 1);
 }
 
@@ -2676,7 +2751,7 @@ impl Rig {
         self.read_pane(cx, |p| {
             let m = p.model();
             let cols = usize::from(m.size().0);
-            keitora_terminal::buffer_text::buffer_row_text(&m.viewport(), row, cols, false)
+            keitora_term::buffer_text::buffer_row_text(&m.viewport(), row, cols, false)
                 .trim_end()
                 .to_string()
         })
@@ -2760,7 +2835,7 @@ fn an_alt_drag_copies_a_raw_rectangle(cx: &mut TestAppContext) {
     r.up(cx, to);
     assert_eq!(
         r.read_pane(cx, |p| p.selection_model().mode()),
-        Some(keitora_terminal::selection::SelectionMode::Rect)
+        Some(keitora_term::selection::SelectionMode::Rect)
     );
     assert_eq!(r.selected(cx), Some(format!("On bra{EOL}Change")));
     assert_eq!(
@@ -2929,7 +3004,7 @@ fn the_context_menu_copies_a_selection_and_pastes(cx: &mut TestAppContext) {
 const DOCS: &str = "https://example.com/docs/guide";
 
 impl Rig {
-    fn recorded(&self, cx: &mut TestAppContext) -> Vec<keitora_terminal::opener::Opened> {
+    fn recorded(&self, cx: &mut TestAppContext) -> Vec<keitora_term::links::Opened> {
         cx.read(|cx| self.shell.read(cx).link_openers().recording.calls())
     }
 
@@ -3004,7 +3079,7 @@ fn a_click_on_a_web_link_records_its_normalised_url(cx: &mut TestAppContext) {
     r.up(cx, at);
     assert_eq!(
         r.recorded(cx),
-        vec![keitora_terminal::opener::Opened::Url(DOCS.into())]
+        vec![keitora_term::links::Opened::Url(DOCS.into())]
     );
 }
 
@@ -3098,7 +3173,7 @@ fn an_osc8_hyperlink_hovers_and_opens_its_uri(cx: &mut TestAppContext) {
     r.up(cx, at);
     assert_eq!(
         r.recorded(cx),
-        vec![keitora_terminal::opener::Opened::Url(
+        vec![keitora_term::links::Opened::Url(
             "https://example.com/guide".into()
         )]
     );
@@ -3147,7 +3222,7 @@ impl Rig {
         };
         for state in steps {
             let key = cx
-                .read(|cx| self.rail.read(cx).store().active_key())
+                .read(|cx| self.model.read(cx).store().active_key())
                 .expect("an active project");
             self.mock.set_session(&key, worktree, *state).unwrap();
             cx.run_until_parked();
@@ -3170,7 +3245,7 @@ impl Rig {
     /// The active group's lanes that show attention, as derived.
     fn active_attention(&self, cx: &mut TestAppContext) -> usize {
         cx.read(|cx| {
-            self.rail
+            self.model
                 .read(cx)
                 .store()
                 .props()
@@ -3243,7 +3318,7 @@ fn clicking_an_attention_toast_jumps_to_its_worktree(cx: &mut TestAppContext) {
     r.set_attention(cx, "bravo", Some(Waiting));
     r.click(cx, ids::TOAST_ATTENTION_BODY);
     assert_eq!(r.attention_toast(cx), None);
-    assert_eq!(cx.read(|cx| r.shell.read(cx).view()), super::View::Focus);
+    assert_eq!(cx.read(|cx| r.shell.read(cx).view(cx)), super::View::Focus);
     assert_eq!(r.visible_lane(cx).as_deref(), Some("my-game/bravo"));
     // Nothing switched project.
     assert!(!r
@@ -3266,6 +3341,8 @@ fn a_cold_switch_seeds_attention_silently(cx: &mut TestAppContext) {
     let (key, lane) = cx.read(|cx| {
         let rail = r.rail.read(cx);
         let g = rail
+            .model()
+            .read(cx)
             .store()
             .props()
             .iter()
@@ -3274,10 +3351,10 @@ fn a_cold_switch_seeds_attention_silently(cx: &mut TestAppContext) {
             .expect("a project with attention");
         (g.key.clone(), g.lanes[0].name.clone())
     });
-    r.rail.update(cx, |v, cx| v.select_lane(&key, &lane, cx));
+    r.model.update(cx, |v, cx| v.select_lane(&key, &lane, cx));
     // Tick only until the switch lands: later ticks finish real turns, which are news.
     for _ in 0..8 {
-        if cx.read(|cx| r.rail.read(cx).store().is_here(&key)) {
+        if cx.read(|cx| r.model.read(cx).store().is_here(&key)) {
             break;
         }
         r.mock.tick();
@@ -3286,7 +3363,7 @@ fn a_cold_switch_seeds_attention_silently(cx: &mut TestAppContext) {
     r.frame(cx);
     assert!(r.mock.active_ready());
     let resolved = cx.read(|cx| {
-        r.rail
+        r.model
             .read(cx)
             .store()
             .active_resolved()
@@ -3398,7 +3475,10 @@ fn the_grid_shows_every_available_lane_two_to_a_row(cx: &mut TestAppContext) {
 fn an_odd_last_pane_sits_alone_in_the_left_cell(cx: &mut TestAppContext) {
     // `proj` has three available worktrees; its `charlie` is missing and gets no cell.
     let r = open(cx, "normal");
-    cx.update(|cx| r.rail.update(cx, |v, cx| v.select_lane("proj", "main", cx)));
+    cx.update(|cx| {
+        r.model
+            .update(cx, |v, cx| v.select_lane("proj", "main", cx))
+    });
     cx.run_until_parked();
     r.settle(cx);
     r.click(cx, ids::view_button("grid"));
@@ -3498,12 +3578,12 @@ fn entering_the_grid_closes_only_panes_it_does_not_show(cx: &mut TestAppContext)
         ("shared-tools", "alpha"),
         ("other-proj", "main"),
     ] {
-        cx.update(|cx| r.rail.update(cx, |v, cx| v.select_lane(key, wt, cx)));
+        cx.update(|cx| r.model.update(cx, |v, cx| v.select_lane(key, wt, cx)));
         cx.run_until_parked();
         r.settle(cx);
     }
     cx.update(|cx| {
-        r.rail
+        r.model
             .update(cx, |v, cx| v.select_lane("my-game", "main", cx))
     });
     cx.run_until_parked();
@@ -3619,7 +3699,7 @@ fn closing_the_diff_gives_the_keyboard_back_to_the_grid_pane_that_had_it(cx: &mu
 
 impl Rig {
     fn store_badge(&self, cx: &mut TestAppContext) -> usize {
-        cx.read(|cx| self.rail.read(cx).store().badge())
+        cx.read(|cx| self.model.read(cx).store().badge())
     }
 
     fn lane_attention(
@@ -3628,7 +3708,7 @@ impl Rig {
         worktree: &str,
     ) -> Option<keitora_surfaces::AttentionKind> {
         cx.read(|cx| {
-            self.rail
+            self.model
                 .read(cx)
                 .store()
                 .props()
