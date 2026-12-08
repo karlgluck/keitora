@@ -497,6 +497,7 @@ fn generated(counts: &[usize], board: bool) -> Scenario {
             daemon_version: Some(22),
             reason: None,
             restartable: false,
+            restart_advised: false,
         },
         stats: DaemonStats {
             running: true,
@@ -810,7 +811,7 @@ mod tests {
         let rendered = format!("{:#?}", Scenario::large());
         assert_eq!(
             fnv1a(rendered.as_bytes()),
-            0xdaf4_94a6_6a04_0de2,
+            0xcd00_fc7d_84c2_3621,
             "len {}",
             rendered.len()
         );
