@@ -99,7 +99,8 @@ impl Exec {
                 Sessions::new(host, paths)
                     .with_launcher(launcher)
                     .with_hooks(launch_hooks)
-                    .with_hold(tuning.hold),
+                    .with_hold(tuning.hold)
+                    .with_lost_claim_wait(tuning.lost_claim_wait),
             )),
             _ => None,
         };
@@ -225,7 +226,7 @@ impl Exec {
     /// server's), its waits on `timer`; `None` without a host.
     pub fn pane_source(
         &self,
-        port: Arc<dyn keitora_stream::StreamPort>,
+        port: Arc<dyn keitora_term::stream::StreamPort>,
         timer: Arc<dyn keitora_surfaces::Timer>,
     ) -> Option<Arc<keitora_surfaces::PaneSource>> {
         let map = self.session_map()?;
@@ -266,15 +267,25 @@ impl Exec {
         .boxed()
     }
 
-    /// The home's recovery link; `None` without a host.
-    pub(crate) fn recovery(&self) -> Option<&Recovery> {
-        self.sessions.as_ref().and_then(|(se, _)| se.recovery())
-    }
-
-    /// [`Exec::recovery`], `None` while the sessions are held.
+    /// The home's recovery link; `None` without a host, and while the sessions are held.
     pub(crate) fn recovery_unheld(&self) -> Option<&Recovery> {
         let (se, _) = self.sessions.as_ref()?;
         se.recovery().filter(|_| !se.held())
+    }
+
+    /// End recovery with the backend: the generation moves on first, so a resume still on
+    /// its thread stops at its next step, then the driver is told to stop, then the resume
+    /// threads are waited for (at most [`SHUTDOWN_RESUME_WAIT`]). Whether none still runs.
+    pub(crate) fn close_recovery(&self) -> bool {
+        let Some((se, _)) = &self.sessions else {
+            return true;
+        };
+        se.bump_generation();
+        let Some(r) = se.recovery() else {
+            return true;
+        };
+        r.close();
+        r.handle.resume_threads().wait_idle(SHUTDOWN_RESUME_WAIT)
     }
 
     /// Refuses while the sessions are held.
@@ -285,7 +296,8 @@ impl Exec {
         }
     }
 
-    /// The gate on a user launch or restart: refused while recovery runs.
+    /// The gate on a user launch or restart: admitted while recovery is healthy or resuming,
+    /// refused while it restarts the server, waits for memory or is paused.
     pub(crate) fn admit_user(&self) -> Result<(), BackendError> {
         match &self.sessions {
             Some((se, _)) => {
@@ -325,7 +337,9 @@ impl Exec {
     }
 
     /// The person's `choice` for such a session of the project resolved as `project`; its
-    /// generation. Refused while recovery runs.
+    /// generation. Admitted while recovery is healthy or resuming (a resume of the same lane
+    /// holds it, and the choice is then refused), refused while it restarts the server,
+    /// waits for memory or is paused.
     pub fn moved_choose(
         &self,
         project: &str,
@@ -354,7 +368,7 @@ impl Exec {
     /// queued behind any pass already on the worker, then the drive serve those passes
     /// start. Windows refuses to delete a file one of them still has open (only Windows'
     /// tests delete one).
-    #[cfg(all(test, any(windows, target_os = "macos")))]
+    #[cfg(test)]
     pub(crate) fn settle_background_reads(&self) {
         self.poll_sessions_once();
         let until = std::time::Instant::now() + std::time::Duration::from_secs(10);
@@ -387,7 +401,7 @@ impl Exec {
 
     /// Stop the session poll's timer, leaving the poller reading: no tick is queued from
     /// then on, but [`Exec::poll_sessions_once`] and the health monitor still run.
-    #[cfg(all(test, any(windows, target_os = "macos")))]
+    #[cfg(test)]
     pub(crate) fn stop_poll_timer(&self) {
         let _ = self._stop_poll.send(());
         if let Some(poll) = self.take_poll_thread() {
@@ -412,6 +426,8 @@ impl Exec {
             }
         }
         let _ = futures::executor::block_on(self.job(|_| Ok(())));
+        // No compute is still enqueuing now; wait out the discovery walks they queued.
+        self.state.drain_activity_discovery();
         // A drive request serve a tick queued reads project configs too.
         self.state.wait_for_serves();
         let _ = futures::executor::block_on(self.wait_for_sessions());
@@ -498,8 +514,9 @@ impl Exec {
         self.job(move |s| {
             let user = s.load()?;
             State::require(&user, &key)?;
-            let dir = projects::open::resolve_worktree_dir_in(&user, &key, &worktree)
-                .map_err(BackendError::Invalid)?;
+            let dir =
+                projects::open::resolve_worktree_dir_in(&user, &key, &worktree, s.view.roots())
+                    .map_err(BackendError::Invalid)?;
             let opened = if shell {
                 s.opener.open_shell(&dir, &s.home.shell_env)
             } else {
@@ -517,6 +534,9 @@ impl Events for Exec {
         rx
     }
 }
+
+/// How long the backend's close waits for resume threads to stop.
+const SHUTDOWN_RESUME_WAIT: std::time::Duration = std::time::Duration::from_secs(3);
 
 impl Drop for Exec {
     /// The perf sampler stops with the executor instead of running out its lease: now, and
@@ -536,9 +556,9 @@ impl Drop for Exec {
             self.quiesce();
         }
         // The recovery driver ends with the executor (its executor holds the session
-        // worker's queue).
-        if let Some(r) = self.recovery() {
-            r.handle.shutdown();
+        // worker's queue), and its resume threads before the backend's state goes.
+        if !self.close_recovery() {
+            log::warn!("herdr: resumes still running as the backend closes");
         }
     }
 }

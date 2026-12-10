@@ -4,15 +4,13 @@
 //! It is its own cached view: the board pushes its props (the selection, the actor, the
 //! board's revision, the project) on every sync, and the view redraws only for what it
 //! shows. It owns whether it is collapsed (a saved preference that a selection
-//! overrides) and tells the board, which draws its width. It reads the task's detail (`task_get`) when the
-//! selection or the revision changes; the latest read wins, and one issued for another
-//! project or task is dropped. The previous task stays on screen until the new one lands,
+//! overrides) and tells the board, which draws its width. It reads the task's detail (a
+//! `TaskCall::Get`) when the selection or the revision changes; the latest read wins, and
+//! one issued for another project or task is dropped. The previous task stays on screen until the new one lands,
 //! as React's does. Errors are its own: a read or action failure shows in the panel, never
 //! in the board's header.
 
-use std::sync::Arc;
-
-use crate::a11y::labels;
+use crate::a11y::{labels, Stops};
 use crate::board::inspector_rows::{
     actions, activity_text, dep_marker, priority_label, short_time, status_line, DepMarker,
     ACTIVITY, CONFIRM_DELETE, EMPTY,
@@ -24,15 +22,18 @@ use gpui_kit::{
     SharedString, Task, TestSupportExt, Window,
 };
 use keitora_surfaces::tasks::{TaskDetail, TaskStatus};
-use keitora_surfaces::{BackendFuture, Tasks};
 
 use super::card::priority_color;
+use super::controller::BoardController;
+use super::task_calls::{fold, TaskCall, TaskOutcome};
 use crate::assets::{icon, MONO_FONT, UI_FONT};
 use crate::dialog::frame::{section_label, Button, Size, Tone};
+use crate::dialog::task_form::rules::direct_deps;
 use crate::dialog::{self, task_form};
 use crate::ids;
 use crate::state_file::StateFile;
 use crate::theme::{hsla, RailTheme};
+use gpui_kit::component::tooltip::Tooltip;
 
 /// The panel's width, open and collapsed.
 pub const WIDTH: f32 = 312.;
@@ -48,6 +49,8 @@ pub struct InspectorProps {
     pub project: Option<String>,
     /// Moves on every applied board read: the detail is read again.
     pub revision: u64,
+    /// The project's tags (the backlog's too), offered by the Edit form's Tags field.
+    pub tag_options: Vec<String>,
 }
 
 /// What the inspector asks of the board.
@@ -59,10 +62,17 @@ pub enum InspectorEvent {
     Reload,
     /// The task was deleted: nothing is selected now.
     Deselect,
+    /// Open this task's pull request in the browser.
+    OpenPr(i64),
+    /// Open this task (a dependency's link): select it on the board and inspect it.
+    OpenTask(i64),
+    /// Claim the task as the actor: the board's own claim, so a click while one is in
+    /// flight is ignored and a failure shows in the board's error line.
+    Claim(i64),
 }
 
 pub struct InspectorView {
-    tasks: Arc<dyn Tasks>,
+    controller: BoardController,
     props: InspectorProps,
     /// The last detail read (kept while the next one is in flight).
     detail: Option<TaskDetail>,
@@ -78,15 +88,17 @@ pub struct InspectorView {
     state: StateFile,
     /// The collapse toggle: a keyboard stop.
     toggle_focus: FocusHandle,
+    /// The dependency links' keyboard stops (made afresh for each task shown).
+    dep_stops: Stops,
 }
 
 impl EventEmitter<InspectorEvent> for InspectorView {}
 
 impl InspectorView {
-    pub fn new(tasks: Arc<dyn Tasks>, state: StateFile, cx: &mut App) -> Self {
+    pub fn new(controller: BoardController, state: StateFile, cx: &mut App) -> Self {
         let pref = state.load_inspector_collapsed();
         InspectorView {
-            tasks,
+            controller,
             props: InspectorProps::default(),
             detail: None,
             err: None,
@@ -96,6 +108,7 @@ impl InspectorView {
             pref,
             state,
             toggle_focus: cx.focus_handle().tab_stop(true),
+            dep_stops: Stops::default(),
         }
     }
 
@@ -141,6 +154,7 @@ impl InspectorView {
         if selection {
             // A primed delete never carries over to another task.
             self.confirm_delete = false;
+            self.dep_stops = Stops::default();
             self.set_collapsed(self.props.selected.is_none() && self.pref, cx);
         }
         if reread {
@@ -160,56 +174,81 @@ impl InspectorView {
             self.load = None;
             return;
         };
-        let fut = self.tasks.task_get(id);
+        let call = TaskCall::Get { id };
+        let fut = self.controller.call(&call);
         self.load = Some(cx.spawn(async move |this, cx| {
-            let r = fut.await;
+            let done = fut.await;
             let _ = this.update(cx, |v, cx| {
-                let (detail, err) = match r {
-                    Ok(detail) => (detail, None),
-                    Err(e) => (v.detail.take(), Some(e.message().to_string())),
-                };
-                if detail != v.detail || err != v.err {
+                // A failed read (no detail) keeps the one on screen.
+                let TaskOutcome { error, detail, .. } = fold(&call, done, true);
+                let changed = error != v.err || detail.as_ref().is_some_and(|d| *d != v.detail);
+                if let Some(detail) = detail {
                     v.detail = detail;
-                    v.err = err;
+                }
+                v.err = error;
+                if changed {
                     cx.notify();
                 }
             });
         }));
     }
 
-    /// Run a task action (`act`): clear the error, call, then have the board read again;
-    /// a failure stays in the panel. No busy state: the buttons never disable.
-    fn act<T: Send + 'static>(&mut self, fut: BackendFuture<T>, cx: &mut Context<Self>) {
+    /// Run a task call and follow its outcome: clear the error, call, then have the board
+    /// read again (and drop the selection after a delete of it); a failure stays in the
+    /// panel. No busy state: the buttons never disable.
+    fn act(&mut self, call: TaskCall, cx: &mut Context<Self>) {
         self.err = None;
         cx.notify();
+        let fut = self.controller.call(&call);
         cx.spawn(async move |this, cx| {
-            let r = fut.await;
-            let _ = this.update(cx, |v, cx| match r {
-                Ok(_) => cx.emit(InspectorEvent::Reload),
-                Err(e) => {
-                    v.err = Some(e.message().to_string());
-                    cx.notify();
+            let done = fut.await;
+            let _ = this.update(cx, |v, cx| {
+                // A delete's task selected elsewhere meanwhile: that selection stays.
+                let still = match &call {
+                    TaskCall::Delete { id } => v.props.selected == Some(*id),
+                    _ => true,
+                };
+                let out = fold(&call, done, still);
+                if out.reload {
+                    cx.emit(InspectorEvent::Reload);
                 }
+                if out.deselect {
+                    cx.emit(InspectorEvent::Deselect);
+                }
+                if out.error.is_some() {
+                    v.err = out.error;
+                }
+                cx.notify();
             });
         })
         .detach();
     }
 
-    /// An action on the selected task as the acting worktree (Claim, Done, Unclaim).
-    fn as_actor<T: Send + 'static>(
-        &mut self,
-        call: impl FnOnce(&dyn Tasks, i64, &str) -> BackendFuture<T>,
-        cx: &mut Context<Self>,
-    ) {
+    /// Claim the selected task through the board ([`InspectorEvent::Claim`]).
+    fn claim(&mut self, cx: &mut Context<Self>) {
+        if let Some(id) = self.props.selected {
+            cx.emit(InspectorEvent::Claim(id));
+        }
+    }
+
+    /// An action on the selected task as the acting worktree (Done, Unclaim).
+    fn as_actor(&mut self, call: fn(i64, String) -> TaskCall, cx: &mut Context<Self>) {
         let (Some(id), Some(actor)) = (self.props.selected, self.props.actor.clone()) else {
             return;
         };
-        let fut = call(&*self.tasks, id, &actor);
-        self.act(fut, cx);
+        self.act(call(id, actor), cx);
     }
 
-    /// Edit: the task form on the task's title, priority and description; the board reads
-    /// again once it is saved.
+    /// Run `call` on the selected task as the app (no actor: a human's Mark done or Reopen).
+    fn as_app(&mut self, call: fn(i64) -> TaskCall, cx: &mut Context<Self>) {
+        let Some(id) = self.props.selected else {
+            return;
+        };
+        self.act(call(id), cx);
+    }
+
+    /// Edit: the task form on the task's title, priority, description, tags, PR and
+    /// direct dependencies; the board reads again once it is saved.
     fn edit(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         let Some(d) = self.shown() else {
             return;
@@ -219,11 +258,15 @@ impl InspectorView {
             title: d.task.title.clone(),
             priority: d.task.priority,
             description: d.task.description.clone(),
+            tags: d.task.tags.clone(),
+            pr_url: d.task.pr_url.clone(),
+            blocked_by: direct_deps(&d.deps),
+            tag_options: self.props.tag_options.clone(),
         };
         let host = dialog::Host::for_window(window, cx);
-        let saved = task_form::ask(&host, Arc::clone(&self.tasks), seed, cx);
+        let saved = task_form::ask(&host, self.controller.clone(), seed, cx);
         cx.spawn(async move |this, cx| {
-            if saved.await {
+            if saved.await.is_some() {
                 let _ = this.update(cx, |_, cx| cx.emit(InspectorEvent::Reload));
             }
         })
@@ -241,33 +284,13 @@ impl InspectorView {
         let Some(id) = self.props.selected else {
             return;
         };
-        self.err = None;
         // One delete per confirm: a second click lands on Delete again.
         self.confirm_delete = false;
-        cx.notify();
-        let fut = self.tasks.task_delete(id);
-        cx.spawn(async move |this, cx| {
-            let r = fut.await;
-            let _ = this.update(cx, |v, cx| {
-                // Selected elsewhere meanwhile: that selection stays.
-                let still = v.props.selected == Some(id);
-                match r {
-                    Ok(()) => {
-                        cx.emit(InspectorEvent::Reload);
-                        if still {
-                            cx.emit(InspectorEvent::Deselect);
-                        }
-                    }
-                    Err(_) if !still => {}
-                    Err(e) => v.err = Some(e.message().to_string()),
-                }
-                cx.notify();
-            });
-        })
-        .detach();
+        self.act(TaskCall::Delete { id }, cx);
     }
 
-    /// The footer: Claim, Done and Unclaim by React's rules, Edit, then Delete (two
+    /// The footer: Claim, Mark done (an active or review task, whoever holds it), Reopen
+    /// (a finished one), Unclaim (the actor's own active task), Edit, then Delete (two
     /// clicks).
     fn footer(&self, d: &TaskDetail, t: &RailTheme, cx: &mut Context<Self>) -> impl IntoElement {
         type Handler = fn(&mut InspectorView, &mut Window, &mut Context<InspectorView>);
@@ -275,18 +298,28 @@ impl InspectorView {
         let mut shown: Vec<(&'static str, &'static str, Tone, Handler)> = Vec::new();
         if on.claim {
             shown.push((ids::INSPECTOR_CLAIM, "Claim", Tone::Primary, |v, _, cx| {
-                v.as_actor(|b, id, a| b.task_claim(id, a), cx)
+                v.claim(cx)
+            }));
+        }
+        if on.mark_done {
+            shown.push((
+                ids::INSPECTOR_MARK_DONE,
+                "Mark done",
+                Tone::Primary,
+                |v, _, cx| v.as_app(|id| TaskCall::MarkDone { id }, cx),
+            ));
+        }
+        if on.reopen {
+            shown.push((ids::INSPECTOR_REOPEN, "Reopen", Tone::Ghost, |v, _, cx| {
+                v.as_app(|id| TaskCall::Reopen { id }, cx)
             }));
         }
         if on.mine {
-            shown.push((ids::INSPECTOR_DONE, "Done", Tone::Primary, |v, _, cx| {
-                v.as_actor(|b, id, a| b.task_done(id, a), cx)
-            }));
             shown.push((
                 ids::INSPECTOR_UNCLAIM,
                 "Unclaim",
                 Tone::Ghost,
-                |v, _, cx| v.as_actor(|b, id, a| b.task_unclaim(id, a), cx),
+                |v, _, cx| v.as_actor(|id, actor| TaskCall::Unclaim { id, actor }, cx),
             ));
         }
         shown.push((ids::INSPECTOR_EDIT, "Edit", Tone::Ghost, |v, w, cx| {
@@ -400,6 +433,8 @@ fn status_color(s: TaskStatus, t: &RailTheme) -> Hsla {
     hsla(match s {
         TaskStatus::Open => t.tx3,
         TaskStatus::Active => t.accent,
+        TaskStatus::Review => t.waiting,
+        TaskStatus::Ready => t.normal,
         TaskStatus::Backlog | TaskStatus::Cancelled => t.offline,
         TaskStatus::Done => t.idle,
     })
@@ -441,7 +476,8 @@ impl Render for InspectorView {
                 .into_any_element();
         }
         let panel = panel.w(px(WIDTH));
-        let Some(d) = self.shown() else {
+        // The fields, not `shown()`: the dependency links take their stops meanwhile.
+        let Some(d) = self.props.selected.and(self.detail.as_ref()) else {
             let text: SharedString = self.err.clone().unwrap_or_else(|| EMPTY.into()).into();
             return panel
                 .child(
@@ -538,61 +574,78 @@ impl Render for InspectorView {
             )
         });
         let mut listed = std::collections::HashMap::new();
-        let deps = (!d.deps.is_empty()).then(|| {
-            field(
-                "Dependencies",
-                div().flex().flex_col().children(d.deps.iter().map(|dep| {
-                    // A node reached by two paths is listed twice (as the store lists it).
-                    let seen = listed.entry(dep.id).or_insert(0usize);
-                    let nth = *seen;
-                    *seen += 1;
-                    let marker = dep_marker(dep, task);
-                    let color = hsla(match marker {
-                        DepMarker::Done => t.idle,
-                        DepMarker::Blocking => t.urgent,
-                        DepMarker::Other => t.tx3,
-                    });
-                    div()
-                        .id(ids::inspector_dep(dep.id, nth))
-                        .flex()
-                        .items_center()
-                        .gap(px(8.))
-                        .py(px(4.))
-                        .text_size(px(12.))
-                        .text_color(hsla(t.tx2))
-                        .child(
-                            div()
-                                .text_color(color)
-                                .child(marker.glyph())
-                                .test_text(marker.glyph()),
-                        )
-                        .child(
-                            div()
-                                .font_family(MONO_FONT)
-                                .text_color(hsla(t.tx3))
-                                .child(format!("#{}", dep.id)),
-                        )
-                        .child(
-                            div()
-                                .min_w_0()
-                                .overflow_hidden()
-                                .text_ellipsis()
-                                .whitespace_nowrap()
-                                .child(dep.title.clone())
-                                .test_text(dep.title.clone()),
-                        )
-                        .child(
-                            div()
-                                .ml_auto()
-                                .flex_none()
-                                .text_color(hsla(t.tx3))
-                                .child(format!("({})", dep.status.as_str())),
-                        )
-                        .test_support()
-                })),
-                cx,
-            )
-        });
+        let deps =
+            (!d.deps.is_empty()).then(|| {
+                field(
+                    "Dependencies",
+                    div().flex().flex_col().children(d.deps.iter().map(|dep| {
+                        // A node reached by two paths is listed twice (as the store lists it).
+                        let seen = listed.entry(dep.id).or_insert(0usize);
+                        let nth = *seen;
+                        *seen += 1;
+                        let marker = dep_marker(dep, task);
+                        let color = hsla(match marker {
+                            DepMarker::Done => t.idle,
+                            DepMarker::Blocking => t.urgent,
+                            DepMarker::Other => t.tx3,
+                        });
+                        let row = ids::inspector_dep(dep.id, nth);
+                        let stop = self.dep_stops.of(row.clone(), cx);
+                        let dep_id = dep.id;
+                        let tip: SharedString = format!("Open task #{dep_id}").into();
+                        // A link to the dependency: a click (or Enter on it) opens that task.
+                        div()
+                            .id(row)
+                            .role(Role::Link)
+                            .aria_label(labels::open_task(dep_id, &dep.title))
+                            .rounded(px(4.))
+                            .cursor_pointer()
+                            .hover(|s| s.bg(hsla(t.bg3)))
+                            .tooltip(move |w, cx| Tooltip::new(tip.clone()).build(w, cx))
+                            .on_click(cx.listener(move |_, _, _, cx| {
+                                cx.emit(InspectorEvent::OpenTask(dep_id))
+                            }))
+                            .flex()
+                            .items_center()
+                            .gap(px(8.))
+                            .py(px(4.))
+                            .text_size(px(12.))
+                            .text_color(hsla(t.tx2))
+                            .child(
+                                div()
+                                    .text_color(color)
+                                    .child(marker.glyph())
+                                    .test_text(marker.glyph()),
+                            )
+                            .child(
+                                div()
+                                    .font_family(MONO_FONT)
+                                    .text_color(hsla(t.tx3))
+                                    .child(format!("#{}", dep.id)),
+                            )
+                            .child(
+                                div()
+                                    .min_w_0()
+                                    .overflow_hidden()
+                                    .text_ellipsis()
+                                    .whitespace_nowrap()
+                                    .text_color(hsla(t.accent_text))
+                                    .child(dep.title.clone())
+                                    .test_text(dep.title.clone()),
+                            )
+                            .child(
+                                div()
+                                    .ml_auto()
+                                    .flex_none()
+                                    .text_color(hsla(t.tx3))
+                                    .child(format!("({})", dep.status.as_str())),
+                            )
+                            .test_support()
+                            .map(|d| crate::a11y::tab_stop(d, &stop, hsla(t.accent_text)))
+                    })),
+                    cx,
+                )
+            });
         let branch = task.branch.clone().map(|br| {
             field(
                 "Branch",
@@ -602,6 +655,29 @@ impl Render for InspectorView {
                     .text_color(hsla(t.tx2))
                     .child(br.clone())
                     .test_text(br),
+                cx,
+            )
+        });
+        // The task's pull request, opened in the browser on a click.
+        let pr = task.pr_url.clone().filter(|u| !u.is_empty()).map(|u| {
+            let id = task.id;
+            field(
+                "PR",
+                div()
+                    .id(ids::INSPECTOR_PR)
+                    .font_family(MONO_FONT)
+                    .text_size(px(12.))
+                    .text_color(hsla(t.accent_text))
+                    .overflow_hidden()
+                    .text_ellipsis()
+                    .whitespace_nowrap()
+                    .cursor_pointer()
+                    .hover(|s| s.underline())
+                    .tooltip(|w, cx| Tooltip::new("Open in the browser").build(w, cx))
+                    .on_click(cx.listener(move |_, _, _, cx| cx.emit(InspectorEvent::OpenPr(id))))
+                    .child(u.clone())
+                    .test_text(u)
+                    .test_support(),
                 cx,
             )
         });
@@ -691,6 +767,7 @@ impl Render for InspectorView {
             .children(tags)
             .children(deps)
             .children(branch)
+            .children(pr)
             .children(description)
             .children(activity)
             .children(error);

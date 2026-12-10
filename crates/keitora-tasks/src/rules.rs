@@ -37,7 +37,8 @@ pub fn claim_refusal(
 }
 
 /// Why task `id` may not be reserved to `worktree` (a dispatch's assign), in the store's
-/// order: held by another worktree, blocked, not `open`.
+/// order: held by another worktree, blocked, not `open` or `ready` (a `ready` task is
+/// reopened as it is reserved).
 pub fn reserve_refusal(
     id: i64,
     status: &str,
@@ -51,10 +52,27 @@ pub fn reserve_refusal(
     if let Some(why) = blocked_refusal(id, blocked_by) {
         return Some(why);
     }
-    if status != "open" {
+    if status != "open" && status != "ready" {
         return Some(format!("task #{id} is not open (it is {status})"));
     }
     None
+}
+
+/// Why `pending` is no value a task may wait on (`""`, which clears it, is fine).
+pub fn pending_refusal(pending: &str) -> Option<String> {
+    (!pending.is_empty() && !crate::PENDING.contains(&pending)).then(|| {
+        format!(
+            "unknown pending '{pending}' (expected one of: {})",
+            crate::PENDING.join(", ")
+        )
+    })
+}
+
+/// Why task `id` in `status` may not move to Ready: only work not yet finished (open,
+/// active, in review, or already ready) can pause there.
+pub fn ready_refusal(id: i64, status: &str) -> Option<String> {
+    (!matches!(status, "open" | "active" | "review" | "ready"))
+        .then(|| format!("task #{id} cannot be moved to Ready (it is {status})"))
 }
 
 /// Why task `id` in `status` may not be released: a done, cancelled or backlog task has
@@ -64,13 +82,55 @@ pub fn release_refusal(id: i64, status: &str) -> Option<String> {
         .then(|| format!("task #{id} cannot be released (it is {status})"))
 }
 
-/// Why `actor` may not mark task `id` done: only its owner may. (An already-done task is
-/// no refusal; the caller answers it before asking.)
-pub fn done_refusal(id: i64, assigned_to: Option<&str>, actor: &str) -> Option<String> {
-    (assigned_to != Some(actor)).then(|| {
+/// Why `actor` may not mark task `id` (in `status`) done: only its owner may, unless it is
+/// in review, which anyone may finish (the human who reviewed it is usually elsewhere).
+/// (An already-done task is no refusal; the caller answers it before asking.)
+pub fn done_refusal(
+    id: i64,
+    status: &str,
+    assigned_to: Option<&str>,
+    actor: &str,
+) -> Option<String> {
+    (status != "review" && assigned_to != Some(actor)).then(|| {
         let owner = assigned_to.unwrap_or("nobody");
         format!("task #{id} is not assigned to @{actor} (assigned to @{owner})")
     })
+}
+
+/// Why `actor` may not hand task `id` (in `status`) over for review: only its owner may,
+/// and only while it is active. (An already-in-review task is no refusal; the caller
+/// answers it before asking.)
+pub fn review_refusal(
+    id: i64,
+    status: &str,
+    assigned_to: Option<&str>,
+    actor: &str,
+) -> Option<String> {
+    if assigned_to != Some(actor) {
+        let owner = assigned_to.unwrap_or("nobody");
+        return Some(format!(
+            "task #{id} is not assigned to @{actor} (assigned to @{owner})"
+        ));
+    }
+    (status != "active").then(|| format!("task #{id} is {status}, not active"))
+}
+
+/// Why a human may not mark task `id` (in `status`) done whoever holds it (the board's Mark
+/// done): a cancelled task is reopened first. (An already-done task is no refusal; the
+/// caller answers it before asking.)
+pub fn force_done_refusal(id: i64, status: &str) -> Option<String> {
+    (status == "cancelled").then(|| format!("task #{id} is cancelled; reopen it first"))
+}
+
+/// Why task `id` (in `status`, held by `assigned_to`) may not be reopened: only a done,
+/// cancelled or backlog task goes back to open; an assigned or working one is released
+/// instead. (An open, unassigned task is no refusal; the caller answers it before asking.)
+pub fn reopen_refusal(id: i64, status: &str, assigned_to: Option<&str>) -> Option<String> {
+    if matches!(status, "done" | "cancelled" | "backlog") {
+        return None;
+    }
+    let on = assigned_to.map(|w| format!(" on @{w}")).unwrap_or_default();
+    Some(format!("task #{id} is {status}{on}; release it instead"))
 }
 
 /// Why `actor` may not unclaim task `id`: only its owner may.
@@ -189,6 +249,7 @@ mod tests {
             );
         }
         assert_eq!(reserve_refusal(7, "open", None, &[], "alpha"), None);
+        assert_eq!(reserve_refusal(7, "ready", None, &[], "alpha"), None);
         // Already reserved to the same worktree is no refusal.
         assert_eq!(
             reserve_refusal(7, "open", Some("alpha"), &[], "alpha"),
@@ -202,6 +263,26 @@ mod tests {
             reserve_refusal(7, "active", None, &[2], "alpha").as_deref(),
             Some("task #7 is blocked by: #2")
         );
+    }
+
+    #[test]
+    fn pending_takes_the_known_values_or_empty() {
+        assert_eq!(pending_refusal(""), None);
+        assert_eq!(pending_refusal("ci_playtest"), None);
+        assert!(pending_refusal("lunch").is_some_and(|m| m.starts_with("unknown pending 'lunch'")));
+    }
+
+    #[test]
+    fn only_unfinished_work_moves_to_ready() {
+        for status in ["open", "active", "review", "ready"] {
+            assert_eq!(ready_refusal(3, status), None);
+        }
+        for status in ["backlog", "done", "cancelled"] {
+            assert_eq!(
+                ready_refusal(3, status),
+                Some(format!("task #3 cannot be moved to Ready (it is {status})"))
+            );
+        }
     }
 
     #[test]
@@ -220,14 +301,62 @@ mod tests {
     #[test]
     fn a_done_by_a_non_owner_names_the_owner() {
         assert_eq!(
-            done_refusal(5, Some("alpha"), "bravo").as_deref(),
+            done_refusal(5, "active", Some("alpha"), "bravo").as_deref(),
             Some("task #5 is not assigned to @bravo (assigned to @alpha)")
         );
         assert_eq!(
-            done_refusal(5, None, "bravo").as_deref(),
+            done_refusal(5, "open", None, "bravo").as_deref(),
             Some("task #5 is not assigned to @bravo (assigned to @nobody)")
         );
-        assert_eq!(done_refusal(5, Some("bravo"), "bravo"), None);
+        assert_eq!(done_refusal(5, "active", Some("bravo"), "bravo"), None);
+    }
+
+    #[test]
+    fn anyone_may_finish_a_task_in_review() {
+        assert_eq!(done_refusal(5, "review", Some("alpha"), "main"), None);
+    }
+
+    #[test]
+    fn only_the_owner_hands_an_active_task_over_for_review() {
+        assert_eq!(review_refusal(5, "active", Some("alpha"), "alpha"), None);
+        assert_eq!(
+            review_refusal(5, "active", Some("alpha"), "bravo").as_deref(),
+            Some("task #5 is not assigned to @bravo (assigned to @alpha)")
+        );
+        assert_eq!(
+            review_refusal(5, "open", None, "alpha").as_deref(),
+            Some("task #5 is not assigned to @alpha (assigned to @nobody)")
+        );
+        assert_eq!(
+            review_refusal(5, "done", Some("alpha"), "alpha").as_deref(),
+            Some("task #5 is done, not active")
+        );
+    }
+
+    #[test]
+    fn a_human_finishes_anything_but_a_cancelled_task() {
+        for status in ["open", "active", "review", "backlog"] {
+            assert_eq!(force_done_refusal(5, status), None, "{status}");
+        }
+        assert_eq!(
+            force_done_refusal(5, "cancelled").as_deref(),
+            Some("task #5 is cancelled; reopen it first")
+        );
+    }
+
+    #[test]
+    fn only_a_finished_or_backlog_task_reopens() {
+        for status in ["done", "cancelled", "backlog"] {
+            assert_eq!(reopen_refusal(5, status, Some("alpha")), None, "{status}");
+        }
+        assert_eq!(
+            reopen_refusal(5, "active", Some("alpha")).as_deref(),
+            Some("task #5 is active on @alpha; release it instead")
+        );
+        assert_eq!(
+            reopen_refusal(5, "open", None).as_deref(),
+            Some("task #5 is open; release it instead")
+        );
     }
 
     #[test]

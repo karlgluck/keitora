@@ -16,9 +16,9 @@ fn tag_order(a: &str, b: &str) -> Ordering {
 
 /// Every tag on `tasks`, once each, sorted case-insensitively. Derived live from the
 /// lane, so a tag no task carries any more drops out of the menu.
-pub fn available_tags(tasks: &[TaskWithDeps]) -> Vec<String> {
+pub fn available_tags<'a>(tasks: impl IntoIterator<Item = &'a TaskWithDeps>) -> Vec<String> {
     let set: BTreeSet<&str> = tasks
-        .iter()
+        .into_iter()
         .flat_map(|t| t.tags.iter().map(String::as_str))
         .collect();
     let mut out: Vec<String> = set.into_iter().map(String::from).collect();

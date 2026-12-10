@@ -42,7 +42,10 @@ pub async fn run_universal<B: TaskBackend>(b: &B) {
     test_claim_blocked_by_dep(b).await;
     test_unclaim_returns_to_open(b).await;
     test_update_persists_and_logs(b).await;
+    test_update_replaces_tags(b).await;
     test_set_done_reports_unblocked(b).await;
+    test_set_review_keeps_the_assignee(b).await;
+    test_force_done_and_reopen(b).await;
     test_newly_unblocked_by(b).await;
     test_claim_outcome_variants(b).await;
     test_add_dep_self_dep_rejected(b).await;
@@ -270,6 +273,40 @@ async fn test_update_persists_and_logs<B: TaskBackend>(b: &B) {
         logs.iter().any(|l| l.action == "updated"),
         "logs must contain an 'updated' entry after update"
     );
+}
+
+async fn test_update_replaces_tags<B: TaskBackend>(b: &B) {
+    let tags = |v: &[&str]| v.iter().map(|s| s.to_string()).collect::<Vec<_>>();
+    let task = b
+        .create("alice", "tagged", "", "high", &tags(&["x", "y"]), None)
+        .await
+        .expect("create");
+
+    let set_tags = |new: Vec<String>| TaskUpdate {
+        tags: Some(new),
+        ..Default::default()
+    };
+    b.update(task.id, "tester", &set_tags(tags(&["y", "z"])))
+        .await
+        .expect("update tags");
+    let got = b.get(task.id).await.expect("get").expect("Some");
+    let mut got_tags = got.task.tags.clone();
+    got_tags.sort();
+    assert_eq!(
+        got_tags,
+        tags(&["y", "z"]),
+        "update must replace the tag set"
+    );
+    assert_eq!(
+        got.task.priority, "high",
+        "a tags-only update leaves priority alone"
+    );
+
+    b.update(task.id, "tester", &set_tags(Vec::new()))
+        .await
+        .expect("clear tags");
+    let got = b.get(task.id).await.expect("get").expect("Some");
+    assert!(got.task.tags.is_empty(), "an empty tag set clears the tags");
 }
 
 async fn test_set_done_reports_unblocked<B: TaskBackend>(b: &B) {
@@ -880,6 +917,68 @@ async fn test_set_done_idempotent<B: TaskBackend>(b: &B) {
         "second set_done must return Ok (idempotent), got {:?}",
         result
     );
+}
+
+/// The assignee hands a task to review and keeps it (its lane); nobody else can. A
+/// backend with no review column (GitHub) leaves it `active`, so either reads back.
+async fn test_set_review_keeps_the_assignee<B: TaskBackend>(b: &B) {
+    let task = b
+        .create("alice", "review-me", "", "normal", &[], None)
+        .await
+        .expect("create");
+    assert_conflict(
+        b.set_review(task.id, "alice").await,
+        "set_review on open task",
+    );
+    b.claim(task.id, "alice").await.expect("claim");
+    assert_conflict(
+        b.set_review(task.id, "bob").await,
+        "set_review by non-owner",
+    );
+
+    let reviewed = b.set_review(task.id, "alice").await.expect("set_review");
+    assert_eq!(reviewed.assigned_to.as_deref(), Some("alice"));
+    assert!(
+        matches!(reviewed.status.as_str(), "review" | "active"),
+        "status after set_review: {}",
+        reviewed.status
+    );
+    b.set_review(task.id, "alice")
+        .await
+        .expect("set_review is idempotent");
+}
+
+/// A human closes a task whoever holds it, and reopens a finished one to `open`,
+/// unassigned. Active tasks are released, not reopened.
+async fn test_force_done_and_reopen<B: TaskBackend>(b: &B) {
+    let task = b
+        .create("alice", "close-me", "", "normal", &[], None)
+        .await
+        .expect("create");
+    b.claim(task.id, "alpha").await.expect("claim");
+    assert_conflict(b.reopen(task.id, "main").await, "reopen an active task");
+
+    let done = b.force_done(task.id, "main").await.expect("force_done");
+    assert_eq!(done.task.status, "done");
+    assert_eq!(done.task.assigned_to.as_deref(), Some("alpha"));
+    b.force_done(task.id, "main")
+        .await
+        .expect("force_done is idempotent");
+
+    let open = b.reopen(task.id, "main").await.expect("reopen");
+    assert_eq!(open.status, "open");
+    assert_eq!(open.assigned_to, None);
+    b.reopen(task.id, "main")
+        .await
+        .expect("reopen is idempotent");
+
+    b.cancel(task.id, "main").await.expect("cancel");
+    assert_conflict(
+        b.force_done(task.id, "main").await,
+        "force_done a cancelled task",
+    );
+    let reopened = b.reopen(task.id, "main").await.expect("reopen cancelled");
+    assert_eq!(reopened.status, "open");
 }
 
 async fn test_set_done_non_owner_conflict<B: TaskBackend>(b: &B) {

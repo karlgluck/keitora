@@ -12,6 +12,7 @@ use gpui_kit::{
     WeakEntity, Window,
 };
 use keitora_surfaces::providers::cli_title;
+use keitora_surfaces::rules;
 use keitora_surfaces::settings::SettingsUserProject;
 
 use super::form::SettingsForm;
@@ -24,6 +25,14 @@ use crate::theme::{hsla, RailTheme};
 
 pub const DEFAULT_CLI_NOTE: &str =
     "Which CLI a worktree launches when it has no explicit CLI of its own.";
+
+/// The dispatch workflow switch's label, and what it turns on and off.
+pub const DISPATCH_WORKFLOW_LABEL: &str = "Dispatch workflow (this fork)";
+pub const DISPATCH_WORKFLOW_NOTE: &str = "On: a dropped card waits on its lane and sends \
+     itself when the lane frees up, cards dispatch in one click to the pool, agents finish \
+     with task review, and paused tasks wait in Ready. Off: dispatch works as in upstream \
+     Keitora: a card is sent only to an idle session and otherwise stays queued until you \
+     dispatch it again, and agents finish with task done.";
 
 pub struct UserSection {
     form: Entity<SettingsForm>,
@@ -45,6 +54,7 @@ impl UserSection {
 /// Confirm / Cancel it asks.
 fn project_row(
     p: &SettingsUserProject,
+    active: Option<&str>,
     confirming: bool,
     form: &WeakEntity<SettingsForm>,
     stops: &mut Stops,
@@ -79,15 +89,12 @@ fn project_row(
     } else {
         let ask = name.clone();
         let id = ids::settings_remove(&name);
+        let refusal = rules::remove_project_refusal(&name, active);
         Button::new(id.clone(), "Remove", Tone::Ghost)
             .a11y(Role::Button, format!("Remove {name}"))
             .focus(stops.of(id, cx))
-            .disabled(p.active)
-            .title(if p.active {
-                "Switch to another project first"
-            } else {
-                "Remove from registry"
-            })
+            .disabled(refusal.is_some())
+            .title(refusal.unwrap_or_else(|| "Remove from registry".to_string()))
             .on_click(on(form, move |f, cx| f.ask_remove(Some(ask.clone()), cx)))
             .into_any_element()
     };
@@ -212,7 +219,9 @@ impl Render for UserSection {
             .iter()
             .map(|p| {
                 let confirming = f.user.confirm_remove.as_deref() == Some(p.name.as_str());
-                project_row(p, confirming, &form, &mut self.stops, &t, cx).into_any_element()
+                let active = s.user.active.as_deref();
+                project_row(p, active, confirming, &form, &mut self.stops, &t, cx)
+                    .into_any_element()
             })
             .collect();
         let registered = div()
@@ -227,11 +236,30 @@ impl Render for UserSection {
                     .focus(self.stops.of(ids::SETTINGS_ADD_PROJECT, cx))
                     .on_click(on(&form, |f, cx| f.add_project(cx))),
             );
+        let enabled = f.user.dispatch_workflow;
+        // A switch named by its row's label; its on/off is its state, not its name.
+        let workflow = labeled_row(
+            DISPATCH_WORKFLOW_LABEL,
+            Button::new(
+                ids::SETTINGS_DISPATCH_WORKFLOW,
+                if enabled { "Enabled" } else { "Disabled" },
+                if enabled { Tone::Primary } else { Tone::Ghost },
+            )
+            .bold(false)
+            .a11y(Role::Switch, DISPATCH_WORKFLOW_LABEL)
+            .toggled(enabled)
+            .focus(self.stops.of(ids::SETTINGS_DISPATCH_WORKFLOW, cx))
+            .disabled(f.user.setting_workflow)
+            .on_click(on(&form, |f, cx| f.toggle_dispatch_workflow(cx))),
+            &t,
+        );
         section(ids::SETTINGS_USER)
             .child(section_title(ids::SETTINGS_USER, "User", &t))
             .child(default_cli)
             .child(note(DEFAULT_CLI_NOTE, &t))
             .child(save)
+            .child(workflow)
+            .child(note(DISPATCH_WORKFLOW_NOTE, &t))
             .child(active)
             .child(registered)
             .font_weight(FontWeight::NORMAL)

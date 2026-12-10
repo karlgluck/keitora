@@ -22,6 +22,12 @@ impl keitora_surfaces::Settings for Exec {
         self.job(move |s| drawer::save_user(s, save))
     }
 
+    /// A write: the poll pass after it pumps the lanes, so turned back on, a lane's pending
+    /// card goes out at once instead of on the next tick.
+    fn set_dispatch_workflow(&self, enabled: bool) -> BackendFuture<()> {
+        self.write(move |s| drawer::dispatch_workflow(s, enabled))
+    }
+
     fn set_skip_permissions(&self, cli: CliKind, enabled: bool) -> BackendFuture<()> {
         self.job(move |s| drawer::skip_permissions(s, cli, enabled))
     }

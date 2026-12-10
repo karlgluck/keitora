@@ -58,8 +58,11 @@ const KEY: &str = "proj";
 const MAIN: &str = "proj";
 /// The built-in line a dispatch of task 1 ("Write the parser", no description) types.
 const LINE_1: &str = "Please pick up Keitora task #1. Run `./keitora task claim 1` to claim it, \
-                      then implement it: Write the parser. . When finished, run \
-                      `./keitora task done 1`.";
+                      then implement it: Write the parser. . When your work is ready for \
+                      review, commit it on a branch, push the branch to origin and open a \
+                      pull request (unless the task says otherwise), then run \
+                      `./keitora task review 1 --pr <PR URL>` and stop. Don't run \
+                      `task done`; a human does that after review.";
 
 #[allow(clippy::disallowed_methods)] // a test reads its own environment
 fn herdr_bin() -> Option<PathBuf> {
@@ -150,8 +153,15 @@ fn start() -> Option<Rig> {
             // Missing: no Keitora app holds it.
             status_db: Some(tmp.path().join("status.db")),
             // The panes carry the temp Keitora homes, as they carry the user's own in the app.
-            keitora_home: std::env::var_os(keitora_tasks::KEITORA_HOME_ENV).map(Into::into),
-            config_home: std::env::var_os(keitora_tasks::CONFIG_HOME_ENV).map(Into::into),
+            roots: Some(keitora_tasks::PathRoots::new(
+                std::env::var_os(keitora_tasks::KEITORA_HOME_ENV)
+                    .unwrap()
+                    .into(),
+                std::env::var_os(keitora_tasks::CONFIG_HOME_ENV)
+                    .unwrap()
+                    .into(),
+                sb.path_roots().user_profile().to_path_buf(),
+            )),
             ..LiveDirs::default()
         },
         &data,
@@ -184,6 +194,7 @@ fn start() -> Option<Rig> {
         .map(|(k, v)| (k.to_string(), v))
         .collect();
     let spec = LiveShellSpec {
+        rules: crate::server::platform::current(),
         server: ServerSettings::for_tests(bin, DataLayout::new(&data).herdr_home),
         data_dir: &data,
         allowed: shell.lanes.iter().map(|l| l.dir.clone()).collect(),
@@ -209,6 +220,8 @@ fn start() -> Option<Rig> {
         crate::sessions::SessionTuning::default(),
     );
     block_on(b.wait_for_sessions()).expect("the live shell server starts");
+    // The world's card sent to the main checkout and never claimed would hold its lane.
+    block_on(b.task_release(6)).unwrap();
     Some(Rig {
         b,
         server,

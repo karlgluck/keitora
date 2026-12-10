@@ -140,6 +140,10 @@ fn info(path: &str, unit: Unit) -> Metric {
 /// The plan's budgets (first frame, memory with surfaces loaded, idle CPU without
 /// pulses, the UI's share of a keystroke).
 const FIRST_FRAME_BUDGET_MS: f64 = 300.0;
+/// The scale-home rail view's first frame, now that the rail shows before activity is read.
+const SCALE_HOME_RAIL_FIRST_FRAME_BUDGET_MS: f64 = 500.0;
+/// The scale-home focus view's first frame relative to the live backend opening.
+const SCALE_HOME_FOCUS_FIRST_FRAME_AFTER_LIVE_OPEN_BUDGET_MS: f64 = 150.0;
 const MEMORY_BUDGET_MIB: f64 = 60.0;
 const IDLE_CPU_BUDGET_PCT: f64 = 1.0;
 const KEYSTROKE_UI_BUDGET_MS: f64 = 3.0;
@@ -1108,7 +1112,7 @@ pub const SCALE_HOME_SUITES: [&str; 4] = [
 pub const SCALE_HOME_RESUME: &str = "scale-home-resume";
 
 /// The startup phases a run on a home stamps (Windows only), reported for information.
-pub const SCALE_HOME_PHASES: [&str; 26] = [
+pub const SCALE_HOME_PHASES: [&str; 28] = [
     "home_open",
     "live_open",
     "status_publisher_open_start",
@@ -1135,12 +1139,51 @@ pub const SCALE_HOME_PHASES: [&str; 26] = [
     "first_rail_apply",
     "activity_compute_start",
     "activity_compute_done",
+    "first_activity_apply",
+    "discovery_first_pass_done",
 ];
+
+/// A scale-home startup view's first-frame gate: the metric it gates and its budget, and
+/// the first-frame metrics it reports for information.
+struct ScaleHomeStartupGate {
+    view: &'static str,
+    gated: &'static str,
+    budget_ms: f64,
+    info: &'static [&'static str],
+}
+
+/// The rail view gates the first frame itself. The focus view's first frame waits on the
+/// live backend, so it is judged from the moment that backend opened and reported as is.
+const SCALE_HOME_STARTUP_GATES: [ScaleHomeStartupGate; 2] = [
+    ScaleHomeStartupGate {
+        view: "rail",
+        gated: "startup.first_frame_ms",
+        budget_ms: SCALE_HOME_RAIL_FIRST_FRAME_BUDGET_MS,
+        info: &[],
+    },
+    ScaleHomeStartupGate {
+        view: "focus",
+        gated: "startup.first_frame_after_live_open_ms",
+        budget_ms: SCALE_HOME_FOCUS_FIRST_FRAME_AFTER_LIVE_OPEN_BUDGET_MS,
+        info: &["startup.first_frame_ms"],
+    },
+];
+
+/// `view`'s entry in [`SCALE_HOME_STARTUP_GATES`].
+fn scale_home_startup_gate(view: &str) -> &'static ScaleHomeStartupGate {
+    SCALE_HOME_STARTUP_GATES
+        .iter()
+        .find(|g| g.view == view)
+        .unwrap_or_else(|| panic!("no scale-home startup gate for view {view:?}"))
+}
 
 /// The session-start suite's launches (the first cold, four warm).
 const SESSION_LAUNCHES: u64 = 5;
 /// The resume suite's sessions.
 const RESUME_SESSIONS: u64 = 12;
+/// The longest a launch the person asks for may wait for recovery to admit it. Too noisy at
+/// tens of milliseconds for a relative gate, so it is a hard limit instead.
+const RESUME_USER_LAUNCH_BLOCKED_MAX_MS: f64 = 500.0;
 /// The session-start and resume suites' per-run timeouts: real launches on a real server.
 const SESSION_START_TIMEOUT_S: u64 = 300;
 const RESUME_TIMEOUT_S: u64 = 600;
@@ -1158,11 +1201,13 @@ fn scale_home_checks(view: &'static str) -> Vec<Check> {
 
 fn scale_home_startup(name: &'static str, view: &'static str) -> Suite {
     let all = all_groups(SCALE);
-    let mut metrics = vec![
-        m("startup.first_frame_ms", Unit::StartupMs),
+    let gate = scale_home_startup_gate(view);
+    let mut metrics = vec![m(gate.gated, Unit::StartupMs).budget(gate.budget_ms)];
+    metrics.extend(gate.info.iter().map(|p| info(p, Unit::StartupMs)));
+    metrics.extend([
         m("startup.loaded_ms", Unit::StartupMs),
         m("memory_after_load.memory_mib", Unit::Mib).os_optional(),
-    ];
+    ]);
     metrics.extend(
         SCALE_HOME_PHASES
             .iter()
@@ -1269,11 +1314,16 @@ fn session_start_scale_home() -> Suite {
 fn scale_home_resume() -> Suite {
     let n = RESUME_SESSIONS.to_string();
     let metrics = vec![
-        info("resume.all_resumed_ms", Unit::Ms),
-        info("resume.per_lane_ms.p50", Unit::Ms),
+        m("resume.all_resumed_ms", Unit::Ms),
+        m("resume.per_lane_ms.p50", Unit::Ms),
         info("resume.per_lane_ms.p95", Unit::Ms),
         info("resume.user_launch_blocked_ms", Unit::Ms),
+        info("resume.user_launch_ms", Unit::Ms),
+        info("resume.user_pane_running_ms", Unit::Ms),
         info("resume.headroom_wait_ms", Unit::Ms),
+        info("resume.max_overlap", Unit::Count),
+        info("resume.herdr_spawns_per_s", Unit::PerSec),
+        info("resume.final_cap", Unit::Count),
         info("counters.herdr_spawns", Unit::Count),
         info("counters.hist.worker_queue_wait_us.p95", Unit::Count),
     ];
@@ -1282,9 +1332,13 @@ fn scale_home_resume() -> Suite {
         Check::Eq("scenario", json!("home")),
         Check::Eq("resume.sessions", json!(RESUME_SESSIONS)),
         Check::Eq("resume.lanes_started", json!(RESUME_SESSIONS)),
-        Check::Eq("resume.alternates", json!(true)),
+        Check::Eq("resume.paired", json!(true)),
         Check::Eq("resume.failed", json!(0)),
         Check::Eq("resume.suspended", json!(0)),
+        Check::AtMost(
+            "resume.user_launch_blocked_ms",
+            RESUME_USER_LAUNCH_BLOCKED_MAX_MS,
+        ),
     ];
     checks.extend(server_checks());
     Suite::new(
@@ -1303,7 +1357,6 @@ fn scale_home_resume() -> Suite {
         &n,
     ]))
     .opt_in()
-    .never_baselined()
     .timeout(RESUME_TIMEOUT_S)
 }
 
@@ -1350,6 +1403,10 @@ fn loaded(name: &'static str, base: Suite, hops: &[&str]) -> Suite {
         info("process.self.page_faults", Unit::Count).os_optional(),
         info("counters.pane_wakes", Unit::Count),
         info("counters.hist.pump_visible_us.p95", Unit::Count),
+        // Which side of the stream's shared state waits under load: the sender (the UI
+        // thread typing) or the reader (applying what the server sent).
+        info("counters.hist.stream_send_lock_wait_us.p95", Unit::Count),
+        info("counters.hist.stream_reader_lock_wait_us.p95", Unit::Count),
     ]);
     let flagged = value_path!("repeats_flagged");
     let checks = base
@@ -1377,7 +1434,9 @@ pub fn loaded_suites(source: Source, patched_bin: Option<&str>) -> Vec<Suite> {
             .find(|s| s.name == name)
             .unwrap_or_else(|| panic!("no suite {name}"))
     };
-    let ui = ["t0_to_painted", "ui_read_to_presented"];
+    // The harness injector's own wake lateness rides along, so a slow key can be told apart
+    // from a late injector in the same report.
+    let ui = ["t0_to_painted", "ui_read_to_presented", "injector_late"];
     let mut out = vec![
         loaded(LOADED_SUITES[0], find("focus-typing-mock"), &ui),
         loaded(LOADED_SUITES[1], find("focus-typing-scale"), &ui),
@@ -1403,6 +1462,7 @@ pub fn loaded_suites(source: Source, patched_bin: Option<&str>) -> Vec<Suite> {
             &[
                 "t0_to_painted",
                 "ui_read_to_presented",
+                "injector_late",
                 "stdin_to_echo_frame",
             ],
         ));
@@ -2014,8 +2074,19 @@ mod tests {
                 "process.self.page_faults",
                 "counters.pane_wakes",
                 "counters.hist.pump_visible_us.p95",
+                "counters.hist.stream_send_lock_wait_us.p95",
+                "counters.hist.stream_reader_lock_wait_us.p95",
             ] {
                 assert!(s.metrics.iter().any(|m| m.path == p), "{} {p}", s.name);
+            }
+            // The injector's lateness: every percentile, never budgeted.
+            for p in ["p50", "p95", "p99", "max"] {
+                assert_eq!(
+                    metric(s, &hop("injector_late", p)).budget,
+                    None,
+                    "{}",
+                    s.name
+                );
             }
             // A flagged repeat is a result under load, not a broken run.
             assert!(
@@ -2324,14 +2395,32 @@ mod tests {
             let s = scale_home(name);
             assert_eq!(&s.args[..4], ["perf", "startup", "--view", view]);
             assert_eq!(s.args[5], all_groups(SCALE));
+            let (first, budget) = if view == "focus" {
+                (
+                    "startup.first_frame_after_live_open_ms",
+                    SCALE_HOME_FOCUS_FIRST_FRAME_AFTER_LIVE_OPEN_BUDGET_MS,
+                )
+            } else {
+                (
+                    "startup.first_frame_ms",
+                    SCALE_HOME_RAIL_FIRST_FRAME_BUDGET_MS,
+                )
+            };
             assert_eq!(
                 gated(&s),
-                vec![
-                    "startup.first_frame_ms",
-                    "startup.loaded_ms",
-                    "memory_after_load.memory_mib"
-                ]
+                vec![first, "startup.loaded_ms", "memory_after_load.memory_mib"]
             );
+            let first_metric = s.metrics.iter().find(|m| m.path == first).unwrap();
+            assert_eq!(first_metric.budget, Some(budget), "{name}");
+            assert_eq!(first_metric.unit, Unit::StartupMs, "{name}");
+            if view == "focus" {
+                assert!(
+                    s.metrics
+                        .iter()
+                        .any(|m| m.path == "startup.first_frame_ms" && !m.gated),
+                    "focus reports the raw first frame"
+                );
+            }
             for p in SCALE_HOME_PHASES {
                 let path = format!("startup.phases.{p}");
                 assert!(
@@ -2401,12 +2490,48 @@ mod tests {
             r.prepare.as_deref().unwrap(),
             ["perf", "resume", "--phase", "seed", "--sessions", "12"]
         );
-        assert!(gated(&r).is_empty(), "resume is information only");
+        assert_eq!(
+            gated(&r),
+            vec!["resume.all_resumed_ms", "resume.per_lane_ms.p50"]
+        );
+        // Pairing is checked; the alternating check is gone; overlap is reported, not checked.
+        let checked: Vec<String> = r.checks.iter().map(|c| format!("{c:?}")).collect();
+        assert!(
+            checked.iter().any(|c| c.contains("resume.paired")),
+            "{checked:?}"
+        );
+        assert!(
+            checked.iter().all(|c| !c.contains("alternates")),
+            "{checked:?}"
+        );
+        assert!(
+            checked.iter().all(|c| !c.contains("max_overlap")),
+            "{checked:?}"
+        );
+        for path in [
+            "resume.paired",
+            "resume.max_overlap",
+            "resume.user_launch_ms",
+            "resume.herdr_spawns_per_s",
+            "resume.final_cap",
+        ] {
+            let in_metrics = r.metrics.iter().any(|m| m.path == path);
+            assert_eq!(in_metrics, path != "resume.paired", "{path}");
+        }
+        assert!(r.metrics.iter().all(|m| !m.path.contains("alternates")));
+        assert_eq!(metric(&r, "resume.herdr_spawns_per_s").unit, Unit::PerSec);
+        assert_eq!(metric(&r, "resume.final_cap").unit, Unit::Count);
+        // Opt-in, baselined, gated on the run's total and its per-lane median.
+        assert!(r.opt_in && r.baselined);
+        assert_eq!(
+            gated(&r),
+            vec!["resume.all_resumed_ms", "resume.per_lane_ms.p50"]
+        );
         assert!(r.timeout_s.unwrap() > ss.timeout_s.unwrap());
         let resumed = json!({
             "run": "resume", "scenario": "home", "ok": true,
-            "resume": {"sessions": 12, "lanes_started": 12, "alternates": true,
-                       "failed": 0, "suspended": 0},
+            "resume": {"sessions": 12, "lanes_started": 12, "paired": true,
+                       "failed": 0, "suspended": 0, "user_launch_blocked_ms": 71.0},
             "home_server_stop": {"pid_gone": true, "job_empty": true},
         });
         assert!(
@@ -2414,10 +2539,16 @@ mod tests {
             "{:?}",
             r.failures(&resumed)
         );
+        let mut blocked = resumed.clone();
+        blocked["resume"]["user_launch_blocked_ms"] = json!(600.0);
+        assert!(
+            !r.failures(&blocked).is_empty(),
+            "a launch kept waiting past the limit fails the run"
+        );
         let suspended = json!({
             "run": "resume", "scenario": "home", "ok": true,
-            "resume": {"sessions": 12, "lanes_started": 12, "alternates": true,
-                       "failed": 0, "suspended": 1},
+            "resume": {"sessions": 12, "lanes_started": 12, "paired": true,
+                       "failed": 0, "suspended": 1, "user_launch_blocked_ms": 71.0},
             "home_server_stop": {"pid_gone": true, "job_empty": true},
         });
         assert!(!r.failures(&suspended).is_empty());

@@ -9,7 +9,7 @@ use crate::focus::View;
 
 impl Rig {
     pub(super) fn view(&self, cx: &mut TestAppContext) -> View {
-        cx.read(|cx| self.shell.read(cx).view())
+        cx.read(|cx| self.shell.read(cx).view(cx))
     }
 
     fn opened_diff(&self, cx: &mut TestAppContext) -> Option<(String, String)> {
@@ -97,19 +97,40 @@ fn ctrl_n_from_the_rail_goes_through_the_shell(cx: &mut TestAppContext) {
     assert_eq!(r.visible_lane(cx).as_deref(), Some("my-game/bravo"));
 }
 
-/// Ctrl+Right/Left switch to the next/previous project in registry order, wrapping.
+/// Ctrl+PageDown/PageUp switch to the next/previous project in registry order, wrapping.
 #[gpui::test]
 fn project_chords_switch_in_registry_order(cx: &mut TestAppContext) {
     let r = open(cx, "normal");
     r.mock.clear_log();
-    r.press(cx, &chord("right"));
+    r.press(cx, &chord("pagedown"));
     r.settle(cx);
     assert_eq!(r.switches(), ["shared-tools"]);
     r.mock.clear_log();
-    r.press(cx, &chord("left"));
-    r.press(cx, &chord("left"));
+    r.press(cx, &chord("pageup"));
+    r.press(cx, &chord("pageup"));
     r.settle(cx);
     assert_eq!(r.switches(), ["my-game", "other-proj"]);
+}
+
+/// Ctrl+Left/Right over a focused pane are the terminal's (word jump): no project switch,
+/// and the pane gets the keys.
+#[gpui::test]
+fn ctrl_left_right_reach_the_pane_not_the_project_cycle(cx: &mut TestAppContext) {
+    let r = open(cx, "normal");
+    r.mock.clear_log();
+    let from = r.n_calls(MAIN);
+    r.press(cx, "ctrl-left");
+    r.press(cx, "ctrl-right");
+    r.settle(cx);
+    assert!(r.switches().is_empty(), "{:?}", r.switches());
+    let sent = r.calls_since(MAIN, from);
+    assert_eq!(
+        sent.iter()
+            .filter(|c| matches!(c, MockCall::Input(_) | MockCall::Bytes(_)))
+            .count(),
+        2,
+        "{sent:?}"
+    );
 }
 
 /// Ctrl+Shift+D opens the selected lane's diff; again does nothing; not in the board.
@@ -137,13 +158,13 @@ fn ctrl_shift_d_opens_the_selected_worktrees_diff(cx: &mut TestAppContext) {
 fn nothing_acts_mid_switch(cx: &mut TestAppContext) {
     let r = open(cx, "normal");
     r.mock.set_cold_ticks(2);
-    r.press(cx, &chord("right"));
+    r.press(cx, &chord("pagedown"));
     assert!(!r.mock.active_ready());
     r.mock.clear_log();
     r.press(cx, &chord("shift-d"));
     r.press(cx, &chord("down"));
     r.press(cx, &chord("1"));
-    r.press(cx, &chord("right"));
+    r.press(cx, &chord("pagedown"));
     assert_eq!(r.opened_diff(cx), None);
     assert!(r.actions().is_empty(), "{:?}", r.actions());
 }

@@ -7,6 +7,8 @@
 mod drive;
 mod gate;
 mod hook_log;
+mod registry;
+mod roots;
 mod status;
 mod stop_capture;
 
@@ -15,12 +17,15 @@ use std::io::IsTerminal;
 
 use clap::{Parser, Subcommand};
 use keitora_tasks::{
-    current_worktree, find_legacy_config, migrate_legacy, resolve, user_config_path, BackendError,
-    ClaimOutcome, Config, DispatchLogEntry, DispatchRequest, ListFilter, LocalStore, ProjectConfig,
-    ResolveError, Task, TaskBackend, TaskUpdate, UserConfig, WorktreeSession, PRIORITIES, STATUSES,
+    current_worktree, find_legacy_config, migrate_legacy, resolve, BackendError, ClaimOutcome,
+    Config, DispatchLogEntry, DispatchRequest, HookEvent, HookReply, ListFilter, LocalStore,
+    PathRoots, ProjectConfig, ResolveError, Task, TaskBackend, TaskUpdate, UserConfig,
+    WorktreeSession, PENDING, PRIORITIES, STATUSES,
 };
 use serde_json::json;
 
+#[cfg(test)]
+mod hook_command_tests;
 mod hook_payload;
 
 #[derive(Parser)]
@@ -167,12 +172,37 @@ enum TaskCmd {
     Claim { id: i64 },
     /// Release a claim
     Unclaim { id: i64 },
-    /// Mark a task done
-    Done { id: i64 },
+    /// Mark a task done: a human's step, after review. An agent finishes with `review`
+    Done {
+        id: i64,
+        /// Mark it done from inside an agent session anyway
+        #[arg(long)]
+        force: bool,
+    },
+    /// Hand a finished task over for review; it stays in this worktree's lane until a
+    /// human marks it done. Records the current git branch if the task has none
+    Review {
+        id: i64,
+        /// The pull request with the work, shown on the board card
+        #[arg(long = "pr")]
+        pr: Option<String>,
+    },
     /// Mark a task cancelled
     Cancel { id: i64 },
-    /// Punt a task to the backlog
+    /// Punt a task to the backlog (hidden from the board and from dispatch)
     Backlog { id: i64 },
+    /// Move a task to Ready: out of its worktree's lane while it waits on a next step,
+    /// remembering the worktree so dispatching it again resumes there
+    Ready {
+        id: i64,
+        /// What it waits on: planning, implementation, merge, ci_playtest,
+        /// editor_playtest, quiet_machine or unblocking
+        #[arg(long)]
+        pending: Option<String>,
+    },
+    /// Bring a backlog, done or cancelled task back to open, unassigned
+    #[command(visible_alias = "unbacklog")]
+    Reopen { id: i64 },
     /// Update task fields
     Update {
         id: i64,
@@ -186,8 +216,15 @@ enum TaskCmd {
         status: Option<String>,
         #[arg(long)]
         branch: Option<String>,
+        /// The task's pull request ("" clears it)
         #[arg(long = "pr")]
         pr: Option<String>,
+        /// What the task waits on (see `task ready`; "" clears it)
+        #[arg(long)]
+        pending: Option<String>,
+        /// Replace the tags (comma-separated; "" clears them)
+        #[arg(long = "tags")]
+        tags: Option<String>,
     },
     /// Search tasks by title/description
     Find { term: String },
@@ -205,14 +242,17 @@ enum TaskCmd {
     /// Permanently delete a task.
     #[command(visible_alias = "rm")]
     Delete { id: i64 },
-    /// Ask the running Keitora app to send a task to a worktree's idle session now, as
-    /// a board drag would. A busy, waiting or offline session is refused (queue work on
-    /// the board instead). Needs the app running, with this project registered in it.
+    /// Ask the running Keitora app to dispatch a task, as a board drop would: the task
+    /// is assigned to the worktree's lane at once and sent when that session is idle
+    /// and the card is at the front of the lane (until then it is pending there).
+    /// Without --worktree the app picks one from the dispatch pool: an idle session
+    /// first, else the shortest queue. Needs the app running, with this project
+    /// registered in it.
     Dispatch {
         id: i64,
-        /// The worktree to dispatch onto
+        /// The worktree to dispatch onto (default: auto-pick from the dispatch pool)
         #[arg(long)]
-        worktree: String,
+        worktree: Option<String>,
         /// Wait up to this many seconds for the app's outcome (0: don't wait)
         #[arg(long, default_value_t = 0)]
         wait: u64,
@@ -262,6 +302,8 @@ fn status_label(s: &str) -> String {
     let c = match s {
         "open" => "\x1b[37mopen\x1b[0m",
         "active" => "\x1b[32mactive\x1b[0m",
+        "review" => "\x1b[33mreview\x1b[0m",
+        "ready" => "\x1b[36mready\x1b[0m",
         "backlog" => "\x1b[35mbacklog\x1b[0m",
         "done" => "\x1b[90mdone\x1b[0m",
         "cancelled" => "\x1b[90mcancelled\x1b[0m",
@@ -305,6 +347,17 @@ async fn print_task_row(backend: &dyn TaskBackend, t: &Task) -> Result<(), Box<d
     Ok(())
 }
 
+/// Split a comma-separated `--tags` value: trimmed, empties and repeats dropped.
+fn parse_tags(raw: &str) -> Vec<String> {
+    let mut tags: Vec<String> = Vec::new();
+    for t in raw.split(',').map(str::trim).filter(|t| !t.is_empty()) {
+        if !tags.iter().any(|x| x == t) {
+            tags.push(t.to_string());
+        }
+    }
+    tags
+}
+
 fn validate(value: &str, allowed: &[&str], label: &str) -> Result<(), Box<dyn Error>> {
     if allowed.contains(&value) {
         Ok(())
@@ -328,6 +381,7 @@ fn cli_actor() -> String {
 async fn main() {
     // The CLI serves the user's live Keitora, also when a test run built it.
     keitora_tasks::allow_live_paths();
+    set_spawn_path();
     if let Err(e) = run().await {
         // An empty message means the verb already printed its result on stdout.
         let msg = e.to_string();
@@ -338,8 +392,26 @@ async fn main() {
     }
 }
 
+/// On unix, the `PATH` `git` and `gh` run with: Homebrew's folders, `/usr/local/bin` and
+/// `~/.local/bin` ahead of the inherited one, so an LFS checkout finds `git-lfs` however
+/// the CLI was started. Asks no login shell.
+fn set_spawn_path() {
+    #[cfg(unix)]
+    {
+        let home = std::env::var_os("HOME").filter(|h| !h.is_empty());
+        let inherited = std::env::var_os("PATH");
+        let inherited = inherited.as_ref().map(|p| p.to_string_lossy());
+        let path = keitora_tasks::prepend_path_dirs(
+            &keitora_tasks::extra_path_dirs(home.as_deref().map(std::path::Path::new)),
+            inherited.as_deref(),
+        );
+        keitora_tasks::set_unix_spawn_path(path.into());
+    }
+}
+
 async fn run() -> Result<(), Box<dyn Error>> {
     let cli = Cli::parse();
+    let roots = roots::from_env();
 
     // The gate is a blocking hook that must exit 0 with no stray output on every path,
     // so it runs before anything here can fail (it resolves the project itself).
@@ -350,13 +422,13 @@ async fn run() -> Result<(), Box<dyn Error>> {
     } = cli.cmd
     {
         if state == "gate" {
-            gate::gate_main(provider.as_deref());
+            gate::gate_main(&roots, provider.as_deref());
         }
     }
 
     // Config subcommands do not need the store; short-circuit before resolve().
     if let Cmd::Config(ref sub) = cli.cmd {
-        return run_config(sub, cli.json);
+        return run_config(&roots, sub, cli.json);
     }
 
     let Cmd::Session {
@@ -365,7 +437,7 @@ async fn run() -> Result<(), Box<dyn Error>> {
         ..
     } = cli.cmd
     else {
-        return run_resolved(cli, None).await;
+        return run_resolved(&roots, cli, None).await;
     };
     let invoked_by_hook = session_invoked_by_hook(&cli.cmd);
 
@@ -378,22 +450,22 @@ async fn run() -> Result<(), Box<dyn Error>> {
                 // A fully idle Stop ends the turn: it also records the turn's reply,
                 // so a driver's `wait` sees it finish.
                 let turn_end = if_fully_idle.then_some(raw);
-                run_resolved(cli, turn_end).await
+                run_resolved(&roots, cli, turn_end).await
             }
             Err(skip) => {
                 if skip.logged() {
-                    hook_log::log(keitora_tasks::HookLogLevel::Warn, &skip.message());
+                    hook_log::log(&roots, keitora_tasks::HookLogLevel::Warn, &skip.message());
                 }
                 Ok(())
             }
         }
     } else {
-        run_resolved(cli, None).await
+        run_resolved(&roots, cli, None).await
     };
     // `--stdin-payload` never fails the hook (an agent must not break on Keitora's
     // account).
     finish_session(result, stdin_payload, invoked_by_hook, |m| {
-        hook_log::log(keitora_tasks::HookLogLevel::Error, m)
+        hook_log::log(&roots, keitora_tasks::HookLogLevel::Error, m)
     })
 }
 
@@ -455,11 +527,21 @@ fn enter_payload_dir(if_fully_idle: bool) -> Result<Vec<u8>, hook_payload::Paylo
     }
 }
 
+/// `$KEITORA_PROJECT`: a `keitora.toml`, or a folder with one, that resolution takes over
+/// the registry and the working directory.
+pub(crate) fn project_env() -> Option<String> {
+    std::env::var("KEITORA_PROJECT").ok()
+}
+
 /// Everything after the config short-circuit: resolve the project, open the
 /// stores and run the task or session command. `turn_end` is the payload of a hook
 /// that already read stdin and ends a turn (see [`run_session`]).
-async fn run_resolved(cli: Cli, turn_end: Option<Vec<u8>>) -> Result<(), Box<dyn Error>> {
-    let config = resolve()
+async fn run_resolved(
+    roots: &PathRoots,
+    cli: Cli,
+    turn_end: Option<Vec<u8>>,
+) -> Result<(), Box<dyn Error>> {
+    let config = resolve(roots, project_env().as_deref())
         .map(Config::from_project)
         .map_err(|e| -> Box<dyn Error> {
             match e {
@@ -498,16 +580,18 @@ async fn run_resolved(cli: Cli, turn_end: Option<Vec<u8>>) -> Result<(), Box<dyn
             )
         }
         Cmd::Task(task) => task,
-        Cmd::Status { worktree } => return run_status(&config, worktree.as_deref(), cli.json),
+        Cmd::Status { worktree } => {
+            return run_status(roots, &config, worktree.as_deref(), cli.json)
+        }
         other => {
             let verb = other.into_verb().ok_or("not a driver verb")?;
-            return run_drive(&config, verb, cli.json);
+            return run_drive(roots, &config, verb, cli.json);
         }
     };
 
     let backend = keitora_tasks::open_backend(config.project_config())?;
     let local = LocalStore::open(&config.db_path)?;
-    run_task(task, backend.as_ref(), &local, &config, cli.json).await
+    run_task(roots, task, backend.as_ref(), &local, &config, cli.json).await
 }
 
 /// How `keitora session` records the turn's reply, if at all.
@@ -592,61 +676,106 @@ fn record_session(
         _ if cap.payload_session => hook_payload::payload_session_id(&stdin()),
         _ => None,
     };
-    if let Some(payload) = payload {
-        // Reply first, state second: whoever sees `idle` already sees the turn.
-        // Exactly one turn per call, whatever the payload holds; a Stop repeated for
-        // the same turn id is not a second turn.
+    // Exactly one turn per call, whatever the payload holds; a Stop repeated for the
+    // same turn id is not a second turn. The recorder writes the reply before the
+    // state, so whoever sees `idle` already sees the turn.
+    let reply = payload.map(|payload| {
         let message = stop_capture::capture_message(cap.failed, &payload);
         let turn_id = cap
             .stdin
             .then(|| stop_capture::payload_turn_id(&payload))
             .flatten();
-        local.session_reply_record_for_turn(
-            me,
-            &message,
-            turn_id.as_deref(),
-            session_id.as_deref(),
-        )?;
-    }
-    let current = local.active_task_id(me).ok().flatten();
-    local.session_upsert_with_id(me, state, current, None, session_id.as_deref())?;
+        (message, turn_id)
+    });
+    let event = HookEvent {
+        state,
+        session_id: session_id.as_deref(),
+        reply: reply.as_ref().map(|(message, turn_id)| HookReply {
+            message,
+            turn_id: turn_id.as_deref(),
+        }),
+    };
+    local.record_hook_event(me, &event)?;
     Ok(capture || cap.payload_session)
 }
 
-/// Run a driver verb against the project's local store and print its result. A
-/// non-zero outcome (timeout, refusal) exits with its code after printing.
-fn run_drive(config: &Config, verb: drive::Verb, json: bool) -> Result<(), Box<dyn Error>> {
-    let local = LocalStore::open(&config.db_path).map_err(drive::store_err)?;
-    let worktree_path = |w: &str| {
-        config
-            .worktree_path(w)
-            .unwrap_or_else(|_| config.main_worktree_path().join(w))
+/// Run a driver verb and print its result. A worktree named `proj/wt` runs the verb in
+/// that registered project, with the caller as `own/me`; `release --all`, `prompts` and
+/// `drives` also cover the caller's drives held in other projects. A non-zero outcome
+/// (timeout, refusal) exits with its code after printing.
+fn run_drive(
+    roots: &PathRoots,
+    config: &Config,
+    mut verb: drive::Verb,
+    json: bool,
+) -> Result<(), Box<dyn Error>> {
+    let me = cli_actor();
+    drive::require_me(&me)?;
+    let user = UserConfig::load_from(&roots.registry_path()).ok();
+    let own = user
+        .as_ref()
+        .and_then(|u| registry::key_of(u, &config.project_config().root));
+    let out = match drive::localize(&mut verb, own.as_deref())? {
+        Some(target) => {
+            let (Some(user), Some(own)) = (&user, &own) else {
+                return Err(Box::new(drive::ExitError::new(
+                    6,
+                    "this project isn't registered with Keitora, so it can't drive another \
+                     project's worktrees — add it in the app first",
+                )));
+            };
+            let Some(there) = registry::project_in(roots, user, &target) else {
+                return Err(Box::new(drive::ExitError::new(
+                    6,
+                    format!(
+                        "unknown project \"{target}\" — run `keitora config projects` to see \
+                         registered names"
+                    ),
+                )));
+            };
+            let me = keitora_tasks::qualify_worktree(own, &me);
+            drive_in(roots, &there, Some(target), me, Some(user), verb)?
+        }
+        None if drive::spans_projects(&verb) => {
+            let key = drive::list_key(&verb);
+            let mut outs = vec![drive_in(
+                roots,
+                config,
+                own.clone(),
+                me.clone(),
+                user.as_ref(),
+                verb.clone(),
+            )?];
+            if let (Some(user), Some(own)) = (&user, &own) {
+                let mine = keitora_tasks::qualify_worktree(own, &me);
+                let ours = |driver: &str| match verb {
+                    drive::Verb::Drives => keitora_tasks::split_qualified(driver)
+                        .is_some_and(|(p, _)| p == own.as_str()),
+                    _ => driver == mine,
+                };
+                let mut projects: Vec<String> = registry::drives_elsewhere(roots, user, own)
+                    .into_iter()
+                    .filter(|(_, d)| ours(&d.driver))
+                    .map(|(p, _)| p)
+                    .collect();
+                projects.dedup();
+                for p in projects {
+                    if let Some(there) = registry::project_in(roots, user, &p) {
+                        outs.push(drive_in(
+                            roots,
+                            &there,
+                            Some(p),
+                            mine.clone(),
+                            Some(user),
+                            verb.clone(),
+                        )?);
+                    }
+                }
+            }
+            drive::combine(key, outs)
+        }
+        None => drive_in(roots, config, own, me, user.as_ref(), verb)?,
     };
-    let registered = || require_registered(config);
-    let read_stdin = |cap: usize| -> std::io::Result<Vec<u8>> {
-        use std::io::Read as _;
-        let mut buf = Vec::new();
-        std::io::stdin().take(cap as u64).read_to_end(&mut buf)?;
-        Ok(buf)
-    };
-    let worktree_cli = |w: &str| {
-        let user = keitora_tasks::UserConfig::load().ok()?;
-        let entry = config.project_config().worktree_entry(w);
-        Some(keitora_tasks::resolve_cli(entry.as_ref(), &user))
-    };
-    let ctx = drive::Ctx {
-        local: &local,
-        me: cli_actor(),
-        worktrees: config.worktrees.clone(),
-        worktree_path: &worktree_path,
-        worktree_cli: &worktree_cli,
-        registered: &registered,
-        clock: &gate::RealClock,
-        stdin: &read_stdin,
-        project: config.project_config().project.name.clone(),
-        status_db: Some(keitora_tasks::status_db_path()),
-    };
-    let out = drive::run(&ctx, verb)?;
     println!("{}", out.render(json));
     if out.code != 0 {
         return Err(Box::new(drive::ExitError::new(out.code, "")));
@@ -654,15 +783,60 @@ fn run_drive(config: &Config, verb: drive::Verb, json: bool) -> Result<(), Box<d
     Ok(())
 }
 
-/// `keitora status`: read-only over the project's task DB and the app's `status.db`.
-fn run_status(config: &Config, worktree: Option<&str>, json: bool) -> Result<(), Box<dyn Error>> {
-    let local = LocalStore::open_read_only(&config.db_path).map_err(drive::store_err)?;
-    let worktree_cli = |w: &str| {
-        let user = keitora_tasks::UserConfig::load().ok()?;
-        let entry = config.project_config().worktree_entry(w);
-        Some(keitora_tasks::resolve_cli(entry.as_ref(), &user))
+/// Run `verb` against `config`'s project (registry name `key`) as the caller `me`.
+fn drive_in(
+    roots: &PathRoots,
+    config: &Config,
+    key: Option<String>,
+    me: String,
+    user: Option<&UserConfig>,
+    verb: drive::Verb,
+) -> Result<drive::Output, drive::ExitError> {
+    let local = LocalStore::open(&config.db_path).map_err(drive::store_err)?;
+    let worktree_path = |w: &str| {
+        config
+            .worktree_path(w)
+            .unwrap_or_else(|_| config.main_worktree_path().join(w))
     };
-    let status_db = keitora_tasks::status_db_path();
+    let registered = || require_registered(roots, config);
+    let read_stdin = |cap: usize| -> std::io::Result<Vec<u8>> {
+        use std::io::Read as _;
+        let mut buf = Vec::new();
+        std::io::stdin().take(cap as u64).read_to_end(&mut buf)?;
+        Ok(buf)
+    };
+    let worktree_cli = |w: &str| worktree_cli(roots, config, w);
+    let elsewhere = || match (user, &key) {
+        (Some(u), Some(k)) => registry::drives_elsewhere(roots, u, k),
+        _ => Vec::new(),
+    };
+    let ctx = drive::Ctx {
+        local: &local,
+        me,
+        worktrees: config.worktrees.clone(),
+        worktree_path: &worktree_path,
+        worktree_cli: &worktree_cli,
+        registered: &registered,
+        clock: &gate::RealClock,
+        stdin: &read_stdin,
+        project: config.project_config().project.name.clone(),
+        status_db: Some(roots.status_db()),
+        key: key.clone(),
+        elsewhere: &elsewhere,
+    };
+    drive::run(&ctx, verb)
+}
+
+/// `keitora status`: read-only over the project's task DB and the app's `status.db`.
+fn run_status(
+    roots: &PathRoots,
+    config: &Config,
+    worktree: Option<&str>,
+    json: bool,
+) -> Result<(), Box<dyn Error>> {
+    let local = LocalStore::open_read_only(&config.db_path).map_err(drive::store_err)?;
+    let worktree_cli = |w: &str| worktree_cli(roots, config, w);
+    let status_db = roots.status_db();
     let input = status::StatusInput {
         local: &local,
         project: config.project_config().project.name.clone(),
@@ -676,11 +850,19 @@ fn run_status(config: &Config, worktree: Option<&str>, json: bool) -> Result<(),
     Ok(())
 }
 
+/// The agent CLI worktree `w` of `config`'s project runs, by the registry under `roots`;
+/// `None` when the registry can't be read.
+fn worktree_cli(roots: &PathRoots, config: &Config, w: &str) -> Option<keitora_tasks::CliKind> {
+    let user = UserConfig::load_from(&roots.registry_path()).ok()?;
+    let entry = config.project_config().worktree_entry(w);
+    Some(keitora_tasks::resolve_cli(entry.as_ref(), &user))
+}
+
 /// The app only reads requests from the DBs of projects in its registry; anywhere
 /// else a request would sit unread until it expired.
-fn require_registered(config: &Config) -> Result<(), String> {
+fn require_registered(roots: &PathRoots, config: &Config) -> Result<(), String> {
     let root = &config.project_config().root;
-    let registry = UserConfig::load().map_err(|e| e.to_string())?;
+    let registry = UserConfig::load_from(&roots.registry_path()).map_err(|e| e.to_string())?;
     if registry.project_ref_by_root(root).is_none() {
         return Err(unregistered_message(root));
     }
@@ -706,6 +888,7 @@ fn check_session_flags(
 /// Dispatch the `keitora task …` subcommands. Split from `run` so the top-level
 /// `Cmd` stays a flat task/session/config tree.
 async fn run_task(
+    roots: &PathRoots,
     task: TaskCmd,
     backend: &dyn TaskBackend,
     local: &LocalStore,
@@ -741,14 +924,7 @@ async fn run_task(
             tags,
         } => {
             validate(&priority, &PRIORITIES, "priority")?;
-            let tag_vec: Vec<String> = tags
-                .map(|s| {
-                    s.split(',')
-                        .map(|x| x.trim().to_string())
-                        .filter(|x| !x.is_empty())
-                        .collect()
-                })
-                .unwrap_or_default();
+            let tag_vec = tags.as_deref().map(parse_tags).unwrap_or_default();
             let task = backend
                 .create(
                     &me,
@@ -800,6 +976,12 @@ async fn run_task(
                 }
                 if let Some(p) = &t.pr_url {
                     println!("  PR: {p}");
+                }
+                if let Some(p) = &t.pending {
+                    println!("  Pending: {p}");
+                }
+                if let Some(w) = &t.last_worktree {
+                    println!("  Last worktree: @{w}");
                 }
                 if !twd.blocked_by.is_empty() {
                     let ids = twd
@@ -853,7 +1035,11 @@ async fn run_task(
             backend.unclaim(id, &me).await?;
             emit_ok(json, &format!("  Released task #{id}"))?;
         }
-        TaskCmd::Done { id } => {
+        TaskCmd::Done { id, force } => {
+            let agent = keitora_tasks::in_agent_session(|k| std::env::var(k).ok());
+            if done_refused(force, fork_dispatch_workflow(roots), agent) {
+                return Err(agent_done_refusal(id).into());
+            }
             let outcome = backend.set_done(id, &me).await?;
             if json {
                 println!(
@@ -875,6 +1061,19 @@ async fn run_task(
                 }
             }
         }
+        TaskCmd::Review { id, pr } => {
+            let mut task = backend.set_review(id, &me).await?;
+            let upd = review_update(task.branch.as_deref(), current_branch().as_deref(), pr);
+            if !upd.is_empty() {
+                backend.update(id, &me, &upd).await?;
+                task = backend.require(id).await?;
+            }
+            emit_task_msg(
+                json,
+                &task,
+                &format!("  Task #{id} is ready for review; a human marks it done"),
+            )?;
+        }
         TaskCmd::Cancel { id } => {
             backend.cancel(id, &me).await?;
             emit_ok(json, &format!("  Cancelled task #{id}"))?;
@@ -882,6 +1081,17 @@ async fn run_task(
         TaskCmd::Backlog { id } => {
             backend.backlog(id, &me).await?;
             emit_ok(json, &format!("  Moved task #{id} to backlog"))?;
+        }
+        TaskCmd::Ready { id, pending } => {
+            if let Some(p) = pending.as_deref().filter(|p| !p.is_empty()) {
+                validate(p, &PENDING, "pending")?;
+            }
+            backend.ready(id, &me, pending.as_deref()).await?;
+            emit_ok(json, &format!("  Moved task #{id} to Ready"))?;
+        }
+        TaskCmd::Reopen { id } => {
+            let task = backend.reopen(id, &me).await?;
+            emit_task_msg(json, &task, &format!("  Reopened task #{id}"))?;
         }
 
         TaskCmd::Update {
@@ -892,6 +1102,8 @@ async fn run_task(
             status,
             branch,
             pr,
+            pending,
+            tags,
         } => {
             if let Some(p) = &priority {
                 validate(p, &PRIORITIES, "priority")?;
@@ -906,6 +1118,8 @@ async fn run_task(
                 status,
                 branch,
                 pr_url: pr,
+                pending,
+                tags: tags.as_deref().map(parse_tags),
             };
             backend.update(id, &me, &upd).await?;
             emit_ok(json, &format!("  Updated task #{id}"))?;
@@ -933,8 +1147,8 @@ async fn run_task(
             };
             let tasks = backend.list(&filter).await?;
 
-            // Columns: open, each worktree, [backlog], done.
-            let mut order: Vec<String> = vec!["open".into()];
+            // Columns: open, ready, each worktree, [backlog], done.
+            let mut order: Vec<String> = vec!["open".into(), "ready".into()];
             order.extend(config.worktrees.iter().cloned());
             if backlog {
                 order.push("backlog".into());
@@ -950,6 +1164,8 @@ async fn run_task(
                 let t = twd.task;
                 let col = if t.status == "done" || t.status == "cancelled" {
                     "done".to_string()
+                } else if t.status == "ready" {
+                    "ready".to_string()
                 } else if t.status == "backlog" {
                     if backlog {
                         "backlog".to_string()
@@ -973,7 +1189,7 @@ async fn run_task(
             } else {
                 for col in &order {
                     let list = &columns[col];
-                    if col == "done" && list.is_empty() {
+                    if (col == "done" || col == "ready") && list.is_empty() {
                         continue;
                     }
                     println!("\n  \x1b[1m{}\x1b[0m ({})", col.to_uppercase(), list.len());
@@ -1052,12 +1268,13 @@ async fn run_task(
             until_claimed,
         } => {
             cmd_task_dispatch(
+                roots,
                 backend,
                 local,
                 config,
                 &me,
                 id,
-                &worktree,
+                worktree.as_deref(),
                 wait,
                 until_claimed,
                 json,
@@ -1069,6 +1286,7 @@ async fn run_task(
             interval_ms,
         } => {
             cmd_task_watch(
+                roots,
                 backend,
                 local,
                 config,
@@ -1088,17 +1306,20 @@ async fn run_task(
 /// `keitora task dispatch`: write a dispatch request into the project's `tasks.db`
 /// for the running app to execute through its own dispatch path (the CLI never types
 /// into a pane itself, so it can't race the app's writer). The request is a
-/// short-lived "send it now" message, not a queue entry: the app sends the task to an
-/// idle session or refuses it. Checks what it can up front (the project is registered
-/// with the app, the worktree name, the task), then optionally waits for the outcome.
+/// short-lived message, not a queue entry: the app assigns the task to the lane (the
+/// lane is the queue) and sends it if the lane is free, or refuses it. `worktree:
+/// None` asks the app to auto-pick from the dispatch pool. Checks what it can up front
+/// (the project is registered with the app, the worktree name and pool, the task),
+/// then optionally waits for the outcome.
 #[allow(clippy::too_many_arguments)]
 async fn cmd_task_dispatch(
+    roots: &PathRoots,
     backend: &dyn TaskBackend,
     local: &LocalStore,
     config: &Config,
     me: &str,
     id: i64,
-    worktree: &str,
+    worktree: Option<&str>,
     wait: u64,
     until_claimed: bool,
     json: bool,
@@ -1106,23 +1327,45 @@ async fn cmd_task_dispatch(
     if until_claimed && wait == 0 {
         return Err("--until-claimed needs --wait <secs> to bound how long it waits".into());
     }
-    require_registered(config)?;
-    if !config.worktrees.is_empty() && !config.worktrees.iter().any(|w| w == worktree) {
-        return Err(format!(
-            "unknown worktree \"{worktree}\" — must be one of: {}",
-            config.worktrees.join(", ")
-        )
-        .into());
+    require_registered(roots, config)?;
+    let workflow = fork_dispatch_workflow(roots);
+    if let Some(worktree) = worktree {
+        if !config.worktrees.is_empty() && !config.worktrees.iter().any(|w| w == worktree) {
+            return Err(format!(
+                "unknown worktree \"{worktree}\" — must be one of: {}",
+                config.worktrees.join(", ")
+            )
+            .into());
+        }
+        if workflow && !config.project_config().in_dispatch_pool(worktree) {
+            return Err(keitora_tasks::dispatch::pool_refusal(worktree).into());
+        }
+    } else if !workflow {
+        return Err(AUTO_PICK_OFF.into());
+    } else if config.project_config().dispatch_pool().is_empty() {
+        return Err(
+            "no worktree is in the dispatch pool; add one in the app's worktree menu \
+             (or pass --worktree)"
+                .into(),
+        );
     }
     let twd = backend
         .get(id)
         .await?
         .ok_or_else(|| format!("task #{id} not found"))?;
-    if let Some(reason) = keitora_tasks::dispatch::task_refusal(&twd, worktree) {
+    // Task-side checks; an auto-pick judges them against no particular lane.
+    let target = worktree.unwrap_or("");
+    let check = if worktree.is_none() && twd.task.status == "open" {
+        // An auto-pick of a card pending on a pool lane retries it there.
+        twd.task.assigned_to.clone().unwrap_or_default()
+    } else {
+        target.to_string()
+    };
+    if let Some(reason) = keitora_tasks::dispatch::task_refusal(&twd, &check) {
         return Err(reason.into());
     }
 
-    let mut req = local.dispatch_request_add(id, worktree, me)?;
+    let mut req = local.dispatch_request_add(id, target, me)?;
     let mut diagnosis: Option<drive::TimeoutDiag> = None;
     // One budget for the whole wait: the app's outcome, then (with --until-claimed)
     // the agent's claim.
@@ -1138,13 +1381,13 @@ async fn cmd_task_dispatch(
         // saying why nobody did.
         if req.status == "pending" {
             let project = config.project_config().project.name.clone();
-            let what = format!("dispatch of #{id} to @{worktree} (request {})", req.id);
+            let what = format!(
+                "dispatch of #{id} to @{} (request {})",
+                worktree.unwrap_or("(auto-pick)"),
+                req.id
+            );
             let d = drive::diagnose_dispatch_timeout(
-                &drive::presence_at(
-                    Some(&keitora_tasks::status_db_path()),
-                    &project,
-                    keitora_tasks::now_ms(),
-                ),
+                &drive::presence_at(Some(&roots.status_db()), &project, keitora_tasks::now_ms()),
                 &project,
                 &what,
             );
@@ -1155,14 +1398,21 @@ async fn cmd_task_dispatch(
         }
     }
 
-    // `applied` means the prompt was typed; --until-claimed waits on until the agent
-    // in that worktree has actually taken the task.
+    // `applied` means the task is on the lane: sent, or pending there until the lane
+    // frees up. --until-claimed waits on until the agent in that worktree has taken it.
+    let worktree = req.worktree.clone();
+    let sent = req.status == "applied"
+        && backend
+            .dispatched_reservations()
+            .await?
+            .iter()
+            .any(|r| r.task_id == id && r.worktree == worktree);
     let mut claim = None;
     if until_claimed && req.status == "applied" {
         let mut progress = ClaimProgress::Waiting;
         loop {
             if let Some(twd) = backend.get(id).await? {
-                progress = claim_progress(&twd.task, worktree);
+                progress = claim_progress(&twd.task, &worktree);
             }
             if progress != ClaimProgress::Waiting || std::time::Instant::now() >= deadline {
                 break;
@@ -1172,35 +1422,43 @@ async fn cmd_task_dispatch(
         claim = Some(progress);
     }
 
+    let shown = if worktree.is_empty() {
+        "(auto)".to_string()
+    } else {
+        worktree.clone()
+    };
     if json {
         let mut v = serde_json::to_value(&req)?;
-        if let (Some(p), Some(obj)) = (&claim, v.as_object_mut()) {
-            obj.insert("claimed".into(), json!(*p == ClaimProgress::Claimed));
+        if let Some(obj) = v.as_object_mut() {
+            if req.status == "applied" {
+                obj.insert("sent".into(), json!(sent));
+            }
+            if let Some(p) = &claim {
+                obj.insert("claimed".into(), json!(*p == ClaimProgress::Claimed));
+            }
         }
         if let (Some(d), Some(obj)) = (&diagnosis, v.as_object_mut()) {
             obj.insert("diagnosis".into(), d.json());
         }
         println!("{}", serde_json::to_string_pretty(&v)?);
     } else {
-        println!("{}", dispatch_request_message(&req, wait > 0));
+        println!("{}", dispatch_request_message(&req, wait > 0, sent));
         if claim == Some(ClaimProgress::Claimed) {
             println!("  Claimed by @{worktree}");
         }
     }
     match req.status.as_str() {
-        "refused" => {
-            Err(format!("dispatch of #{id} to @{worktree} refused: {}", req.reason).into())
-        }
+        "refused" => Err(format!("dispatch of #{id} to @{shown} refused: {}", req.reason).into()),
         "running" => {
-            Err(format!("dispatch of #{id} to @{worktree} still running after {wait}s").into())
+            Err(format!("dispatch of #{id} to @{shown} still running after {wait}s").into())
         }
         _ => match claim {
             Some(ClaimProgress::Waiting) => Err(format!(
-                "dispatch of #{id} to @{worktree} applied, but not claimed within {wait}s"
+                "dispatch of #{id} to @{shown} applied, but not claimed within {wait}s"
             )
             .into()),
             Some(ClaimProgress::Lost(why)) => {
-                Err(format!("dispatch of #{id} to @{worktree} applied, but {why}").into())
+                Err(format!("dispatch of #{id} to @{shown} applied, but {why}").into())
             }
             _ => Ok(()),
         },
@@ -1212,7 +1470,8 @@ async fn cmd_task_dispatch(
 enum ClaimProgress {
     /// Still reserved to the worktree, not yet claimed.
     Waiting,
-    /// The worktree's agent claimed it (it is active there, or already done there).
+    /// The worktree's agent claimed it (it is active there, or already in review or
+    /// done there).
     Claimed,
     /// It went somewhere else; waiting longer won't make it claimed here.
     Lost(String),
@@ -1222,7 +1481,7 @@ enum ClaimProgress {
 fn claim_progress(task: &Task, worktree: &str) -> ClaimProgress {
     let here = task.assigned_to.as_deref() == Some(worktree);
     match (task.status.as_str(), here) {
-        ("active" | "done", true) => ClaimProgress::Claimed,
+        ("active" | "review" | "done", true) => ClaimProgress::Claimed,
         ("open", true) => ClaimProgress::Waiting,
         ("active", false) => ClaimProgress::Lost(format!(
             "it was claimed by @{}",
@@ -1231,6 +1490,64 @@ fn claim_progress(task: &Task, worktree: &str) -> ClaimProgress {
         ("open", false) => ClaimProgress::Lost("it was released".to_string()),
         (status, _) => ClaimProgress::Lost(format!("it is now {status}")),
     }
+}
+
+/// The fields `task review` records with the hand-off: the PR, when given, and the
+/// current git branch when the task has none yet (a detached HEAD has no branch).
+fn review_update(
+    task_branch: Option<&str>,
+    head_branch: Option<&str>,
+    pr: Option<String>,
+) -> TaskUpdate {
+    let branch = match (task_branch, head_branch) {
+        (None, Some(b)) if !b.is_empty() => Some(b.to_string()),
+        _ => None,
+    };
+    TaskUpdate {
+        branch,
+        pr_url: pr.filter(|p| !p.trim().is_empty()),
+        ..TaskUpdate::default()
+    }
+}
+
+/// The branch checked out in the current directory, or `None` (detached, or not a repo).
+fn current_branch() -> Option<String> {
+    let out = std::process::Command::new("git")
+        .args(["branch", "--show-current"])
+        .output()
+        .ok()?;
+    let name = String::from_utf8_lossy(&out.stdout).trim().to_string();
+    (out.status.success() && !name.is_empty()).then_some(name)
+}
+
+/// Whether the fork's dispatch workflow is on (`[fork] dispatch_workflow` in the user
+/// registry; on when unset or unreadable). Off, the CLI behaves as upstream's: agents
+/// may `task done`, and `task dispatch` needs `--worktree` and ignores the pool.
+fn fork_dispatch_workflow(roots: &PathRoots) -> bool {
+    UserConfig::load_from(&roots.registry_path())
+        .map(|u| u.fork.dispatch_workflow())
+        .unwrap_or(true)
+}
+
+/// Pure: whether `task done` is refused: only inside an agent session without
+/// `--force`, and only while the fork's dispatch workflow (its review hand-off) is on.
+fn done_refused(force: bool, workflow: bool, agent: bool) -> bool {
+    !force && workflow && agent
+}
+
+/// Why `task dispatch` without `--worktree` is refused while the fork's dispatch
+/// workflow is off.
+const AUTO_PICK_OFF: &str = "pass --worktree: picking one for you is part of the fork's \
+     dispatch workflow, which is off (`[fork] dispatch_workflow = false`)";
+
+/// Why `task done` refuses inside an agent session: the agent's work goes to review,
+/// and a human marks it done.
+fn agent_done_refusal(id: i64) -> String {
+    format!(
+        "this looks like an agent session, and agents don't mark tasks done: run \
+         `./keitora task review {id}` and stop. A human marks it done after review \
+         (a human running this from an agent session can pass --force)"
+    )
 }
 
 /// The error for a `task dispatch` from a project the app hasn't registered.
@@ -1243,16 +1560,24 @@ fn unregistered_message(root: &std::path::Path) -> String {
 }
 
 /// The human-readable line for a dispatch request's current state. `waited` is
-/// whether the caller waited for the outcome (a bare `pending` is expected otherwise).
-fn dispatch_request_message(req: &DispatchRequest, waited: bool) -> String {
-    let (id, wt) = (req.task_id, &req.worktree);
+/// whether the caller waited for the outcome (a bare `pending` is expected otherwise);
+/// `sent` is whether an applied request's prompt reached the session (else the task
+/// is pending on the lane, and the reason says why).
+fn dispatch_request_message(req: &DispatchRequest, waited: bool, sent: bool) -> String {
+    let id = req.task_id;
+    let wt = if req.worktree.is_empty() {
+        "(auto-pick)"
+    } else {
+        &req.worktree
+    };
     let suffix = if req.reason.is_empty() {
         String::new()
     } else {
         format!(" ({})", req.reason)
     };
     match req.status.as_str() {
-        "applied" => format!("  Dispatched #{id} to @{wt}{suffix}"),
+        "applied" if sent => format!("  Dispatched #{id} to @{wt}{suffix}"),
+        "applied" => format!("  Assigned #{id} to @{wt}{suffix}"),
         "refused" => format!("  Refused #{id} → @{wt}{suffix}"),
         "pending" if !waited => format!(
             "  Requested dispatch of #{id} to @{wt} (request {}); the running Keitora app applies it",
@@ -1411,6 +1736,7 @@ const WATCH_WINDOW: i64 = 100;
 /// (JSON lines with `--json`), until interrupted or stdout closes. Session states are
 /// the app's engine view while it is fresh, else what the hooks last wrote.
 async fn cmd_task_watch(
+    roots: &PathRoots,
     backend: &dyn TaskBackend,
     local: &LocalStore,
     config: &Config,
@@ -1430,7 +1756,7 @@ async fn cmd_task_watch(
             local,
             &config.worktrees,
             &config.project_config().project.name,
-            &keitora_tasks::status_db_path(),
+            &roots.status_db(),
             keitora_tasks::now_ms(),
         )?;
         let events = state.step(
@@ -1454,16 +1780,16 @@ async fn cmd_task_watch(
 
 // ---- config subcommand dispatch ----
 
-fn run_config(sub: &ConfigCmd, json: bool) -> Result<(), Box<dyn Error>> {
+fn run_config(roots: &PathRoots, sub: &ConfigCmd, json: bool) -> Result<(), Box<dyn Error>> {
     match sub {
-        ConfigCmd::Init => cmd_config_init(json),
-        ConfigCmd::Migrate => cmd_config_migrate(json),
-        ConfigCmd::Projects => cmd_config_projects(json),
-        ConfigCmd::Use { name } => cmd_config_use(name, json),
+        ConfigCmd::Init => cmd_config_init(roots, json),
+        ConfigCmd::Migrate => cmd_config_migrate(roots, json),
+        ConfigCmd::Projects => cmd_config_projects(roots, json),
+        ConfigCmd::Use { name } => cmd_config_use(roots, name, json),
     }
 }
 
-fn cmd_config_init(json: bool) -> Result<(), Box<dyn Error>> {
+fn cmd_config_init(roots: &PathRoots, json: bool) -> Result<(), Box<dyn Error>> {
     // 1. Locate project root via git toplevel.
     let project_root = keitora_tasks::git_toplevel().ok_or("not inside a git repository")?;
 
@@ -1490,13 +1816,14 @@ fn cmd_config_init(json: bool) -> Result<(), Box<dyn Error>> {
     //      folder), set active if none is, and only then write the file, so a refusal
     //      leaves nothing behind. A worktree of a registered project is refused: its
     //      project is where `config init` belongs.
-    let registry = keitora_tasks::user_config_path().map_err(|e| e.to_string())?;
+    let registry = roots.registry_path();
     let here = std::fs::canonicalize(&project_root).unwrap_or_else(|_| project_root.clone());
     let (name, set_active) = keitora_tasks::register_checked(
         &registry,
         &name,
         &project_root,
         false,
+        roots,
         |user_cfg, key| {
             let root = &user_cfg.projects[key].path;
             if std::fs::canonicalize(root).unwrap_or_else(|_| root.clone()) != here {
@@ -1535,9 +1862,11 @@ fn cmd_config_init(json: bool) -> Result<(), Box<dyn Error>> {
     Ok(())
 }
 
-fn cmd_config_migrate(json: bool) -> Result<(), Box<dyn Error>> {
+fn cmd_config_migrate(roots: &PathRoots, json: bool) -> Result<(), Box<dyn Error>> {
     // 1. Locate legacy task-config.json.
-    let legacy_path = find_legacy_config().ok_or("no task-config.json found")?;
+    let shared_dir = std::env::var_os("KEITORA_SHARED_DIR").map(std::path::PathBuf::from);
+    let legacy_path =
+        find_legacy_config(shared_dir.as_deref()).ok_or("no task-config.json found")?;
     if !legacy_path.exists() {
         return Err("no task-config.json found".into());
     }
@@ -1546,9 +1875,8 @@ fn cmd_config_migrate(json: bool) -> Result<(), Box<dyn Error>> {
     //    keitora.toml was written, false on the idempotent no-op — so we don't have
     //    to infer it from registry state (which misfires on name collisions or a
     //    stale registry after a manual delete).
-    let registry = user_config_path().map_err(|e| e.to_string())?;
-    let (pc, wrote) =
-        migrate_legacy(&registry, &legacy_path).map_err(|e| format!("migration failed: {e}"))?;
+    let (pc, wrote) = migrate_legacy(&roots.registry_path(), &legacy_path, roots)
+        .map_err(|e| format!("migration failed: {e}"))?;
     let toml_path = pc.root.join("keitora.toml");
     let already_existed = !wrote;
 
@@ -1573,8 +1901,8 @@ fn cmd_config_migrate(json: bool) -> Result<(), Box<dyn Error>> {
     Ok(())
 }
 
-fn cmd_config_projects(json: bool) -> Result<(), Box<dyn Error>> {
-    let user_cfg = UserConfig::load().map_err(|e| e.to_string())?;
+fn cmd_config_projects(roots: &PathRoots, json: bool) -> Result<(), Box<dyn Error>> {
+    let user_cfg = UserConfig::load_from(&roots.registry_path()).map_err(|e| e.to_string())?;
 
     if json {
         let projects: serde_json::Map<String, serde_json::Value> = user_cfg
@@ -1603,8 +1931,8 @@ fn cmd_config_projects(json: bool) -> Result<(), Box<dyn Error>> {
     Ok(())
 }
 
-fn cmd_config_use(name: &str, json: bool) -> Result<(), Box<dyn Error>> {
-    let registry = user_config_path().map_err(|e| e.to_string())?;
+fn cmd_config_use(roots: &PathRoots, name: &str, json: bool) -> Result<(), Box<dyn Error>> {
+    let registry = roots.registry_path();
     UserConfig::try_update_at(&registry, |user_cfg| {
         if !user_cfg.projects.contains_key(name) {
             return Err(format!(
@@ -1649,6 +1977,24 @@ fn emit_task_msg(json: bool, task: &Task, msg: &str) -> Result<(), Box<dyn Error
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn done_is_refused_only_to_agents_while_the_fork_workflow_is_on() {
+        assert!(done_refused(false, true, true));
+        assert!(!done_refused(true, true, true), "--force");
+        assert!(
+            !done_refused(false, false, true),
+            "workflow off: upstream's done"
+        );
+        assert!(!done_refused(false, true, false), "a human");
+    }
+
+    #[test]
+    fn parse_tags_trims_and_drops_empties_and_repeats() {
+        assert_eq!(parse_tags(" ui, backend,,ui ,"), vec!["ui", "backend"]);
+        assert!(parse_tags("").is_empty());
+        assert!(parse_tags(" , ").is_empty());
+    }
 
     // The `config` subcommand wiring is the new surface in this binary; the
     // heavy logic (scaffold defaults, migration) lives in (and is tested by)
@@ -1742,6 +2088,62 @@ mod tests {
             Cmd::Task(TaskCmd::Claim { id }) => assert_eq!(id, 7),
             _ => panic!("expected `task claim`"),
         }
+        assert!(matches!(
+            Cli::try_parse_from(["keitora", "task", "review", "7"])
+                .unwrap()
+                .cmd,
+            Cmd::Task(TaskCmd::Review { id: 7, pr: None })
+        ));
+        match Cli::try_parse_from([
+            "keitora",
+            "task",
+            "review",
+            "7",
+            "--pr",
+            "https://example.com/pr/1",
+        ])
+        .unwrap()
+        .cmd
+        {
+            Cmd::Task(TaskCmd::Review { id, pr }) => {
+                assert_eq!(id, 7);
+                assert_eq!(pr.as_deref(), Some("https://example.com/pr/1"));
+            }
+            _ => panic!("expected `task review --pr`"),
+        }
+        match Cli::try_parse_from([
+            "keitora",
+            "task",
+            "update",
+            "7",
+            "--pr",
+            "https://example.com/pr/2",
+        ])
+        .unwrap()
+        .cmd
+        {
+            Cmd::Task(TaskCmd::Update { pr, .. }) => {
+                assert_eq!(pr.as_deref(), Some("https://example.com/pr/2"));
+            }
+            _ => panic!("expected `task update --pr`"),
+        }
+        // `--url` is left free for other links a task may carry later.
+        assert!(Cli::try_parse_from(["keitora", "task", "update", "7", "--url", "x"]).is_err());
+        assert!(matches!(
+            Cli::try_parse_from(["keitora", "task", "done", "7"])
+                .unwrap()
+                .cmd,
+            Cmd::Task(TaskCmd::Done {
+                id: 7,
+                force: false
+            })
+        ));
+        assert!(matches!(
+            Cli::try_parse_from(["keitora", "task", "done", "7", "--force"])
+                .unwrap()
+                .cmd,
+            Cmd::Task(TaskCmd::Done { id: 7, force: true })
+        ));
         match Cli::try_parse_from(["keitora", "session", "idle"])
             .unwrap()
             .cmd
@@ -1998,6 +2400,93 @@ mod tests {
         assert_eq!(reply(&local).0, 2);
     }
 
+    /// What a hook call leaves in the store, heartbeat aside.
+    fn hook_rows(local: &LocalStore) -> (Option<String>, Option<String>, Option<(i64, String)>) {
+        (
+            local.session_state_get("alpha").unwrap(),
+            local.session_ids().unwrap().get("alpha").cloned(),
+            local
+                .session_reply_get("alpha")
+                .unwrap()
+                .map(|r| (r.turn, r.last_message)),
+        )
+    }
+
+    #[test]
+    fn record_session_equals_recording_the_same_event() {
+        let stop = br#"{"last_assistant_message":"done","session_id":"s-1","turn_id":"t-1"}"#;
+        let failed = SessionCapture {
+            failed: true,
+            ..capture(false, false)
+        };
+        let cases: Vec<(
+            &str,
+            &str,
+            SessionCapture<'static>,
+            &[u8],
+            HookEvent<'static>,
+        )> = vec![
+            (
+                "--stdin",
+                "idle",
+                capture(true, false),
+                stop,
+                HookEvent {
+                    state: "idle",
+                    session_id: Some("s-1"),
+                    reply: Some(HookReply {
+                        message: "done",
+                        turn_id: Some("t-1"),
+                    }),
+                },
+            ),
+            (
+                "--failed",
+                "idle",
+                failed,
+                b"",
+                HookEvent {
+                    state: "idle",
+                    session_id: None,
+                    reply: Some(HookReply {
+                        message: stop_capture::FAILED_MESSAGE,
+                        turn_id: None,
+                    }),
+                },
+            ),
+            (
+                "--payload-session",
+                "busy",
+                capture(false, true),
+                br#"{"session_id":"s-2"}"#,
+                HookEvent {
+                    state: "busy",
+                    session_id: Some("s-2"),
+                    reply: None,
+                },
+            ),
+            (
+                "bare",
+                "busy",
+                capture(false, false),
+                b"",
+                HookEvent {
+                    state: "busy",
+                    session_id: None,
+                    reply: None,
+                },
+            ),
+        ];
+        for (name, state, cap, stdin, event) in cases {
+            let (_a, cli) = temp_local();
+            let (_b, direct) = temp_local();
+            record_session(&cli, "alpha", state, &cap, || stdin.to_vec()).unwrap();
+            direct.record_hook_event("alpha", &event).unwrap();
+            assert_eq!(hook_rows(&cli), hook_rows(&direct), "{name}");
+            assert_eq!(hook_rows(&cli).0.as_deref(), Some(state), "{name}");
+        }
+    }
+
     #[test]
     fn repeated_stop_with_the_same_turn_id_does_not_bump_twice() {
         let (_dir, local) = temp_local();
@@ -2157,8 +2646,8 @@ mod tests {
                 until_claimed,
             }) => {
                 assert_eq!(
-                    (id, worktree.as_str(), wait, until_claimed),
-                    (7, "alpha", 0, false)
+                    (id, worktree.as_deref(), wait, until_claimed),
+                    (7, Some("alpha"), 0, false)
                 );
             }
             _ => panic!("expected `task dispatch`"),
@@ -2191,8 +2680,27 @@ mod tests {
             "--queue"
         ])
         .is_err());
-        // The worktree is required.
-        assert!(Cli::try_parse_from(["keitora", "task", "dispatch", "7"]).is_err());
+        // No worktree: the app auto-picks one from the pool.
+        match Cli::try_parse_from(["keitora", "task", "dispatch", "7"])
+            .unwrap()
+            .cmd
+        {
+            Cmd::Task(TaskCmd::Dispatch { worktree, .. }) => assert_eq!(worktree, None),
+            _ => panic!("expected `task dispatch`"),
+        }
+        // Backlog in and out.
+        assert!(matches!(
+            Cli::try_parse_from(["keitora", "task", "reopen", "7"])
+                .unwrap()
+                .cmd,
+            Cmd::Task(TaskCmd::Reopen { id: 7 })
+        ));
+        assert!(matches!(
+            Cli::try_parse_from(["keitora", "task", "unbacklog", "7"])
+                .unwrap()
+                .cmd,
+            Cmd::Task(TaskCmd::Reopen { id: 7 })
+        ));
 
         match Cli::try_parse_from(["keitora", "task", "watch"])
             .unwrap()
@@ -2467,22 +2975,30 @@ mod tests {
     #[test]
     fn dispatch_request_messages() {
         let mut r = request(3, "alpha", "pending");
-        assert!(dispatch_request_message(&r, false).contains("Requested dispatch of #5 to @alpha"));
+        assert!(dispatch_request_message(&r, false, false)
+            .contains("Requested dispatch of #5 to @alpha"));
         assert_eq!(
-            dispatch_request_message(&r, true),
+            dispatch_request_message(&r, true, false),
             "  Request 3 for #5 → @alpha is pending"
         );
         r.status = "applied".into();
         assert_eq!(
-            dispatch_request_message(&r, true),
+            dispatch_request_message(&r, true, true),
             "  Dispatched #5 to @alpha"
         );
-        r.status = "refused".into();
-        r.reason = "@alpha is busy".into();
+        r.reason = "pending: @alpha is busy".into();
         assert_eq!(
-            dispatch_request_message(&r, true),
-            "  Refused #5 → @alpha (@alpha is busy)"
+            dispatch_request_message(&r, true, false),
+            "  Assigned #5 to @alpha (pending: @alpha is busy)"
         );
+        r.status = "refused".into();
+        r.reason = "@alpha is not in the dispatch pool".into();
+        assert_eq!(
+            dispatch_request_message(&r, true, false),
+            "  Refused #5 → @alpha (@alpha is not in the dispatch pool)"
+        );
+        let auto = request(4, "", "pending");
+        assert!(dispatch_request_message(&auto, false, false).contains("@(auto-pick)"));
     }
 
     #[test]
@@ -2529,9 +3045,33 @@ mod tests {
             tags: vec![],
             branch: None,
             pr_url: None,
+            pending: None,
+            last_worktree: None,
             created_at: "2026-01-01 00:00:00".into(),
             updated_at: "2026-01-01 00:00:00".into(),
         }
+    }
+
+    #[test]
+    fn review_records_the_pr_and_a_missing_branch() {
+        let upd = review_update(
+            None,
+            Some("feat/x"),
+            Some("https://example.com/pr/1".into()),
+        );
+        assert_eq!(upd.branch.as_deref(), Some("feat/x"));
+        assert_eq!(upd.pr_url.as_deref(), Some("https://example.com/pr/1"));
+        // A branch already on the task is kept; a blank --pr and a detached HEAD add nothing.
+        let upd = review_update(Some("feat/old"), Some("feat/x"), Some("  ".into()));
+        assert!(upd.is_empty(), "{upd:?}");
+        assert!(review_update(None, None, None).is_empty());
+    }
+
+    #[test]
+    fn agent_done_refusal_points_at_review() {
+        let msg = agent_done_refusal(7);
+        assert!(msg.contains("./keitora task review 7"), "{msg}");
+        assert!(msg.contains("--force"), "{msg}");
     }
 
     #[test]
@@ -2544,6 +3084,10 @@ mod tests {
         // Claimed here (or already finished here): done.
         assert_eq!(
             claim_progress(&task_in("active", Some("alpha")), "alpha"),
+            ClaimProgress::Claimed
+        );
+        assert_eq!(
+            claim_progress(&task_in("review", Some("alpha")), "alpha"),
             ClaimProgress::Claimed
         );
         assert_eq!(

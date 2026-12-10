@@ -54,9 +54,9 @@ use gpui_kit::{
     anchored, deferred, div, linear_color_stop, linear_gradient, point, px, relative, svg,
     AnyElement, App, Background, BoxShadow, Context, DismissEvent, Div, ElementId, Entity,
     FocusHandle, Focusable, FontWeight, Hsla, IntoElement, MouseButton, Render, Role, SharedString,
-    Stateful, Subscription, Svg, TestSupportExt, TimedTransformation, Transformation, WeakEntity,
-    Window,
+    Stateful, Subscription, Svg, TestSupportExt, TimedTransformation, WeakEntity, Window,
 };
+use keitora_surfaces::providers::cli_title;
 use keitora_surfaces::{BuildProgress, BuildState, CliKind, WorkflowState, WorktreeStatus};
 use keitora_terminal::themes::ThemeKey;
 
@@ -64,17 +64,19 @@ use crate::a11y;
 use crate::assets::pulse::{self, Glow};
 use crate::assets::{icon, MONO_FONT};
 use crate::counters;
-use crate::drag::GroupDrag;
+use crate::drag::{GroupDrag, LaneDrag};
 use crate::ids;
 use crate::marquee::{self, HeldMarquee, MarqueeClock};
 use crate::menu::{fill, OnPick};
+use crate::model::AppModel;
 use crate::motion::{
     self, block_pulses, sprite_motion, PulseClock, BLOCK_GLOW, BLOCK_SHAPE, WORK_DOT,
 };
+use crate::rail::worktree_order::{EMOJI_COLUMNS, EMOJI_PALETTE};
+use crate::rail::{drop_line_bar, OpenTarget, OpenedMenu, RailView};
 use crate::rail::{
     KeyReorder, ReorderCancel, ReorderDown, ReorderDrop, ReorderPickUp, ReorderUp, REORDER_CONTEXT,
 };
-use crate::rail::{OpenTarget, OpenedMenu, RailView};
 use crate::store::{rail_metrics, GroupProps};
 use crate::theme::{hsla, Derived, ProjectPalette, RailTheme};
 use keitora_surfaces::WorktreeStatus as LaneStatus;
@@ -151,15 +153,29 @@ const LANE_GROUP: &str = "rail-lane";
 /// The header and lane action buttons (`.rail-group-act`, `.lane-diff-btn`).
 const ACT_SIZE: f32 = 22.0;
 
-/// The way back to the rail from a group's handlers.
+/// The way back to the rail (its UI) and the App model (its actions) from a group's
+/// handlers.
 #[derive(Clone)]
 struct Hooks {
     rail: WeakEntity<RailView>,
+    model: WeakEntity<AppModel>,
 }
 
 impl Hooks {
     fn run(&self, cx: &mut App, f: impl FnOnce(&mut RailView, &mut Context<RailView>)) {
         let _ = self.rail.update(cx, f);
+    }
+
+    /// A click handler that runs `f` on the App model and stops the click there.
+    fn act(
+        &self,
+        f: impl Fn(&mut AppModel, &mut Context<AppModel>) + 'static,
+    ) -> impl Fn(&gpui_kit::ClickEvent, &mut Window, &mut App) + 'static {
+        let model = self.model.clone();
+        move |_, _, cx| {
+            cx.stop_propagation();
+            let _ = model.update(cx, &f);
+        }
     }
 
     /// A click handler that runs `f` on the rail and stops the click there, so a button
@@ -185,7 +201,11 @@ impl Hooks {
         let Some(rail) = self.rail.upgrade() else {
             return menu;
         };
-        let Some(rows) = rail.read(cx).store().project_menu(key) else {
+        let Some(rows) = self
+            .model
+            .upgrade()
+            .and_then(|m| m.read(cx).store().project_menu(key))
+        else {
             return menu;
         };
         let opened = OpenedMenu::Project {
@@ -201,7 +221,11 @@ impl Hooks {
         let Some(rail) = self.rail.upgrade() else {
             return menu;
         };
-        let Some(rows) = rail.read(cx).store().worktree_menu(key, name) else {
+        let Some(rows) = self
+            .model
+            .upgrade()
+            .and_then(|m| m.read(cx).store().worktree_menu(key, name))
+        else {
             return menu;
         };
         let opened = OpenedMenu::Worktree {
@@ -543,6 +567,12 @@ struct Ctx<'a> {
     /// stops only then, so a frame elsewhere tracks none of them); and the focus ring.
     lane_focus: Option<&'a HashMap<String, LaneFocus>>,
     ring: Hsla,
+    /// The lane whose emoji picker is open, and the picker's focus.
+    picker: Option<(&'a str, &'a FocusHandle)>,
+    /// The lane a dragged lane would take the place of, and whether it lands after it.
+    lane_drop: Option<(&'a str, bool)>,
+    /// Lanes show their emoji and offer to set one.
+    emoji_on: bool,
 }
 
 /// The lane whose title and branch run as a marquee.
@@ -611,6 +641,13 @@ pub struct GroupView {
     header_focused: bool,
     /// The project menu opened from the ⋯ button.
     more_menu: Option<(Entity<PopupMenu>, Subscription)>,
+    /// The lane whose emoji picker is open, and the picker's focus (it takes the keyboard).
+    emoji_picker: Option<(SharedString, FocusHandle)>,
+    /// A picker asked for outside a render (a menu pick): opened, and focused, at the next.
+    picker_request: Option<SharedString>,
+    /// While a lane of this group is dragged: the lane it would take the place of, and
+    /// whether it lands after that lane (dragged down) rather than before.
+    lane_drop: Option<(SharedString, bool)>,
     /// How far the header is pushed down to stay at the top of the rail's view (the
     /// sticky header); `None` while it isn't pinned.
     pin: Option<f32>,
@@ -626,13 +663,14 @@ impl GroupView {
     pub fn new(
         props: GroupProps,
         rail: WeakEntity<RailView>,
+        model: WeakEntity<AppModel>,
         rail_focus: FocusHandle,
         cx: &mut Context<Self>,
     ) -> Self {
         let mut v = GroupView {
             cache: Cache::new(&props, RailTheme::of(cx)),
             props,
-            hooks: Hooks { rail },
+            hooks: Hooks { rail, model },
             more_focus: cx.focus_handle().tab_stop(true),
             grip_focus: cx.focus_handle().tab_stop(true),
             toggle_focus: cx.focus_handle().tab_stop(true),
@@ -643,6 +681,9 @@ impl GroupView {
             retired_focus: Vec::new(),
             header_focused: false,
             more_menu: None,
+            emoji_picker: None,
+            picker_request: None,
+            lane_drop: None,
             pin: None,
             hovered: None,
             #[cfg(test)]
@@ -783,7 +824,7 @@ impl GroupView {
             .hooks
             .rail
             .upgrade()
-            .filter(|r| r.read(cx).wants_reorder_key(&k))
+            .filter(|r| r.read(cx).wants_reorder_key(&k, cx))
         else {
             cx.propagate();
             return;
@@ -883,6 +924,60 @@ impl GroupView {
         self.more_menu.is_some()
     }
 
+    /// Open lane `lane`'s emoji picker (it opens, and takes the keyboard, at the next
+    /// render); a second ask for the open one closes it.
+    pub fn open_emoji_picker(&mut self, lane: &str, cx: &mut Context<Self>) {
+        if self
+            .emoji_picker
+            .as_ref()
+            .is_some_and(|(l, _)| l.as_ref() == lane)
+        {
+            self.close_emoji_picker(cx);
+            return;
+        }
+        self.picker_request = Some(lane.to_string().into());
+        cx.notify();
+    }
+
+    /// Close the emoji picker, if one is open.
+    pub fn close_emoji_picker(&mut self, cx: &mut Context<Self>) {
+        if self.emoji_picker.take().is_some() || self.picker_request.take().is_some() {
+            cx.notify();
+        }
+    }
+
+    /// The lane whose emoji picker is open.
+    #[cfg(test)]
+    pub fn emoji_picker_lane(&self) -> Option<&str> {
+        self.emoji_picker.as_ref().map(|(l, _)| l.as_ref())
+    }
+
+    /// A dragged lane of this group is over none of its lanes.
+    fn set_lane_drop(&mut self, target: Option<(SharedString, bool)>, cx: &mut Context<Self>) {
+        if self.lane_drop != target {
+            self.lane_drop = target;
+            cx.notify();
+        }
+    }
+
+    /// Lane `dragged` of this group is over lane `over`: where it would land (none over
+    /// itself).
+    fn lane_dragged_over(&mut self, dragged: &str, over: &SharedString, cx: &mut Context<Self>) {
+        let order = &self.props.group.order;
+        let at = |n: &str| order.iter().position(|o| o == n);
+        let target = match (at(dragged), at(over)) {
+            (Some(from), Some(to)) if from != to => Some((over.clone(), from < to)),
+            _ => None,
+        };
+        self.set_lane_drop(target, cx);
+    }
+
+    /// Where a dragged lane would land, if any.
+    #[cfg(test)]
+    pub fn lane_drop(&self) -> Option<(&str, bool)> {
+        self.lane_drop.as_ref().map(|(n, a)| (n.as_ref(), *a))
+    }
+
     /// The ⋯ button: the project menu, anchored under the button. Closing it (a pick,
     /// Escape or a click outside) returns focus to the button.
     fn open_more(&mut self, window: &mut Window, cx: &mut Context<Self>) {
@@ -936,6 +1031,30 @@ impl Render for GroupView {
             || retired
             || self.more_focus.is_focused(window)
             || self.lane_focus.values().any(|l| l.holds_focus(window));
+        // A requested picker opens now, and takes the keyboard once this frame is drawn; one
+        // whose lane is no longer shown goes.
+        if let Some(lane) = self.picker_request.take() {
+            let focus = cx.focus_handle();
+            let f = focus.clone();
+            cx.defer_in(window, move |_, window, cx| window.focus(&f, cx));
+            self.emoji_picker = Some((lane, focus));
+        }
+        let shown = |lane: &SharedString| {
+            self.props.expanded
+                && self
+                    .props
+                    .group
+                    .lanes
+                    .iter()
+                    .any(|l| l.name.as_str() == lane.as_ref())
+        };
+        if self.emoji_picker.as_ref().is_some_and(|(l, _)| !shown(l)) {
+            self.emoji_picker = None;
+        }
+        // A lane drag that ended without a drop here leaves no line behind.
+        if !cx.has_active_drag() {
+            self.lane_drop = None;
+        }
         let c = Ctx {
             t,
             x: t.derived(),
@@ -948,6 +1067,9 @@ impl Render for GroupView {
             marquee: self.marquee_lane(cx),
             lane_focus: keyboard_in_rail.then_some(&self.lane_focus),
             ring: hsla(t.accent_text),
+            picker: self.emoji_picker.as_ref().map(|(l, f)| (l.as_ref(), f)),
+            lane_drop: self.lane_drop.as_ref().map(|(n, a)| (n.as_ref(), *a)),
+            emoji_on: self.props.group.emoji_on,
         };
         let p = &self.props;
         let g = &p.group;
@@ -1084,62 +1206,6 @@ fn monogram_tile(monogram: SharedString, fill: Rgba, pal: &ProjectPalette, m: &R
         .child(monogram)
 }
 
-/// The header's tile (`.rail-group-tile`): the monogram, which turns into the open/close
-/// chevron while the header is hovered (`ChevronRight`, turned down while the group is
-/// open). Both share the tile; the swap is by opacity, so nothing moves.
-fn head_tile(
-    id: SharedString,
-    monogram: SharedString,
-    fill: Rgba,
-    pal: &ProjectPalette,
-    m: &RailMetrics,
-    open: bool,
-) -> Div {
-    let chevron = svg()
-        .path(icon("chevron-right"))
-        .size(px(13.))
-        .text_color(hsla(pal.proj))
-        .when(open, |s| {
-            s.with_transformation(Transformation::rotate(gpui_kit::radians(
-                std::f32::consts::FRAC_PI_2,
-            )))
-        });
-    div()
-        .relative()
-        .flex_none()
-        .size(px(m.head_row))
-        .rounded(px(6.))
-        .bg(hsla(fill))
-        .shadow(vec![inset_ring(pal.tile_ring, 1.0)])
-        .text_color(hsla(pal.proj))
-        .text_size(px(11.5))
-        .line_height(px(11.5))
-        .font_weight(FontWeight::BOLD)
-        .child(
-            div()
-                .absolute()
-                .inset_0()
-                .flex()
-                .items_center()
-                .justify_center()
-                .group_hover(HEAD_GROUP, |s| s.opacity(0.))
-                .child(monogram),
-        )
-        .child(
-            div()
-                .id(id)
-                .absolute()
-                .inset_0()
-                .flex()
-                .items_center()
-                .justify_center()
-                .opacity(0.)
-                .group_hover(HEAD_GROUP, |s| s.opacity(1.))
-                .child(chevron)
-                .test_support(),
-        )
-}
-
 /// `d` with React's `title` tooltip `text`, hovered by `id` (the tip's text is test-visible).
 fn titled(d: Div, id: impl Into<ElementId>, text: impl Into<SharedString>) -> impl IntoElement {
     d.id(id)
@@ -1197,7 +1263,8 @@ struct Focus<'a> {
     header_focused: bool,
 }
 
-/// The header: the clickable, draggable toggle, its hover actions, and the ⋯ menu.
+/// The header: the clickable, draggable toggle (a click shows the project's board), its
+/// hover actions, and the ⋯ menu.
 fn header(
     p: &GroupProps,
     c: &Ctx<'_>,
@@ -1255,9 +1322,9 @@ fn header(
         .test_support()
 }
 
-/// The header's toggle: tile, text, the active pill and the open hairline. A click
-/// toggles the group, a drag past the threshold reorders it, a right-click opens the
-/// project menu.
+/// The header's toggle: tile, text, the active pill and the open hairline. A click shows
+/// the project's board (switching to it first when needed), a drag past the threshold
+/// reorders it, a right-click opens the project menu (where the group opens and closes).
 fn head_toggle(
     p: &GroupProps,
     c: &Ctx<'_>,
@@ -1276,20 +1343,12 @@ fn head_toggle(
     } else {
         Vec::new()
     };
-    let tile = head_tile(
-        ids::group_chevron(&c.c.key),
-        c.c.monogram.clone(),
-        tile_bg,
-        pal,
-        m,
-        p.expanded,
-    );
+    let tile = monogram_tile(c.c.monogram.clone(), tile_bg, pal, m);
     let key = c.c.key.clone();
     let toggle = div()
         .id(c.c.ids.toggle.clone())
         .role(Role::Button)
         .aria_label(c.c.names.toggle.clone())
-        .aria_expanded(p.expanded)
         // React's `aria-current`: AccessKit has no "current"; readers speak Selected.
         .aria_selected(g.is_active)
         .relative()
@@ -1306,12 +1365,12 @@ fn head_toggle(
         .bg(hsla(head_bg))
         .shadow(edges)
         .cursor_pointer()
-        .on_click(h.click({
+        .on_click(h.act({
             let key = key.clone();
-            move |r, cx| r.toggle_group(&key, cx)
+            move |m, cx| m.show_board(&key, cx)
         }))
         // Past GPUI's drag threshold the press becomes a reorder drag, and the click
-        // (the toggle) never fires.
+        // (showing the board) never fires.
         .on_drag(
             GroupDrag {
                 key: key.to_string(),
@@ -1578,7 +1637,7 @@ fn head_actions(
                 .role(Role::Button)
                 .aria_label(c.c.names.add.clone())
                 .when(p.dragging, |d| d.invisible())
-                .on_click(h.click(move |r, cx| r.new_worktree(&key, cx)))
+                .on_click(h.act(move |m, cx| m.new_worktree(&key, cx)))
                 .test_support(),
             focus.add,
             c.ring,
@@ -1834,7 +1893,7 @@ fn body(p: &GroupProps, c: &Ctx<'_>) -> Stateful<Div> {
     } else {
         TRANSPARENT
     };
-    let content: Vec<AnyElement> = if g.lanes.is_empty() {
+    let content: Vec<AnyElement> = if g.lanes.is_empty() && g.hidden_lanes == 0 {
         vec![div()
             .h(px(m.empty_row))
             .pt(px(2.))
@@ -1865,6 +1924,23 @@ fn body(p: &GroupProps, c: &Ctx<'_>) -> Stateful<Div> {
             })
             .collect()
     };
+    // The lanes the emoji filter hides: counted, in the empty line's place and look.
+    let hidden = (g.hidden_lanes > 0).then(|| {
+        let text: SharedString = labels::hidden_by_filter(g.hidden_lanes).into();
+        div()
+            .id(ids::group_hidden(&g.key))
+            .role(Role::Status)
+            .aria_label(text.clone())
+            .h(px(m.empty_row))
+            .pt(px(2.))
+            .pb(px(8.))
+            .pl(px(4.))
+            .text_size(px(11.5))
+            .line_height(px(m.empty_row - 10.))
+            .text_color(hsla(t.tx3))
+            .child(text)
+            .test_support()
+    });
     div()
         .id(c.c.ids.body.clone())
         .role(Role::List)
@@ -1890,6 +1966,16 @@ fn body(p: &GroupProps, c: &Ctx<'_>) -> Stateful<Div> {
                 .bg(hsla(c.c.pal.spine)),
         )
         .children(content)
+        .children(hidden)
+        // A dragged lane that leaves the lanes lands nowhere: no line.
+        .on_drag_move({
+            let me = c.me.clone();
+            move |e: &gpui_kit::DragMoveEvent<LaneDrag>, _, cx| {
+                if !e.bounds.contains(&e.event.position) {
+                    let _ = me.update(cx, |g, cx| g.set_lane_drop(None, cx));
+                }
+            }
+        })
 }
 
 /// The status-light block (`.wt-block`). A lane that needs input glows; with a pulse
@@ -2017,18 +2103,18 @@ fn lane_actions(row: &LaneRow<'_>, c: &Ctx<'_>) -> Div {
         .gap(px(1.))
         .child(stop(
             button(&l.folder, "folder-open", "Open folder", &l.folder_name)
-                .on_click(h.click({
+                .on_click(h.act({
                     let (k, n) = (k.clone(), n.clone());
-                    move |r, cx| r.open_lane(&k, &n, OpenTarget::Folder, cx)
+                    move |m, cx| m.open_lane(&k, &n, OpenTarget::Folder, cx)
                 }))
                 .test_support(),
             focus.map(|f| &f.folder),
         ))
         .child(stop(
             button(&l.shell, "square-terminal", shell, &l.shell_name)
-                .on_click(h.click({
+                .on_click(h.act({
                     let (k, n) = (k.clone(), n.clone());
-                    move |r, cx| r.open_lane(&k, &n, OpenTarget::Shell, cx)
+                    move |m, cx| m.open_lane(&k, &n, OpenTarget::Shell, cx)
                 }))
                 .test_support(),
             focus.map(|f| &f.shell),
@@ -2075,21 +2161,82 @@ fn lane_row(row: &LaneRow<'_>, c: &Ctx<'_>) -> AnyElement {
                     let _ = me.update(cx, |g, cx| g.lane_hover(&hovered, *on, cx));
                 })
             })
-            .on_click(c.h.click(move |r, cx| r.select_lane(&k, &n, cx)))
+            .on_click(c.h.act(move |m, cx| m.select_lane(&k, &n, cx)))
             .context_menu(move |menu, _, cx| h2.worktree_menu(menu, &k2, &n2, cx))
             .into_any_element()
     } else {
         body.into_any_element()
     };
+    // Where a lane dragged over this one lands: a line above it, or below it when the
+    // drag came from above.
+    let m = c.m;
+    let line = c
+        .lane_drop
+        .filter(|(n, _)| *n == l.name.as_ref())
+        .map(|(_, after)| {
+            let bar = drop_line_bar(c.t).left(px(4.)).right(px(4.));
+            let gap = m.lane_margin_b / 2.0 + 1.0;
+            if after {
+                bar.bottom(px(-gap))
+            } else {
+                bar.top(px(-gap))
+            }
+        });
+    let picker = c
+        .picker
+        .filter(|(n, _)| *n == l.name.as_ref())
+        .map(|(_, focus)| {
+            div()
+                .absolute()
+                .left(px(BLOCK_W + 9.))
+                .top(px(m.lane_border + m.lane_pad_y + m.lane_head_row))
+                .child(emoji_picker(&l.name, lane.emoji.as_deref(), focus, c))
+        });
+    let key: SharedString = c.c.key.clone();
+    let (me, me2, h) = (c.me.clone(), c.me.clone(), c.h.clone());
+    let (over, over2) = (l.name.clone(), l.name.clone());
+    let (key2, key3) = (key.clone(), key.clone());
     // A list item named by its worktree (GPUI exposes no plain text, so the lane needs a
-    // node to be read at all); its body is the click target.
+    // node to be read at all); its body is the click target. Past GPUI's drag threshold a
+    // press becomes a drag to a new place in the group (the click never fires).
     div()
         .id(l.row.clone())
         .role(Role::ListItem)
         .aria_label(l.name.clone())
         .aria_selected(row.selected)
-        .mb(px(c.m.lane_margin_b))
+        .relative()
+        .mb(px(m.lane_margin_b))
+        .on_drag(
+            LaneDrag {
+                key: key.to_string(),
+                name: l.name.to_string(),
+            },
+            |d, _, _, cx| {
+                let name: SharedString = d.name.clone().into();
+                cx.new(|_| LaneDragPreview { name })
+            },
+        )
+        .on_drag_move(move |e: &gpui_kit::DragMoveEvent<LaneDrag>, _, cx| {
+            if !e.bounds.contains(&e.event.position) {
+                return;
+            }
+            let d = e.drag(cx).clone();
+            if d.key == key2.as_ref() {
+                let _ = me.update(cx, |g, cx| g.lane_dragged_over(&d.name, &over, cx));
+            }
+        })
+        .on_drop(move |d: &LaneDrag, _, cx| {
+            if d.key != key3.as_ref() {
+                return;
+            }
+            let _ = me2.update(cx, |g, cx| g.set_lane_drop(None, cx));
+            let (key, name) = (key3.clone(), d.name.clone());
+            let over = over2.clone();
+            h.run(cx, |r, cx| r.drop_lane(&key, &name, &over, cx));
+        })
         .child(body)
+        .children(line)
+        .children(picker)
         .test_support()
         .into_any_element()
 }
@@ -2208,13 +2355,13 @@ fn lane_head(row: &LaneRow<'_>, c: &Ctx<'_>) -> Div {
         .gap(px(9.))
         .h(px(m.lane_head_row))
         .min_w_0()
-        .child(
-            svg()
-                .flex_none()
-                .path(provider_glyph(lane.cli))
-                .size(px(14.))
-                .text_color(hsla(t.tx1)),
-        )
+        .map(|d| {
+            if c.emoji_on {
+                d.child(lane_emoji_button(&l.name, lane, c))
+            } else {
+                d.child(agent_mark(lane.cli, t))
+            }
+        })
         .child(titled(
             div()
                 .flex_1()
@@ -2287,6 +2434,203 @@ fn lane_head(row: &LaneRow<'_>, c: &Ctx<'_>) -> Div {
             ))
         })
         .when(ok, |d| d.child(lane_actions(row, c)))
+}
+
+/// A lane's agent mark: its provider's glyph.
+fn agent_mark(cli: CliKind, t: &RailTheme) -> Svg {
+    svg()
+        .flex_none()
+        .path(provider_glyph(cli))
+        .size(px(14.))
+        .text_color(hsla(t.tx1))
+}
+
+/// The tooltip on a lane's emoji button: its agent, then what a click does.
+fn lane_emoji_tip(cli: CliKind, emoji: Option<&str>) -> String {
+    let verb = if emoji.is_some() { "Change" } else { "Set" };
+    format!("{} · {verb} emoji", cli_title(cli))
+}
+
+/// With emoji on, the mark leading a lane's name row: its emoji, or its agent mark until it
+/// has one. Either way it is a button that opens the emoji picker.
+fn lane_emoji_button(name: &SharedString, lane: &LaneModel, c: &Ctx<'_>) -> impl IntoElement {
+    let t = c.t;
+    let emoji = lane.emoji.as_deref();
+    let label: SharedString = labels::lane_emoji(name, emoji).into();
+    let tip: SharedString = lane_emoji_tip(lane.cli, emoji).into();
+    let (me, target) = (c.me.clone(), name.clone());
+    div()
+        .id(ids::lane_emoji(&c.c.key, name))
+        .role(Role::Button)
+        .aria_label(label)
+        .flex_none()
+        .flex()
+        .items_center()
+        .justify_center()
+        .size(px(18.))
+        .m(px(-2.))
+        .rounded(px(4.))
+        .text_size(px(13.))
+        .line_height(px(16.))
+        .cursor_pointer()
+        .hover(|s| s.bg(hsla(t.bg3)))
+        .tooltip(move |w, cx| Tooltip::new(tip.clone()).build(w, cx))
+        .on_click(move |_, _, cx| {
+            cx.stop_propagation();
+            let _ = me.update(cx, |g, cx| g.open_emoji_picker(&target, cx));
+        })
+        .map(|d| match lane.emoji.clone() {
+            Some(e) => d.child(e),
+            None => d.child(agent_mark(lane.cli, t)),
+        })
+        .test_support()
+}
+
+/// The size of one emoji cell in the picker.
+const EMOJI_CELL: f32 = 28.0;
+
+/// A lane's emoji picker (`EmojiPicker` in `Rail.tsx`): the palette in a grid, and "Remove
+/// emoji" when the lane has one. A pick saves and closes it; Escape or a click outside
+/// closes it.
+fn emoji_picker(
+    lane: &SharedString,
+    current: Option<&str>,
+    focus: &FocusHandle,
+    c: &Ctx<'_>,
+) -> impl IntoElement {
+    let t = c.t;
+    let key = c.c.key.clone();
+    let pick = |emoji: Option<String>| {
+        let (h, me, key, lane) = (c.h.clone(), c.me.clone(), key.clone(), lane.clone());
+        move |_: &gpui_kit::ClickEvent, _: &mut Window, cx: &mut App| {
+            cx.stop_propagation();
+            let _ = me.update(cx, |g, cx| g.close_emoji_picker(cx));
+            let emoji = emoji.clone();
+            h.run(cx, |r, cx| r.set_lane_emoji(&key, &lane, emoji, cx));
+        }
+    };
+    let cells = EMOJI_PALETTE.iter().map(|e| {
+        let on = current == Some(*e);
+        div()
+            .id(ids::emoji_pick(e))
+            .role(Role::Button)
+            .aria_label(*e)
+            .aria_selected(on)
+            .flex()
+            .items_center()
+            .justify_center()
+            .size(px(EMOJI_CELL))
+            .rounded(px(5.))
+            .text_size(px(15.))
+            .cursor_pointer()
+            .border_1()
+            .border_color(hsla(if on { t.accent } else { TRANSPARENT }))
+            .when(on, |d| d.bg(hsla(t.bg3)))
+            .hover(|s| s.bg(hsla(t.bg3)))
+            .on_click(pick(Some((*e).to_string())))
+            .child(*e)
+            .test_support()
+    });
+    let remove = current.is_some().then(|| {
+        div()
+            .id(ids::EMOJI_REMOVE)
+            .role(Role::Button)
+            .aria_label("Remove emoji")
+            .mt(px(4.))
+            .px(px(6.))
+            .py(px(4.))
+            .rounded(px(4.))
+            .text_size(px(11.5))
+            .text_color(hsla(t.tx2))
+            .cursor_pointer()
+            .hover(|s| s.bg(hsla(t.bg3)))
+            .on_click(pick(None))
+            .child("Remove emoji")
+            .test_support()
+    });
+    let close = {
+        let me = c.me.clone();
+        move |cx: &mut App| {
+            let _ = me.update(cx, |g, cx| g.close_emoji_picker(cx));
+        }
+    };
+    let close_out = close.clone();
+    deferred(
+        anchored().snap_to_window_with_margin(px(8.)).child(
+            div()
+                .id(ids::emoji_picker(&c.c.key, lane))
+                .role(Role::Dialog)
+                .aria_label(format!("Emoji for {lane}"))
+                .track_focus(focus)
+                .occlude()
+                .mt(px(2.))
+                .p(px(6.))
+                .flex()
+                .flex_col()
+                .bg(hsla(t.bg2))
+                .border_1()
+                .border_color(hsla(t.line))
+                .rounded(px(6.))
+                .shadow(vec![BoxShadow {
+                    color: gpui_kit::hsla(0., 0., 0., 0.35),
+                    offset: point(px(0.), px(4.)),
+                    blur_radius: px(12.),
+                    spread_radius: px(0.),
+                    inset: false,
+                }])
+                .on_mouse_down_out(move |_, _, cx| close_out(cx))
+                .on_key_down(move |e: &gpui_kit::KeyDownEvent, _, cx| {
+                    if e.keystroke.key == "escape" {
+                        cx.stop_propagation();
+                        close(cx);
+                    }
+                })
+                .child(
+                    div()
+                        .px(px(2.))
+                        .pb(px(4.))
+                        .text_size(px(10.))
+                        .text_color(hsla(t.tx3))
+                        .child(format!("EMOJI FOR {}", lane.to_uppercase())),
+                )
+                .child(
+                    div()
+                        .flex()
+                        .flex_wrap()
+                        .w(px(EMOJI_CELL * EMOJI_COLUMNS as f32))
+                        .children(cells),
+                )
+                .children(remove)
+                .test_support(),
+        ),
+    )
+    .with_priority(1)
+}
+
+/// What follows the pointer while a lane is dragged: a chip with its name.
+pub struct LaneDragPreview {
+    name: SharedString,
+}
+
+impl Render for LaneDragPreview {
+    fn render(&mut self, _: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        let t = RailTheme::of(cx);
+        div()
+            .id(ids::DRAG_PREVIEW)
+            .px(px(10.))
+            .py(px(4.))
+            .rounded(px(RADIUS))
+            .bg(hsla(t.bg3))
+            .border_1()
+            .border_color(hsla(t.accent))
+            .font_family(crate::assets::UI_FONT)
+            .text_size(px(13.))
+            .font_weight(FontWeight::SEMIBOLD)
+            .text_color(hsla(t.tx1))
+            .opacity(0.9)
+            .child(self.name.clone())
+            .test_support()
+    }
 }
 
 /// The lane's drive badge (driven) or chip (driver).
@@ -2468,7 +2812,7 @@ impl Render for DragPreview {
             .rail
             .as_ref()
             .and_then(|r| r.upgrade())
-            .and_then(|rail| rail.read(cx).drop_line_in_window())
+            .and_then(|rail| rail.read(cx).drop_line_in_window(cx))
             .map(|(y, left, width)| {
                 let mouse = window.mouse_position();
                 let origin = (
@@ -2551,6 +2895,16 @@ mod tests {
     use keitora_surfaces::TaskRef;
 
     use crate::store::{initial_reads, load_all, RailStore};
+
+    /// The emoji button's tooltip names the lane's agent, then sets or changes its emoji.
+    #[test]
+    fn the_emoji_button_tip_names_the_agent() {
+        assert_eq!(lane_emoji_tip(CliKind::Claude, None), "Claude · Set emoji");
+        assert_eq!(
+            lane_emoji_tip(CliKind::Codex, Some("🔥")),
+            "Codex · Change emoji"
+        );
+    }
 
     /// The large scenario's active group (twelve lanes), as the store gives it.
     fn active_props() -> GroupProps {

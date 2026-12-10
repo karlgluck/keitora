@@ -6,10 +6,14 @@
 //! then this build's, so the migration locks no one out); otherwise it is refused in the
 //! schema check's words ([`write_open`]).
 //!
-//! Dispatch always reserves the task on the lane, and types the task's dispatch steps into the lane's
-//! session only when that session runs on the home's own server, its pane runs the
-//! worktree's agent, and it can take input now (see [`dispatch_gate`]); otherwise the task
-//! waits there, queued. Typing into a bare shell would run the text, so a shell alone never
+//! Dispatch always assigns the task to the lane at once (a lane is its queue), and types the
+//! lane's front pending card into the lane's session only when the lane is free: that
+//! session runs on the home's own server, its pane runs the worktree's agent, it can take
+//! input now (see [`dispatch_gate`]), and the lane has no active task and no sent card
+//! waiting for its claim (`keitora_tasks::dispatch::lane_hold`). Otherwise the task waits
+//! there, pending, and the lane pump ([`pump_lanes`]) sends it once the lane frees up. A
+//! lane outside the project's dispatch pool takes nothing; an empty lane name auto-picks
+//! one from the pool. Typing into a bare shell would run the text, so a shell alone never
 //! takes one (`sessions::pane_io`). The rendering, the step loop and the outcome mapping are
 //! shared (`keitora_tasks::dispatch`). Writes run one at a time on the
 //! backend's worker, so the reserve, the typing and the audit row are one critical section.
@@ -18,10 +22,18 @@
 //! through the same apply in request mode, served by the poll on the worker
 //! ([`serve_dispatch_requests`]). They are served
 //! only while no other Keitora app holds the `status.db`; a request is taken
-//! only for a lane whose pane runs an agent, and one older than [`REQUEST_MAX_AGE_SECS`] is
-//! refused as expired. A request for a bare-shell lane is left as filed.
+//! only for a lane whose pane runs an agent (or none named, to auto-pick), and one older
+//! than [`REQUEST_MAX_AGE_SECS`] is refused as expired. A request for a bare-shell lane is
+//! left as filed.
+//!
+//! All of the above is the fork's dispatch workflow. With it off (`[fork]
+//! dispatch_workflow = false` in the user registry) dispatch runs as upstream Keitora's
+//! does ([`apply_upstream`]): a board drop types the task into an idle session or leaves it
+//! queued on the lane, a CLI request is refused unless the session is idle (and a request
+//! that sends nothing leaves nothing reserved), nothing auto-picks a lane, there is no
+//! pool, and no lane sends by itself.
 
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::panic::{catch_unwind, AssertUnwindSafe};
 use std::path::{Path, PathBuf};
 use std::sync::Mutex;
@@ -31,22 +43,26 @@ use futures::executor::block_on;
 use keitora_core::locks::lock;
 use keitora_core::session::SessionKey;
 use keitora_core::transfer::PaneError;
-use keitora_surfaces::rules::{dispatch_gate, Gate};
+use keitora_surfaces::rules::{dispatch_gate, Gate, WORKFLOW_OFF_AUTO};
 use keitora_surfaces::tasks::{
-    BoardSnapshot, ClaimOutcome, ClaimResult, DispatchOutcome, DoneResult, Priority, Task,
-    TaskDetail, TaskUpdatePatch, ALREADY_DISPATCHED,
+    BoardSnapshot, ClaimOutcome, ClaimResult, DispatchOutcome, DoneResult, ParkOutcome, Pending,
+    PrStatus, Priority, Task, TaskDetail, TaskUpdatePatch, ALREADY_DISPATCHED,
 };
 use keitora_surfaces::ActiveTask;
 use keitora_surfaces::{BackendError, APP_ACTOR};
 use keitora_tasks::{
     dispatch::{
-        inject_steps, injection_outcome, not_ready_refusal, queued_reason, render_steps,
-        request_miss_reason, request_outcome, request_refusal, transfer_refusal,
-        unknown_worktree_refusal, DispatchContext, Injection, INTER_STEP_DELAY,
-        REQUEST_MAX_AGE_SECS, SUBMIT_DELAY, TERMINATED_DETAIL,
+        auto_pick, board_refusal, dispatch_failures, failed_send_reason, inject_steps,
+        injection_outcome, lane_hold, lane_queue, last_dispatched, not_ready_refusal,
+        pending_reason, pool_refusal, queued_reason, render_steps_for, request_miss_reason,
+        request_outcome, request_refusal, transfer_refusal, unknown_worktree_refusal,
+        upstream_request_outcome, upstream_request_refusal, DispatchContext, Injection, LaneHold,
+        PoolLane, EMPTY_POOL_REFUSAL, FAILURE_SCAN, INTER_STEP_DELAY, REQUEST_MAX_AGE_SECS,
+        SUBMIT_DELAY, TERMINATED_DETAIL,
     },
     BackendError as StoreError, ClaimOutcome as StoreClaim, ListFilter, LocalStore, ProjectConfig,
-    ReserveOutcome, SqliteBackend, TaskBackend, TaskUpdate, WorktreeSession, TASK_DETAIL_LOG_LIMIT,
+    ReserveOutcome, SqliteBackend, TaskBackend, TaskUpdate, TaskWithDeps, WorktreeSession,
+    TASK_DETAIL_LOG_LIMIT,
 };
 use serde::de::DeserializeOwned;
 use serde::Serialize;
@@ -117,19 +133,46 @@ pub(crate) fn request_store_at(db: &Path, owns_cli: bool) -> Result<LocalStore, 
     .map_err(|e| BackendError::Failed(e.to_string()))
 }
 
-fn empty_board(project: String) -> BoardSnapshot {
+fn empty_board(project: String, workflow: bool) -> BoardSnapshot {
     BoardSnapshot {
         project,
         tasks: Vec::new(),
         reservations: Vec::new(),
+        backlog: Vec::new(),
+        failures: Vec::new(),
+        pool: None,
+        dispatch_workflow_off: !workflow,
     }
 }
 
 impl State {
+    /// Whether the fork's dispatch workflow is on: the user registry's `[fork]
+    /// dispatch_workflow`, read afresh (on when unset, or when the registry can't be read).
+    pub(crate) fn dispatch_workflow(&self) -> bool {
+        self.load().map_or(true, |u| u.fork.dispatch_workflow())
+    }
+
     /// The active project's config when its task store is one this backend serves
     /// (SQLite: a GitHub-backed store reaches the network); `None` with no active project.
     fn task_project(&self) -> Result<Option<ProjectConfig>, BackendError> {
-        let Some(config) = active_config(&self.view, &self.load()?) else {
+        self.task_project_in(None)
+    }
+
+    /// [`State::task_project`] of the project registered as `project`, or of the active
+    /// one when `None`. `NotFound` for a key the registry doesn't have.
+    fn task_project_in(
+        &self,
+        project: Option<&str>,
+    ) -> Result<Option<ProjectConfig>, BackendError> {
+        let config = match project {
+            None => active_config(&self.view, &self.load()?),
+            Some(key) => Some(
+                self.config_by_key(key)
+                    .map(|(_, c)| c)
+                    .ok_or_else(|| BackendError::NotFound(format!("unknown project: {key}")))?,
+            ),
+        };
+        let Some(config) = config else {
             return Ok(None);
         };
         if config.tasks.backend != "sqlite" {
@@ -144,7 +187,15 @@ impl State {
     /// The active project's task store opened read-only, with its config: the store is
     /// `None` before anything created the DB (no tasks).
     fn read_store(&self) -> Result<Option<(Option<SqliteBackend>, ProjectConfig)>, BackendError> {
-        let Some(config) = self.task_project()? else {
+        self.read_store_in(None)
+    }
+
+    /// [`State::read_store`] of the project registered as `project` (`None`: the active one).
+    fn read_store_in(
+        &self,
+        project: Option<&str>,
+    ) -> Result<Option<(Option<SqliteBackend>, ProjectConfig)>, BackendError> {
+        let Some(config) = self.task_project_in(project)? else {
             return Ok(None);
         };
         let db = &config.tasks.db_path;
@@ -159,8 +210,17 @@ impl State {
     /// The active project's task store opened for writing ([`State::task_store_for_write`]).
     /// `NotFound` with no active project.
     fn writable_store(&self) -> Result<(SqliteBackend, ProjectConfig), BackendError> {
+        self.writable_store_in(None)
+    }
+
+    /// [`State::writable_store`] of the project registered as `project` (`None`: the active
+    /// one).
+    fn writable_store_in(
+        &self,
+        project: Option<&str>,
+    ) -> Result<(SqliteBackend, ProjectConfig), BackendError> {
         let config = self
-            .task_project()?
+            .task_project_in(project)?
             .ok_or_else(|| BackendError::NotFound("no active project".into()))?;
         let store = self.task_store_for_write(&config.tasks.db_path)?;
         Ok((store, config))
@@ -196,19 +256,42 @@ impl State {
     }
 
     pub(crate) fn board(&self) -> Result<BoardSnapshot, BackendError> {
-        let Some((store, config)) = self.read_store()? else {
-            return Ok(empty_board(String::new()));
+        self.board_in(None)
+    }
+
+    /// The board of the project registered as `project` (`None`: the active one).
+    pub(crate) fn board_in(&self, project: Option<&str>) -> Result<BoardSnapshot, BackendError> {
+        let workflow = self.dispatch_workflow();
+        let Some((store, config)) = self.read_store_in(project)? else {
+            return Ok(empty_board(String::new(), workflow));
         };
         let project = config.project.name.clone();
         let Some(store) = store else {
-            return Ok(empty_board(project));
+            return Ok(empty_board(project, workflow));
         };
         let filter = ListFilter::default().or_archive_days(config.tasks.archive_days);
         let snap = block_on(store.board_snapshot(&filter)).map_err(err)?;
+        let backlog_filter = ListFilter {
+            include_backlog: true,
+            ..filter.clone()
+        };
+        let backlog: Vec<TaskWithDeps> = block_on(store.list(&backlog_filter))
+            .map_err(err)?
+            .into_iter()
+            .filter(|t| t.task.status == "backlog")
+            .collect();
+        // Best-effort: a log read that fails shows no failures.
+        let log = block_on(store.dispatch_log_list(FAILURE_SCAN)).unwrap_or_default();
+        let failures = dispatch_failures(&snap.tasks, &log);
         Ok(BoardSnapshot {
             project,
             tasks: map(&snap.tasks)?,
             reservations: map(&snap.reservations)?,
+            backlog: map(&backlog)?,
+            failures: map(&failures)?,
+            // No pool without the workflow: every worktree takes dispatches.
+            pool: workflow.then(|| config.dispatch_pool()),
+            dispatch_workflow_off: !workflow,
         })
     }
 
@@ -245,20 +328,28 @@ impl State {
 
 // ── Writes, each on the writable store of the active project ─────────────────
 
+/// Create a task in the project registered as `project` (`None`: the active one).
 pub(crate) fn task_new(
     s: &State,
+    project: Option<&str>,
     title: &str,
     description: &str,
     priority: Priority,
     tags: &[String],
 ) -> Result<Task, BackendError> {
-    let (store, _) = s.writable_store()?;
+    let (store, _) = s.writable_store_in(project)?;
     let task = block_on(store.create(APP_ACTOR, title, description, priority.as_str(), tags, None))
         .map_err(err)?;
     map(&task)
 }
 
-pub(crate) fn task_update(s: &State, id: i64, patch: TaskUpdatePatch) -> Result<(), BackendError> {
+/// Update task `id` of the project registered as `project` (`None`: the active one).
+pub(crate) fn task_update(
+    s: &State,
+    project: Option<&str>,
+    id: i64,
+    patch: TaskUpdatePatch,
+) -> Result<(), BackendError> {
     let upd = TaskUpdate {
         title: patch.title,
         description: patch.description,
@@ -266,12 +357,26 @@ pub(crate) fn task_update(s: &State, id: i64, patch: TaskUpdatePatch) -> Result<
         status: patch.status.map(|st| st.as_str().to_string()),
         branch: patch.branch,
         pr_url: patch.pr_url,
+        pending: patch.pending,
+        tags: patch.tags,
     };
     if upd.is_empty() {
         return Err(BackendError::Invalid("nothing to update".into()));
     }
-    let (store, _) = s.writable_store()?;
+    let (store, _) = s.writable_store_in(project)?;
     block_on(store.update(id, APP_ACTOR, &upd)).map_err(err)
+}
+
+/// Make `id` blocked by `depends_on`, as the app.
+pub(crate) fn task_add_dep(s: &State, id: i64, depends_on: i64) -> Result<(), BackendError> {
+    let (store, _) = s.writable_store()?;
+    block_on(store.add_dep(id, depends_on, APP_ACTOR)).map_err(err)
+}
+
+/// Drop the edge that makes `id` blocked by `depends_on`, as the app.
+pub(crate) fn task_remove_dep(s: &State, id: i64, depends_on: i64) -> Result<(), BackendError> {
+    let (store, _) = s.writable_store()?;
+    block_on(store.remove_dep(id, depends_on, APP_ACTOR)).map_err(err)
 }
 
 pub(crate) fn task_claim(s: &State, id: i64, actor: &str) -> Result<ClaimResult, BackendError> {
@@ -311,6 +416,128 @@ pub(crate) fn task_release(s: &State, id: i64) -> Result<(), BackendError> {
         .unwrap_or_else(|| APP_ACTOR.to_string());
     block_on(store.release(id, APP_ACTOR)).map_err(err)?;
     block_on(store.dispatch_log_add(id, &lane, "released", "")).map_err(err)
+}
+
+/// Move a task to the backlog: off its lane (recorded in the audit trail, so a "sent" mark
+/// never outlives it), hidden from the board, never dispatched.
+pub(crate) fn task_backlog(s: &State, id: i64) -> Result<(), BackendError> {
+    let (store, _) = s.writable_store()?;
+    let lane = block_on(store.require(id)).map_err(err)?.assigned_to;
+    block_on(store.backlog(id, APP_ACTOR)).map_err(err)?;
+    if let Some(lane) = lane {
+        let _ = block_on(store.dispatch_log_add(id, &lane, "released", "moved to the backlog"));
+    }
+    Ok(())
+}
+
+/// Move a task to Ready as the app: off its lane (recorded in the audit trail, so a "sent"
+/// mark never outlives it), the lane kept as where dispatching it again resumes.
+pub(crate) fn task_ready(s: &State, id: i64, pending: Option<Pending>) -> Result<(), BackendError> {
+    let (store, _) = s.writable_store()?;
+    let lane = block_on(store.require(id)).map_err(err)?.assigned_to;
+    block_on(store.ready(id, APP_ACTOR, pending.map(Pending::as_str))).map_err(err)?;
+    if let Some(lane) = lane {
+        let _ = block_on(store.dispatch_log_add(id, &lane, "released", "moved to Ready"));
+    }
+    Ok(())
+}
+
+/// Each PR's live state, looked up with `gh`; one that can't be read is left out.
+pub(crate) fn pr_statuses(urls: &[String]) -> Vec<PrStatus> {
+    keitora_tasks::pr_status::fetch_all_blocking(urls)
+        .into_iter()
+        .map(|s| PrStatus {
+            url: s.url,
+            merge: s.merge.to_string(),
+            ci: s.ci.to_string(),
+        })
+        .collect()
+}
+
+/// Bring a backlog, done or cancelled task back to `open`, unassigned. Refused (in the
+/// store's words) for any other task.
+pub(crate) fn task_reopen(s: &State, id: i64) -> Result<(), BackendError> {
+    let (store, _) = s.writable_store()?;
+    block_on(store.reopen(id, APP_ACTOR)).map_err(err).map(drop)
+}
+
+/// A human's Mark done: finish the task whoever holds it, as the app.
+pub(crate) fn task_mark_done(s: &State, id: i64) -> Result<DoneResult, BackendError> {
+    let (store, _) = s.writable_store()?;
+    let done = block_on(store.force_done(id, APP_ACTOR)).map_err(err)?;
+    Ok(DoneResult {
+        task: map(&done.task)?,
+        unblocked: done.unblocked,
+    })
+}
+
+/// What Mark Done on a merged Ready card needs before it asks `gh`: the task's PR, the
+/// worktree it came from, and its project (where that worktree is parked). A task without
+/// a PR is refused.
+pub(crate) struct MergedDoneTarget {
+    pub(crate) url: String,
+    pub(crate) worktree: Option<String>,
+    pub(crate) config: ProjectConfig,
+}
+
+/// Read [`MergedDoneTarget`] of task `id` in the active project.
+pub(crate) fn merged_done_target(s: &State, id: i64) -> Result<MergedDoneTarget, BackendError> {
+    let (store, config) = s.writable_store()?;
+    let task = block_on(store.require(id)).map_err(err)?;
+    let url = task
+        .pr_url
+        .filter(|u| !u.is_empty())
+        .ok_or_else(|| BackendError::Invalid(format!("task #{id} has no PR")))?;
+    Ok(MergedDoneTarget {
+        url,
+        worktree: task.last_worktree,
+        config,
+    })
+}
+
+/// The PR at `url`'s head once it is merged; refused while it isn't, or when `gh` can't
+/// tell.
+pub(crate) fn merged_pr(url: &str) -> Result<keitora_tasks::park::MergedPr, BackendError> {
+    keitora_tasks::park::merged_pr_blocking(url)
+        .map_err(|e| BackendError::Unavailable(format!("could not read {url} with gh: {e}")))?
+        .ok_or_else(|| BackendError::Invalid(format!("{url} is not merged")))
+}
+
+/// The agent that writes a task's title and its executable: the user's default CLI
+/// (Claude for Antigravity), as the active project or the registry configures it, else as
+/// the home finds it.
+pub(crate) fn title_agent(
+    s: &State,
+) -> Result<
+    (
+        keitora_tasks::CliKind,
+        String,
+        Option<keitora_core::run::ToolEnv>,
+    ),
+    BackendError,
+> {
+    let user = s.load()?;
+    let cli = keitora_core::auto_title::title_cli(user.default_cli);
+    let project = active_config(&s.view, &user);
+    keitora_tasks::resolve_provider_path(cli, project.as_ref(), &user)
+        .filter(|p| !p.trim().is_empty())
+        .or_else(|| s.discover()(cli))
+        .map(|exe| (cli, exe, s.tool_env()))
+        .ok_or_else(|| BackendError::Unavailable(format!("{} was not found", cli.spec().binary)))
+}
+
+/// Park `worktree` of `config` after `pr` merged; a failure is a skip, with its reason.
+pub(crate) fn park_after_merge(
+    config: &ProjectConfig,
+    worktree: &str,
+    pr: &keitora_tasks::park::MergedPr,
+) -> ParkOutcome {
+    match keitora_tasks::park::park_project_worktree(config, worktree, pr) {
+        Ok(keitora_tasks::park::ParkOutcome::Parked { branch }) => ParkOutcome::Parked { branch },
+        Ok(keitora_tasks::park::ParkOutcome::Skipped { reason }) | Err(reason) => {
+            ParkOutcome::Skipped { reason }
+        }
+    }
 }
 
 pub(crate) fn task_delete(s: &State, id: i64) -> Result<(), BackendError> {
@@ -466,12 +693,14 @@ impl State {
     /// Type `task`'s dispatch steps into `worktree`'s session, rendered for the CLI the
     /// registry says it runs: the audit decision and the caller's answer, and the write's
     /// detail. The panes type only into a running session whose pane runs the worktree's
-    /// agent CLI.
+    /// agent CLI. With the fork's dispatch workflow off (`workflow` false) the built-in
+    /// prompt is upstream's, which finishes with `task done`.
     fn inject(
         &self,
         config: &ProjectConfig,
         worktree: &str,
         task: &keitora_tasks::Task,
+        workflow: bool,
     ) -> (Injection, String) {
         let project = &config.project.name;
         let cli = self
@@ -479,7 +708,7 @@ impl State {
             .and_then(|(key, _)| self.cli_of(&key, worktree))
             .unwrap_or(keitora_tasks::CliKind::Claude);
         let ctx = DispatchContext { task, worktree };
-        let steps = render_steps(config.dispatch.steps_for(cli), &ctx);
+        let steps = render_steps_for(config.dispatch.steps_for(cli), &ctx, workflow);
         let key = SessionKey {
             project: project.clone(),
             worktree: worktree.to_string(),
@@ -506,23 +735,387 @@ pub(crate) fn queue_reason(gate: &Gate, worktree: &str, terminated: bool) -> Str
     }
 }
 
-/// Who is asking for a dispatch, which decides how strict the apply is.
+/// Who is asking for a dispatch, which decides the up-front checks.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) enum Mode {
-    /// A board drag or the card menu: the board already ran its lane rule, so the apply
-    /// reserves and decides type-vs-queue.
+    /// A board drag, the card's Dispatch or the card menu: a card pending (assigned, not
+    /// yet sent) on another lane may move here.
     Board,
-    /// A CLI dispatch request (`keitora task dispatch`): "send this task to that session
-    /// now". Checked before anything is reserved; anything but a session that takes it now
-    /// is refused, and a request that sends nothing leaves nothing reserved.
+    /// A CLI dispatch request (`keitora task dispatch`): the worktree name is checked, and
+    /// a card reserved to another lane is refused (release it first). Like a board drop it
+    /// assigns the card at once, whatever the session state.
     Request,
 }
 
-/// Pure: a CLI request's refusal against the lane's [`Gate`], before anything is reserved:
-/// the task's own refusals first, then the session's (`request_refusal` by the state the
-/// gate read), then an unready session in its own words.
+/// What a lane did when asked to send its front pending card.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) enum FrontSend {
+    /// The lane isn't free, has nothing pending, or (the pump) its front card failed and
+    /// the session hasn't reported since.
+    Nothing,
+    /// The card's prompt reached the session (`reason`: a partial-send note).
+    Sent {
+        task_id: i64,
+        reason: Option<String>,
+    },
+    /// Nothing reached the pane; the card stays pending (logged `failed`).
+    Failed { task_id: i64, reason: String },
+}
+
+/// Every lane input the rules read, loaded once per apply or pump.
+pub(crate) struct Lanes {
+    pub(crate) tasks: Vec<TaskWithDeps>,
+    /// Ids of cards already typed into their lane's session and not yet claimed.
+    pub(crate) sent: HashSet<i64>,
+}
+
+impl Lanes {
+    fn load(store: &SqliteBackend, config: &ProjectConfig) -> Result<Self, BackendError> {
+        let filter = ListFilter::default().or_archive_days(config.tasks.archive_days);
+        let tasks = block_on(store.list(&filter)).map_err(err)?;
+        let sent = block_on(store.dispatched_reservations())
+            .map_err(err)?
+            .into_iter()
+            .map(|r| r.task_id)
+            .collect();
+        Ok(Lanes { tasks, sent })
+    }
+
+    /// What the lane's tasks hold it on (an active task, a sent card not yet claimed), or
+    /// the gate's state when they don't; `None` when it is free.
+    fn hold(&self, worktree: &str, gate: &Gate) -> Option<LaneHold> {
+        lane_hold(&self.tasks, worktree, gate_state(gate), &self.sent)
+    }
+
+    /// The lane's pending card ids, in send order.
+    fn queue(&self, worktree: &str) -> Vec<i64> {
+        lane_queue(&self.tasks, worktree, &self.sent)
+            .iter()
+            .map(|t| t.task.id)
+            .collect()
+    }
+
+    /// Record a fresh reserve so the rules see it without a re-read.
+    fn upsert(&mut self, twd: TaskWithDeps) {
+        match self.tasks.iter_mut().find(|t| t.task.id == twd.task.id) {
+            Some(t) => *t = twd,
+            None => self.tasks.push(twd),
+        }
+    }
+}
+
+/// Pure: the session state the lane rules read for a lane whose gate is `gate`: only `Go`
+/// reads idle; a lane that can't take a send now reads as what keeps it.
+pub(crate) fn gate_state(gate: &Gate) -> &str {
+    match gate {
+        Gate::Go => "idle",
+        Gate::Offline => "offline",
+        Gate::NotIdle(state) => state.as_str(),
+        Gate::Starting => "starting",
+        Gate::SendSettling => "taking a send",
+        Gate::NoAgent => "running no agent",
+    }
+}
+
+/// Pure: why a card left pending on `worktree` waits there, `ahead` cards behind its front:
+/// what its tasks hold the lane on first, else the gate's own reason (as a queued board
+/// dispatch says it), else its place in the queue.
+pub(crate) fn pending_outcome_reason(
+    worktree: &str,
+    task_hold: Option<&LaneHold>,
+    gate: &Gate,
+    terminated: bool,
+    ahead: usize,
+) -> String {
+    match task_hold {
+        Some(h @ (LaneHold::Working(_) | LaneHold::AwaitingClaim(_))) => {
+            pending_reason(worktree, Some(h), ahead)
+        }
+        _ if *gate != Gate::Go => {
+            let why = queue_reason(gate, worktree, terminated);
+            match ahead {
+                0 => why,
+                1 => format!("{why}, behind 1 card"),
+                n => format!("{why}, behind {n} cards"),
+            }
+        }
+        _ => pending_reason(worktree, None, ahead),
+    }
+}
+
+/// What the lane pump remembers between passes: per `(project, worktree)`, the card whose
+/// send last failed and the session heartbeat then. The pump doesn't retry that card until
+/// the session reports again, so a failing pane can't spin it (each attempt writes the
+/// dispatch log). A board dispatch always tries.
+#[derive(Default)]
+pub(crate) struct SendMisses(Mutex<HashMap<(String, String), (i64, String)>>);
+
+impl SendMisses {
+    fn key(project: &str, worktree: &str) -> (String, String) {
+        (project.to_string(), worktree.to_string())
+    }
+
+    /// Whether the pump skips `task_id` on the lane, its session now at `heartbeat`.
+    pub(crate) fn skip(
+        &self,
+        project: &str,
+        worktree: &str,
+        task_id: i64,
+        heartbeat: &str,
+    ) -> bool {
+        lock(&self.0)
+            .get(&Self::key(project, worktree))
+            .is_some_and(|(id, hb)| *id == task_id && hb == heartbeat)
+    }
+
+    pub(crate) fn record(&self, project: &str, worktree: &str, task_id: i64, heartbeat: &str) {
+        lock(&self.0).insert(
+            Self::key(project, worktree),
+            (task_id, heartbeat.to_string()),
+        );
+    }
+
+    pub(crate) fn clear(&self, project: &str, worktree: &str) {
+        lock(&self.0).remove(&Self::key(project, worktree));
+    }
+}
+
+impl State {
+    /// Send `worktree`'s front pending card when the lane is free: its gate says go, and
+    /// its tasks don't hold it ([`lane_hold`]). `auto` is the lane pump, which skips a card
+    /// whose last send failed until the session reports again ([`SendMisses`]); a board
+    /// dispatch always tries. Logs the attempt: `dispatched`, or `failed` with why.
+    fn send_front(
+        &self,
+        store: &SqliteBackend,
+        config: &ProjectConfig,
+        lanes: &mut Lanes,
+        worktree: &str,
+        auto: bool,
+    ) -> FrontSend {
+        let lane = self.dispatch_lane(config, worktree);
+        let (Gate::Go, Some(row)) = (&lane.gate, &lane.row) else {
+            return FrontSend::Nothing;
+        };
+        if lanes.hold(worktree, &lane.gate).is_some() {
+            return FrontSend::Nothing;
+        }
+        let Some(&task_id) = lanes.queue(worktree).first() else {
+            return FrontSend::Nothing;
+        };
+        let project = config.project.name.clone();
+        if auto
+            && self
+                .send_misses
+                .skip(&project, worktree, task_id, &row.last_heartbeat)
+        {
+            return FrontSend::Nothing;
+        }
+        let Some(task) = lanes
+            .tasks
+            .iter()
+            .find(|t| t.task.id == task_id)
+            .map(|t| t.task.clone())
+        else {
+            return FrontSend::Nothing;
+        };
+        let (injected, detail) = self.inject(config, worktree, &task, true);
+        if injected.dispatched {
+            self.dispatch_holds
+                .mark(&project, worktree, row, Instant::now());
+        }
+        if let Err(e) =
+            block_on(store.dispatch_log_add(task_id, worktree, injected.decision, &detail))
+        {
+            eprintln!(
+                "keitora-app: {} #{task_id} on {worktree} but couldn't log it: {e}",
+                injected.decision
+            );
+        }
+        if injected.dispatched {
+            lanes.sent.insert(task_id);
+            self.send_misses.clear(&project, worktree);
+            FrontSend::Sent {
+                task_id,
+                reason: injected.reason,
+            }
+        } else {
+            eprintln!("keitora-app: sending #{task_id} to {project}/{worktree} failed: {detail}");
+            self.send_misses
+                .record(&project, worktree, task_id, &row.last_heartbeat);
+            FrontSend::Failed {
+                task_id,
+                reason: injected
+                    .reason
+                    .unwrap_or_else(|| failed_send_reason(worktree, &detail)),
+            }
+        }
+    }
+
+    /// The pool lanes of `config` as auto-pick reads them, mid-transfer lanes left out.
+    fn pool_lanes(
+        &self,
+        store: &SqliteBackend,
+        config: &ProjectConfig,
+        lanes: &Lanes,
+    ) -> Vec<PoolLane> {
+        let project = &config.project.name;
+        let log = block_on(store.dispatch_log_list(AUTO_PICK_LOG_SCAN)).unwrap_or_default();
+        config
+            .dispatch_pool()
+            .into_iter()
+            .filter(|w| !self.transfers.is_transferring(project, w))
+            .map(|w| {
+                let gate = self.dispatch_lane(config, &w).gate;
+                PoolLane {
+                    free: gate == Gate::Go && lanes.hold(&w, &gate).is_none(),
+                    queue_len: lanes.queue(&w).len(),
+                    last_dispatched: last_dispatched(&log, &w),
+                    worktree: w,
+                }
+            })
+            .collect()
+    }
+}
+
+/// How many recent dispatch-log entries auto-pick reads for each lane's last send.
+const AUTO_PICK_LOG_SCAN: i64 = 500;
+
+/// Assign the task to `worktree`'s lane at once, then send the lane's front pending card if
+/// the lane is free (its gate says go and its tasks don't hold it); otherwise the task
+/// waits there, pending, and the lane pump ([`pump_lanes`]) sends it later. An empty
+/// `worktree` auto-picks one from the dispatch pool. A refusal (an unknown lane, one
+/// outside the pool or mid-transfer, or the task's own: blocked, finished, sent elsewhere)
+/// comes before anything is reserved; once reserved the answer is never an error (a retry
+/// would type it twice), and the audit rows are best-effort.
+pub(crate) fn dispatch(
+    s: &State,
+    worktree: &str,
+    id: i64,
+) -> Result<DispatchOutcome, BackendError> {
+    let (store, config) = s.writable_store()?;
+    if !s.dispatch_workflow() {
+        return apply_upstream(s, &store, &config, worktree, id, Mode::Board);
+    }
+    apply(s, &store, &config, worktree, id, Mode::Board)
+}
+
+/// The body of [`dispatch`], shared with the CLI request serve ([`serve_dispatch_requests`])
+/// so both go through one gate, one reserve, one send and one audit trail, on `store` of
+/// the project `config`.
+fn apply(
+    s: &State,
+    store: &SqliteBackend,
+    config: &ProjectConfig,
+    worktree: &str,
+    id: i64,
+    mode: Mode,
+) -> Result<DispatchOutcome, BackendError> {
+    // Held from the lane reads to the hold mark, as a drive send holds it.
+    let _gate = lock(&s.send_gate);
+    let mut lanes = Lanes::load(store, config)?;
+    let project = config.project.name.clone();
+    let twd = block_on(store.get(id)).map_err(err)?;
+    let worktree = if worktree.is_empty() {
+        let pool = s.pool_lanes(store, config, &lanes);
+        if pool.is_empty() {
+            return Err(BackendError::Invalid(EMPTY_POOL_REFUSAL.to_string()));
+        }
+        let Some(t) = twd.as_ref() else {
+            return Err(BackendError::NotFound(format!("task #{id}")));
+        };
+        auto_pick(t, &pool).ok_or_else(|| BackendError::Invalid(EMPTY_POOL_REFUSAL.into()))?
+    } else {
+        worktree.to_string()
+    };
+    let worktree = worktree.as_str();
+    if mode == Mode::Board {
+        if let Some(why) = unknown_worktree_refusal(worktree, &config.worktrees()) {
+            return Err(BackendError::Invalid(why));
+        }
+    }
+    if s.transfers.is_transferring(&project, worktree) {
+        return Err(BackendError::Invalid(transfer_refusal(worktree)));
+    }
+    let refusal = match mode {
+        Mode::Request => request_refusal(twd.as_ref(), id, worktree, &config.worktrees()),
+        Mode::Board => board_refusal(twd.as_ref(), id, worktree, &lanes.sent),
+    };
+    if let Some(why) = refusal {
+        return Err(BackendError::Invalid(why));
+    }
+    if !config.in_dispatch_pool(worktree) {
+        return Err(BackendError::Invalid(pool_refusal(worktree)));
+    }
+    let twd = twd.ok_or_else(|| BackendError::NotFound(format!("task #{id}")))?;
+    // A pending card dragged from another lane moves: released there first.
+    if let Some(from) = twd.task.assigned_to.as_deref().filter(|a| *a != worktree) {
+        block_on(store.release(id, APP_ACTOR)).map_err(err)?;
+        let _ = block_on(store.dispatch_log_add(
+            id,
+            from,
+            "released",
+            &format!("moved to @{worktree}"),
+        ));
+    }
+    let task = match block_on(store.dispatch_reserve(id, APP_ACTOR, worktree)).map_err(err)? {
+        ReserveOutcome::AlreadyDispatched => {
+            return Ok(DispatchOutcome {
+                dispatched: true,
+                reason: Some(ALREADY_DISPATCHED.to_string()),
+                worktree: Some(worktree.to_string()),
+            })
+        }
+        ReserveOutcome::Reserved(task) => task,
+    };
+    lanes.upsert(TaskWithDeps { task, ..twd });
+    // From here on never an error: the task is reserved, and a retry would send it twice.
+    let outcome = match s.send_front(store, config, &mut lanes, worktree, false) {
+        FrontSend::Sent { task_id, reason } if task_id == id => DispatchOutcome {
+            dispatched: true,
+            reason,
+            worktree: Some(worktree.to_string()),
+        },
+        FrontSend::Failed { task_id, reason } if task_id == id => DispatchOutcome {
+            dispatched: false,
+            reason: Some(reason),
+            worktree: Some(worktree.to_string()),
+        },
+        front => {
+            let lane = s.dispatch_lane(config, worktree);
+            let queue = lanes.queue(worktree);
+            let ahead = queue.iter().position(|&q| q == id).unwrap_or(queue.len());
+            let hold = lanes.hold(worktree, &lane.gate);
+            let mut reason =
+                pending_outcome_reason(worktree, hold.as_ref(), &lane.gate, lane.terminated, ahead);
+            // The card ahead of it failed to send just now: say so too.
+            if let FrontSend::Failed {
+                task_id,
+                reason: why,
+            } = &front
+            {
+                reason = format!("{reason}; sending #{task_id} failed: {why}");
+            }
+            if let Err(e) = block_on(store.dispatch_log_add(id, worktree, "queued", "")) {
+                eprintln!("keitora-app: queued #{id} on {worktree} but couldn't log it: {e}");
+            }
+            DispatchOutcome {
+                dispatched: false,
+                reason: Some(reason),
+                worktree: Some(worktree.to_string()),
+            }
+        }
+    };
+    Ok(outcome)
+}
+
+// ── Upstream's dispatch (the fork's workflow off) ─────────────────────────────
+
+/// Pure: upstream's refusal of a CLI request against the lane's [`Gate`], before anything
+/// is reserved: the task's own refusals first, then the session's (by the state the gate
+/// read), then an unready session in its own words.
 pub(crate) fn gated_request_refusal(
-    task: Option<&keitora_tasks::TaskWithDeps>,
+    task: Option<&TaskWithDeps>,
     task_id: i64,
     worktree: &str,
     configured: &[String],
@@ -533,7 +1126,7 @@ pub(crate) fn gated_request_refusal(
         Gate::NotIdle(state) => state.as_str(),
         Gate::Go | Gate::Starting | Gate::SendSettling | Gate::NoAgent => "idle",
     };
-    request_refusal(task, task_id, worktree, configured, state).or_else(|| match gate {
+    upstream_request_refusal(task, task_id, worktree, configured, state).or_else(|| match gate {
         Gate::Starting => Some(not_ready_refusal(worktree, "starting")),
         Gate::SendSettling => Some(not_ready_refusal(
             worktree,
@@ -544,25 +1137,15 @@ pub(crate) fn gated_request_refusal(
     })
 }
 
-/// Reserve the task to `worktree`, then type it into the lane's session when the lane can
-/// take it now (the home's server runs it, its agent is idle, and no dispatch is still
-/// settling into it); otherwise leave it queued there.
-/// A refusal (an unknown lane, a lane mid-transfer, or the store's own: blocked, finished,
-/// held elsewhere) comes before anything is reserved; once reserved the answer is never an
-/// error (a retry would type it twice), and the audit row is best-effort.
-pub(crate) fn dispatch(
-    s: &State,
-    worktree: &str,
-    id: i64,
-) -> Result<DispatchOutcome, BackendError> {
-    let (store, config) = s.writable_store()?;
-    apply(s, &store, &config, worktree, id, Mode::Board)
-}
-
-/// The body of [`dispatch`], shared with the CLI request serve ([`serve_dispatch_requests`])
-/// so both go through one gate, one reserve, one inject and one audit trail, on `store` of
-/// the project `config`.
-fn apply(
+/// Upstream's dispatch, while the fork's dispatch workflow is off: reserve the task to
+/// `worktree`, then type it into the lane's session when the lane can take it now (the
+/// home's server runs it, its agent is idle, and no dispatch is still settling into it);
+/// otherwise a board drop leaves it queued there, to be dispatched again by hand. A CLI
+/// request is refused up front unless the session can take it now, and one whose send
+/// misses leaves nothing reserved. Nothing auto-picks a lane and there is no pool. A
+/// refusal comes before anything is reserved; once reserved the answer is never an error
+/// (a retry would type it twice), and the audit row is best-effort.
+fn apply_upstream(
     s: &State,
     store: &SqliteBackend,
     config: &ProjectConfig,
@@ -570,6 +1153,9 @@ fn apply(
     id: i64,
     mode: Mode,
 ) -> Result<DispatchOutcome, BackendError> {
+    if worktree.is_empty() {
+        return Err(BackendError::Invalid(WORKFLOW_OFF_AUTO.into()));
+    }
     if mode == Mode::Board {
         if let Some(why) = unknown_worktree_refusal(worktree, &config.worktrees()) {
             return Err(BackendError::Invalid(why));
@@ -600,13 +1186,14 @@ fn apply(
             return Ok(DispatchOutcome {
                 dispatched: true,
                 reason: Some(ALREADY_DISPATCHED.to_string()),
+                worktree: Some(worktree.to_string()),
             })
         }
         ReserveOutcome::Reserved(task) => task,
     };
     let (decision, detail, mut outcome) = match (&lane.gate, &lane.row) {
         (Gate::Go, Some(row)) => {
-            let (injected, detail) = s.inject(config, worktree, &task);
+            let (injected, detail) = s.inject(config, worktree, &task, false);
             if injected.dispatched {
                 s.dispatch_holds
                     .mark(&project, worktree, row, Instant::now());
@@ -614,6 +1201,7 @@ fn apply(
             let outcome = DispatchOutcome {
                 dispatched: injected.dispatched,
                 reason: injected.reason,
+                worktree: Some(worktree.to_string()),
             };
             (injected.decision, detail, outcome)
         }
@@ -623,6 +1211,7 @@ fn apply(
             DispatchOutcome {
                 dispatched: false,
                 reason: Some(queue_reason(gate, worktree, lane.terminated)),
+                worktree: Some(worktree.to_string()),
             },
         ),
     };
@@ -640,6 +1229,74 @@ fn apply(
         outcome.reason = Some(request_miss_reason(worktree, &detail, reserved_before));
     }
     Ok(outcome)
+}
+
+// ── The lane pump ────────────────────────────────────────────────────────────
+
+/// Send each pool lane's front pending card once its lane is free, for the projects
+/// resolved as `names`: what makes a pending card go out when its session turns idle, its
+/// active task finishes, or the card ahead of it is claimed. Run on the backend's worker
+/// by the poll, after the CLI requests and under the same rule (no other Keitora app holds
+/// the `status.db`; it pumps then). A project with nothing reserved to a lane, or no pool
+/// lane whose pane runs an agent, is only read, never opened writable.
+pub(crate) fn pump_lanes(s: &State, parsed: &Parsed, names: &[String]) {
+    for name in names {
+        if !s.is_live() {
+            return;
+        }
+        if let Err(e) = pump_project(s, parsed, name) {
+            eprintln!(
+                "keitora-app: couldn't send the pending tasks of {name}: {}",
+                e.message()
+            );
+        }
+    }
+}
+
+fn pump_project(s: &State, parsed: &Parsed, name: &str) -> Result<(), BackendError> {
+    // Upstream's lanes don't send by themselves.
+    if !parsed.user.fork.dispatch_workflow() {
+        return Ok(());
+    }
+    let (_, ticked) = resolve_unique(name, &parsed.configs, |(_, c)| c.project.name.as_str())?;
+    if ticked.tasks.backend != "sqlite" {
+        return Ok(());
+    }
+    let reserved = match open_task_db(&ticked.tasks.db_path).map_err(BackendError::Failed)? {
+        Some(local) => local.has_reserved_tasks(),
+        None => false,
+    };
+    // Only a lane whose pane runs an agent can take a send.
+    if !reserved
+        || !ticked
+            .dispatch_pool()
+            .iter()
+            .any(|w| s.runs_agent_lane(name, w))
+    {
+        return Ok(());
+    }
+    if !s.home().live_requests_open() {
+        return Ok(());
+    }
+    // Resolved afresh for the pump: the tick's read only found the rows.
+    let config = sqlite_project(s.project_config_by_name_in(&parsed.user, name)?.1)?;
+    let store = s.task_store_for_write(&config.tasks.db_path)?;
+    let _gate = lock(&s.send_gate);
+    let mut lanes = Lanes::load(&store, &config)?;
+    for worktree in config.dispatch_pool() {
+        if !s.is_live() {
+            break;
+        }
+        if s.transfers.is_transferring(name, &worktree) {
+            continue;
+        }
+        if let FrontSend::Sent { task_id, .. } =
+            s.send_front(&store, &config, &mut lanes, &worktree, true)
+        {
+            eprintln!("keitora-app: sent pending #{task_id} to {name}/{worktree}");
+        }
+    }
+    Ok(())
 }
 
 // ── CLI dispatch requests ────────────────────────────────────────────────────
@@ -662,10 +1319,12 @@ fn sqlite_project(config: ProjectConfig) -> Result<ProjectConfig, BackendError> 
 /// serves them then), on the backend's worker (so a request can't race a board dispatch). A
 /// store with nothing to take or expire is never opened writable. Each request is taken with
 /// a compare-and-set, so it runs once; rows older than [`REQUEST_MAX_AGE_SECS`] are refused
-/// unprocessed. Only requests for a lane whose pane runs an agent are taken
-/// ([`takes_request`]); a request for a bare-shell lane is left as filed. The caller has read
-/// that the status.db is free; `parsed` is the registry and configs its tick read, which the
-/// look for pending rows uses, and a project with one is resolved afresh before it is served.
+/// unprocessed. A request names its lane, or none for the app to auto-pick one from the
+/// dispatch pool (its row is then pointed at the picked lane). Only requests for a lane
+/// whose pane runs an agent, or an auto-pick, are taken ([`takes_request`]); a request for a
+/// bare-shell lane is left as filed. The caller has read that the status.db is free;
+/// `parsed` is the registry and configs its tick read, which the look for pending rows
+/// uses, and a project with one is resolved afresh before it is served.
 pub(crate) fn serve_dispatch_requests(s: &State, parsed: &Parsed, names: &[String]) {
     for name in names {
         if !s.is_live() {
@@ -682,15 +1341,17 @@ pub(crate) fn serve_dispatch_requests(s: &State, parsed: &Parsed, names: &[Strin
 
 /// Pure: whether a run takes a pending request for a worktree, filed at
 /// `created_at` (SQLite's UTC `YYYY-MM-DD HH:MM:SS`), at `now`: only one for a lane whose
-/// pane runs an agent (`agent`), filed less than [`REQUEST_MAX_AGE_SECS`] ago. A request for
-/// a bare shell (or a worktree with no shell) is left exactly as filed: not claimed, not
-/// answered, nothing reserved or logged; an older one is refused as expired.
+/// pane runs an agent (`agent`) or an auto-pick (`auto`: no lane named), filed less than
+/// [`REQUEST_MAX_AGE_SECS`] ago. A request for a bare shell (or a worktree with no shell)
+/// is left exactly as filed: not claimed, not answered, nothing reserved or logged; an
+/// older one is refused as expired.
 pub(crate) fn takes_request(
     agent: bool,
+    auto: bool,
     created_at: &str,
     now: chrono::DateTime<chrono::Utc>,
 ) -> bool {
-    agent && filed_within(created_at, now, REQUEST_MAX_AGE_SECS)
+    (agent || auto) && filed_within(created_at, now, REQUEST_MAX_AGE_SECS)
 }
 
 /// Pure: whether a row filed at `created_at` (SQLite's UTC `YYYY-MM-DD HH:MM:SS`) is under
@@ -716,6 +1377,7 @@ fn serve_project_requests(s: &State, parsed: &Parsed, name: &str) -> Result<(), 
     let takes = |req: &keitora_tasks::DispatchRequest| {
         takes_request(
             s.runs_agent_lane(name, &req.worktree),
+            req.worktree.is_empty(),
             &req.created_at,
             chrono::Utc::now(),
         )
@@ -740,6 +1402,8 @@ fn serve_project_requests(s: &State, parsed: &Parsed, name: &str) -> Result<(), 
     }
     // Resolved afresh for the serve: the tick's read only found the rows.
     let config = sqlite_project(s.project_config_by_name_in(&parsed.user, name)?.1)?;
+    // Off, requests are served as upstream's (refused unless the session takes it now).
+    let workflow = s.dispatch_workflow();
     // That read covers the first begin; each later one reads again.
     let mut gate_read = true;
     let (store, local) = s.writable_request_stores(&config)?;
@@ -776,6 +1440,7 @@ fn serve_project_requests(s: &State, parsed: &Parsed, name: &str) -> Result<(), 
         }
         // A claimed row never stays claimed: a bug applying it refuses it.
         let result = catch_unwind(AssertUnwindSafe(|| {
+            let apply = if workflow { apply } else { apply_upstream };
             apply(
                 s,
                 &store,
@@ -786,14 +1451,31 @@ fn serve_project_requests(s: &State, parsed: &Parsed, name: &str) -> Result<(), 
             )
         }))
         .unwrap_or_else(|_| Err(BackendError::Failed("could not serve the request".into())));
-        let (status, reason) = request_outcome(
-            result
-                .map(|o| (o.dispatched, o.reason))
-                .map_err(|e| e.message().to_string()),
-        );
+        // An auto-pick's row names the lane it went to.
+        let target = match &result {
+            Ok(o) => o.worktree.clone().unwrap_or_else(|| req.worktree.clone()),
+            Err(_) => req.worktree.clone(),
+        };
+        if target != req.worktree {
+            if let Err(e) = local.dispatch_request_retarget(req.id, &target) {
+                eprintln!(
+                    "keitora-app: dispatch request {}: cannot record its lane: {e}",
+                    req.id
+                );
+            }
+        }
+        let result = result.map_err(|e| e.message().to_string());
+        let (status, reason) = if workflow {
+            request_outcome(result.map(|o| o.reason))
+        } else {
+            upstream_request_outcome(result.map(|o| (o.dispatched, o.reason)))
+        };
         eprintln!(
             "keitora-app: dispatch request {} ({name}: task #{} → {}, by {}): {status} {reason}",
-            req.id, req.task_id, req.worktree, req.requested_by
+            req.id,
+            req.task_id,
+            if target.is_empty() { "(auto)" } else { &target },
+            req.requested_by
         );
         if let Err(e) = local.dispatch_request_resolve(req.id, status, &reason) {
             eprintln!(

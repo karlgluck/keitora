@@ -390,6 +390,18 @@ impl Poller {
                     self.panics.fetch_add(1, Ordering::Relaxed);
                     eprintln!("keitora-app: serving the dispatch requests hit a bug");
                 }
+                // The lane pump, after the requests (which may have assigned cards): each
+                // pool lane's front pending card goes out once its lane is free. Every tick,
+                // under the requests' rule: a session turning idle moves no task revision.
+                let pumped = catch_unwind(AssertUnwindSafe(|| {
+                    if let (true, Some(parsed)) = (open, &moved.parsed) {
+                        crate::tasks::pump_lanes(state, parsed, &names);
+                    }
+                }));
+                if pumped.is_err() {
+                    self.panics.fetch_add(1, Ordering::Relaxed);
+                    eprintln!("keitora-app: sending the pending tasks hit a bug");
+                }
                 // Drive turns, after the serves that recorded this tick's deliveries and
                 // before the status pass, under the status file's lease.
                 let link = lock(&self.status).as_ref().and_then(Weak::upgrade);

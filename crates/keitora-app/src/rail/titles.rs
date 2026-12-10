@@ -103,6 +103,7 @@ mod tests {
             cli: keitora_surfaces::CliKind::Claude,
             status: WorktreeStatus::Available,
             terminated: false,
+            dispatch: true,
             session_state: None,
             attn: None,
             task: None,
@@ -113,6 +114,7 @@ mod tests {
             block_state: crate::board::lane_state::DotState::Idle,
             stale: false,
             drive: None,
+            emoji: None,
         }
     }
 

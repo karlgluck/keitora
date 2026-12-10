@@ -37,6 +37,9 @@ pub struct HostStatus {
     pub version: Option<String>,
     /// How the last start found it.
     pub how: HostStart,
+    /// The last start adopted a server started with other inputs than this app would start
+    /// it with: a restart would apply them. A status read never sets it.
+    pub restart_advised: bool,
 }
 
 /// Why a host call failed.
@@ -117,6 +120,8 @@ impl AgentArgs {
 
 /// The server sessions run on: the home's own, and nothing else.
 pub trait SessionHost: Send + Sync {
+    /// The system rules this host's panes are judged by: its server's own.
+    fn rules(&self) -> &'static dyn crate::server::platform::PlatformRules;
     /// Start the server; refused when anything already answers its pipe.
     fn start(&self) -> Result<HostStatus, HostError>;
     fn status(&self) -> Result<HostStatus, HostError>;

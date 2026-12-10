@@ -30,7 +30,8 @@ use crate::board::DispatchSelected;
 use crate::focus::pane::search::OpenSearch;
 use crate::focus::{
     chord, CloseHelp, NextProject, NextRegion, NextWorktree, OpenDiffView, PrevProject, PrevRegion,
-    PrevWorktree, ToggleHelp, TogglePerf, ZoomIn, ZoomOut, ZoomReset, CONTEXT as SHELL,
+    PrevWorktree, ToggleHelp, TogglePerf, ToggleStickyNote, ZoomIn, ZoomOut, ZoomReset,
+    CONTEXT as SHELL,
 };
 use crate::rail::{
     SelectLane1, SelectLane2, SelectLane3, SelectLane4, SelectLane5, SelectLane6, SelectLane7,
@@ -143,6 +144,9 @@ pub fn gpui_binding(cmd: Command) -> GpuiBinding {
         Command::FontDecrease => bound(keys![chord!("-")], SHELL, || Box::new(ZoomOut)),
         Command::FontReset => bound(keys![chord!("0")], SHELL, || Box::new(ZoomReset)),
         Command::PerfToggle => bound(keys![chord!("shift-p")], SHELL, || Box::new(TogglePerf)),
+        Command::NoteToggle => bound(keys![chord!("shift-n")], SHELL, || {
+            Box::new(ToggleStickyNote)
+        }),
         // `?` as typed: GPUI matches a keystroke's `key_char` first, so no `shift-/`.
         Command::HelpToggle => bound(keys!["?"], HELP_CONTEXT, || Box::new(ToggleHelp)),
         Command::BoardDispatch => bound(keys!["d"], BOARD_CONTEXT, || Box::new(DispatchSelected)),
@@ -150,8 +154,8 @@ pub fn gpui_binding(cmd: Command) -> GpuiBinding {
             let i = usize::from(n.clamp(1, 9)) - 1;
             bound(SELECT_KEYS[i], SHELL, SELECT_ACTIONS[i])
         }
-        Command::ProjectPrev => bound(keys![chord!("left")], SHELL, || Box::new(PrevProject)),
-        Command::ProjectNext => bound(keys![chord!("right")], SHELL, || Box::new(NextProject)),
+        Command::ProjectPrev => bound(keys![chord!("pageup")], SHELL, || Box::new(PrevProject)),
+        Command::ProjectNext => bound(keys![chord!("pagedown")], SHELL, || Box::new(NextProject)),
     }
 }
 

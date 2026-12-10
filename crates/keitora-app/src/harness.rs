@@ -67,8 +67,8 @@ pub mod focus {
     pub mod probe {
         pub use crate::focus::probe::{
             at_prompt, eligible_lanes, has_row, open_load_panes, ready_pane, show_lane, shown,
-            shows, typing_start, wait_for, SwitchProbe, SwitchSample, TypingProbe, Wake,
-            START_TIMEOUT, SWITCH_TIMEOUT,
+            shows, shows_at_prompt, typing_start, wait_for, SwitchProbe, SwitchSample, TypingProbe,
+            Wake, START_TIMEOUT, SWITCH_TIMEOUT,
         };
     }
 }
@@ -104,9 +104,15 @@ pub mod process_metrics {
     pub use crate::process_metrics::*;
 }
 
+/// The App model.
+pub mod model {
+    pub use crate::model::{AppModel, ModelEvent};
+}
+
 /// The rail view, its drop geometry, menus and attention.
 pub mod rail {
-    pub use crate::rail::{remove_confirm, RailView};
+    pub use crate::model::remove_confirm;
+    pub use crate::rail::RailView;
     pub mod attention {
         pub use crate::rail::attention::notification_tag;
     }
@@ -126,14 +132,18 @@ pub mod settings {
 /// The startup phases.
 #[cfg(feature = "perf")]
 pub mod startup_phases {
-    pub use crate::startup_phases::{json, stamp_at, status_publisher_open_ms};
+    pub use crate::startup_phases::{
+        first_frame_after_live_open_ms, json, stamp_at, status_publisher_open_ms,
+    };
 }
 
 /// The named-moment sink the lower crates stamp through (the harness installs its own for a
 /// run that times them).
 #[cfg(feature = "perf")]
 pub mod stamps {
-    pub use keitora_probe_counters::stamps::{set_sink, stamp, Sink};
+    pub use keitora_probe_counters::stamps::{
+        set_keyed_sink, set_sink, stamp, stamp_keyed, KeyedSink, Sink,
+    };
 }
 
 /// Which updater a run gets (a perf run's test pins that it never checks for one).

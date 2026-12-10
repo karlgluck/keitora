@@ -47,6 +47,20 @@ pub fn lane_diff(name: &str) -> String {
     format!("View diff for {name}")
 }
 
+/// A lane's emoji button: `Change emoji for {name} ({emoji})`, or, without one,
+/// `Set emoji for {name}`.
+pub fn lane_emoji(name: &str, emoji: Option<&str>) -> String {
+    match emoji {
+        Some(e) => format!("Change emoji for {name} ({e})"),
+        None => format!("Set emoji for {name}"),
+    }
+}
+
+/// The line under a group's lanes counting those the emoji filter hides.
+pub fn hidden_by_filter(n: usize) -> String {
+    format!("{n} hidden by the emoji filter")
+}
+
 /// A board side lane's collapse toggle (`LaneHeader.tsx`).
 pub fn lane_collapse(collapsed: bool) -> &'static str {
     if collapsed {
@@ -63,6 +77,11 @@ pub fn inspector_toggle(collapsed: bool) -> &'static str {
     } else {
         "Collapse inspector"
     }
+}
+
+/// One of the inspector's dependency links: `Open task #{id}: {title}`.
+pub fn open_task(id: i64, title: &str) -> String {
+    format!("Open task #{id}: {title}")
 }
 
 /// A terminal pane, so a screen reader says which one has the keyboard: `{worktree}
@@ -105,6 +124,14 @@ mod tests {
         assert_eq!(lane_collapse(false), "Collapse lane");
         assert_eq!(inspector_toggle(true), "Expand inspector");
         assert_eq!(inspector_toggle(false), "Collapse inspector");
+    }
+
+    #[test]
+    fn a_dependency_link_names_its_task() {
+        assert_eq!(
+            open_task(18, "Crash on load"),
+            "Open task #18: Crash on load"
+        );
     }
 
     #[test]

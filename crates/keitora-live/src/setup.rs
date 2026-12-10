@@ -5,14 +5,15 @@
 //! this build is known to save it without dropping anything. An added project becomes the
 //! active one. A legacy config in a registered project's repo is
 //! offered for import. A worktree that leaves the registry closes its session, only once the
-//! registry write succeeded.
+//! registry write succeeded. A worktree's sticky note lives beside the project's task DB.
 
 use std::collections::HashSet;
 use std::path::PathBuf;
 
 use keitora_core::projects::registry;
 use keitora_surfaces::{BackendError, Event};
-use keitora_surfaces::{ProjectSummary, WorktreeCandidate, WorktreeEntry};
+use keitora_surfaces::{ProjectSummary, StickyNote, WorktreeCandidate, WorktreeEntry};
+use keitora_tasks::sticky_notes;
 use keitora_tasks::ProjectConfig;
 
 use crate::real::{failed, map_one, State};
@@ -29,7 +30,8 @@ fn project(s: &State, key: &str) -> Result<ProjectConfig, BackendError> {
 pub(crate) fn onboard(s: &State, path: &str) -> Result<ProjectSummary, BackendError> {
     let registry = s.registry_for_write()?;
     #[allow(clippy::disallowed_methods)] // through registry_for_write
-    let onboarded = registry::onboard_at(registry, path).map_err(BackendError::Invalid)?;
+    let onboarded =
+        registry::onboard_at(registry, path, s.view.roots()).map_err(BackendError::Invalid)?;
     registry::emit_project_reseed(s);
     registry::emit_projects_reordered(s);
     let mut summary = onboarded.summary;
@@ -64,8 +66,8 @@ pub(crate) fn migrate_legacy(s: &State) -> Result<Option<ProjectSummary>, Backen
         return Ok(None);
     };
     #[allow(clippy::disallowed_methods)] // through registry_for_write
-    let (config, _) =
-        keitora_tasks::migrate_legacy(registry, &legacy).map_err(|e| failed(e.to_string()))?;
+    let (config, _) = keitora_tasks::migrate_legacy(registry, &legacy, s.view.roots())
+        .map_err(|e| failed(e.to_string()))?;
     // The migration registered it; onboarding the root again (a no-op on the registry, the
     // same key) activates it and names it as the rail expects.
     onboard(s, &config.root.to_string_lossy()).map(Some)
@@ -82,7 +84,7 @@ pub(crate) fn discover(s: &State, root: &str) -> Result<Vec<WorktreeCandidate>, 
         .find(|(_, p)| keitora_tasks::path_key::same_path(&p.path, &root))
         .and_then(|(key, _)| s.view.project_config(key));
     let tracked = registered
-        .or_else(|| ProjectConfig::load(&root).ok())
+        .or_else(|| ProjectConfig::load(&root, s.view.roots()).ok())
         .map(|pc| pc.worktrees())
         .unwrap_or_default();
     let found =
@@ -133,6 +135,76 @@ pub(crate) fn set_worktrees(
     registry::emit_worktrees_changed(s);
     s.send(Event::SessionsChanged);
     Ok(())
+}
+
+/// Put `worktree` of project `key` in or out of the dispatch pool (`dispatch = true | false`
+/// on its registry entry), then tell the rail and the board.
+pub(crate) fn set_worktree_dispatch(
+    s: &State,
+    key: &str,
+    worktree: &str,
+    dispatch: bool,
+) -> Result<(), BackendError> {
+    let pc = project(s, key)?;
+    if !pc.worktrees().iter().any(|w| w == worktree) {
+        return Err(BackendError::NotFound(format!("worktree {worktree}")));
+    }
+    let entries = pc.worktree_entries();
+    let registry = s.registry_for_write()?;
+    #[allow(clippy::disallowed_methods)] // through registry_for_write, the registry alone
+    let saved = keitora_tasks::UserConfig::update_at(registry, |user| {
+        user.set_worktree_dispatch_by_root(&pc.root, worktree, dispatch, &entries)
+            .then_some(())
+    })
+    .map_err(|e| failed(e.to_string()))?;
+    if saved.is_none() {
+        return Err(BackendError::NotFound(format!(
+            "no registry entry for {}",
+            pc.root.display()
+        )));
+    }
+    registry::emit_worktrees_changed(s);
+    s.send(Event::TasksChanged);
+    Ok(())
+}
+
+/// Where project `key`'s sticky notes live: beside its task DB.
+fn sticky_notes_path(s: &State, key: &str) -> Result<PathBuf, BackendError> {
+    Ok(sticky_notes::notes_path(&project(s, key)?.tasks.db_path))
+}
+
+/// The sticky note of `worktree` in project `key`, or `None` when it has none.
+pub(crate) fn sticky_note(
+    s: &State,
+    key: &str,
+    worktree: &str,
+) -> Result<Option<StickyNote>, BackendError> {
+    let path = sticky_notes_path(s, key)?;
+    let note = sticky_notes::get(&path, worktree).map_err(|e| failed(e.to_string()))?;
+    Ok(note.map(|n| StickyNote {
+        text: n.text,
+        visible: n.visible,
+        x: n.x,
+        y: n.y,
+    }))
+}
+
+/// Store the sticky note of `worktree` in project `key` (a hidden note with no text is
+/// removed).
+pub(crate) fn save_sticky_note(
+    s: &State,
+    key: &str,
+    worktree: &str,
+    note: StickyNote,
+) -> Result<(), BackendError> {
+    let path = sticky_notes_path(s, key)?;
+    let note = sticky_notes::StickyNote {
+        text: note.text,
+        visible: note.visible,
+        x: note.x,
+        y: note.y,
+    };
+    sticky_notes::put(&path, worktree, note).map_err(|e| failed(e.to_string()))
 }
 
 /// Create (or adopt) worktree `name` in project `key` and track it; gives its name.

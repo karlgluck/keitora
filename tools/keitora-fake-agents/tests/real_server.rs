@@ -23,8 +23,8 @@ use keitora_live::server::herdr::PaneInfo;
 use keitora_live::server::lifecycle::{Ensured, LiveGate, LiveShellSpec, RealServerOps, Server};
 use keitora_live::server::live_fakes::FakeLive;
 use keitora_live::server::{ServerLife, ServerSettings};
-use keitora_stream::{ByteStream, Out, PaneId, Pump, Size};
-use keitora_terminal::model::TermModel;
+use keitora_term::model::TermModel;
+use keitora_term::stream::{ByteStream, Out, PaneId, Pump, Size};
 
 const FAKE: &str = env!("CARGO_BIN_EXE_keitora-fake-agents");
 const BIN_ENV: &str = "KEITORA_TEST_HERDR_BIN";
@@ -150,6 +150,7 @@ fn home_with(bin: PathBuf, life: ServerLife) -> Rig {
     ];
     let data = th.data();
     let spec = LiveShellSpec {
+        rules: &keitora_live::server::platform::WindowsRules,
         server: ServerSettings {
             life,
             ..ServerSettings::for_tests(bin, th.herdr_home())
@@ -609,7 +610,7 @@ fn pump_until(
     woken: &mpsc::Receiver<()>,
     cap: Duration,
     mut done: impl FnMut(&TermModel) -> bool,
-) -> Result<bool, keitora_stream::EndReason> {
+) -> Result<bool, keitora_term::stream::EndReason> {
     let deadline = Instant::now() + cap;
     loop {
         let pump = stream.pump(model);
@@ -652,7 +653,7 @@ fn echoes(
     model: &mut TermModel,
     woken: &mpsc::Receiver<()>,
     word: &str,
-) -> Result<bool, keitora_stream::EndReason> {
+) -> Result<bool, keitora_term::stream::EndReason> {
     // The shell may still be starting: wait for anything on screen first.
     pump_until(stream, model, woken, WAIT, |m| {
         let (_, rows) = m.size();
@@ -690,8 +691,9 @@ fn a_restarted_detached_server_lets_a_pane_source_reconnect() {
     let mut rig = home_with(bin, ServerLife::Detached);
     let first = rig.pid;
     let home = rig.server.home().clone();
-    let port: Arc<dyn keitora_stream::StreamPort> =
-        Arc::new(keitora_stream::PipePort::new(home.sockets().client.clone()));
+    let port: Arc<dyn keitora_term::stream::StreamPort> = Arc::new(
+        keitora_term::stream::PipePort::new(home.sockets().client.clone()),
+    );
     let source = ScratchSource::on(
         Arc::new(RealRunner {
             env: home.env().clone(),

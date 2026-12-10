@@ -27,7 +27,7 @@
 //! every keymap action's listener goes through [`FocusShell::run_command`], which reads the
 //! rail, the board and the view into the model's `KeyCtx` and applies what the binding's
 //! rule asks for. Ctrl+Up/Down cycle the active project's lanes (the view stays), Ctrl+1..9
-//! pick one and show Focus, Ctrl+Left/Right switch project in registry order, Ctrl+Shift+D
+//! pick one and show Focus, Ctrl+PageUp/PageDown switch project in registry order, Ctrl+Shift+D
 //! opens the selected lane's diff, `d` the selected card's menu. Mid-switch the lane and
 //! diff chords do nothing. While the help is open it keeps the keyboard: whatever a chord
 //! shows under it is where closing it gives the keyboard back.
@@ -89,9 +89,10 @@ use crate::focus::rail_resize::{clamp_rail_width, RailResize, RailResizeGhost, H
 use crate::help::{HelpEvent, HelpOverlay};
 use crate::ids;
 use crate::keymap::bindings::{Command, Effect, KeyCtx};
+use crate::model::{AppModel, ModelEvent};
 use crate::perf_overlay::{PerfOverlay, PerfOverlayEvent};
 use crate::present::{EagerPresent, PresentMode};
-use crate::rail::attention::{news_route, should_suppress_notification, Route, ShellView};
+use crate::rail::attention::{news_route, Route};
 use crate::rail::stage;
 use crate::rail::{
     RailEvent, RailView, SelectLane1, SelectLane2, SelectLane3, SelectLane4, SelectLane5,
@@ -100,6 +101,8 @@ use crate::rail::{
 use crate::settings::{SettingsDrawer, SettingsEvent};
 use crate::shell::notify;
 use crate::state_file::StateFile;
+use crate::sticky_note::rules::NoteKey;
+use crate::sticky_note::{StickyNoteEvent, StickyNotes};
 use crate::store::{AttentionNews, FocusTarget, StageLane};
 use crate::theme::{hsla, AppTheme, RailTheme};
 use crate::toast::ToastLayer;
@@ -140,6 +143,7 @@ gpui_kit::actions!(
         ZoomOut,
         ZoomReset,
         TogglePerf,
+        ToggleStickyNote,
         ToggleHelp,
         CloseHelp,
         PrevWorktree,
@@ -405,8 +409,6 @@ pub struct FocusShell {
     /// The board, the stage's sibling: built the first time it shows, so the focus
     /// view never pays for it.
     board: Option<Entity<BoardView>>,
-    /// The view shown: Board or Focus.
-    view: View,
     /// Each project's view this session (registry key).
     views: HashMap<String, View>,
     /// The mock, when the panes run on it.
@@ -437,6 +439,10 @@ pub struct FocusShell {
     capped: Vec<StageLane>,
     /// The grid's scroll position (it scrolls only on a short stage).
     grid_scroll: ScrollHandle,
+    /// The focus target the stage was last laid out for (the store's `focus_target` at the
+    /// last refresh): the baseline a refresh diffs against to spot a project change and
+    /// plan the stage. It is never read to decide attention or acknowledgement: those
+    /// read the App model.
     target: FocusTarget,
     daemon: DaemonState,
     font_size: f32,
@@ -468,6 +474,9 @@ pub struct FocusShell {
     /// Drops `eager` when the window closes.
     _eager_closed: Option<Subscription>,
     _rail_sub: Subscription,
+    _model_sub: Subscription,
+    /// The app's shared state.
+    model: Entity<AppModel>,
     /// The app's toasts, drawn over everything.
     toasts: Entity<ToastLayer>,
     /// Attention may go to OS notifications.
@@ -501,10 +510,16 @@ pub struct FocusShell {
     view_stops: [FocusHandle; VIEWS.len()],
     /// Gives the keyboard back when a focused control under the shell root goes away.
     _focus_lost: Subscription,
+    /// The selected worktree's sticky note, drawn over the stage in Focus while it shows.
+    sticky: Entity<StickyNotes>,
+    /// The sticky notes are on (the state file's switch, updated by the drawer's).
+    sticky_notes: bool,
+    _sticky_sub: Subscription,
 }
 
 impl FocusShell {
     pub fn new(
+        model: Entity<AppModel>,
         rail: Entity<RailView>,
         opts: FocusOptions,
         window: &mut Window,
@@ -512,10 +527,8 @@ impl FocusShell {
     ) -> Self {
         // The rail's confirms open in this window (`attach` does it too; a screenshot
         // run doesn't attach).
-        rail.update(cx, |r, cx| {
-            r.host_dialogs(window, cx);
-            r.watch_focus_loss(window, cx);
-        });
+        model.update(cx, |m, cx| m.host_dialogs(window, cx));
+        rail.update(cx, |r, cx| r.watch_focus_loss(window, cx));
         // A keyboard move held back by a dialog lands once the dialogs are gone.
         let this = cx.weak_entity();
         crate::dialog::Host::for_window(window, cx).on_idle(move |window, cx| {
@@ -525,29 +538,57 @@ impl FocusShell {
             &rail,
             window,
             |this, _, ev: &RailEvent, window, cx| match ev {
-                RailEvent::Focus => this.refresh(window, cx),
-                RailEvent::LaneSelected { key } => this.lane_selected(key, window, cx),
-                RailEvent::Board => {}
-                RailEvent::Attention(news) => this.attention(news, window, cx),
-                RailEvent::Badge(n) => crate::shell::badge::set(*n, cx),
-                RailEvent::OpenDiff { key, worktree } => this.open_diff(key, worktree, window, cx),
                 RailEvent::TogglePerf => this.toggle_perf(cx),
                 RailEvent::OpenHelp => this.open_help(window, cx),
-                RailEvent::Drive => this.sync_pane_overlay(window, cx),
-                RailEvent::Recovery => this.push_recovery(cx),
                 RailEvent::OpenSettings(section) => this.open_settings(*section, window, cx),
-                // The drawer's Health section and the deps controller follow the rail
-                // themselves.
-                RailEvent::Health
-                | RailEvent::Deps
-                | RailEvent::DepsAction(_)
-                | RailEvent::Daemon => {}
+                RailEvent::NewTask { key } => {
+                    let board = this.ensure_board(cx);
+                    board.update(cx, |b, cx| b.new_task_on(Some(key), window, cx));
+                }
+                // The rail has already switched to the project and waited for it.
+                RailEvent::ShowBoard { .. } => this.set_view(View::Board, window, cx),
+                RailEvent::DepsAction(kind) => {
+                    let kind = *kind;
+                    this.deps.update(cx, |d, cx| d.card_action(kind, cx));
+                }
             },
         );
-        rail.update(cx, |r, _| {
-            r.set_hosted();
-            r.set_background_tracking(opts.os_notifications);
-        });
+        // The model's news and navigation, then its slices in a fixed order: the badge,
+        // the stage, the drive banners, then recovery. The rail subscribed first (it is
+        // built before the shell), so its groups and reveal are in place when the stage
+        // reads them.
+        let model_sub = cx.subscribe_in(
+            &model,
+            window,
+            |this, model, ev: &ModelEvent, window, cx| {
+                let slices = match ev {
+                    ModelEvent::Attention(news) => return this.attention(news, cx),
+                    ModelEvent::LaneSelected { key } => return this.lane_selected(key, window, cx),
+                    ModelEvent::OpenDiff { key, worktree } => {
+                        return this.open_diff(key, worktree, window, cx)
+                    }
+                    // The rail passes it on as its own `ShowBoard`.
+                    ModelEvent::ShowBoard { .. } => return,
+                    ModelEvent::Changed { slices, .. } => slices,
+                };
+                if slices.badge {
+                    let n = model.read(cx).store().badge();
+                    crate::shell::badge::set(n, cx);
+                }
+                if slices.focus {
+                    this.refresh(window, cx);
+                }
+                if slices.drive {
+                    this.sync_pane_overlay(window, cx);
+                }
+                if slices.recovery {
+                    this.push_recovery(cx);
+                }
+            },
+        );
+        rail.update(cx, |r, _| r.set_hosted());
+        let opts_view = opts.view;
+        model.update(cx, |m, _| m.set_background_tracking(opts.os_notifications));
         let banners = {
             let (keitora, links) = (opts.keitora.clone(), opts.links.clone());
             cx.new(|cx| BannerStack::new(keitora, links, cx))
@@ -559,6 +600,10 @@ impl FocusShell {
             |this, _, ev: &BannerStackEvent, window, cx| match ev {
                 BannerStackEvent::Resized => cx.notify(),
                 BannerStackEvent::AgentUpdate(cli) => this.open_agent_update(*cli, window, cx),
+                // The one restart path: the model's confirm, then its watched restart.
+                BannerStackEvent::RestartServer => {
+                    this.model.update(cx, |m, cx| m.restart_daemon(true, cx));
+                }
             },
         );
         // A new look swaps every pane's palette; System follows the OS appearance.
@@ -595,12 +640,12 @@ impl FocusShell {
         });
         let keitora = opts.keitora.clone();
         let deps = {
-            let (rail, settings) = (rail.clone(), Arc::clone(&keitora.settings));
+            let (model, settings) = (model.clone(), Arc::clone(&keitora.settings));
             let (host, links) = (
                 crate::dialog::Host::for_window(window, cx),
                 opts.links.clone(),
             );
-            cx.new(|cx| DepsController::new(rail, settings, Some(host), links, cx))
+            cx.new(|cx| DepsController::new(model, settings, Some(host), links, cx))
         };
         let overlay_store_sub = crate::pane_overlay_store::store_opt(cx).map(|store| {
             cx.observe_in(&store, window, |this, _, window, cx| {
@@ -620,6 +665,14 @@ impl FocusShell {
                 this.take_keyboard(&owner, window, cx);
             }
         });
+        let sticky = {
+            let projects = Arc::clone(&keitora.projects);
+            cx.new(|cx| StickyNotes::new(projects, window, cx))
+        };
+        let sticky_sub = cx.subscribe(&sticky, |_, _, ev: &StickyNoteEvent, cx| match ev {
+            StickyNoteEvent::Changed => cx.notify(),
+        });
+        let sticky_notes = opts.state.load_sticky_notes();
         let mut shell = FocusShell {
             rail,
             deps,
@@ -629,7 +682,6 @@ impl FocusShell {
             diff: None,
             pending_diff: None,
             board: None,
-            view: opts.view,
             views: HashMap::new(),
             mock: parts.mock,
             source: parts.source,
@@ -664,6 +716,8 @@ impl FocusShell {
             eager,
             _eager_closed: eager_closed,
             _rail_sub: sub,
+            _model_sub: model_sub,
+            model: model.clone(),
             toasts: crate::toast::host(window, cx),
             os_notifications: opts.os_notifications,
             keyboard_waits: false,
@@ -681,6 +735,9 @@ impl FocusShell {
             _theme_sub: theme_sub,
             view_stops: VIEWS.map(|_| cx.focus_handle().tab_stop(true)),
             _focus_lost: focus_lost,
+            sticky,
+            sticky_notes,
+            _sticky_sub: sticky_sub,
         };
         // An activation puts the taskbar badge back (Explorer may have dropped it); either
         // edge tells the rail whether the user can see the window.
@@ -688,10 +745,12 @@ impl FocusShell {
             if window.is_window_active() {
                 crate::shell::badge::refresh(cx);
             }
-            this.push_viewing(window, cx);
+            let active = window.is_window_active();
+            this.model
+                .update(cx, |m, cx| m.set_window_active(active, cx));
         })
         .detach();
-        shell.show_view(shell.view, window, cx);
+        shell.show_view(opts_view, window, cx);
         shell.refresh(window, cx);
         shell
     }
@@ -751,7 +810,9 @@ impl FocusShell {
     #[cfg(any(test, feature = "perf"))]
     pub fn set_os_notifications(&mut self, on: bool, cx: &mut App) {
         self.os_notifications = on;
-        self.rail.update(cx, |r, _| r.set_background_tracking(on));
+        self.model
+            .clone()
+            .update(cx, |m, _| m.set_background_tracking(on));
     }
 
     /// The app's dependency state and actions (the rail's deps line, the settings
@@ -765,6 +826,11 @@ impl FocusShell {
         &self.rail
     }
 
+    /// The App model, through the rail.
+    pub fn model(&self) -> &Entity<AppModel> {
+        &self.model
+    }
+
     /// The board, once it has been built.
     #[cfg(test)]
     pub fn board(&self) -> Option<&Entity<BoardView>> {
@@ -776,16 +842,21 @@ impl FocusShell {
         if let Some(board) = &self.board {
             return board.clone();
         }
-        let (rail, keitora, state) = (self.rail.clone(), self.keitora.clone(), self.state.clone());
-        let board = cx.new(|cx| BoardView::new(rail, keitora, state, cx));
+        let (model, keitora, state, links) = (
+            self.model.clone(),
+            self.keitora.clone(),
+            self.state.clone(),
+            self.links.clone(),
+        );
+        let board = cx.new(|cx| BoardView::new(model, keitora, state, links, cx));
         self.board = Some(board.clone());
         board
     }
 
-    /// The view shown.
-    #[cfg(test)]
-    pub fn view(&self) -> View {
-        self.view
+    /// The view shown: what the App model holds (the shell is its one writer, in
+    /// [`Self::show_view`]).
+    pub fn view(&self, cx: &App) -> View {
+        self.model.read(cx).view()
     }
 
     /// The open diff view.
@@ -856,7 +927,7 @@ impl FocusShell {
         };
         let back = diff
             .back
-            .filter(|l| self.view != View::Board && self.shown.contains(l))
+            .filter(|l| self.view(cx) != View::Board && self.shown.contains(l))
             .and_then(|l| self.pane(&l))
             .map(|p| p.read(cx).focus_handle().clone());
         let handle = back.unwrap_or_else(|| self.keyboard_owner(cx));
@@ -901,7 +972,8 @@ impl FocusShell {
         if from != Some(to) {
             match from {
                 Some(Region::Stage) => {
-                    if let Some(board) = self.board.clone().filter(|_| self.view == View::Board) {
+                    if let Some(board) = self.board.clone().filter(|_| self.view(cx) == View::Board)
+                    {
                         board.update(cx, |b, cx| b.close_open_menu(window, cx));
                     }
                 }
@@ -931,7 +1003,7 @@ impl FocusShell {
     /// Where F6 lands in `region`, if it has anywhere to land.
     fn region_landing(&self, region: Region, cx: &mut App) -> Option<FocusHandle> {
         match region {
-            Region::TopBar => Some(self.view_stop(self.view).clone()),
+            Region::TopBar => Some(self.view_stop(self.view(cx)).clone()),
             Region::Banners => self.banners.update(cx, |b, cx| b.landing(cx)),
             Region::Toasts => self.toasts.read(cx).landing(),
             Region::Rail => Some(self.rail.read(cx).region_stop(cx)),
@@ -968,7 +1040,7 @@ impl FocusShell {
         self.overlays.help.is_some()
             || self.overlays.settings.is_some()
             || self.diff.is_some()
-            || self.rail.read(cx).keyboard_drag_active()
+            || self.rail.read(cx).keyboard_drag_active(cx)
     }
 
     /// Whether `is` picks out any shown pane's handle.
@@ -979,8 +1051,8 @@ impl FocusShell {
     }
 
     /// The stage's region name: the shown terminal's in focus view, "Terminals" in the grid.
-    fn stage_name(&self) -> String {
-        match (self.view, self.target.worktree.as_deref()) {
+    fn stage_name(&self, cx: &App) -> String {
+        match (self.view(cx), self.target.worktree.as_deref()) {
             (View::Grid, _) => "Terminals".into(),
             (_, Some(wt)) => format!("Terminal: {wt}"),
             (_, None) => "Terminal".into(),
@@ -992,7 +1064,7 @@ impl FocusShell {
     fn keyboard_owner(&self, cx: &App) -> FocusHandle {
         if let Some(d) = &self.diff {
             gpui_kit::Focusable::focus_handle(d.view.read(cx), cx)
-        } else if let (View::Board, Some(board)) = (self.view, &self.board) {
+        } else if let (View::Board, Some(board)) = (self.view(cx), &self.board) {
             board.read(cx).focus_handle().clone()
         } else if let Some(handle) = self
             .target
@@ -1016,7 +1088,7 @@ impl FocusShell {
         if let Some(p) = self.target.project.clone() {
             self.views.insert(p, view);
         }
-        if view == self.view {
+        if view == self.view(cx) {
             return;
         }
         self.show_view(view, window, cx);
@@ -1026,7 +1098,11 @@ impl FocusShell {
     /// Make `view` the one shown: the board learns whether it shows, and takes the
     /// keyboard when it does (from a pane, or from nothing at start).
     fn show_view(&mut self, view: View, window: &mut Window, cx: &mut Context<Self>) {
-        self.view = view;
+        let active = window.is_window_active();
+        self.model.update(cx, |m, cx| {
+            m.set_window_active(active, cx);
+            m.set_view(view, cx);
+        });
         if view == View::Board {
             let board = self.ensure_board(cx);
             board.update(cx, |b, cx| b.set_shown(true, cx));
@@ -1036,36 +1112,24 @@ impl FocusShell {
             board.update(cx, |b, cx| b.set_shown(false, cx));
         }
         self.sync_pane_overlay(window, cx);
-        self.push_viewing(window, cx);
     }
 
-    /// Tell the rail what the user is looking at: the view, and whether the window is
-    /// focused (the selected worktree in Focus is acknowledged, and never toasts).
-    fn push_viewing(&self, window: &Window, cx: &mut Context<Self>) {
-        let (view, active) = (ShellView::from(self.view), window.is_window_active());
-        self.rail
-            .update(cx, |r, cx| r.set_viewing(view, active, cx));
-    }
-
-    /// Notify the worktrees that newly need input, except the one the user is looking at
-    /// (`useAttention`'s `fire`): an OS notification, or in-app on a focused Mac and in
-    /// runs that post none (`attention::route`). A background project's is never on
-    /// screen, and shows only where OS notifications are on (`news_route`). A click
-    /// selects the lane, which shows Focus (switching project for a background one).
-    fn attention(&mut self, news: &[AttentionNews], window: &mut Window, cx: &mut Context<Self>) {
-        let view = ShellView::from(self.view);
-        let active = window.is_window_active();
-        let selected = self.target.worktree.as_deref();
+    /// Notify the worktrees that newly need input (`useAttention`'s `fire`): an OS
+    /// notification, or in-app on a focused Mac and in runs that post none
+    /// (`attention::route`). The store already decided which item the user is looking at
+    /// (`suppressed`); a background project's shows only where OS notifications are on
+    /// (`news_route`). A click selects the lane, which shows Focus (switching project for
+    /// a background one).
+    fn attention(&mut self, news: &[AttentionNews], cx: &mut Context<Self>) {
+        let active = self.model.read(cx).app_focused();
         let (mac, os) = (cfg!(target_os = "macos"), self.os_notifications);
         for n in news {
-            let suppressed =
-                !n.background && should_suppress_notification(active, view, selected, &n.worktree);
-            let Some(to) = news_route(n.background, suppressed, mac, active, os) else {
+            let Some(to) = news_route(n.background, n.suppressed, mac, active, os) else {
                 continue;
             };
             match to {
                 Route::Os => notify::post(cx, n),
-                Route::InApp => RailView::toast_attention(self.rail.downgrade(), n, cx),
+                Route::InApp => AppModel::toast_attention(self.model.downgrade(), n, cx),
             }
         }
     }
@@ -1224,7 +1288,7 @@ impl FocusShell {
         if let Some(d) = &self.diff {
             return d.view.read(cx).settled();
         }
-        if self.view == View::Board {
+        if self.view(cx) == View::Board {
             return self.board.as_ref().is_some_and(|b| b.read(cx).loaded());
         }
         self.shown_panes().iter().all(|(_, p)| p.read(cx).settled())
@@ -1235,7 +1299,7 @@ impl FocusShell {
     /// and pass on the daemon state and the lane's terminated state.
     fn refresh(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         let (target, daemon) = {
-            let store = self.rail.read(cx).store();
+            let store = self.model.read(cx).store();
             (store.focus_target(), store.daemon_state())
         };
         // The diff view belongs to the active project: a switch away closes it (React).
@@ -1260,11 +1324,12 @@ impl FocusShell {
         // the view on screen.
         if target.project != self.target.project {
             if let Some(old) = self.target.project.clone() {
-                self.views.insert(old, self.view);
+                self.views.insert(old, self.view(cx));
             }
             if let Some(p) = target.project.clone() {
-                let v = *self.views.entry(p).or_insert(self.view);
-                if v != self.view {
+                let shown = self.view(cx);
+                let v = *self.views.entry(p).or_insert(shown);
+                if v != shown {
                     self.show_view(v, window, cx);
                 }
             }
@@ -1278,7 +1343,7 @@ impl FocusShell {
         // view none shows, and none takes the keyboard.
         let plan = if self.stage_error.is_none() {
             stage::plan(
-                ShellView::from(self.view),
+                self.view(cx),
                 target.worktree.as_deref(),
                 &target.lanes,
                 MAX_PANES,
@@ -1287,6 +1352,7 @@ impl FocusShell {
             stage::StagePlan::default()
         };
         self.target = target;
+        self.sync_sticky_note(window, cx);
         self.capped = plan.capped;
         let live = plan.live;
         // A pane that is leaving the stage with the keyboard gives it back.
@@ -1316,11 +1382,11 @@ impl FocusShell {
         // goes; unless the diff view covers the stage (it keeps the keyboard until it
         // closes).
         let after = self.visible_pane().map(|p| p.entity_id());
-        let view_changed = self.shown_view != self.view;
-        self.shown_view = self.view;
+        let view_changed = self.shown_view != self.view(cx);
+        self.shown_view = self.view(cx);
         // Entering the grid brings the selected pane's row into view (the stage only
         // scrolls when it is too short for two rows).
-        if view_changed && self.view == View::Grid {
+        if view_changed && self.view(cx) == View::Grid {
             if let Some(i) = self
                 .target
                 .lane
@@ -1472,7 +1538,7 @@ impl FocusShell {
 
     /// `lane`'s project, resolved (as the backend and recovery key its sessions).
     fn resolved_of(&self, lane: &StageLane, cx: &App) -> String {
-        self.rail
+        self.model
             .read(cx)
             .store()
             .resolved_of(lane)
@@ -1495,8 +1561,8 @@ impl FocusShell {
     /// its state, what a recovering pane says, and whether recovery holds an entry for it.
     fn push_recovery(&mut self, cx: &mut Context<Self>) {
         let healthy;
-        let rail = self.rail.read(cx);
-        let info = match rail.store().recovery() {
+        let model = self.model.read(cx);
+        let info = match model.store().recovery() {
             Some(info) => info,
             None => {
                 healthy = keitora_surfaces::DaemonRecovery::healthy();
@@ -1541,11 +1607,11 @@ impl FocusShell {
         let (resolved, worktree) = (resolved.to_string(), worktree.to_string());
         match req {
             PaneRequest::RecoveryFocus => self
-                .rail
-                .update(cx, |r, cx| r.recovery_focus(resolved, worktree, cx)),
+                .model
+                .update(cx, |m, cx| m.recovery_focus(resolved, worktree, cx)),
             PaneRequest::RecoveryStartFresh => self
-                .rail
-                .update(cx, |r, cx| r.recovery_start_fresh(resolved, worktree, cx)),
+                .model
+                .update(cx, |m, cx| m.recovery_start_fresh(resolved, worktree, cx)),
             _ => {}
         }
     }
@@ -1583,13 +1649,13 @@ impl FocusShell {
                 }
             }
             PaneRequest::Launch { fresh } => {
-                self.rail.update(cx, |r, cx| {
-                    r.lane_action(project, Some(worktree), PendingAction::Launch { fresh }, cx)
+                self.model.clone().update(cx, |m, cx| {
+                    m.lane_action(project, Some(worktree), PendingAction::Launch { fresh }, cx)
                 });
             }
             PaneRequest::Restart { fresh } => {
-                self.rail.update(cx, |r, cx| {
-                    r.lane_action(
+                self.model.clone().update(cx, |m, cx| {
+                    m.lane_action(
                         project,
                         Some(worktree),
                         PendingAction::Restart { fresh },
@@ -1597,7 +1663,7 @@ impl FocusShell {
                     )
                 });
             }
-            PaneRequest::Retry => self.rail.update(cx, |r, cx| r.refresh_daemon(cx)),
+            PaneRequest::Retry => self.model.clone().update(cx, |m, cx| m.refresh_daemon(cx)),
             PaneRequest::UpdateAgent(cli) => self.open_agent_update(cli, window, cx),
             // Routed to `recovery_request` by the pane's subscription.
             PaneRequest::RecoveryFocus | PaneRequest::RecoveryStartFresh => {}
@@ -1814,7 +1880,7 @@ impl FocusShell {
     /// none. The store takes a line down when it expires, is replaced or its session ends.
     fn push_notices(&mut self, cx: &mut Context<Self>) {
         let store = crate::pane_overlay_store::store_opt(cx);
-        let stage = self.view != View::Board && self.stage_error.is_none();
+        let stage = self.view(cx) != View::Board && self.stage_error.is_none();
         for h in &self.panes {
             let notice = match &store {
                 Some(store) if stage && self.shown.contains(&h.lane) => store
@@ -1873,7 +1939,7 @@ impl FocusShell {
     /// Who should have the keyboard for `lane`: the diff view while it is open, else the
     /// board in board view, else `lane`'s transfer overlay, else its pane.
     fn lane_owner(&self, lane: &str, cx: &App) -> FocusHandle {
-        if self.diff.is_some() || self.view == View::Board {
+        if self.diff.is_some() || self.view(cx) == View::Board {
             return self.keyboard_owner(cx);
         }
         if let Some(h) = self
@@ -1892,7 +1958,7 @@ impl FocusShell {
     fn compose_pane_overlays(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         let store = crate::pane_overlay_store::store_opt(cx);
         let lanes: Vec<StageLane> = match &store {
-            Some(_) if self.view != View::Board && self.stage_error.is_none() => self
+            Some(_) if self.view(cx) != View::Board && self.stage_error.is_none() => self
                 .target
                 .lanes
                 .iter()
@@ -1907,7 +1973,7 @@ impl FocusShell {
         for lane in &lanes {
             let Some(store) = &store else { break };
             let session = self.session_of(lane, cx);
-            let drive = self.rail.read(cx).store().pane_drive(lane);
+            let drive = self.model.read(cx).store().pane_drive(lane);
             let (spec, clock) = {
                 let st = store.read(cx);
                 let transfer = st.transfer(&session).cloned();
@@ -1974,7 +2040,7 @@ impl FocusShell {
             return;
         };
         let resolved = self
-            .rail
+            .model
             .read(cx)
             .store()
             .resolved_of(&lane)
@@ -1982,13 +2048,13 @@ impl FocusShell {
         match ev {
             PaneOverlaysEvent::Drive(action) => {
                 let driver = self
-                    .rail
+                    .model
                     .read(cx)
                     .store()
                     .pane_drive(&lane)
                     .map_or_else(|| "the driver".to_string(), |d| d.driver);
-                self.rail.update(cx, |r, cx| {
-                    r.drive_action(&resolved, &lane.worktree, action.menu_item(), driver, cx)
+                self.model.clone().update(cx, |m, cx| {
+                    m.drive_action(&resolved, &lane.worktree, action.menu_item(), driver, cx)
                 });
             }
             PaneOverlaysEvent::UpdateNow(cli) => self.open_agent_update(cli, window, cx),
@@ -2088,14 +2154,15 @@ impl FocusShell {
             return;
         }
         let src = crate::settings::Sources {
-            rail: self.rail.clone(),
+            model: self.model.clone(),
             deps: self.deps.clone(),
             banners: self.banners.clone(),
             keitora: self.keitora.clone(),
             state: self.state.clone(),
         };
-        let (size, send_f6) = (self.font_size, self.send_f6);
-        let drawer = cx.new(|cx| SettingsDrawer::new(src, section, size, send_f6, window, cx));
+        let (size, send_f6, sticky) = (self.font_size, self.send_f6, self.sticky_notes);
+        let drawer =
+            cx.new(|cx| SettingsDrawer::new(src, section, size, send_f6, sticky, window, cx));
         let sub = cx.subscribe_in(
             &drawer,
             window,
@@ -2103,6 +2170,7 @@ impl FocusShell {
                 SettingsEvent::Close => this.close_settings(window, cx),
                 SettingsEvent::Zoom(z) => this.zoom(*z, cx),
                 SettingsEvent::SendF6(on) => this.send_f6 = *on,
+                SettingsEvent::StickyNotes(on) => this.set_sticky_notes(*on, window, cx),
             },
         );
         self.overlays.settings = Some((drawer, sub));
@@ -2187,19 +2255,64 @@ impl FocusShell {
     /// name matches, then `selectLane`, which switches project when needed). An unknown
     /// project does nothing.
     pub fn focus_session(&mut self, project: &str, worktree: &str, cx: &mut Context<Self>) {
-        let Some(key) = self.rail.read(cx).store().key_for_resolved(project) else {
+        let Some(key) = self.model.read(cx).store().key_for_resolved(project) else {
             return;
         };
-        self.rail
-            .update(cx, |r, cx| r.select_lane(&key, worktree, cx));
+        self.model
+            .clone()
+            .update(cx, |m, cx| m.select_lane(&key, worktree, cx));
+    }
+
+    /// Point the sticky note at the selected worktree of the ready project (at nothing while
+    /// the sticky notes are off).
+    fn sync_sticky_note(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let key = self
+            .sticky_notes
+            .then(|| {
+                self.target
+                    .project
+                    .as_deref()
+                    .zip(self.target.worktree.as_deref())
+            })
+            .flatten()
+            .map(|(p, w)| NoteKey::new(p, w));
+        self.sticky
+            .update(cx, |s, cx| s.set_target(key, window, cx));
+    }
+
+    /// The sticky notes were switched on or off in the drawer.
+    fn set_sticky_notes(&mut self, on: bool, window: &mut Window, cx: &mut Context<Self>) {
+        if self.sticky_notes != on {
+            self.sticky_notes = on;
+            self.sync_sticky_note(window, cx);
+            cx.notify();
+        }
+    }
+
+    /// Show or hide the selected worktree's sticky note (the TopBar's toggle and the chord).
+    pub fn toggle_sticky_note(&mut self, cx: &mut Context<Self>) {
+        self.sticky.update(cx, |s, cx| s.toggle(cx));
+    }
+
+    /// Whether the TopBar's note toggle shows, and lit: in Focus with the sticky notes on
+    /// and the selected worktree's note loaded.
+    fn note_toggle(&self, cx: &App) -> Option<bool> {
+        let shows = self.sticky_notes && self.view(cx) == View::Focus;
+        shows.then(|| self.sticky.read(cx).visible()).flatten()
+    }
+
+    /// The sticky note (tests).
+    #[cfg(test)]
+    pub fn sticky(&self) -> &Entity<StickyNotes> {
+        &self.sticky
     }
 
     /// What the keymap's rules read now. `selected` and the lanes come from the ready
     /// project only: mid-switch the rail still names the old project's worktree.
     fn key_parts(&self, cx: &App) -> KeyParts {
-        let rail = self.rail.read(cx).store();
+        let rail = self.model.read(cx).store();
         KeyParts {
-            view: ShellView::from(self.view),
+            view: self.view(cx),
             selected: rail.focus_target().worktree,
             available: rail.available_lanes(),
             has_selected_card: self
@@ -2208,6 +2321,7 @@ impl FocusShell {
                 .is_some_and(|b| b.read(cx).has_selected_card()),
             projects: rail.project_keys(),
             active_project: rail.active_key().unwrap_or_default(),
+            sticky_notes: self.sticky_notes,
         }
     }
 
@@ -2225,11 +2339,11 @@ impl FocusShell {
         };
         match effect {
             Effect::Select(name) => self
-                .rail
-                .update(cx, |r, cx| r.select_active_lane(&name, false, cx)),
+                .model
+                .update(cx, |m, cx| m.select_active_lane(&name, false, cx)),
             Effect::SelectAndFocus(name) => self
-                .rail
-                .update(cx, |r, cx| r.select_active_lane(&name, true, cx)),
+                .model
+                .update(cx, |m, cx| m.select_active_lane(&name, true, cx)),
             Effect::OpenDiff(name) => {
                 let open = self.diff.as_ref().is_some_and(|d| {
                     let v = d.view.read(cx);
@@ -2239,11 +2353,14 @@ impl FocusShell {
                     self.open_diff(&parts.active_project, &name, window, cx);
                 }
             }
-            Effect::SwitchProject(key) => self.rail.update(cx, |r, cx| r.switch_project(&key, cx)),
+            Effect::SwitchProject(key) => self
+                .model
+                .update(cx, |m, cx| m.switch_project(&key, false, cx)),
             Effect::FontIncrease => self.zoom(FontZoom::In, cx),
             Effect::FontDecrease => self.zoom(FontZoom::Out, cx),
             Effect::FontReset => self.zoom(FontZoom::Reset, cx),
             Effect::TogglePerf => self.toggle_perf(cx),
+            Effect::ToggleStickyNote => self.toggle_sticky_note(cx),
             Effect::ToggleHelp => self.toggle_help(window, cx),
             Effect::OpenCardMenu => {
                 if let Some(board) = self.board.clone() {
@@ -2282,10 +2399,10 @@ impl FocusShell {
                 .children(pair.iter().map(|(lane, pane)| cell(lane, pane)))
                 .children(spacer)
         });
-        let rail = self.rail.downgrade();
+        let model = self.model.clone().downgrade();
         let chips = self.capped.iter().map(|lane| {
             let (project, worktree) = (lane.project.clone(), lane.worktree.clone());
-            let rail = rail.clone();
+            let model = model.clone();
             div()
                 .id(ids::grid_capped(&lane.key))
                 .px(px(8.))
@@ -2298,7 +2415,7 @@ impl FocusShell {
                 .hover(|s| s.bg(hsla(t.bg2)))
                 .child(lane.worktree.clone())
                 .on_click(move |_, _, cx| {
-                    let _ = rail.update(cx, |r, cx| r.select_lane(&project, &worktree, cx));
+                    let _ = model.update(cx, |m, cx| m.select_lane(&project, &worktree, cx));
                 })
                 .test_support()
                 .test_text(lane.worktree.clone())
@@ -2360,12 +2477,13 @@ fn pane_frame(
 
 /// Owned inputs for [`KeyCtx`].
 struct KeyParts {
-    view: ShellView,
+    view: View,
     selected: Option<String>,
     available: Vec<String>,
     has_selected_card: bool,
     projects: Vec<String>,
     active_project: String,
+    sticky_notes: bool,
 }
 
 impl KeyParts {
@@ -2377,6 +2495,7 @@ impl KeyParts {
             has_selected_card: self.has_selected_card,
             projects: &self.projects,
             active_project: &self.active_project,
+            sticky_notes: self.sticky_notes,
         }
     }
 }
@@ -2398,7 +2517,13 @@ impl Render for FocusShell {
         }
         crate::startup_phases::stamp_first_root_render();
         // A rail drag ends with no drop target: save its width once GPUI's drag is gone.
-        crate::drag::cancel_orphan_drag(self, window, cx, |v| v.rail_resizing, Self::end_rail_drag);
+        crate::drag::cancel_orphan_drag(
+            self,
+            window,
+            cx,
+            |v, _| v.rail_resizing,
+            Self::end_rail_drag,
+        );
         let rail_width = clamp_rail_width(self.rail_width, f32::from(window.viewport_size().width));
         self.a11y = crate::a11y::uncached(window, cx);
         let t = *RailTheme::of(cx);
@@ -2406,7 +2531,8 @@ impl Render for FocusShell {
         let on_view: OnView = std::rc::Rc::new(move |v, window, cx| {
             let _ = shell.update(cx, |s, cx| s.set_view(v, window, cx));
         });
-        let grid = (self.view == View::Grid && !self.shown.is_empty()).then(|| self.grid(&t, cx));
+        let grid =
+            (self.view(cx) == View::Grid && !self.shown.is_empty()).then(|| self.grid(&t, cx));
         let pane = self
             .visible_pane()
             .cloned()
@@ -2446,6 +2572,19 @@ impl Render for FocusShell {
                 )
                 .test_support()
         });
+        // The selected worktree's sticky note, over the stage in Focus while it shows.
+        let note = (self.view(cx) == View::Focus
+            && self.stage_error.is_none()
+            && self.target.worktree.is_some()
+            && self.note_toggle(cx) == Some(true))
+        .then(|| self.sticky.clone());
+        let note_toggle = self.note_toggle(cx).map(|on| {
+            let shell = cx.weak_entity();
+            let toggle: topbar::OnNote = std::rc::Rc::new(move |_, cx| {
+                let _ = shell.update(cx, |s, cx| s.toggle_sticky_note(cx));
+            });
+            (on, toggle)
+        });
         let error = self.stage_error.clone().map(|e| {
             div()
                 .id(ids::STAGE_ERROR)
@@ -2462,7 +2601,7 @@ impl Render for FocusShell {
         let stage = div()
             .id(ids::STAGE)
             .role(Role::Region)
-            .aria_label(self.stage_name())
+            .aria_label(self.stage_name(cx))
             .relative()
             .flex()
             .flex_1()
@@ -2473,6 +2612,7 @@ impl Render for FocusShell {
             .children(error)
             .children(pane)
             .children(grid)
+            .children(note)
             .children(hud)
             .test_support();
         let root = div()
@@ -2496,6 +2636,7 @@ impl Render for FocusShell {
             ZoomOut => Command::FontDecrease,
             ZoomReset => Command::FontReset,
             TogglePerf => Command::PerfToggle,
+            ToggleStickyNote => Command::NoteToggle,
             ToggleHelp => Command::HelpToggle,
             PrevWorktree => Command::WorktreePrev,
             NextWorktree => Command::WorktreeNext,
@@ -2524,9 +2665,10 @@ impl Render for FocusShell {
             &t,
             self.target.project.as_deref(),
             self.target.worktree.as_deref(),
-            self.view,
+            self.view(cx),
             &self.view_stops,
             on_view,
+            note_toggle,
         ))
         // Cached: typing and the rail's pulses never re-render the banners. A cached view
         // lays out at the style given here, not at its content, so the height is the
@@ -2580,7 +2722,7 @@ impl Render for FocusShell {
                                 })),
                         ),
                 )
-                .child(match (self.view, &self.board) {
+                .child(match (self.view(cx), &self.board) {
                     (View::Board, Some(board)) => div()
                         .id(ids::BOARD_REGION)
                         .role(Role::Region)

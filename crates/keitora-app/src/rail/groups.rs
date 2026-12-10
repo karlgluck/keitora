@@ -23,6 +23,8 @@ use keitora_surfaces::types::{
 
 use keitora_surfaces::keys::activity_key;
 
+use crate::rail::worktree_order::{is_hidden, sort_worktrees, RailViewPrefs};
+
 /// One worktree lane.
 #[derive(Clone, Debug, PartialEq)]
 pub struct LaneModel {
@@ -32,6 +34,8 @@ pub struct LaneModel {
     pub status: WorktreeStatus,
     /// The user terminated the session (only ever set on an available worktree).
     pub terminated: bool,
+    /// In the project's dispatch pool: it may receive dispatched tasks.
+    pub dispatch: bool,
     pub session_state: Option<SessionState>,
     /// Active group: from attention. Other groups: `Waiting` iff the session is waiting.
     pub attn: Option<AttentionKind>,
@@ -48,6 +52,8 @@ pub struct LaneModel {
     pub stale: bool,
     /// The lane's drive relationship; `None` when it neither drives nor is driven.
     pub drive: Option<LaneDrive>,
+    /// The worktree's emoji; always `None` while emoji are off.
+    pub emoji: Option<String>,
 }
 
 /// A group's collapsed-header summary.
@@ -83,7 +89,15 @@ pub struct GroupModel {
     pub is_active: bool,
     /// Built from the overview, which has not loaded yet.
     pub loading: bool,
+    /// The lanes the rail shows, sorted; the ones the emoji filter hides are left out.
     pub lanes: Vec<LaneModel>,
+    /// Every lane's name in sort order, hidden ones included: what a drag reorders.
+    pub order: Vec<String>,
+    /// Lanes left out by the emoji filter.
+    pub hidden_lanes: usize,
+    /// Lanes show their emoji and offer to set one.
+    pub emoji_on: bool,
+    /// Over every lane, hidden ones included, so a hidden lane still raises its flag.
     pub summary_stats: SummaryStats,
 }
 
@@ -112,6 +126,10 @@ pub struct BuildGroupsInput {
     /// The active project's selected worktree.
     pub selected: Option<String>,
     pub max_dots: usize,
+    /// How lanes are sorted and filtered; the default is registry order, no emoji.
+    pub view: RailViewPrefs,
+    /// Dropped worktree orders by registry key, not yet reported by the project list.
+    pub worktree_orders: HashMap<String, Vec<String>>,
 }
 
 /// One lane's model. `attention` applies only to an available worktree.
@@ -143,6 +161,7 @@ pub fn build_lane(
         cli: w.cli,
         status: w.status,
         terminated,
+        dispatch: w.dispatch,
         session_state: session.map(|s| s.state),
         attn,
         task,
@@ -155,6 +174,7 @@ pub fn build_lane(
         stale: session.is_some_and(|s| s.stale),
         drive: build_lane_drive(session, activity.as_ref()),
         activity,
+        emoji: None,
     }
 }
 
@@ -180,9 +200,13 @@ fn driven_visual(l: &LaneModel) -> DrivenVisual {
     DrivenVisual::Idle
 }
 
-/// Fill each driver lane's `drive.drives` from the same-named sibling lanes of its group
-/// (a drive never crosses projects). A name with no sibling lane shows as offline.
-pub fn attach_driven_summaries(lanes: Vec<LaneModel>) -> Vec<LaneModel> {
+/// Fill each driver lane's `drive.drives` from the same-named sibling lanes of its group,
+/// and a worktree of another project (`other-proj/bravo`, by registry key) from
+/// `elsewhere`. A name with no lane shows as offline.
+pub fn attach_driven_summaries<'a>(
+    lanes: Vec<LaneModel>,
+    elsewhere: impl Fn(&str) -> Option<&'a LaneModel>,
+) -> Vec<LaneModel> {
     let filled: Vec<Option<Vec<DrivenSummary>>> = lanes
         .iter()
         .map(|l| {
@@ -190,7 +214,11 @@ pub fn attach_driven_summaries(lanes: Vec<LaneModel>) -> Vec<LaneModel> {
             Some(
                 d.drives
                     .iter()
-                    .map(|s| match lanes.iter().find(|sib| sib.name == s.name) {
+                    .map(|s| {
+                        let sib = lanes.iter().find(|sib| sib.name == s.name);
+                        (s, sib.or_else(|| elsewhere(&s.name)))
+                    })
+                    .map(|(s, sib)| match sib {
                         Some(sib) => DrivenSummary {
                             name: s.name.clone(),
                             visual: driven_visual(sib),
@@ -296,7 +324,10 @@ pub fn active_registry_key(
 
 /// One `GroupModel` per project, in `projects` order.
 pub fn build_groups(i: &BuildGroupsInput) -> Vec<GroupModel> {
-    i.projects
+    let view = i.view.effective();
+    // Every project's lanes first: a driver lane can drive a worktree of another project.
+    let built: Vec<(Vec<LaneModel>, bool)> = i
+        .projects
         .iter()
         .map(|p| {
             let key = &p.name;
@@ -359,17 +390,60 @@ pub fn build_groups(i: &BuildGroupsInput) -> Vec<GroupModel> {
                         .collect(),
                 }
             };
-            let lanes = attach_driven_summaries(lanes);
+            (lanes, rich)
+        })
+        .collect();
+    let in_project = |name: &str| -> Option<&LaneModel> {
+        // `project/worktree`, split at the last `/` (worktree names never contain one).
+        let (key, worktree) = name.rsplit_once('/')?;
+        let at = i.projects.iter().position(|p| p.name == key)?;
+        built[at].0.iter().find(|l| l.name == worktree)
+    };
+    i.projects
+        .iter()
+        .zip(&built)
+        .map(|(p, (own, rich))| {
+            let (key, resolved_name, rich) = (&p.name, &p.resolved_name, *rich);
+            let is_active = i.active_resolved_name.as_deref() == Some(resolved_name.as_str());
+            let lanes = attach_driven_summaries(own.clone(), in_project);
+            let emoji_of = |name: &str| {
+                view.emoji
+                    .then(|| p.worktree_emoji.get(name).cloned())
+                    .flatten()
+            };
+            let order = i.worktree_orders.get(key).unwrap_or(&p.worktree_order);
+            let sorted: Vec<LaneModel> = sort_worktrees(
+                &lanes,
+                view.worktree_sort,
+                order,
+                |l| l.name.as_str(),
+                emoji_of,
+            )
+            .into_iter()
+            .map(|mut l| {
+                l.emoji = emoji_of(&l.name);
+                l
+            })
+            .collect();
             let live = i.live_counts.get(resolved_name).copied().unwrap_or(0);
             let focused = if rich { i.selected.as_deref() } else { None };
+            let summary_stats = summarize(&sorted, live, focused, i.max_dots);
+            let order: Vec<String> = sorted.iter().map(|l| l.name.clone()).collect();
+            let shown: Vec<LaneModel> = sorted
+                .into_iter()
+                .filter(|l| !is_hidden(l.emoji.as_deref(), &view.hidden_emoji))
+                .collect();
             GroupModel {
                 key: key.clone(),
                 resolved_name: resolved_name.clone(),
                 summary: p.clone(),
                 is_active,
                 loading: !rich && i.overview.is_none(),
-                summary_stats: summarize(&lanes, live, focused, i.max_dots),
-                lanes,
+                summary_stats,
+                hidden_lanes: order.len() - shown.len(),
+                order,
+                emoji_on: view.emoji,
+                lanes: shown,
             }
         })
         .collect()
@@ -413,6 +487,7 @@ pub fn share_groups(prev: Option<&[Arc<GroupModel>]>, next: Vec<GroupModel>) -> 
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::rail::worktree_order::WorktreeSort;
     use keitora_surfaces::types::{ActiveTask, BuildProgress, BuildState};
 
     // ── Fixtures ────────────────────────────────────────────────────────────────
@@ -428,6 +503,8 @@ mod tests {
             db_path: format!("/p/{key}/tasks.db"),
             worktrees: Vec::new(),
             backend: "sqlite".into(),
+            worktree_order: Vec::new(),
+            worktree_emoji: Default::default(),
         }
     }
 
@@ -438,6 +515,7 @@ mod tests {
             status: WorktreeStatus::Available,
             cli: CliKind::Claude,
             terminated: false,
+            dispatch: true,
         }
     }
 
@@ -571,6 +649,8 @@ mod tests {
             live_counts: HashMap::new(),
             selected: None,
             max_dots: 8,
+            view: RailViewPrefs::default(),
+            worktree_orders: HashMap::new(),
         }
     }
 
@@ -1347,6 +1427,56 @@ mod tests {
     }
 
     #[test]
+    fn summarizes_a_driven_worktree_of_another_project_from_that_projects_lane() {
+        let g = build_groups(&BuildGroupsInput {
+            activity: acts([activity(
+                "alpha-res",
+                "a1",
+                Act {
+                    drives: &["beta/b1", "beta/b2", "gone-proj/x"],
+                    ..Act::default()
+                },
+            )]),
+            overview: Some(vec![
+                alpha_overview(),
+                ProjectOverview {
+                    sessions: vec![
+                        WorktreeSession {
+                            driven_by: Some("alpha/a1".into()),
+                            brokered: true,
+                            ..session("beta-res", "b1", SessionState::Waiting)
+                        },
+                        WorktreeSession {
+                            driven_by: Some("alpha/a1".into()),
+                            ..session("beta-res", "b2", SessionState::Busy)
+                        },
+                    ],
+                    ..beta_overview()
+                },
+            ]),
+            ..input()
+        });
+        let s = |name: &str, visual| DrivenSummary {
+            name: name.into(),
+            visual,
+            pending: 0,
+        };
+        // Registry keys, not resolved names, name the other project.
+        assert_eq!(
+            g[0].lanes[0].drive.as_ref().unwrap().drives,
+            [
+                s("beta/b1", DrivenVisual::Deciding),
+                s("beta/b2", DrivenVisual::Busy),
+                s("gone-proj/x", DrivenVisual::Offline),
+            ]
+        );
+        assert_eq!(
+            g[1].lanes[0].drive.as_ref().unwrap().driven_by.as_deref(),
+            Some("alpha/a1")
+        );
+    }
+
+    #[test]
     fn fills_a_drivers_summaries_from_its_sibling_lanes() {
         let g = build_groups(&BuildGroupsInput {
             active_worktrees: ["a1", "d1", "d2", "d3", "d4", "d5", "d6"].map(wt).to_vec(),
@@ -1451,7 +1581,7 @@ mod tests {
             ),
             build_lane(&wt("c"), "r", None, None, None, &HashMap::new()),
         ];
-        let out = attach_driven_summaries(lanes.clone());
+        let out = attach_driven_summaries(lanes.clone(), |_| None);
         let visuals: Vec<_> = out[0]
             .drive
             .as_ref()
@@ -1628,5 +1758,50 @@ mod tests {
             s.groups[0].lanes[0].drive.as_ref().unwrap().drives[0].pending,
             1
         );
+    }
+    /// Lanes follow the project's custom order (a dropped one first), carry their emoji
+    /// only with emoji on, and a hidden emoji's lane leaves the list but keeps its place
+    /// in the order and its flag in the header.
+    #[test]
+    fn lanes_follow_the_custom_order_and_the_emoji_filter() {
+        let mut alpha = alpha();
+        alpha.worktree_order = vec!["a2".into()];
+        alpha.worktree_emoji = [("a1".to_string(), "💤".to_string())].into();
+        let base = BuildGroupsInput {
+            projects: vec![alpha, beta()],
+            attention: [("a1".to_string(), AttentionKind::Waiting)].into(),
+            ..input()
+        };
+        let g = build_groups(&base);
+        assert_eq!(names(&g[0]), ["a2", "a1"]);
+        assert_eq!(g[0].lanes[1].emoji, None, "emoji are off");
+        assert!(!g[0].emoji_on);
+
+        let view = RailViewPrefs {
+            emoji: true,
+            worktree_sort: WorktreeSort::Custom,
+            hidden_emoji: vec!["💤".into()],
+        };
+        let g = build_groups(&BuildGroupsInput {
+            view: view.clone(),
+            ..base.clone()
+        });
+        assert_eq!(names(&g[0]), ["a2"]);
+        assert_eq!(g[0].order, ["a2", "a1"]);
+        assert_eq!(g[0].hidden_lanes, 1);
+        assert!(g[0].emoji_on);
+        assert_eq!(g[0].summary_stats.waiting, 1, "the hidden lane still flags");
+
+        // A dropped order shows before the list reports it.
+        let g = build_groups(&BuildGroupsInput {
+            worktree_orders: [("alpha".to_string(), vec!["a1".into(), "a2".into()])].into(),
+            view: RailViewPrefs {
+                hidden_emoji: vec![],
+                ..view
+            },
+            ..base
+        });
+        assert_eq!(names(&g[0]), ["a1", "a2"]);
+        assert_eq!(g[0].lanes[0].emoji.as_deref(), Some("💤"));
     }
 }

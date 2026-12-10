@@ -703,7 +703,7 @@ pub struct BoardColors {
     /// A reserved card's dashed rail, and an emphasized one's.
     pub rail_reserved: Hsla,
     pub rail_emph: Hsla,
-    /// The accent pills' border (`sent ✓`, `queued`, the New button).
+    /// The accent pills' border (`sent ✓`, `pending`, the New button).
     pub accent_pill_border: Hsla,
     /// The blocked pill's fill.
     pub blocked_bg: Hsla,
@@ -720,7 +720,22 @@ pub struct BoardColors {
     /// The lifted copy's ring and shadow.
     pub preview_ring: Hsla,
     pub preview_lift: Hsla,
+    /// A Ready card's status chip by `StatusTone` (its order): GitHub's status-pill
+    /// colors, so a PR's state reads the same as on github.com. Text, fill, border.
+    pub tones: [(Hsla, Hsla, Hsla); 7],
 }
+
+/// GitHub's status-pill colors (dark, light) in `StatusTone` order: green, purple,
+/// orange, red, yellow, blue, gray.
+const GH_TONES: [(&str, &str); 7] = [
+    ("#3fb950", "#1a7f37"),
+    ("#a371f7", "#8250df"),
+    ("#db6d28", "#bc4c00"),
+    ("#f85149", "#d1242f"),
+    ("#d29922", "#9a6700"),
+    ("#4493f8", "#0969da"),
+    ("#9198a1", "#59636e"),
+];
 
 impl BoardColors {
     pub fn new(t: &RailTheme) -> Self {
@@ -759,6 +774,14 @@ impl BoardColors {
                 Rgba::new(0.0, 0.0, 0.0, 0.45)
             } else {
                 Rgba::new(15.0 / 255.0, 30.0 / 255.0, 25.0 / 255.0, 0.16)
+            }),
+            tones: GH_TONES.map(|(dark, light)| {
+                let c = hex(if t.dark { dark } else { light });
+                (
+                    hsla(c),
+                    hsla(mix(c, 15.0, TRANSPARENT)),
+                    hsla(mix(c, 40.0, TRANSPARENT)),
+                )
             }),
         }
     }

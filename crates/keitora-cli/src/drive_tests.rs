@@ -65,6 +65,10 @@ struct Env {
     worktrees: Vec<String>,
     /// Each worktree's provider, as the registry would report it (unknown when absent).
     clis: RefCell<HashMap<String, keitora_tasks::CliKind>>,
+    /// This project's registry name.
+    key: RefCell<Option<String>>,
+    /// The drives in the other registered projects.
+    elsewhere: RefCell<Vec<(String, keitora_tasks::Drive)>>,
 }
 
 impl Env {
@@ -81,6 +85,8 @@ impl Env {
             stdin: RefCell::new(Vec::new()),
             worktrees: vec!["alpha".into(), "bravo".into(), "charlie".into()],
             clis: RefCell::new(HashMap::new()),
+            key: RefCell::new(Some(PROJECT.into())),
+            elsewhere: RefCell::new(Vec::new()),
         }
     }
 
@@ -118,6 +124,7 @@ impl Env {
             Ok(b[..b.len().min(cap)].to_vec())
         };
         let cli_of = |w: &str| self.clis.borrow().get(w).copied();
+        let elsewhere = || self.elsewhere.borrow().clone();
         let ctx = Ctx {
             local: &self.local,
             me: me.into(),
@@ -129,6 +136,8 @@ impl Env {
             stdin: &stdin,
             project: PROJECT.into(),
             status_db: Some(self.status_path()),
+            key: self.key.borrow().clone(),
+            elsewhere: &elsewhere,
         };
         run(&ctx, verb)
     }
@@ -488,7 +497,9 @@ fn project_worktree_list_from_keitora_toml_validates_names() {
         "[project]\nname = \"proj\"\n\n[tasks]\ndb_path = \"tasks.db\"\nworktrees = [\"alpha\", \"bravo\"]\n",
     )
     .unwrap();
-    let config = Config::from_project(ProjectConfig::load(tmp.path()).unwrap());
+    let config = Config::from_project(
+        ProjectConfig::load(tmp.path(), &keitora_tasks::TempRoots::new()).unwrap(),
+    );
     assert_eq!(config.worktrees, vec!["alpha", "bravo"]);
     let mut env = Env::new();
     env.worktrees = config.worktrees.clone();
@@ -1058,6 +1069,8 @@ fn counting_wait(env: &Env, timeout: u64) -> (Output, u32) {
         stdin: &stdin,
         project: PROJECT.into(),
         status_db: Some(env.status_path()),
+        key: None,
+        elsewhere: &Vec::new,
     };
     let args = WaitArgs {
         worktrees: vec!["bravo".into()],
@@ -2776,6 +2789,8 @@ fn a_lost_ack_race_keeps_polling() {
         stdin: &stdin,
         project: PROJECT.into(),
         status_db: Some(env.status_path()),
+        key: None,
+        elsewhere: &Vec::new,
     };
     let args = WaitArgs {
         worktrees: vec!["bravo".into()],
@@ -2817,6 +2832,8 @@ fn a_lost_legacy_ack_race_keeps_polling() {
         stdin: &stdin,
         project: PROJECT.into(),
         status_db: Some(env.status_path()),
+        key: None,
+        elsewhere: &Vec::new,
     };
     let args = WaitArgs {
         worktrees: vec!["bravo".into()],
@@ -3497,4 +3514,157 @@ fn a_timed_out_request_carries_findings_while_the_app_is_fresh() {
     // An answered request carries none.
     let out = env.cli("alpha", &["send", "bravo", "hi"]).unwrap();
     assert!(out.value.get("findings").is_none());
+}
+
+// ---- across projects ----
+
+/// A drive row as another project's DB would hold it.
+fn drive_row(driver: &str, driven: &str) -> keitora_tasks::Drive {
+    let dir = tempfile::tempdir().unwrap();
+    let store = LocalStore::open(dir.path().join("tasks.db").to_str().unwrap()).unwrap();
+    store.drive_bind(driver, driven, None, false).unwrap();
+    store.drive_get(driven).unwrap().unwrap()
+}
+
+/// An env standing for `other-proj`, driven from `proj`.
+fn other_proj() -> Env {
+    let env = Env::new();
+    *env.key.borrow_mut() = Some("other-proj".into());
+    env
+}
+
+#[test]
+fn a_driver_from_another_project_binds_under_its_qualified_name() {
+    let env = other_proj();
+    let out = env.cli("proj/alpha", &["drive", "bravo"]).unwrap();
+    assert_eq!(out.value["driver"], "proj/alpha");
+    assert_eq!(out.value["driven"], "other-proj/bravo");
+    assert!(out.human.contains("@other-proj/bravo"), "{}", out.human);
+    // The binding lives in the driven project's DB, under the qualified driver.
+    assert_eq!(
+        env.local.drive_get("bravo").unwrap().unwrap().driver,
+        "proj/alpha"
+    );
+    // The driven project's own alpha is someone else: it doesn't drive bravo.
+    assert_eq!(code(env.cli("alpha", &["release", "bravo"])), 3);
+    let out = env.cli("proj/alpha", &["release", "bravo"]).unwrap();
+    assert_eq!(out.value["released"][0]["driven"], "other-proj/bravo");
+}
+
+#[test]
+fn drives_are_one_level_across_projects() {
+    // bravo drives a worktree in another project: it can't be driven here.
+    let env = Env::new();
+    *env.elsewhere.borrow_mut() = vec![("other-proj".into(), drive_row("proj/bravo", "charlie"))];
+    let e = err(env.cli("alpha", &["drive", "bravo"]));
+    assert_eq!(e.code, 4);
+    assert!(e.msg.contains("@other-proj/charlie"), "{}", e.msg);
+    assert!(env.local.drive_get("bravo").unwrap().is_none());
+    // A driver from another project that is driven at home can't drive here.
+    let env = other_proj();
+    *env.elsewhere.borrow_mut() = vec![("proj".into(), drive_row("charlie", "alpha"))];
+    let e = err(env.cli("proj/alpha", &["drive", "bravo"]));
+    assert_eq!(e.code, 4);
+    assert!(e.msg.contains("driven by @charlie"), "{}", e.msg);
+    // A drive held in a third project doesn't count against this one.
+    *env.elsewhere.borrow_mut() = vec![("third-proj".into(), drive_row("charlie", "alpha"))];
+    env.cli("proj/alpha", &["drive", "bravo"]).unwrap();
+}
+
+#[test]
+fn drives_seen_from_another_project_list_only_its_drivers() {
+    let env = other_proj();
+    env.bind("charlie", "alpha");
+    env.cli("proj/alpha", &["drive", "bravo"]).unwrap();
+    let theirs = env.cli("proj/alpha", &["drives"]).unwrap();
+    let rows = theirs.value["drives"].as_array().unwrap();
+    assert_eq!(rows.len(), 1, "{}", theirs.value);
+    assert_eq!(rows[0]["driver"], "proj/alpha");
+    assert_eq!(rows[0]["driven"], "other-proj/bravo");
+    // The project's own caller sees every binding, by its own names.
+    let ours = env.cli("charlie", &["drives"]).unwrap();
+    assert_eq!(ours.value["drives"].as_array().unwrap().len(), 2);
+}
+
+#[test]
+fn prompts_and_wait_events_name_another_projects_worktree_qualified() {
+    let env = other_proj();
+    env.cli("proj/alpha", &["drive", "bravo"]).unwrap();
+    env.other()
+        .session_upsert("proj/alpha", "busy", None, None)
+        .unwrap();
+    let id = env
+        .other()
+        .drive_prompt_insert(&NewDrivePrompt {
+            driven: "bravo".into(),
+            provider: "claude".into(),
+            kind: "permission".into(),
+            tool_name: "Bash".into(),
+            tool_input: "{}".into(),
+            summary: "ls".into(),
+            hook_pid: None,
+        })
+        .unwrap()
+        .id;
+    let out = env.cli("proj/alpha", &["prompts"]).unwrap();
+    assert_eq!(out.value["prompts"][0]["driven"], "other-proj/bravo");
+    assert!(out.human.contains("@other-proj/bravo"), "{}", out.human);
+    let out = env.cli("proj/alpha", &["wait", "bravo"]).unwrap();
+    assert_eq!(out.value["event"], "prompt");
+    assert_eq!(out.value["worktree"], "other-proj/bravo");
+    assert_eq!(out.value["prompt"]["id"], id);
+    assert_eq!(out.value["prompt"]["driven"], "other-proj/bravo");
+    // Answered under the bare name, in the driven project's DB.
+    env.cli("proj/alpha", &["answer", "bravo", &id.to_string(), "allow"])
+        .unwrap();
+    assert_eq!(
+        env.local.drive_prompt_get(id).unwrap().unwrap().status,
+        "allowed"
+    );
+}
+
+#[test]
+fn localize_strips_the_project_and_names_the_target() {
+    let mut v = verb(&["send", "other-proj/bravo", "hi"]);
+    assert_eq!(
+        localize(&mut v, Some("proj")).unwrap().as_deref(),
+        Some("other-proj")
+    );
+    assert_eq!(v, verb(&["send", "bravo", "hi"]));
+    // The caller's own project, or a bare name: no target.
+    let mut v = verb(&["wait", "proj/bravo", "charlie"]);
+    assert_eq!(localize(&mut v, Some("proj")).unwrap(), None);
+    assert_eq!(v, verb(&["wait", "bravo", "charlie"]));
+    // Unregistered caller: any qualified name is another project.
+    let mut v = verb(&["read", "proj/bravo"]);
+    assert_eq!(localize(&mut v, None).unwrap().as_deref(), Some("proj"));
+    // One project per call.
+    let mut v = verb(&["wait", "other-proj/bravo", "charlie"]);
+    assert_eq!(localize(&mut v, Some("proj")).unwrap_err().code, 4);
+    let mut v = verb(&["wait", "other-proj/bravo", "third-proj/charlie"]);
+    assert_eq!(localize(&mut v, Some("proj")).unwrap_err().code, 4);
+    let mut v = verb(&["drives"]);
+    assert_eq!(localize(&mut v, Some("proj")).unwrap(), None);
+}
+
+#[test]
+fn list_verbs_span_projects_and_combine() {
+    assert!(spans_projects(&verb(&["release", "--all"])));
+    assert!(spans_projects(&verb(&["prompts"])));
+    assert!(spans_projects(&verb(&["drives"])));
+    assert!(!spans_projects(&verb(&["prompts", "bravo"])));
+    assert!(!spans_projects(&verb(&["release", "bravo"])));
+    assert_eq!(list_key(&verb(&["release", "--all"])), "released");
+    let none = Output::ok(json!({"drives": []}), "  No drives".into());
+    let one = |n: &str| Output::ok(json!({"drives": [{"driven": n}]}), format!("  {n}"));
+    let out = combine("drives", vec![none.clone(), one("other-proj/bravo")]);
+    assert_eq!(
+        out.value,
+        json!({"drives": [{"driven": "other-proj/bravo"}]})
+    );
+    assert_eq!(out.human, "  other-proj/bravo");
+    let out = combine("drives", vec![one("bravo"), one("other-proj/bravo")]);
+    assert_eq!(out.human, "  bravo\n  other-proj/bravo");
+    let out = combine("drives", vec![none.clone(), none]);
+    assert_eq!((out.human.as_str(), out.code), ("  No drives", 0));
 }

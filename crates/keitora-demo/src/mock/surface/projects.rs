@@ -1,8 +1,8 @@
 //! The Demo's Projects Surface.
 
 use keitora_surfaces::{
-    BackendFuture, ProjectOverview, ProjectSummary, ProjectWorktrees, Projects, WorktreeCandidate,
-    WorktreeEntry,
+    BackendFuture, ProjectOverview, ProjectSummary, ProjectWorktrees, Projects, StickyNote,
+    WorktreeCandidate, WorktreeEntry,
 };
 
 use crate::mock::{Action, Demo, State};
@@ -36,10 +36,12 @@ impl Projects for Demo {
             Some(p) => ProjectWorktrees {
                 project: Some(p.resolved().to_string()),
                 worktrees: p.worktrees.clone(),
+                dispatch_workflow_off: !st.settings.dispatch_workflow,
             },
             None => ProjectWorktrees {
                 project: None,
                 worktrees: Vec::new(),
+                dispatch_workflow_off: !st.settings.dispatch_workflow,
             },
         })
     }
@@ -95,6 +97,13 @@ impl Projects for Demo {
         })
     }
 
+    fn git_init_folder(&self, path: &str) -> BackendFuture<()> {
+        let path = path.to_string();
+        self.act(Action::GitInitFolder { path: path.clone() }, move |st| {
+            st.git_init(&path)
+        })
+    }
+
     fn detect_legacy(&self) -> BackendFuture<Option<String>> {
         self.read(|st| st.legacy.clone())
     }
@@ -130,6 +139,77 @@ impl Projects for Demo {
                 name: name.clone(),
             },
             move |st| st.create(&key, &name),
+        )
+    }
+
+    fn set_worktree_dispatch(
+        &self,
+        key: &str,
+        worktree: &str,
+        dispatch: bool,
+    ) -> BackendFuture<()> {
+        let (key, worktree) = (key.to_string(), worktree.to_string());
+        self.act(
+            Action::SetWorktreeDispatch {
+                key: key.clone(),
+                worktree: worktree.clone(),
+                dispatch,
+            },
+            move |st| st.set_worktree_dispatch(&key, &worktree, dispatch),
+        )
+    }
+
+    fn set_worktree_order(&self, key: &str, order: &[String]) -> BackendFuture<()> {
+        let (key, order) = (key.to_string(), order.to_vec());
+        self.act(
+            Action::SetWorktreeOrder {
+                key: key.clone(),
+                order: order.clone(),
+            },
+            move |st| st.set_worktree_order(&key, order),
+        )
+    }
+
+    fn set_worktree_emoji(
+        &self,
+        key: &str,
+        worktree: &str,
+        emoji: Option<String>,
+    ) -> BackendFuture<()> {
+        let (key, worktree) = (key.to_string(), worktree.to_string());
+        self.act(
+            Action::SetWorktreeEmoji {
+                key: key.clone(),
+                worktree: worktree.clone(),
+                emoji: emoji.clone(),
+            },
+            move |st| st.set_worktree_emoji(&key, &worktree, emoji),
+        )
+    }
+
+    fn sticky_note(&self, key: &str, worktree: &str) -> BackendFuture<Option<StickyNote>> {
+        let at = (key.to_string(), worktree.to_string());
+        self.read(move |st| st.sticky_notes.get(&at).cloned())
+    }
+
+    /// As the real store: a hidden note with no text is removed rather than kept.
+    fn save_sticky_note(&self, key: &str, worktree: &str, note: StickyNote) -> BackendFuture<()> {
+        let (key, worktree) = (key.to_string(), worktree.to_string());
+        self.act(
+            Action::SaveStickyNote {
+                key: key.clone(),
+                worktree: worktree.clone(),
+                note: note.clone(),
+            },
+            move |st| {
+                let at = (key, worktree);
+                if !note.visible && note.text.trim().is_empty() {
+                    st.sticky_notes.remove(&at);
+                } else {
+                    st.sticky_notes.insert(at, note);
+                }
+                Ok(())
+            },
         )
     }
 }

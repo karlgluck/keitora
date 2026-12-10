@@ -56,6 +56,7 @@ mod tests {
             project: project.into(),
             tasks: ids.iter().map(|&id| make_task(id)).collect(),
             reservations: Vec::new(),
+            ..Default::default()
         }
     }
 

@@ -89,8 +89,12 @@ You need:
 ```sh
 git clone https://github.com/rudoi/keitora.git
 cd keitora
-pwsh scripts/bundle.ps1
+python scripts/herdr-fork-build.py     # builds keitora-herdr (see packaging/README.md)
+pwsh scripts/bundle.ps1 -SidecarDir target\keitora-herdr\<build id>\sidecar
 ```
+
+On Windows, a bundle without keitora-herdr is refused. `-NoSidecar` skips it for development only:
+that installer has no terminal server and leaves an installed one alone.
 
 The first build compiles a lot of Rust and can take several minutes. When it finishes:
 
@@ -132,25 +136,62 @@ The command-line tool works with the same task list as the app, so you, or Claud
 from inside any worktree:
 
 ```sh
-keitora task list                  # open and in-progress tasks
-keitora task new "Fix pause menu"  # add a task
-keitora task claim <id>            # take a task for this worktree
-keitora task done <id>             # finish it, and see what it unblocked
+keitora task list                   # open and in-progress tasks
+keitora task new "Fix pause menu"   # add a task
+keitora task claim <id>             # take a task for this worktree
+keitora task review <id> --pr <url> # hand finished work over for review
+keitora task update <id> --pr <url> # set or change the task's PR
+keitora task ready <id> --pending merge  # pause it in Ready until its next step is done
+keitora task done <id>              # mark it done after review, and see what it unblocked
 ```
 
 With the app running, a script can also dispatch and monitor work without the board:
 
 ```sh
-keitora task dispatch <id> --worktree alpha --wait 30  # send it to alpha's idle session now
+keitora task dispatch <id> --worktree alpha --wait 30  # put it on alpha's lane; sent once alpha is free
+keitora task dispatch <id> --wait 30                   # let the app pick a lane from the dispatch pool
+keitora task reopen <id>                               # bring a backlog task back (alias: unbacklog)
 keitora task watch --json                              # stream session and dispatch changes
 ```
 
-`task dispatch` asks the app to send the task to that worktree's session right away, the same way a
-drag onto an idle lane does. It only works on an idle session: a busy, waiting or offline one is
-refused and nothing is reserved (the board is the queue, and dispatch never starts an agent). The
-app picks up requests for any project in its registry, active or not (see
-[When a request isn't picked up](#when-a-request-isnt-picked-up)). Add `--until-claimed` to keep
-waiting, within `--wait`, until the agent in that worktree has claimed the task.
+`task dispatch` asks the app to dispatch the task the same way a drop on the board does: the task
+is assigned to the worktree's lane at once, and sent to its session when the lane is free (the
+agent is idle, has no active task, and nothing sent to it is still unclaimed) and the task is at the
+front of the lane. Until then it is pending there, and the app sends it by itself later (dispatch
+never starts an agent). Without `--worktree` the app picks a lane from the dispatch pool: an idle
+one first (the least recently dispatched), else the one with the shortest queue. A worktree's
+menu in the app takes it in or out of the pool; every worktree starts in it. A
+backlog task is never dispatched. The app picks up requests for any project in its registry,
+active or not (see [When a request isn't picked up](#when-a-request-isnt-picked-up)). Add
+`--until-claimed` to keep waiting, within `--wait`, until the agent in that worktree has claimed
+the task.
+
+An agent finishes by pushing its branch, opening a PR and running `task review` with the PR's URL
+(the current branch is recorded too): the task keeps its worktree's lane on the board, showing its
+branch and PR, until a human marks it done in the Inspector or with `task done`.
+`task reopen` brings a done task back to open. Inside an agent session
+`task done` refuses without `--force`, so a habit or an old prompt can't skip the review.
+
+A task whose work in its worktree is paused on a next step goes to **Ready**: drag its card from
+the worktree onto the Ready column, use **Move to Ready** in the card menu, or run `task ready`.
+Ready remembers the worktree the task came from, and dispatching the task again sends it back there
+when that worktree is in the dispatch pool. A Ready task's **pending** field says what it waits on:
+Planning, Implementation, Merge, CI Playtest, Editor Playtest, Quiet Machine or Unblocking (pick it
+under **Waiting on** in the Ready card's menu, or `task update <id> --pending <value>`). While it waits on Merge or CI Playtest and has
+a PR, the card shows the PR's merge state (Tests Failing, Tests Running, Ready to Merge, Conflicted,
+Queued, Merged) or the build from its latest `[ci]` push (Building, Build Available), read with `gh`
+when the board refreshes (at most every 30 seconds) and every minute while it shows. A CI Playtest whose PR reaches the merge queue moves on to Merge by
+itself. Once a Ready card's PR is merged (whatever it waits on), **Mark Done** takes Dispatch's place:
+it confirms the merge with `gh`, marks the task done, and parks the worktree the task came from on
+its parking branch at the latest base branch, as `/park` does, but only when that worktree is still
+on the PR's branch, is clean, and holds nothing past the PR's head; otherwise the toast says why it
+was left alone. The GitHub task backend stores `pending` but can't move tasks to Ready yet.
+
+The dispatch pool, pending cards that send themselves, one-click Dispatch, the review hand-off
+and Ready are this fork's dispatch workflow. Turn it off in Settings (`[fork] dispatch_workflow =
+false` in the user config) to dispatch the way upstream Keitora does: a card is sent only to an idle
+session and otherwise stays queued until you dispatch it again, `task dispatch` needs `--worktree`,
+and agents finish with `task done`.
 
 If `keitora` isn't on your `PATH`, the app offers to install it for you.
 
@@ -201,16 +242,22 @@ stopped agent by itself, then delivers the prompt once the agent is idle, as if 
 given; pass `--no-wake` to have the send refused instead. The driven worktree doesn't have to be
 the selected one, and Keitora never switches your project or selection to wake it.
 
+**Driving another project's worktree.** Name it `project/worktree`, using the project's name from
+`keitora config projects`: `keitora drive other-proj/bravo`, `keitora send other-proj/bravo "..."`,
+and so on for every verb. Both projects must be registered with the app. One call names one
+project, so wait on two projects' worktrees in two calls. Events and prompts name such a worktree
+the same way, and `release --all`, `prompts` and `drives` also cover the drives you hold in other
+projects. The driven lane shows its driver as `proj/alpha`.
+
 **Human override.** A driven lane shows who drives it and any prompt being decided. From its menu
 you can **Take over** (the human becomes the driver), **Release**, or **Pause** (the driver's
 requests, except `read`, are refused until resumed).
 
 **Limits.**
 
-- Driving is one level deep: a driven worktree can't drive another.
-- Both worktrees must be in the same project.
-- `send`, `read`, `reset`, `swap` and `wake` are carried out by the app, so the project must be
-  open in its window (a request for a project that isn't open is refused with
+- Driving is one level deep, across projects too: a driven worktree can't drive another.
+- `send`, `read`, `reset`, `swap` and `wake` are carried out by the app, so the driven worktree's
+  project must be open in its window (a request for a project that isn't open is refused with
   `project not open in Keitora`). Prompt decisions don't need the window.
 - Codex's `request_user_input` questions aren't brokered; they reach the human directly.
 - Antigravity has no permission hook to broker, so a driven Antigravity session's prompts all
@@ -328,7 +375,11 @@ db_path = "../my-game-worktrees/shared/tasks.db"
 worktrees = ["alpha", "bravo", "charlie"]
 
 [dispatch]
-# typed into a worktree's session when you hand it a task
+# typed into a worktree's session when you hand it a task. Without steps, Keitora sends
+# a prompt that has the agent push a branch, open a PR and end with
+# `./keitora task review <id> --pr <url>`; custom steps should too
+# (e.g. "... then run ./keitora task review {task_id} --pr <url> and stop").
+# Placeholders: {task_number} {task_id} {task_title} {task_description} {branch} {worktree}
 steps = ["/clear", "/workflow {task_number}"]
 ```
 

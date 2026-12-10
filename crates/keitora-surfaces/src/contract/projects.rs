@@ -186,26 +186,20 @@ pub fn remove_drops_a_project(make: Make) {
     );
 }
 
-/// Removing the active project leaves none active, and says so.
-pub fn remove_of_the_active_project_clears_it(make: Make) {
-    let s = make(&World::standard());
+/// Removing the active project is refused (`Invalid`, in the seam rule's words): the
+/// projects and the active one stay as they were, and nothing is announced.
+pub fn remove_refuses_the_active_project(make: Make) {
+    let world = World::standard();
+    let s = make(&world);
     let mut rx = s.keitora.subscribe();
-    block_on(s.keitora.projects.remove_project("proj")).unwrap();
-    assert_eq!(keys(&s.keitora), ["other-proj", "shared-tools"]);
-    assert_eq!(current_key(&s.keitora), None);
-    let w = block_on(s.keitora.projects.worktrees()).unwrap();
-    assert_eq!((w.project, w.worktrees.len()), (None, 0));
-    let ev = drain(&mut rx);
-    assert!(ev.contains(&Event::ProjectChanged(None)), "{ev:?}");
-    assert!(ev.contains(&Event::WorktreesChanged), "{ev:?}");
-    assert!(ev.contains(&Event::SessionsChanged), "{ev:?}");
-    assert!(
-        ev.contains(&Event::ProjectsReordered(vec![
-            "other-proj".into(),
-            "shared-tools".into()
-        ])),
-        "{ev:?}"
+    let err = block_on(s.keitora.projects.remove_project("proj")).unwrap_err();
+    assert_eq!(
+        err,
+        BackendError::Invalid(crate::rules::REMOVE_ACTIVE_PROJECT.to_string())
     );
+    assert_eq!(keys(&s.keitora), world.keys());
+    assert_eq!(current_key(&s.keitora).as_deref(), Some("proj"));
+    assert_eq!(drain_told(&mut rx), []);
 }
 
 /// Removing a key that isn't registered is `NotFound`.
@@ -332,6 +326,67 @@ pub fn every_project_setup_action_resolves(make: Make) {
     );
 }
 
+/// A worktree's sticky note round-trips per worktree; a hidden note with no text is
+/// removed, so it reads as none again.
+pub fn sticky_notes_round_trip_per_worktree(make: Make) {
+    let s = make(&World::standard());
+    let p = &s.keitora.projects;
+    assert_eq!(block_on(p.sticky_note("proj", "alpha")).unwrap(), None);
+    let note = crate::StickyNote {
+        text: "rebase pending".into(),
+        visible: true,
+        x: 12.0,
+        y: 34.0,
+    };
+    block_on(p.save_sticky_note("proj", "alpha", note.clone())).unwrap();
+    assert_eq!(
+        block_on(p.sticky_note("proj", "alpha")).unwrap(),
+        Some(note)
+    );
+    assert_eq!(block_on(p.sticky_note("proj", "bravo")).unwrap(), None);
+    // Hidden and blank: nothing worth keeping.
+    let hidden = crate::StickyNote {
+        text: "  ".into(),
+        ..crate::StickyNote::default()
+    };
+    block_on(p.save_sticky_note("proj", "alpha", hidden)).unwrap();
+    assert_eq!(block_on(p.sticky_note("proj", "alpha")).unwrap(), None);
+}
+
+/// A project's worktree order and emoji save to it and come back on the project list; a
+/// junk emoji and an unknown project are refused, and clearing an emoji removes it.
+pub fn worktree_order_and_emoji_show_on_the_project_list(make: Make) {
+    let s = make(&World::standard());
+    let p = &s.keitora.projects;
+    let proj = |p: &dyn crate::Projects| {
+        block_on(p.list_projects())
+            .unwrap()
+            .into_iter()
+            .find(|x| x.name == "proj")
+            .expect("proj is listed")
+    };
+    assert!(proj(&**p).worktree_order.is_empty());
+    let order = vec!["bravo".to_string(), "alpha".to_string()];
+    block_on(p.set_worktree_order("proj", &order)).unwrap();
+    block_on(p.set_worktree_emoji("proj", "alpha", Some("🔥".into()))).unwrap();
+    let listed = proj(&**p);
+    assert_eq!(listed.worktree_order, order);
+    assert_eq!(
+        listed.worktree_emoji.get("alpha").map(String::as_str),
+        Some("🔥")
+    );
+    assert!(matches!(
+        block_on(p.set_worktree_emoji("proj", "alpha", Some("two words".into()))),
+        Err(crate::BackendError::Invalid(_))
+    ));
+    assert!(matches!(
+        block_on(p.set_worktree_order("no-such-project", &order)),
+        Err(crate::BackendError::NotFound(_))
+    ));
+    block_on(p.set_worktree_emoji("proj", "alpha", None)).unwrap();
+    assert!(proj(&**p).worktree_emoji.is_empty());
+}
+
 /// One `#[test]` per projects contract, over the subjects `$make` (`fn(&World) -> Subject`)
 /// builds.
 #[macro_export]
@@ -349,6 +404,14 @@ macro_rules! projects_contract {
             #[test]
             fn lists_projects_in_order() {
                 c::projects::lists_projects_in_order(&make);
+            }
+            #[test]
+            fn worktree_order_and_emoji_show_on_the_project_list() {
+                c::projects::worktree_order_and_emoji_show_on_the_project_list(&make);
+            }
+            #[test]
+            fn sticky_notes_round_trip_per_worktree() {
+                c::projects::sticky_notes_round_trip_per_worktree(&make);
             }
             #[test]
             fn current_project_is_the_active_entry() {
@@ -383,8 +446,8 @@ macro_rules! projects_contract {
                 c::projects::remove_drops_a_project(&make);
             }
             #[test]
-            fn remove_of_the_active_project_clears_it() {
-                c::projects::remove_of_the_active_project_clears_it(&make);
+            fn remove_refuses_the_active_project() {
+                c::projects::remove_refuses_the_active_project(&make);
             }
             #[test]
             fn remove_refuses_an_unknown_key() {

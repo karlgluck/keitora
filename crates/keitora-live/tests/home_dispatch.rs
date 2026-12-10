@@ -33,8 +33,11 @@ const MAIN: &str = "proj";
 const OTHER: &str = "alpha";
 /// The built-in line a dispatch of task 1 ("Write the parser", no description) types.
 const LINE_1: &str = "Please pick up Keitora task #1. Run `./keitora task claim 1` to claim it, \
-                      then implement it: Write the parser. . When finished, run \
-                      `./keitora task done 1`.";
+                      then implement it: Write the parser. . When your work is ready for \
+                      review, commit it on a branch, push the branch to origin and open a \
+                      pull request (unless the task says otherwise), then run \
+                      `./keitora task review 1 --pr <PR URL>` and stop. Don't run \
+                      `task done`; a human does that after review.";
 
 #[test]
 fn a_board_dispatch_and_a_cli_request_type_into_the_fake_agent_on_a_real_server() {
@@ -50,6 +53,10 @@ fn a_board_dispatch_and_a_cli_request_type_into_the_fake_agent_on_a_real_server(
     let k = b.keitora(std::sync::Arc::new(keitora_surfaces::UpdatesOff::new(
         "0.0.0",
     )));
+    // The world's card sent to the main checkout and never claimed, and the other lane's
+    // active task, would hold those lanes.
+    block_on(k.tasks.task_release(6)).unwrap();
+    block_on(k.tasks.task_done(3, OTHER)).unwrap();
     block_on(k.sessions.session_launch(PROJECT, MAIN, false)).expect("the session launches");
     let pane = b
         .session_map()
@@ -92,7 +99,7 @@ fn a_board_dispatch_and_a_cli_request_type_into_the_fake_agent_on_a_real_server(
     assert!(
         until(|| server
             .read(&pane, 50)
-            .is_ok_and(|s| s.contains("When finished, run"))),
+            .is_ok_and(|s| s.contains("When your work"))),
         "the fake never answered:\n{}",
         screen()
     );
@@ -164,7 +171,10 @@ fn a_board_dispatch_and_a_cli_request_type_into_the_fake_agent_on_a_real_server(
     let id = task.id;
     let line = format!(
         "Please pick up Keitora task #{id}. Run `./keitora task claim {id}` to claim it, then \
-         implement it: Ship the change. . When finished, run `./keitora task done {id}`.{}",
+         implement it: Ship the change. . When your work is ready for review, commit it on \
+         a branch, push the branch to origin and open a pull request (unless the task says \
+         otherwise), then run `./keitora task review {id} --pr <PR URL>` and stop. Don't \
+         run `task done`; a human does that after review.{}",
         std::str::from_utf8(ENTER).unwrap()
     );
     let typed = until(|| {

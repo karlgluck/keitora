@@ -1,6 +1,8 @@
 //! A registered project as the UI lists it.
 
-use keitora_tasks::{ProjectConfig, UserConfig};
+use std::collections::BTreeMap;
+
+use keitora_tasks::{ProjectConfig, ProjectRef, UserConfig};
 use serde::Serialize;
 
 /// The data shape returned to the UI for a registered project. Deliberately not
@@ -24,6 +26,10 @@ pub struct ProjectSummary {
     pub worktrees: Vec<String>,
     /// Backend kind string from `[tasks] backend` (e.g. `"sqlite"`, `"github"`).
     pub backend: String,
+    /// The rail's custom worktree order (registry `worktree_order`); empty when unset.
+    pub worktree_order: Vec<String>,
+    /// Each worktree's emoji, by worktree name (registry `worktree_emoji`).
+    pub worktree_emoji: BTreeMap<String, String>,
 }
 
 /// Build a `ProjectSummary` from a resolved `ProjectConfig`. The registry name is
@@ -38,38 +44,38 @@ pub fn project_summary(pc: &ProjectConfig, active: bool) -> ProjectSummary {
         db_path: pc.tasks.db_path.display().to_string(),
         worktrees: pc.worktrees(),
         backend: pc.tasks.backend.clone(),
+        worktree_order: Vec::new(),
+        worktree_emoji: BTreeMap::new(),
     }
 }
 
-/// The active project, or `None` when none is configured. `None` (not an error)
-/// tells the UI to enter the onboarding flow.
-pub fn current_project() -> Option<ProjectSummary> {
-    keitora_tasks::resolve_active()
-        .ok()
-        .map(|pc| project_summary(&pc, true))
+/// `summary` with the rail's per-machine worktree order and emoji from registry entry
+/// `pref`.
+pub fn with_rail_prefs(mut summary: ProjectSummary, pref: &ProjectRef) -> ProjectSummary {
+    summary.worktree_order = pref.worktree_order.clone();
+    summary.worktree_emoji = pref.worktree_emoji.clone();
+    summary
 }
 
-/// Every registered project in display order, with the active one flagged.
+/// Every project registered in `user_cfg`, in display order, with the active one flagged.
 /// Projects whose `keitora.toml` fails to load are skipped (a stale registry entry
 /// should not break the whole list).
-pub fn list_projects() -> Result<Vec<ProjectSummary>, String> {
-    let user_cfg = UserConfig::load().map_err(|e| e.to_string())?;
-    Ok(project_summaries(&user_cfg))
-}
-
-/// [`list_projects`] over an already-loaded registry.
-pub fn project_summaries(user_cfg: &UserConfig) -> Vec<ProjectSummary> {
+pub fn project_summaries(
+    user_cfg: &UserConfig,
+    roots: &keitora_tasks::PathRoots,
+) -> Vec<ProjectSummary> {
     let active_name = user_cfg.active.as_deref().unwrap_or("");
     let mut result = Vec::new();
     for name in user_cfg.ordered_project_names() {
         // effective_config makes a `keitora.toml` optional: a file-less registry entry
         // resolves via scaffold defaults + overrides instead of being skipped. A
         // genuinely broken committed file is still skipped, not fatal.
-        let pc = match keitora_tasks::effective_config(&user_cfg.projects[&name]) {
+        let pc = match keitora_tasks::effective_config(&user_cfg.projects[&name], roots) {
             Ok(pc) => pc,
             Err(_) => continue,
         };
-        let mut summary = project_summary(&pc, name == active_name);
+        let pref = &user_cfg.projects[&name];
+        let mut summary = with_rail_prefs(project_summary(&pc, name == active_name), pref);
         // Prefer the registry key as the display name (it is what set_active uses);
         // `resolved_name` keeps the session namespace.
         summary.name = name;
@@ -95,6 +101,7 @@ mod tests {
         let pc = ProjectConfig {
             root: PathBuf::from("/Users/x/code/keitora"),
             effective_worktrees: None,
+            roots: None,
             project: ProjectMeta {
                 name: "keitora".into(),
                 worktrees_dir: Some("../keitora-worktrees".into()),
@@ -139,6 +146,7 @@ mod tests {
     /// maps them — name = basename, an absolute db_path, the main worktree listed.
     #[test]
     fn project_summary_from_fileless_effective_config() {
+        let roots = keitora_tasks::TempRoots::new();
         use keitora_tasks::{effective_config, ProjectRef};
         let _env = keitora_tasks::test_env::EnvOverride::isolated();
 
@@ -147,7 +155,7 @@ mod tests {
         std::fs::create_dir_all(&root).unwrap();
         assert!(!root.join("keitora.toml").exists());
 
-        let pc = effective_config(&ProjectRef::new(root.clone())).unwrap();
+        let pc = effective_config(&ProjectRef::new(root.clone()), &roots).unwrap();
         let s = project_summary(&pc, true);
         assert_eq!(s.name, "acme");
         assert!(
@@ -164,6 +172,7 @@ mod tests {
     /// whose committed config is broken.
     #[test]
     fn project_summary_list_follows_order_and_keeps_resolved_name() {
+        let roots = keitora_tasks::TempRoots::new();
         use keitora_tasks::ProjectRef;
         let _env = keitora_tasks::test_env::EnvOverride::isolated();
 
@@ -185,7 +194,7 @@ mod tests {
         user.set_project_order(vec!["beta".into(), "bad".into(), "alpha".into()]);
         user.set_active("alpha");
 
-        let s = project_summaries(&user);
+        let s = project_summaries(&user, &roots);
         let keys: Vec<&str> = s.iter().map(|p| p.name.as_str()).collect();
         assert_eq!(keys, ["beta", "alpha"]);
         assert_eq!(s[0].resolved_name, "beta-dir");
@@ -197,11 +206,13 @@ mod tests {
     /// The JSON keys the model reads off a project.
     #[test]
     fn project_summary_wire_keys_are_unchanged() {
+        let roots = keitora_tasks::TempRoots::new();
         let _env = keitora_tasks::test_env::EnvOverride::isolated();
         let tmp = tempfile::TempDir::new().unwrap();
         let root = tmp.path().join("proj");
         std::fs::create_dir_all(&root).unwrap();
-        let pc = keitora_tasks::effective_config(&keitora_tasks::ProjectRef::new(root)).unwrap();
+        let pc =
+            keitora_tasks::effective_config(&keitora_tasks::ProjectRef::new(root), &roots).unwrap();
         let json = serde_json::to_value(project_summary(&pc, false)).unwrap();
         let mut keys: Vec<&str> = json
             .as_object()
@@ -219,6 +230,8 @@ mod tests {
                 "name",
                 "resolved_name",
                 "root",
+                "worktree_emoji",
+                "worktree_order",
                 "worktrees"
             ]
         );

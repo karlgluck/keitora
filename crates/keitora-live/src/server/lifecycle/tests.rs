@@ -8,6 +8,8 @@ use keitora_core::run::DataLayout;
 use super::*;
 use crate::server::agent::*;
 use crate::server::isolation::{client_socket_for, CpuSample, ExitWaiter, Peer};
+use crate::server::lifecycle::test_support::{launch_text, position, BUILD, FP, OTHER_FP};
+use crate::server::platform::WindowsRules;
 
 const BIN: &str = r"C:\Program Files\Keitora\herdr\keitora-herdr.exe";
 const PID: u32 = 4242;
@@ -71,6 +73,7 @@ fn home_spec<'a>(
     vars: &'a [(OsString, OsString)],
 ) -> LiveShellSpec<'a> {
     LiveShellSpec {
+        rules: &WindowsRules,
         server: settings_in(data),
         data_dir: data,
         allowed: vec![root.join("repos"), root.join("repos").join("proj")],
@@ -267,6 +270,14 @@ impl Fake {
             .cloned()
     }
 
+    /// Put a file there, as something other than the server module did.
+    fn put(&self, p: &Path, text: &str) {
+        self.files
+            .lock()
+            .unwrap()
+            .insert(normalize_path(&p.to_string_lossy()), text.into());
+    }
+
     fn status_json(&self) -> String {
         self.status.lock().unwrap().clone().unwrap_or_else(|| {
             serde_json::json!({
@@ -319,6 +330,17 @@ impl ServerOps for Fake {
             .lock()
             .unwrap()
             .push(format!("write {}", p.display()));
+        self.files
+            .lock()
+            .unwrap()
+            .insert(normalize_path(&p.to_string_lossy()), text.into());
+        Ok(())
+    }
+    fn replace_file(&self, p: &Path, text: &str) -> io::Result<()> {
+        self.log
+            .lock()
+            .unwrap()
+            .push(format!("replace {}", p.display()));
         self.files
             .lock()
             .unwrap()
@@ -660,10 +682,10 @@ fn an_overlap_is_seen_through_a_short_name() {
     let long = tmp.path().join("a long folder name");
     std::fs::create_dir_all(long.join("inner")).unwrap();
     let short = PathBuf::from(keitora_tasks::short_path(&long.to_string_lossy()));
-    assert!(overlaps(&short, &long.join("inner")));
-    assert!(overlaps(&long.join("inner"), &short));
-    assert!(overlaps(&short, &long));
-    assert!(!overlaps(&short, &tmp.path().join("other")));
+    assert!(overlaps(&WindowsRules, &short, &long.join("inner")));
+    assert!(overlaps(&WindowsRules, &long.join("inner"), &short));
+    assert!(overlaps(&WindowsRules, &short, &long));
+    assert!(!overlaps(&WindowsRules, &short, &tmp.path().join("other")));
 }
 
 #[test]
@@ -675,6 +697,7 @@ fn the_home_refuses_live_homes_and_a_relative_data_folder() {
         ServerHome::live_shell(
             quiet_gate,
             LiveShellSpec {
+                rules: &WindowsRules,
                 live,
                 ..home_spec(&sb.root, &data, &v)
             },
@@ -728,6 +751,7 @@ fn the_home_refuses_overlapping_the_bundled_folder() {
         assert!(is_refused(ServerHome::live_shell(
             quiet_gate,
             LiveShellSpec {
+                rules: &WindowsRules,
                 server: ServerSettings {
                     bin,
                     ..settings_in(&data)
@@ -744,7 +768,7 @@ fn the_home_refuses_overlapping_the_bundled_folder() {
 fn the_allowlist_reads_each_shape() {
     use ServerCall::*;
     fn c<'a>(a: &[&'a str]) -> Option<ServerCall<'a>> {
-        classify_call(a).ok()
+        classify_call(&WindowsRules, a).ok()
     }
     assert_eq!(c(&["status", "server", "--json"]), Some(Status));
     assert_eq!(c(&["pane", "list"]), Some(List));
@@ -808,7 +832,7 @@ fn the_allowlist_reads_each_shape() {
         &["agent", "list", "--all"],
         &["agent", "list", "p1"],
     ] {
-        assert!(classify_call(bad).is_err(), "{bad:?}");
+        assert!(classify_call(&WindowsRules, bad).is_err(), "{bad:?}");
     }
 }
 
@@ -816,7 +840,7 @@ fn the_allowlist_reads_each_shape() {
 fn the_allowlist_reads_the_pane_io_shapes() {
     use ServerCall::*;
     fn c<'a>(a: &[&'a str]) -> Option<ServerCall<'a>> {
-        classify_call(a).ok()
+        classify_call(&WindowsRules, a).ok()
     }
     assert_eq!(
         c(&["pane", "send-text", "p1", "hello there"]),
@@ -860,8 +884,8 @@ fn the_allowlist_reads_the_pane_io_shapes() {
         Some(SendText { .. })
     ));
     // Past plain text's rules, a paste chunk: markers at its ends, `\n` between, 12 KiB.
-    let start = keitora_terminal::paste::BRACKET_START;
-    let end = keitora_terminal::paste::BRACKET_END;
+    let start = keitora_term::paste::BRACKET_START;
+    let end = keitora_term::paste::BRACKET_END;
     let over_plain = "x".repeat(SEND_TEXT_MAX + 1);
     let whole = format!("{start}a\nb{end}");
     let opening = format!("{start}-a\n");
@@ -903,9 +927,9 @@ fn the_allowlist_reads_the_pane_io_shapes() {
             "--multiline-needs-bracketed-paste",
         ],
     ] {
-        assert!(classify_call(bad).is_err(), "{bad:?}");
+        assert!(classify_call(&WindowsRules, bad).is_err(), "{bad:?}");
     }
-    let over_chunk = "x".repeat(keitora_terminal::paste::PASTE_CHUNK_MAX + 1);
+    let over_chunk = "x".repeat(keitora_term::stream::herdr_paste::PASTE_CHUNK_MAX + 1);
     let inner_marker = format!("a{start}b");
     let leading_end = format!("{end}a");
     for bad in [
@@ -946,7 +970,7 @@ fn the_allowlist_reads_the_pane_io_shapes() {
         &["pane", "process-info", "--pane", "-p1"],
         &["pane", "process-info", "--pane", "p1", "x"],
     ] {
-        assert!(classify_call(bad).is_err(), "{bad:?}");
+        assert!(classify_call(&WindowsRules, bad).is_err(), "{bad:?}");
     }
 }
 
@@ -1252,6 +1276,7 @@ fn a_started_server_is_logged_with_its_pid_home_and_pipe() {
         pid: PID,
         start_time: 1,
         version: Some("0.9.5".into()),
+        inputs_changed: false,
     };
     let line = started_log_line(&started, &home);
     assert!(line.contains(&format!("pid {PID}")), "{line}");
@@ -1377,7 +1402,7 @@ fn an_agent_prompt_goes_on_stdin_to_this_servers_pane_only() {
     assert!(is_refused(server.agent_prompt("p99", "x")));
     assert!(is_refused(server.agent_prompt(&pane, "a\x1b[201~")));
     assert!(is_refused(server.agent_prompt(&pane, "  ")));
-    let over = "x".repeat(keitora_terminal::paste::PASTE_TEXT_MAX + 1);
+    let over = "x".repeat(keitora_term::stream::herdr_paste::PASTE_TEXT_MAX + 1);
     assert!(is_refused(server.agent_prompt(&pane, &over)));
     assert!(fake.calls().is_empty());
 }
@@ -1387,8 +1412,8 @@ fn a_paste_chunk_goes_to_this_servers_pane_only() {
     let (_sb, fake, server, pane) = started_with_pane();
     let chunk = format!(
         "{}a\nb{}",
-        keitora_terminal::paste::BRACKET_START,
-        keitora_terminal::paste::BRACKET_END
+        keitora_term::paste::BRACKET_START,
+        keitora_term::paste::BRACKET_END
     );
     server.paste_chunk(&pane, &chunk).unwrap();
     assert_eq!(
@@ -1516,6 +1541,27 @@ fn process_info_without_its_object_is_an_error_and_an_empty_list_is_empty() {
 }
 
 #[test]
+fn each_labeled_call_is_counted_as_one_herdr_spawn() {
+    use keitora_probe_counters::{Counter, Registry};
+    let (_sb, _fake, server, _pane) = started_with_pane();
+    let reg = Registry::new();
+    let q = Duration::from_secs(5);
+    for _ in 0..3 {
+        server
+            .call_labeled_probed(&reg, &["pane", "list"], "pane list", q)
+            .unwrap();
+    }
+    assert_eq!(reg.counter(Counter::HerdrSpawn), 3);
+    // A call refused by the ownership check never runs, so it is not counted.
+    server.stop().unwrap();
+    let before = reg.counter(Counter::HerdrSpawn);
+    assert!(server
+        .call_labeled_probed(&reg, &["pane", "list"], "pane list", q)
+        .is_err());
+    assert_eq!(reg.counter(Counter::HerdrSpawn), before);
+}
+
+#[test]
 fn close_and_list_reach_only_this_servers_panes() {
     let (sb, fake, server, pane) = started_with_pane();
     // A pane some other client made on the server is never listed or closed.
@@ -1590,7 +1636,7 @@ fn stop_of_a_server_that_already_exited_just_ends_the_job() {
 
 #[test]
 fn the_stream_port_opens_only_this_servers_terminals() {
-    use keitora_stream::{LinkError, PaneId, Size};
+    use keitora_term::stream::{LinkError, PaneId, Size};
     let (_sb, _fake, server, _pane) = started_with_pane();
     let port = server.stream_port();
     let foreign = port.open(&PaneId("t9".into()), Size::new(80, 24), 0);
@@ -1671,6 +1717,7 @@ fn a_start_gives_what_it_learned() {
             pid: PID,
             start_time: u64::from(PID),
             version: Some("0.9.5".into()),
+            inputs_changed: false,
         })
     );
 }
@@ -1772,6 +1819,7 @@ fn live_spec<'a>(
     vars: &'a [(OsString, OsString)],
 ) -> LiveShellSpec<'a> {
     LiveShellSpec {
+        rules: &WindowsRules,
         server: settings_in(data),
         data_dir: data,
         allowed,
@@ -1862,6 +1910,7 @@ fn a_home_refuses_pane_variables_it_doesnt_know_or_without_the_marker() {
         let r = ServerHome::live_shell(
             quiet_gate,
             LiveShellSpec {
+                rules: &WindowsRules,
                 pane_vars: bad.clone(),
                 ..live_spec(&dir.path().join("data"), vec![PathBuf::from(LANE)], &vars)
             },
@@ -1963,6 +2012,7 @@ fn pane_env_carrier_is_set_after_the_scrub() {
     let home = ServerHome::live_shell(
         quiet_gate,
         LiveShellSpec {
+            rules: &WindowsRules,
             server: ServerSettings {
                 pane_env: PaneEnv::Process,
                 ..settings_in(&data)
@@ -2115,6 +2165,7 @@ fn the_live_gate_is_made_only_for_a_home_that_passes_its_own_checks() {
     let refused_homes = [
         live_spec(&data, Vec::new(), &vars),
         LiveShellSpec {
+            rules: &WindowsRules,
             live: &live_home,
             ..live_spec(Path::new(r"D:\live\data"), vec![PathBuf::from(LANE)], &vars)
         },
@@ -2220,6 +2271,7 @@ fn server_living(life: ServerLife) -> (Sb, Arc<Fake>, Server) {
     let home = ServerHome::live_shell(
         quiet_gate,
         LiveShellSpec {
+            rules: &WindowsRules,
             server: ServerSettings {
                 life,
                 ..settings_in(&data)
@@ -2445,7 +2497,7 @@ fn installed_in(data: &Path) -> ServerSettings {
 /// A fake OS for the installed server in `data` (its pipes and markers as `fake` sets
 /// them), and the exit code of the installer's stop on it.
 fn installer_fake(data: &Path) -> Arc<Fake> {
-    let home = ServerHome::to_stop(installed_in(data), &vars()).unwrap();
+    let home = ServerHome::to_stop(&WindowsRules, installed_in(data), &vars()).unwrap();
     Fake::new(&home)
 }
 
@@ -2454,13 +2506,18 @@ fn stop_installed_returns_zero_when_nothing_runs() {
     let sb = test_home();
     let fake = installer_fake(&sb.data());
     let ops: Arc<dyn ServerOps> = fake.clone();
-    let code = crate::server::installed::stop_on(installed_in(&sb.data()), &vars(), Some(ops));
+    let code = crate::server::installed::stop_on(
+        &WindowsRules,
+        installed_in(&sb.data()),
+        &vars(),
+        Some(ops),
+    );
     assert_eq!(code, crate::server::installed::STOPPED);
     let log = fake.log();
     assert!(log.is_empty(), "nothing read but the pipes: {log:?}");
     // A platform that starts no server has nothing to stop.
     assert_eq!(
-        crate::server::installed::stop_on(installed_in(&sb.data()), &vars(), None),
+        crate::server::installed::stop_on(&WindowsRules, installed_in(&sb.data()), &vars(), None),
         0
     );
 }
@@ -2469,12 +2526,16 @@ fn stop_installed_returns_zero_when_nothing_runs() {
 fn stop_installed_stops_a_detached_server_another_run_left() {
     let sb = test_home();
     let fake = installer_fake(&sb.data());
-    let home = ServerHome::to_stop(installed_in(&sb.data()), &vars()).unwrap();
+    let home = ServerHome::to_stop(&WindowsRules, installed_in(&sb.data()), &vars()).unwrap();
     let probe = Server::new(home, fake.clone());
     running_detached(&fake, &probe);
     let ops: Arc<dyn ServerOps> = fake.clone();
-    let code =
-        crate::server::installed::stop_on(installed_in(&sb.data()), &vars(), Some(ops.clone()));
+    let code = crate::server::installed::stop_on(
+        &WindowsRules,
+        installed_in(&sb.data()),
+        &vars(),
+        Some(ops.clone()),
+    );
     assert_eq!(code, 0);
     let log = fake.log();
     assert!(log.iter().any(|l| l == "run server stop"), "{log:?}");
@@ -2490,15 +2551,60 @@ fn stop_installed_returns_one_when_stop_fails() {
     // Something answers the home's pipes that isn't the bundled build: never ended.
     let sb = test_home();
     let fake = installer_fake(&sb.data());
-    let home = ServerHome::to_stop(installed_in(&sb.data()), &vars()).unwrap();
+    let home = ServerHome::to_stop(&WindowsRules, installed_in(&sb.data()), &vars()).unwrap();
     running_detached(&fake, &Server::new(home, fake.clone()));
     *fake.image.lock().unwrap() = r"C:\Users\x\.herdr\bin\herdr.exe".into();
     let ops: Arc<dyn ServerOps> = fake.clone();
-    let code = crate::server::installed::stop_on(installed_in(&sb.data()), &vars(), Some(ops));
+    let code = crate::server::installed::stop_on(
+        &WindowsRules,
+        installed_in(&sb.data()),
+        &vars(),
+        Some(ops),
+    );
     assert_eq!(code, crate::server::installed::NOT_STOPPED);
     let log = fake.log();
     assert!(!log.iter().any(|l| l.starts_with("kill")), "{log:?}");
     assert!(!log.iter().any(|l| l == "run server stop"), "{log:?}");
+}
+
+#[test]
+fn the_installed_home_s_running_build_is_read_from_its_launch_record_only() {
+    let sb = test_home();
+    let fake = installer_fake(&sb.data());
+    let home = ServerHome::to_stop(&WindowsRules, installed_in(&sb.data()), &vars()).unwrap();
+    running_detached(&fake, &Server::new(home.clone(), fake.clone()));
+    let ops: Arc<dyn ServerOps> = fake.clone();
+    let read = |ops: Option<Arc<dyn ServerOps>>| {
+        crate::server::installed::running_build_on(
+            &WindowsRules,
+            installed_in(&sb.data()),
+            &vars(),
+            ops,
+        )
+    };
+    assert_eq!(read(Some(ops.clone())), None, "no record: unknown");
+    let record = launch_of(PID, Some(FP));
+    fake.put(&home.launch_record(), &record);
+    assert_eq!(read(Some(ops.clone())).as_deref(), Some(FP));
+    // A record with no fingerprint (a dev or pinned build's) names no build.
+    fake.put(&home.launch_record(), &launch_of(PID, None));
+    assert_eq!(read(Some(ops.clone())), None);
+    // A platform that starts no server has none running.
+    fake.put(&home.launch_record(), &record);
+    assert_eq!(read(None), None);
+    // Once the server ended, its record names nothing that runs.
+    fake.state.lock().unwrap().exited = Some(0);
+    assert_eq!(read(Some(ops)), None);
+    // Only read: nothing written, removed, run, started or ended, the record as it was.
+    assert!(fake.log().is_empty(), "{:?}", fake.log());
+    assert!(fake.calls().is_empty(), "{:?}", fake.calls());
+    assert_eq!(fake.file(&home.launch_record()), Some(record));
+    // A run without a home has no server, so no build.
+    let demo = keitora_core::run::RunSettings::demo();
+    assert_eq!(
+        crate::server::installed::running_build(&demo, None, None),
+        None
+    );
 }
 
 #[test]
@@ -2591,6 +2697,7 @@ fn a_test_home_launch_hands_the_server_only_test_home_homes() {
     let home = ServerHome::live_shell(
         quiet_gate,
         LiveShellSpec {
+            rules: &WindowsRules,
             server: ServerSettings::from_homes(homes, Path::new(BIN)),
             data_dir: &homes.data_dir,
             allowed: vec![lane],
@@ -2647,5 +2754,658 @@ fn a_test_home_launch_hands_the_server_only_test_home_homes() {
     ] {
         let v = env.get(k).unwrap_or_else(|| panic!("{k} is missing"));
         assert!(inside(v), "{k}={v:?} is outside the Test home");
+    }
+}
+
+// ---- the launch record and the build ------------------------------------------------
+
+const OLD_BUILD: &str = "couldn't stop the old build's server";
+
+/// The bundled build carries a fingerprint file, as a bundle does (a dev build has none).
+fn bundle_build(fake: &Fake) {
+    let dir = Path::new(BIN).parent().unwrap();
+    fake.put(&dir.join(herdr_build::FILE), &format!("{FP}\n{BUILD}"));
+}
+
+/// The server reports `version`.
+fn reports(fake: &Fake, version: Option<&str>) {
+    *fake.status.lock().unwrap() = Some(
+        serde_json::json!({"running": true, "version": version, "socket": fake.api,
+            "capabilities": {"detached_server_daemon": false}})
+        .to_string(),
+    );
+}
+
+/// The record of a launch of the process `pid` (the fake's start time is its PID).
+fn launch_of(pid: u32, fingerprint: Option<&str>) -> String {
+    let start_time = u64::from(pid);
+    launch_text(ProcessId { pid, start_time }, fingerprint, None)
+}
+
+/// The record a verified start of `server` writes: the fake's PID, the bundled build's
+/// `fingerprint` and the home's start inputs.
+fn started_launch(server: &Server, fingerprint: Option<&str>) -> String {
+    let inputs = Some(server.home().start_inputs_digest());
+    launch_text(launched(), fingerprint, inputs)
+}
+
+/// The fake's server process (its start time is its PID).
+fn launched() -> ProcessId {
+    ProcessId {
+        pid: PID,
+        start_time: u64::from(PID),
+    }
+}
+
+/// The server ends, and its pipes go, on its own `server stop`.
+fn stops_on_its_stop(fake: &Arc<Fake>) {
+    let weak = Arc::downgrade(fake);
+    *fake.probe.lock().unwrap() = Some(Box::new(move |what: &str| {
+        let Some(f) = weak.upgrade() else { return };
+        let stop = f.calls().last().is_some_and(|c| c == &["server", "stop"]);
+        if what == "run" && stop {
+            f.state.lock().unwrap().exited = Some(0);
+            f.probes.lock().unwrap().clear();
+            *f.pipe_pid.lock().unwrap() = None;
+        }
+    }));
+}
+
+/// Nothing was started, stopped, ended, written or deleted.
+fn left_alone(fake: &Fake) {
+    let log = fake.log();
+    assert!(
+        !log.iter().any(|l| [
+            "spawn",
+            "kill",
+            "write",
+            "replace",
+            "remove",
+            "run server stop"
+        ]
+        .iter()
+        .any(|p| l.starts_with(p))),
+        "{log:?}"
+    );
+}
+
+#[test]
+fn a_server_of_another_build_by_record_is_retired() {
+    // The same reported version: only the record tells the builds apart.
+    let (_sb, fake, server) = server_living(ServerLife::Detached);
+    let launch = server.home().launch_record();
+    running_detached(&fake, &server);
+    bundle_build(&fake);
+    reports(&fake, Some(BUILD));
+    fake.put(&launch, &launch_of(PID, Some(OTHER_FP)));
+    stops_on_its_stop(&fake);
+    let got = server.ensure().unwrap();
+    assert!(
+        matches!(got, Ensured::Started(ref s) if s.pid == PID),
+        "{got:?}"
+    );
+    let log = fake.log();
+    let stop = position(&log, "run server stop");
+    let forgot = position(&log, &format!("remove {}", launch.display()));
+    let spawn = position(&log, "spawn_detached");
+    assert!(stop < forgot && forgot < spawn, "{log:?}");
+    assert!(!log.iter().any(|l| l.starts_with("kill")), "{log:?}");
+    assert_eq!(
+        fake.file(&launch),
+        Some(started_launch(&server, Some(FP))),
+        "the new one's"
+    );
+
+    // The stop-only path retires it the same way and starts nothing.
+    let (_sb, fake, server) = server_living(ServerLife::Detached);
+    let launch = server.home().launch_record();
+    running_detached(&fake, &server);
+    bundle_build(&fake);
+    fake.put(&launch, &launch_of(PID, Some(OTHER_FP)));
+    stops_on_its_stop(&fake);
+    assert_eq!(server.stop_found(), Ok(StopFound::Stopped));
+    let log = fake.log();
+    assert!(log.iter().any(|l| l == "run server stop"), "{log:?}");
+    assert!(
+        !log.iter()
+            .any(|l| l.starts_with("kill") || l.starts_with("spawn")),
+        "{log:?}"
+    );
+    assert_eq!(fake.file(&launch), None);
+
+    // Its own build by record is adopted, even when it reports another version.
+    let (_sb, fake, server) = server_living(ServerLife::Detached);
+    let launch = server.home().launch_record();
+    running_detached(&fake, &server);
+    bundle_build(&fake);
+    fake.put(&launch, &launch_of(PID, Some(FP)));
+    let got = server.ensure().unwrap();
+    assert!(
+        matches!(got, Ensured::Adopted(ref s) if s.pid == PID),
+        "{got:?}"
+    );
+    left_alone(&fake);
+    assert_eq!(fake.file(&launch), Some(launch_of(PID, Some(FP))));
+
+    // A record of another PID, or of the same PID at another start, says nothing: the
+    // bundled version is kept.
+    let at_another_start = launch_text(
+        ProcessId {
+            pid: PID,
+            start_time: 1,
+        },
+        Some(OTHER_FP),
+        None,
+    );
+    for other in [launch_of(PID + 1, Some(OTHER_FP)), at_another_start] {
+        let (_sb, fake, server) = server_living(ServerLife::Detached);
+        let launch = server.home().launch_record();
+        running_detached(&fake, &server);
+        bundle_build(&fake);
+        reports(&fake, Some(BUILD));
+        fake.put(&launch, &other);
+        let got = server.ensure().unwrap();
+        assert!(matches!(got, Ensured::Adopted(_)), "{other}: {got:?}");
+        left_alone(&fake);
+    }
+}
+
+#[test]
+fn a_server_of_another_version_with_no_record_is_retired() {
+    let launch_version_2 =
+        format!(r#"{{"version":2,"pid":{PID},"start_time":{PID},"fingerprint":"{FP}"}}"#);
+    // No record, a record of no fingerprint, and one of an unknown version: the version
+    // decides, and the fake reports 0.9.5, not the bundled build's.
+    for record in [None, Some(launch_of(PID, None)), Some(launch_version_2)] {
+        let (_sb, fake, server) = server_living(ServerLife::Detached);
+        running_detached(&fake, &server);
+        bundle_build(&fake);
+        if let Some(r) = &record {
+            fake.put(&server.home().launch_record(), r);
+        }
+        stops_on_its_stop(&fake);
+        let got = server.ensure().unwrap();
+        assert!(matches!(got, Ensured::Started(_)), "{record:?}: {got:?}");
+        let log = fake.log();
+        assert!(
+            position(&log, "run server stop") < position(&log, "spawn_detached"),
+            "{log:?}"
+        );
+        assert!(!log.iter().any(|l| l.starts_with("kill")), "{log:?}");
+    }
+    // The bundled version, or none reported, is the bundled build.
+    for version in [Some(BUILD), None] {
+        let (_sb, fake, server) = server_living(ServerLife::Detached);
+        running_detached(&fake, &server);
+        bundle_build(&fake);
+        reports(&fake, version);
+        let got = server.ensure().unwrap();
+        assert!(matches!(got, Ensured::Adopted(_)), "{version:?}: {got:?}");
+        left_alone(&fake);
+    }
+    // A server of another build that won't stop is refused, never ended, and nothing starts.
+    for stop_only in [false, true] {
+        let (_sb, fake, server) = server_living(ServerLife::Detached);
+        running_detached(&fake, &server);
+        bundle_build(&fake);
+        let got = match stop_only {
+            false => server.ensure().map(|_| ()),
+            true => server.stop_found().map(|_| ()),
+        };
+        let why = match got {
+            Err(ServerError::NotOurs(m)) => m,
+            r => panic!("{r:?}"),
+        };
+        assert!(why.contains(OLD_BUILD) && why.contains("4242"), "{why}");
+        let log = fake.log();
+        assert!(log.iter().any(|l| l == "run server stop"), "{log:?}");
+        assert!(
+            !log.iter()
+                .any(|l| l.starts_with("kill") || l.starts_with("spawn")),
+            "{log:?}"
+        );
+    }
+}
+
+#[test]
+fn an_adopt_with_no_bundled_fingerprint_never_retires() {
+    let dir = Path::new(BIN).parent().unwrap();
+    let bad = [
+        None,
+        Some(format!("{FP}\n")),
+        Some(format!("{}\n{BUILD}", FP.to_uppercase())),
+        Some(format!("{FP}\n{BUILD}\nmore")),
+    ];
+    for bundled in bad {
+        // Another build by record and by version: a dev or pinned build knows no other.
+        let (_sb, fake, server) = server_living(ServerLife::Detached);
+        running_detached(&fake, &server);
+        if let Some(text) = &bundled {
+            fake.put(&dir.join(herdr_build::FILE), text);
+        }
+        fake.put(
+            &server.home().launch_record(),
+            &launch_of(PID, Some(OTHER_FP)),
+        );
+        reports(&fake, Some("0.1.0"));
+        let got = server.ensure().unwrap();
+        assert!(matches!(got, Ensured::Adopted(_)), "{bundled:?}: {got:?}");
+        left_alone(&fake);
+    }
+}
+
+#[test]
+fn a_detached_start_writes_and_a_stop_deletes_the_launch_record() {
+    let (_sb, fake, server) = server_living(ServerLife::Detached);
+    let launch = server.home().launch_record();
+    bundle_build(&fake);
+    server.ensure().unwrap();
+    let log = fake.log();
+    // Written once, after the start was verified.
+    let written = position(&log, &format!("replace {}", launch.display()));
+    assert!(
+        position(&log, "run status server --json") < written,
+        "{log:?}"
+    );
+    assert_eq!(
+        log.iter()
+            .filter(|l| l.ends_with(launch_record::FILE))
+            .count(),
+        2,
+        "the stale one deleted, the new one written: {log:?}"
+    );
+    assert_eq!(fake.file(&launch), Some(started_launch(&server, Some(FP))));
+    server.stop().unwrap();
+    assert!(
+        fake.log().contains(&format!("remove {}", launch.display())),
+        "{:?}",
+        fake.log()
+    );
+    assert_eq!(fake.file(&launch), None);
+
+    // A build with no fingerprint records the launch without one.
+    let (_sb, fake, server) = server_living(ServerLife::Detached);
+    let launch = server.home().launch_record();
+    server.ensure().unwrap();
+    assert_eq!(fake.file(&launch), Some(started_launch(&server, None)));
+
+    // A start that fails writes none.
+    let (_sb, fake, server) = server_living(ServerLife::Detached);
+    let launch = server.home().launch_record();
+    bundle_build(&fake);
+    *fake.status.lock().unwrap() = Some(
+        serde_json::json!({"running": false, "socket": fake.api,
+            "capabilities": {"detached_server_daemon": false}})
+        .to_string(),
+    );
+    assert!(server.ensure().is_err());
+    assert!(
+        !fake.log().iter().any(|l| l.starts_with("replace")),
+        "{:?}",
+        fake.log()
+    );
+    assert_eq!(fake.file(&launch), None);
+
+    // A kill-on-close server ends with the app and is never adopted: it writes none.
+    let (_sb, fake, server) = server_living(ServerLife::KillOnClose);
+    let launch = server.home().launch_record();
+    bundle_build(&fake);
+    server.ensure().unwrap();
+    assert!(!fake.log().iter().any(|l| l.starts_with("replace")));
+    assert_eq!(fake.file(&launch), None);
+}
+
+#[test]
+fn a_start_deletes_a_stale_launch_record_before_the_spawn() {
+    for life in [ServerLife::Detached, ServerLife::KillOnClose] {
+        let (_sb, fake, server) = server_living(life);
+        let launch = server.home().launch_record();
+        bundle_build(&fake);
+        fake.put(&launch, &launch_of(99, Some(OTHER_FP)));
+        server.ensure().unwrap();
+        let log = fake.log();
+        let spawn = log.iter().position(|l| l.starts_with("spawn")).unwrap();
+        assert!(
+            position(&log, &format!("remove {}", launch.display())) < spawn,
+            "{life:?}: {log:?}"
+        );
+        let want = (life == ServerLife::Detached).then(|| started_launch(&server, Some(FP)));
+        assert_eq!(fake.file(&launch), want, "{life:?}");
+    }
+}
+
+#[test]
+fn a_stop_leaves_the_launch_record_of_another_process() {
+    // Only a record of what ended goes.
+    let (_sb, fake, server) = server_living(ServerLife::Detached);
+    let launch = server.home().launch_record();
+    server.ensure().unwrap();
+    fake.put(&launch, &launch_of(99, Some(FP)));
+    server.stop().unwrap();
+    assert_eq!(fake.file(&launch), Some(launch_of(99, Some(FP))));
+}
+
+#[test]
+fn the_windows_replace_file_swaps_in_the_whole_file_and_leaves_no_temp() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("sub").join(launch_record::FILE);
+    let ops = RealServerOps;
+    ops.replace_file(&path, "one").unwrap();
+    assert_eq!(std::fs::read_to_string(&path).unwrap(), "one");
+    ops.replace_file(&path, "two").unwrap();
+    assert_eq!(std::fs::read_to_string(&path).unwrap(), "two");
+    let names: Vec<String> = std::fs::read_dir(path.parent().unwrap())
+        .unwrap()
+        .map(|e| e.unwrap().file_name().to_string_lossy().into_owned())
+        .collect();
+    assert_eq!(names, [launch_record::FILE]);
+    // A folder in the way is an error, and no temp file is left.
+    let blocked = dir.path().join("blocked");
+    std::fs::create_dir_all(blocked.join("inner")).unwrap();
+    assert!(ops.replace_file(&blocked, "x").is_err());
+    let mut left: Vec<String> = std::fs::read_dir(dir.path())
+        .unwrap()
+        .map(|e| e.unwrap().file_name().to_string_lossy().into_owned())
+        .collect();
+    left.sort();
+    assert_eq!(left, ["blocked", "sub"]);
+}
+
+// ---- the start inputs ---------------------------------------------------------
+
+/// A detached server's home on `sb`, as an app launched with `v` builds it, its panes on
+/// `pane_env`.
+fn detached_home(sb: &Sb, v: &[(OsString, OsString)], pane_env: PaneEnv) -> ServerHome {
+    let data = sb.data();
+    ServerHome::live_shell(
+        quiet_gate,
+        LiveShellSpec {
+            rules: &WindowsRules,
+            server: ServerSettings {
+                life: ServerLife::Detached,
+                pane_env,
+                ..settings_in(&data)
+            },
+            ..home_spec(&sb.root, &data, v)
+        },
+    )
+    .unwrap()
+}
+
+/// What another launch of the app inherits: the same user and system, but every inherited
+/// `XDG_*`, `GIT_*`, `KEITORA_*` and `HERDR_*` variable, `SHELL` and `PATH` differ (a launch
+/// from a terminal pane, say).
+fn another_launch_s_vars() -> Vec<(OsString, OsString)> {
+    os(&[
+        ("USERPROFILE", r"C:\Users\x"),
+        ("SystemRoot", r"C:\Windows"),
+        ("XDG_CONFIG_HOME", r"D:\scratch\config"),
+        ("XDG_STATE_HOME", r"D:\scratch\state"),
+        ("XDG_DATA_HOME", r"C:\Users\x\.keitora\data"),
+        ("XDG_CACHE_HOME", r"D:\scratch\cache"),
+        ("HERDR_SOCKET_PATH", r"C:\other.sock"),
+        ("HERDR_CONFIG_PATH", r"D:\scratch\herdr.toml"),
+        ("HERDR_PANE_ID", "w2:p3"),
+        ("GIT_DIR", r"D:\repos\proj\.git"),
+        ("GIT_WORK_TREE", r"D:\repos\proj"),
+        ("KEITORA_PANE", "1"),
+        ("KEITORA_HOME", r"C:\Users\x\.keitora"),
+        ("KEITORA_PANE_ENV", "process"),
+        ("KEITORA_PERF_TRACE", "1"),
+        ("KEITORA_PANE_XDG_CONFIG_HOME", r"D:\scratch\pane"),
+        ("PATH", r"C:\Windows\System32;D:\tools"),
+        ("SHELL", "/usr/bin/bash"),
+    ])
+}
+
+/// A launch record of the fake's server with the bundled fingerprint and `inputs`.
+fn launch_with_inputs(inputs: Option<String>) -> String {
+    launch_text(launched(), Some(FP), inputs)
+}
+
+/// Adopt the fake's running server with a server of `home`, whose launch record is
+/// `record` (none: no record): what the adoption learned, after checking it was adopted
+/// and nothing was started, stopped or written.
+fn adopt_with(home: &ServerHome, record: Option<&str>) -> Started {
+    let fake = Fake::new(home);
+    let server = Server::new(home.clone(), fake.clone());
+    running_detached(&fake, &server);
+    bundle_build(&fake);
+    reports(&fake, Some(BUILD));
+    if let Some(r) = record {
+        fake.put(&home.launch_record(), r);
+    }
+    let got = server.ensure().unwrap();
+    left_alone(&fake);
+    assert_eq!(
+        fake.file(&home.launch_record()).as_deref(),
+        record,
+        "an adoption leaves the record as it is"
+    );
+    match got {
+        Ensured::Adopted(s) => s,
+        got => panic!("{got:?}"),
+    }
+}
+
+#[test]
+fn an_adopt_of_a_server_started_with_the_same_inputs_raises_nothing() {
+    let sb = test_home();
+    // The first launch starts the server and records what it started it with.
+    let first = detached_home(&sb, &vars(), PaneEnv::Stock);
+    let fake = Fake::new(&first);
+    let starter = Server::new(first.clone(), fake.clone());
+    bundle_build(&fake);
+    let got = starter.ensure().unwrap();
+    assert!(
+        matches!(got, Ensured::Started(ref s) if !s.inputs_changed),
+        "{got:?}"
+    );
+    let written = fake.file(&first.launch_record()).unwrap();
+    assert!(written.contains(&first.start_inputs_digest()), "{written}");
+
+    // That app quits and leaves it running; the app is launched again, from the same
+    // environment and from one where every inherited variable differs.
+    for v in [vars(), another_launch_s_vars()] {
+        let again = detached_home(&sb, &v, PaneEnv::Stock);
+        assert_eq!(again.start_inputs_digest(), first.start_inputs_digest());
+        let server = Server::new(again.clone(), fake.clone());
+        running_detached(&fake, &server);
+        reports(&fake, Some(BUILD));
+        fake.log.lock().unwrap().clear();
+        let got = server.ensure().unwrap();
+        assert!(
+            matches!(got, Ensured::Adopted(ref s) if s.pid == PID && !s.inputs_changed),
+            "{got:?}"
+        );
+        left_alone(&fake);
+        assert_eq!(fake.file(&again.launch_record()), Some(written.clone()));
+    }
+    // The same with the panes on the process's environment: the carrier is the home's own.
+    let process = detached_home(&sb, &vars(), PaneEnv::Process);
+    let record = launch_with_inputs(Some(process.start_inputs_digest()));
+    for v in [vars(), another_launch_s_vars()] {
+        let home = detached_home(&sb, &v, PaneEnv::Process);
+        assert!(!adopt_with(&home, Some(&record)).inputs_changed);
+    }
+}
+
+#[test]
+fn an_adopt_after_the_config_text_changed_raises_restart_advised() {
+    let sb = test_home();
+    let now = detached_home(&sb, &vars(), PaneEnv::Stock);
+    let env: Vec<(&str, &OsStr)> = now
+        .server_env()
+        .iter()
+        .map(|(k, v)| (k.as_str(), v.as_os_str()))
+        .collect();
+    let config = now.config_text();
+    assert_eq!(
+        launch_record::inputs_digest(&config, &env),
+        now.start_inputs_digest(),
+        "the digest is of the config the start writes and the variables it sets"
+    );
+    let resumes = config.replace(
+        "resume_agents_on_restore = false",
+        "resume_agents_on_restore = true",
+    );
+    assert_ne!(resumes, config);
+    let another_shell = os(&[
+        ("USERPROFILE", r"C:\Users\x"),
+        ("SystemRoot", r"D:\Windows"),
+    ]);
+    let earlier = [
+        // Another config text.
+        launch_record::inputs_digest(&resumes, &env),
+        // Another default shell, which is in the config.
+        detached_home(&sb, &another_shell, PaneEnv::Stock).start_inputs_digest(),
+        // Another fixed variable: the panes' environment carrier.
+        detached_home(&sb, &vars(), PaneEnv::Process).start_inputs_digest(),
+    ];
+    for inputs in earlier {
+        assert_ne!(inputs, now.start_inputs_digest());
+        let got = adopt_with(&now, Some(&launch_with_inputs(Some(inputs.clone()))));
+        assert!(got.inputs_changed, "{inputs}: {got:?}");
+        assert_eq!(got.pid, PID);
+        // Launched from another environment, it is still offered.
+        let other = detached_home(&sb, &another_launch_s_vars(), PaneEnv::Stock);
+        let got = adopt_with(&other, Some(&launch_with_inputs(Some(inputs))));
+        assert!(got.inputs_changed);
+    }
+    // A dev or pinned build (no fingerprint, nor one in the record) is told too.
+    let fake = Fake::new(&now);
+    let server = Server::new(now.clone(), fake.clone());
+    running_detached(&fake, &server);
+    let inputs = Some(launch_record::inputs_digest(&resumes, &env));
+    let record = launch_text(launched(), None, inputs);
+    fake.put(&now.launch_record(), &record);
+    let got = server.ensure().unwrap();
+    assert!(
+        matches!(got, Ensured::Adopted(ref s) if s.inputs_changed),
+        "{got:?}"
+    );
+    left_alone(&fake);
+}
+
+#[test]
+fn an_adopt_with_an_older_record_without_inputs_raises_nothing() {
+    let sb = test_home();
+    let home = detached_home(&sb, &vars(), PaneEnv::Stock);
+    let drifted = launch_record::inputs_digest("onboarding = true\n", &[]);
+    let of = |pid: u32, start_time: u64| {
+        launch_text(
+            ProcessId { pid, start_time },
+            Some(FP),
+            Some(drifted.clone()),
+        )
+    };
+    let records = [
+        // An older build's: no inputs.
+        Some(launch_with_inputs(None)),
+        // Another process's, or this PID's at another start.
+        Some(of(PID + 1, u64::from(PID + 1))),
+        Some(of(PID, 1)),
+        // None at all.
+        None,
+    ];
+    for record in records {
+        let got = adopt_with(&home, record.as_deref());
+        assert!(!got.inputs_changed, "{record:?}: {got:?}");
+    }
+    // One that can't be read: the build is then told by its version alone.
+    for bad in [
+        "{".to_string(),
+        format!(r#"{{"version":1,"pid":{PID},"start_time":{PID},"inputs":"x"}}"#),
+    ] {
+        let fake = Fake::new(&home);
+        let server = Server::new(home.clone(), fake.clone());
+        running_detached(&fake, &server);
+        fake.put(&home.launch_record(), &bad);
+        let got = server.ensure().unwrap();
+        assert!(
+            matches!(got, Ensured::Adopted(ref s) if !s.inputs_changed),
+            "{bad}: {got:?}"
+        );
+        left_alone(&fake);
+    }
+}
+
+#[test]
+fn a_fresh_start_raises_nothing() {
+    let sb = test_home();
+    let home = detached_home(&sb, &vars(), PaneEnv::Stock);
+    // Even over a stale record of the same PID started with other inputs.
+    let fake = Fake::new(&home);
+    let server = Server::new(home.clone(), fake.clone());
+    bundle_build(&fake);
+    let stale = launch_record::inputs_digest("onboarding = true\n", &[]);
+    fake.put(&home.launch_record(), &launch_with_inputs(Some(stale)));
+    let got = server.ensure().unwrap();
+    assert!(
+        matches!(got, Ensured::Started(ref s) if !s.inputs_changed),
+        "{got:?}"
+    );
+    assert_eq!(
+        fake.file(&home.launch_record()),
+        Some(launch_with_inputs(Some(home.start_inputs_digest())))
+    );
+    // A kill-on-close start, which writes no record, neither.
+    let (_sb, _fake, server) = server_living(ServerLife::KillOnClose);
+    let got = server.ensure().unwrap();
+    assert!(
+        matches!(got, Ensured::Started(ref s) if !s.inputs_changed),
+        "{got:?}"
+    );
+}
+
+/// A server on the fake OS whose start adopts a detached server another run left, its launch
+/// record naming it as started with this home's inputs or, when `drifted`, with others.
+/// The process the fake runs a detached server as (its start time is its PID).
+pub(crate) const RUNNING: ProcessId = ProcessId {
+    pid: PID,
+    start_time: PID as u64,
+};
+
+/// A detached server of the bundled build running as [`RUNNING`], its launch record the text
+/// `record` (none: no record), and, unless `alive`, the server ended: for the read of the
+/// running build.
+pub(crate) fn running_with_launch(record: Option<&str>, alive: bool) -> FakeServer {
+    let sb = test_home();
+    let home = detached_home(&sb, &vars(), PaneEnv::Stock);
+    let fake = Fake::new(&home);
+    let server = Server::new(home.clone(), fake.clone());
+    running_detached(&fake, &server);
+    if let Some(text) = record {
+        fake.put(&home.launch_record(), text);
+    }
+    if !alive {
+        fake.state.lock().unwrap().exited = Some(0);
+    }
+    let lane = sb.root.join("repos");
+    FakeServer {
+        _home: sb,
+        server,
+        lane,
+        pane_env: pane_env(),
+    }
+}
+
+pub(crate) fn adopting_server(drifted: bool) -> FakeServer {
+    let sb = test_home();
+    let home = detached_home(&sb, &vars(), PaneEnv::Stock);
+    let fake = Fake::new(&home);
+    let server = Server::new(home.clone(), fake.clone());
+    running_detached(&fake, &server);
+    let inputs = match drifted {
+        true => launch_record::inputs_digest("onboarding = true\n", &[]),
+        false => home.start_inputs_digest(),
+    };
+    fake.put(&home.launch_record(), &launch_with_inputs(Some(inputs)));
+    let lane = sb.root.join("repos");
+    FakeServer {
+        _home: sb,
+        server,
+        lane,
+        pane_env: pane_env(),
     }
 }

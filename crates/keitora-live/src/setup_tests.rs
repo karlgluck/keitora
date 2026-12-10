@@ -66,7 +66,7 @@ fn registry(th: &TestHome) -> UserConfig {
 
 /// Project `key`'s config, as the home resolves it.
 fn config(th: &TestHome, key: &str) -> keitora_tasks::ProjectConfig {
-    keitora_tasks::effective_config(&registry(th).projects[key]).unwrap()
+    keitora_tasks::effective_config(&registry(th).projects[key], &th.path_roots()).unwrap()
 }
 
 /// `pc`'s tracked worktrees as the picker sends them, without `drop`.
@@ -248,4 +248,30 @@ fn a_fresh_install_opens_empty_adds_a_project_and_waits_a_restart_for_its_termin
         unavailable(block_on(b.session_launch("my-game", "main", false))),
         crate::real::LANES_PENDING
     );
+}
+
+/// A worktree's sticky note is stored beside its project's task DB, per worktree; a
+/// project the registry doesn't know is `NotFound`.
+#[test]
+fn a_sticky_note_round_trips_beside_the_task_db() {
+    let (th, b) = test_backend(&World::standard(), None);
+    assert_eq!(block_on(b.sticky_note("proj", "alpha")).unwrap(), None);
+    let note = keitora_surfaces::StickyNote {
+        text: "rebase pending".into(),
+        visible: true,
+        x: 12.0,
+        y: 34.0,
+    };
+    block_on(b.save_sticky_note("proj", "alpha", note.clone())).unwrap();
+    assert_eq!(
+        block_on(b.sticky_note("proj", "alpha")).unwrap(),
+        Some(note)
+    );
+    assert_eq!(block_on(b.sticky_note("proj", "bravo")).unwrap(), None);
+    let db = config(&th, "proj").tasks.db_path;
+    assert!(keitora_tasks::sticky_notes::notes_path(&db).is_file());
+    assert!(matches!(
+        block_on(b.sticky_note("no-such-project", "alpha")),
+        Err(keitora_surfaces::BackendError::NotFound(_))
+    ));
 }

@@ -26,6 +26,10 @@ pub trait Sessions: Send + Sync {
     /// Restart a session; `fresh` starts a new conversation. Returns the session generation.
     fn session_restart(&self, project: &str, worktree: &str, fresh: bool) -> BackendFuture<u64>;
     fn session_terminate(&self, project: &str, worktree: &str) -> BackendFuture<()>;
+    /// Type `/park` into the session's agent and submit it (the worktree menu's Park), so
+    /// the agent resets the worktree onto its parking branch at the latest main. Refused
+    /// (`Unavailable`) when no live agent session takes it.
+    fn session_park(&self, project: &str, worktree: &str) -> BackendFuture<()>;
     /// Stop every session the server holds (quit's "Stop all & quit").
     fn stop_all_sessions(&self) -> BackendFuture<()>;
     fn daemon_restart(&self) -> BackendFuture<()>;

@@ -218,6 +218,15 @@ pub(crate) fn dependents_conflict(id: i64, dependents: &[i64]) -> BackendError {
 
 // ---- Trait ---------------------------------------------------------------
 
+/// Refuse a `pending` value outside [`crate::PENDING`] (`""`, which clears it, is
+/// allowed).
+pub(crate) fn check_pending(p: &str) -> BackendResult<()> {
+    match crate::rules::pending_refusal(p) {
+        Some(why) => Err(BackendError::Conflict(why)),
+        None => Ok(()),
+    }
+}
+
 #[async_trait]
 pub trait TaskBackend: Send + Sync {
     // ======================================================================
@@ -361,16 +370,43 @@ pub trait TaskBackend: Send + Sync {
     /// Returns `NotFound` if no task with `id` exists.
     async fn unclaim(&self, id: i64, actor: &str) -> BackendResult<()>;
 
-    /// Mark `id` done. `actor` must be the current assignee.
+    /// Mark `id` done. `actor` must be the current assignee, unless the task is in
+    /// `'review'`: then anyone may (the human who reviewed it is usually elsewhere).
     ///
     /// Idempotent: already `'done'` → **success, not `Conflict`** (safe to retry).
     ///
     /// Returns `DoneOutcome { task, unblocked }` where `unblocked` is the (best-effort,
     /// observational) list of task IDs that became unblocked by this completion.
     ///
-    /// Returns `Conflict` if `id` is not assigned to `actor`.
+    /// Returns `Conflict` if `id` is not in review and not assigned to `actor`.
     /// Returns `NotFound` if no task with `id` exists.
     async fn set_done(&self, id: i64, actor: &str) -> BackendResult<DoneOutcome>;
+
+    /// Hand `id` over for review: its assignee finished, and a human marks it done.
+    /// `actor` must be the current assignee; the task keeps its assignee, so it stays
+    /// in that worktree's lane. Re-claiming it makes it `'active'` again.
+    ///
+    /// Idempotent: already `'review'` → success.
+    ///
+    /// Returns `Conflict` if `id` is not assigned to `actor` or is not `'active'`.
+    /// Returns `NotFound` if no task with `id` exists.
+    async fn set_review(&self, id: i64, actor: &str) -> BackendResult<Task>;
+
+    /// Mark `id` done on a human's say-so, whoever holds it: the board's and the
+    /// Inspector's Mark done. Unlike [`TaskBackend::set_done`], `actor` needn't be the
+    /// assignee; the assignee is kept as the record of who did the work.
+    ///
+    /// Idempotent: already `'done'` → success. Returns `Conflict` if `id` is
+    /// `'cancelled'` (reopen it first), `NotFound` if no task with `id` exists.
+    async fn force_done(&self, id: i64, actor: &str) -> BackendResult<DoneOutcome>;
+
+    /// Put a `'done'`, `'cancelled'` or `'backlog'` task back to `'open'`, unassigned,
+    /// so it can be dispatched again.
+    ///
+    /// Idempotent: already open and unassigned → success. Returns `Conflict` for an
+    /// assigned or `'active'`/`'review'` task (release it instead), `NotFound` if no
+    /// task with `id` exists.
+    async fn reopen(&self, id: i64, actor: &str) -> BackendResult<Task>;
 
     /// IDs of tasks that became newly unblocked because `id` is now done: tasks that
     /// depend on `id`, are still `'open'`, and whose every *other* dependency is also
@@ -424,6 +460,14 @@ pub trait TaskBackend: Send + Sync {
     /// Returns `NotFound` if no task with `id` exists.
     async fn backlog(&self, id: i64, actor: &str) -> BackendResult<()>;
 
+    /// Move `id` to Ready: `status = 'ready'`, its assignee (if any) kept as
+    /// `last_worktree` and cleared, and `pending` set when given (else kept). Allowed
+    /// from `open`, `active`, `review` and `ready`. Logs the action attributed to `actor`.
+    ///
+    /// Returns `Conflict` for any other status or an unknown `pending`, and `NotFound`
+    /// if no task with `id` exists.
+    async fn ready(&self, id: i64, actor: &str, pending: Option<&str>) -> BackendResult<()>;
+
     /// Apply a partial update patch. At least one field in `upd` must be `Some`;
     /// an all-`None` patch returns `Conflict("nothing to update")`.
     ///
@@ -467,7 +511,8 @@ pub trait TaskBackend: Send + Sync {
     /// Returns `Conflict` if:
     ///   - the task is already assigned to a *different* worktree, **or**
     ///   - the task has unfinished deps, **or**
-    ///   - `status` is not `'open'` (active/backlog/done/cancelled all rejected).
+    ///   - `status` is not `'open'` or `'ready'` (active/backlog/done/cancelled all
+    ///     rejected). A `'ready'` task is reopened as it is reserved.
     /// Returns `NotFound` if no task with `id` exists.
     async fn assign(&self, id: i64, actor: &str, worktree: &str) -> BackendResult<Task>;
 

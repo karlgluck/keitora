@@ -1,6 +1,8 @@
-//! Pure rendering for custom dispatch steps, plus the pure dispatch preconditions
-//! ([`task_refusal`], [`session_refusal`]) that a CLI dispatch request is checked
-//! against.
+//! Pure rendering for custom dispatch steps, the pure dispatch precondition
+//! ([`task_refusal`]) a CLI dispatch request is checked against, and the lane rules
+//! shared by the board and the app's auto-send: [`lane_queue`] (send order),
+//! [`lane_hold`] (what keeps a lane from taking a send), [`pending_reason`] and
+//! [`pick_worktree`] (one-click Dispatch).
 //!
 //! A dispatched task's prompt lines (configured in `[dispatch].steps`, see
 //! [`crate::DispatchConfig`]) are templates with a fixed placeholder set. This
@@ -14,7 +16,11 @@
 
 use std::time::Duration;
 
-use crate::{Task, TaskWithDeps};
+use std::collections::HashSet;
+
+use serde::{Deserialize, Serialize};
+
+use crate::{DispatchLogEntry, Task, TaskWithDeps};
 
 /// Pause between a step's text and its submit byte. The pause matters: a contiguous
 /// `text\r` burst reads to the TUI as a paste (embedded newline, no submit), so the Enter
@@ -43,16 +49,16 @@ pub fn transfer_refusal(worktree: &str) -> String {
 /// opens.
 pub const REQUEST_MAX_AGE_SECS: i64 = 600;
 
-/// Pure: why a CLI dispatch request for `task_id` onto `worktree` (whose session is in
-/// `state`) must be refused before anything is reserved, or `None` to go ahead.
-/// `configured` is the project's worktree list; an empty list doesn't restrict. Task-side,
-/// these are the board's lane checks; session-side, only an idle session passes.
+/// Pure: why a CLI dispatch request for `task_id` onto `worktree` must be refused before
+/// anything is reserved, or `None` to go ahead. `configured` is the project's worktree
+/// list; an empty list doesn't restrict. Only the task is judged, never the session: like
+/// a board drop, a request assigns the card at once and it waits on the lane as pending
+/// until the lane is free.
 pub fn request_refusal(
     task: Option<&TaskWithDeps>,
     task_id: i64,
     worktree: &str,
     configured: &[String],
-    state: &str,
 ) -> Option<String> {
     if let Some(reason) = unknown_worktree_refusal(worktree, configured) {
         return Some(reason);
@@ -60,8 +66,63 @@ pub fn request_refusal(
     let Some(task) = task else {
         return Some(format!("task #{task_id} not found"));
     };
-    task_refusal(task, worktree).or_else(|| session_refusal(state, worktree))
+    task_refusal(task, worktree)
 }
+
+/// Pure: upstream's request rule, used while the fork's dispatch workflow is off: as
+/// [`request_refusal`], then the session's own refusal ([`session_refusal`]) for a session
+/// in `state`. Only an idle session takes a request; nothing is queued for later.
+pub fn upstream_request_refusal(
+    task: Option<&TaskWithDeps>,
+    task_id: i64,
+    worktree: &str,
+    configured: &[String],
+    state: &str,
+) -> Option<String> {
+    request_refusal(task, task_id, worktree, configured)
+        .or_else(|| session_refusal(state, worktree))
+}
+
+/// Pure: why a board dispatch of `task_id` onto `worktree` must be refused before anything
+/// is reserved, or `None` to go ahead. As [`request_refusal`]'s task checks, except that a
+/// card pending on another lane (assigned there, not yet sent: `sent` holds the ids of
+/// cards typed into a session and not yet claimed) may move here.
+pub fn board_refusal(
+    task: Option<&TaskWithDeps>,
+    task_id: i64,
+    worktree: &str,
+    sent: &HashSet<i64>,
+) -> Option<String> {
+    let Some(task) = task else {
+        return Some(format!("task #{task_id} not found"));
+    };
+    let t = &task.task;
+    match t.assigned_to.as_deref() {
+        Some(other) if other != worktree && t.status == "open" => {
+            if sent.contains(&task_id) {
+                return Some(format!(
+                    "task #{task_id} was already sent to @{other}; release it first"
+                ));
+            }
+            // Movable: judge the rest as if unassigned.
+            let mut probe = task.clone();
+            probe.task.assigned_to = None;
+            task_refusal(&probe, worktree)
+        }
+        _ => task_refusal(task, worktree),
+    }
+}
+
+/// The refusal for a worktree outside the project's dispatch pool.
+pub fn pool_refusal(worktree: &str) -> String {
+    format!(
+        "@{worktree} is not in the dispatch pool, so it takes no tasks; add it from its worktree menu"
+    )
+}
+
+/// The refusal of a one-click Dispatch when no worktree is in the dispatch pool.
+pub const EMPTY_POOL_REFUSAL: &str =
+    "no worktree is in the dispatch pool; add one from its worktree menu";
 
 /// A request's refusal for a session whose status is stale (`link` names herdr's link).
 pub fn stale_refusal(worktree: &str, link: &str) -> String {
@@ -74,9 +135,9 @@ pub fn not_ready_refusal(worktree: &str, why: &str) -> String {
     format!("@{worktree} is not ready for input yet ({why}); try again shortly")
 }
 
-/// Pure: the refusal reason for a request whose inject sent nothing. `detail` is the
-/// write error (may be empty); `reserved_before` says the card was already queued on that
-/// lane, so it stays there rather than being released.
+/// Pure: upstream's refusal for a request whose inject sent nothing (the fork's dispatch
+/// workflow off). `detail` is the write error (may be empty); `reserved_before` says the
+/// card was already queued on that lane, so it stays there rather than being released.
 pub fn request_miss_reason(worktree: &str, detail: &str, reserved_before: bool) -> String {
     let why = if detail.is_empty() {
         String::new()
@@ -91,17 +152,29 @@ pub fn request_miss_reason(worktree: &str, detail: &str, reserved_before: bool) 
     format!("could not send to @{worktree}{why}; {left}")
 }
 
-/// Pure: the `(status, reason)` a dispatch request resolves to, from its apply result
-/// (`Ok((dispatched, reason))`, or the refusal). An inject (or an idempotent re-apply) is
-/// `applied`; anything else is `refused`: an error (nothing was reserved) or an inject that
-/// sent nothing (its reserve was undone).
-pub fn request_outcome(result: Result<(bool, Option<String>), String>) -> (&'static str, String) {
+/// Pure: upstream's `(status, reason)` for a request (the fork's dispatch workflow off),
+/// from its apply result (`Ok((dispatched, reason))`, or the refusal): an inject (or an
+/// idempotent re-apply) is `applied`; anything else is `refused`: an error (nothing was
+/// reserved) or an inject that sent nothing (its reserve was undone).
+pub fn upstream_request_outcome(
+    result: Result<(bool, Option<String>), String>,
+) -> (&'static str, String) {
     match result {
         Ok((true, reason)) => ("applied", reason.unwrap_or_default()),
         Ok((false, reason)) => (
             "refused",
             reason.unwrap_or_else(|| "nothing was sent".to_string()),
         ),
+        Err(e) => ("refused", e),
+    }
+}
+
+/// Pure: the `(status, reason)` a dispatch request resolves to, from its apply result
+/// (`Ok(reason)`: the task is on the lane, sent or pending there, the reason saying which;
+/// `Err`: the refusal, with nothing changed). Any `Ok` is `applied`; an `Err` is `refused`.
+pub fn request_outcome(result: Result<Option<String>, String>) -> (&'static str, String) {
+    match result {
+        Ok(reason) => ("applied", reason.unwrap_or_default()),
         Err(e) => ("refused", e),
     }
 }
@@ -120,8 +193,22 @@ pub fn collapse(s: &str) -> String {
 }
 
 /// Pure: Keitora's built-in dispatch prompt, used when no custom `[dispatch].steps`
-/// are configured. The submit byte is appended separately at injection time.
+/// are configured. The agent publishes its work (a pushed branch and a PR, unless the
+/// task says otherwise) and ends in `review`, not `done`: the task keeps its lane,
+/// showing that PR, until a human has reviewed the work and marks it done. The submit
+/// byte is appended separately at injection time.
 pub fn default_line(ctx: &DispatchContext) -> String {
+    let id = ctx.task.id;
+    format!(
+        "Please pick up Keitora task #{id}. Run `./keitora task claim {id}` to claim it, then implement it: {title}. {desc}. When your work is ready for review, commit it on a branch, push the branch to origin and open a pull request (unless the task says otherwise), then run `./keitora task review {id} --pr <PR URL>` and stop. Don't run `task done`; a human does that after review.",
+        title = ctx.task.title,
+        desc = ctx.task.description,
+    )
+}
+
+/// Pure: upstream's built-in dispatch prompt, used while the fork's dispatch workflow is
+/// off: the agent finishes with `task done`, with no review hand-off.
+pub fn upstream_default_line(ctx: &DispatchContext) -> String {
     let id = ctx.task.id;
     format!(
         "Please pick up Keitora task #{id}. Run `./keitora task claim {id}` to claim it, then implement it: {title}. {desc}. When finished, run `./keitora task done {id}`.",
@@ -139,13 +226,24 @@ pub fn default_line(ctx: &DispatchContext) -> String {
 /// all-blank list can't silently produce a no-op that still reports success). The submit
 /// byte is appended per line at injection time, NOT here.
 pub fn render_steps(steps: &[String], ctx: &DispatchContext) -> Vec<String> {
+    render_steps_for(steps, ctx, true)
+}
+
+/// [`render_steps`], falling back to [`upstream_default_line`] instead while the fork's
+/// dispatch workflow is off (`workflow` false).
+pub fn render_steps_for(steps: &[String], ctx: &DispatchContext, workflow: bool) -> Vec<String> {
     let rendered: Vec<String> = steps
         .iter()
         .map(|s| collapse(&interpolate(s, ctx)))
         .filter(|l| !l.is_empty())
         .collect();
     if rendered.is_empty() {
-        vec![collapse(&default_line(ctx))]
+        let line = if workflow {
+            default_line(ctx)
+        } else {
+            upstream_default_line(ctx)
+        };
+        vec![collapse(&line)]
     } else {
         rendered
     }
@@ -192,7 +290,8 @@ pub struct Injection {
 ///
 /// NB: the task is already reserved, so this NEVER yields an error (a retry would
 /// re-inject). A partial inject reports `dispatched` (the agent has input and may be
-/// acting); a clean miss reports `queued` (safe to retry).
+/// acting); a clean miss reports [`FAILED_DECISION`]: the card stays pending on its lane,
+/// safe to retry.
 pub fn injection_outcome(
     delivered: bool,
     sent_any: bool,
@@ -215,13 +314,21 @@ pub fn injection_outcome(
             reason: Some(format!("{worktree}: partially injected ({detail})")),
         };
     }
-    // Nothing reached the pane: safe to leave reserved/queued for retry.
+    // Nothing reached the pane: the card stays pending there, safe to retry.
     Injection {
-        decision: "queued",
+        decision: FAILED_DECISION,
         dispatched: false,
-        reason: Some(format!(
-            "{worktree}: reserved — could not inject ({detail})"
-        )),
+        reason: Some(failed_send_reason(worktree, detail)),
+    }
+}
+
+/// Pure: why a send that reached nothing left the card pending (`detail`: the write
+/// error, may be empty).
+pub fn failed_send_reason(worktree: &str, detail: &str) -> String {
+    if detail.is_empty() {
+        format!("could not send to @{worktree}; it stays pending")
+    } else {
+        format!("could not send to @{worktree} ({detail}); it stays pending")
     }
 }
 
@@ -312,7 +419,7 @@ pub fn already_dispatched(
 /// Pure: why `task` can't be dispatched onto `worktree`, judged from the task alone,
 /// or `None` when it can. The task-side half of the board's lane rule (`decideLane`):
 /// terminal and blocked cards are refused, and so is anything `assign` would reject
-/// (backlog, active, reserved to another worktree), worded so a CLI caller knows what
+/// (backlog, active, in review, reserved to another worktree), worded so a CLI caller knows what
 /// to do. A task already reserved to `worktree` passes: re-dispatching it there sends
 /// a card queued on that lane once the session is idle, and an already-sent one no-ops.
 pub fn task_refusal(task: &TaskWithDeps, worktree: &str) -> Option<String> {
@@ -320,10 +427,20 @@ pub fn task_refusal(task: &TaskWithDeps, worktree: &str) -> Option<String> {
     let id = t.id;
     match t.status.as_str() {
         "done" | "cancelled" => return Some(format!("task #{id} is {}", t.status)),
-        "backlog" => return Some(format!("task #{id} is in the backlog; reopen it first")),
+        "backlog" => {
+            return Some(format!(
+                "task #{id} is in the backlog; reopen it first (`keitora task reopen {id}`)"
+            ))
+        }
         "active" => {
             let who = t.assigned_to.as_deref().unwrap_or("someone");
             return Some(format!("task #{id} is already active on @{who}"));
+        }
+        "review" => {
+            let who = t.assigned_to.as_deref().unwrap_or("someone");
+            return Some(format!(
+                "task #{id} is in review on @{who}; mark it done once reviewed"
+            ));
         }
         _ => {}
     }
@@ -348,7 +465,8 @@ pub fn task_refusal(task: &TaskWithDeps, worktree: &str) -> Option<String> {
 /// Only an `idle` session takes one. A `busy` or `waiting` session is refused rather
 /// than queued: the board's lanes are the queue, and a CLI request is a "send it now"
 /// that either lands or doesn't. `offline` is refused too, since dispatch only types
-/// into a live session and never starts one.
+/// into a live session and never starts one. Upstream's request rule, used while the
+/// fork's dispatch workflow is off.
 pub fn session_refusal(state: &str, worktree: &str) -> Option<String> {
     match state {
         "idle" => None,
@@ -361,9 +479,236 @@ pub fn session_refusal(state: &str, worktree: &str) -> Option<String> {
     }
 }
 
+/// Send order within a lane: priority rank (urgent first). Unknown priorities sort
+/// with `normal`.
+pub fn priority_rank(priority: &str) -> u8 {
+    match priority {
+        "urgent" => 0,
+        "high" => 1,
+        "low" => 3,
+        _ => 2,
+    }
+}
+
+/// Pure: a worktree lane's queue of *pending* cards, in the order they are sent:
+/// open cards reserved to `worktree` that have not been sent yet (`sent` holds the
+/// ids of cards already typed into a session) and are not blocked, highest priority
+/// first, then lowest id. The board mirrors this order (`laneQueue` in the frontend).
+pub fn lane_queue<'a>(
+    tasks: &'a [TaskWithDeps],
+    worktree: &str,
+    sent: &HashSet<i64>,
+) -> Vec<&'a TaskWithDeps> {
+    let mut q: Vec<&TaskWithDeps> = tasks
+        .iter()
+        .filter(|t| {
+            t.task.status == "open"
+                && t.task.assigned_to.as_deref() == Some(worktree)
+                && !sent.contains(&t.task.id)
+                && t.blocked_by.is_empty()
+        })
+        .collect();
+    q.sort_by_key(|t| (priority_rank(&t.task.priority), t.task.id));
+    q
+}
+
+/// Why a lane can't take a send right now. A lane is *free* (its front pending card
+/// may be typed in) only when none of these hold.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum LaneHold {
+    /// No live session: dispatch never starts one.
+    Offline,
+    /// The worktree's agent has an active (claimed) task. Its session may be idle
+    /// between workflow stages; typing a new task in would break into that work.
+    Working(i64),
+    /// A card was sent and the agent has not claimed it yet.
+    AwaitingClaim(i64),
+    /// The session is `busy` or `waiting`.
+    Busy(String),
+}
+
+impl LaneHold {
+    /// A short reason, e.g. "@alpha is busy".
+    pub fn describe(&self, worktree: &str) -> String {
+        match self {
+            LaneHold::Offline => format!("@{worktree} is offline"),
+            LaneHold::Working(id) => format!("@{worktree} is working on #{id}"),
+            LaneHold::AwaitingClaim(id) => {
+                format!("@{worktree} was sent #{id} and has not claimed it yet")
+            }
+            LaneHold::Busy(state) => format!("@{worktree} is {state}"),
+        }
+    }
+}
+
+/// Pure: what holds `worktree`'s lane (session in `state`), or `None` when it is
+/// free. Offline is checked first, then an active task, then a sent-but-unclaimed
+/// card, then a non-idle session.
+pub fn lane_hold(
+    tasks: &[TaskWithDeps],
+    worktree: &str,
+    state: &str,
+    sent: &HashSet<i64>,
+) -> Option<LaneHold> {
+    if state == "offline" || state.is_empty() {
+        return Some(LaneHold::Offline);
+    }
+    let here = |t: &&TaskWithDeps| t.task.assigned_to.as_deref() == Some(worktree);
+    if let Some(t) = tasks
+        .iter()
+        .filter(here)
+        .find(|t| t.task.status == "active")
+    {
+        return Some(LaneHold::Working(t.task.id));
+    }
+    if let Some(t) = tasks
+        .iter()
+        .filter(here)
+        .find(|t| t.task.status == "open" && sent.contains(&t.task.id))
+    {
+        return Some(LaneHold::AwaitingClaim(t.task.id));
+    }
+    if state != "idle" {
+        return Some(LaneHold::Busy(state.to_string()));
+    }
+    None
+}
+
+/// Pure: the reason shown for a pending card on `worktree`: what holds the lane (if
+/// anything) and how many pending cards are ahead of it.
+pub fn pending_reason(worktree: &str, hold: Option<&LaneHold>, ahead: usize) -> String {
+    let behind = match ahead {
+        0 => String::new(),
+        1 => "behind 1 card".to_string(),
+        n => format!("behind {n} cards"),
+    };
+    match (hold, behind.is_empty()) {
+        (Some(h), true) => format!("pending: {}", h.describe(worktree)),
+        (Some(h), false) => format!("pending: {}, {behind}", h.describe(worktree)),
+        (None, false) => format!("pending: {behind} on @{worktree}"),
+        (None, true) => format!("pending: next on @{worktree}"),
+    }
+}
+
+/// One pool worktree as auto-pick sees it.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct PoolLane {
+    pub worktree: String,
+    /// The lane is free (live, idle, nothing active or awaiting a claim).
+    pub free: bool,
+    /// Pending cards already queued on the lane.
+    pub queue_len: usize,
+    /// When the lane was last sent a card (dispatch-log `created_at`), if ever.
+    pub last_dispatched: Option<String>,
+}
+
+/// Pure: the worktree a task last left for Ready, when it is one of the pool `lanes`, so
+/// dispatching the task again resumes there (queued if the lane is busy) rather than
+/// wherever [`pick_worktree`] would send it.
+pub fn resume_worktree<'a>(task: &Task, lanes: &'a [PoolLane]) -> Option<&'a str> {
+    let last = task.last_worktree.as_deref()?;
+    lanes
+        .iter()
+        .map(|l| l.worktree.as_str())
+        .find(|w| *w == last)
+}
+
+/// Pure: auto-pick a worktree for a one-click Dispatch from the pool `lanes` (in
+/// config order). A free lane with an empty queue wins, least recently dispatched
+/// first (never-dispatched before any); otherwise the lane with the shortest queue,
+/// then least recently dispatched, so the card waits there as pending. Ties keep
+/// config order. `None` when the pool is empty.
+pub fn pick_worktree(lanes: &[PoolLane]) -> Option<&PoolLane> {
+    // `None` (never dispatched) sorts before any timestamp; `min_by_key` keeps the
+    // first of equal keys, so ties fall back to config order.
+    let free = lanes
+        .iter()
+        .filter(|l| l.free && l.queue_len == 0)
+        .min_by_key(|l| l.last_dispatched.clone());
+    free.or_else(|| {
+        lanes
+            .iter()
+            .min_by_key(|l| (l.queue_len, l.last_dispatched.clone()))
+    })
+}
+
+/// Pure: the lane a one-click Dispatch of `task` goes to, from the pool `lanes` (in config
+/// order): a card already pending on a pool lane stays there (Dispatch on it retries that
+/// lane); a card back from Ready resumes on the worktree it left ([`resume_worktree`]);
+/// otherwise [`pick_worktree`]. `None` when the pool is empty.
+pub fn auto_pick(task: &TaskWithDeps, lanes: &[PoolLane]) -> Option<String> {
+    let here = task
+        .task
+        .assigned_to
+        .as_deref()
+        .filter(|_| task.task.status == "open")
+        .filter(|a| lanes.iter().any(|l| l.worktree == *a));
+    here.or_else(|| resume_worktree(&task.task, lanes))
+        .map(str::to_string)
+        .or_else(|| pick_worktree(lanes).map(|l| l.worktree.clone()))
+}
+
+/// Pure: when `worktree` was last sent a card (the newest `dispatched` entry's
+/// `created_at` in `log`), if ever.
+pub fn last_dispatched(log: &[DispatchLogEntry], worktree: &str) -> Option<String> {
+    log.iter()
+        .filter(|e| e.worktree == worktree && e.decision == "dispatched")
+        .map(|e| e.created_at.clone())
+        .max()
+}
+
+/// The dispatch-log decision a send that reached nothing records: the card stays pending
+/// on its lane, and the board shows why.
+pub const FAILED_DECISION: &str = "failed";
+
+/// A pending card whose latest dispatch-log entry for its lane is a failed send.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct DispatchFailure {
+    pub task_id: i64,
+    pub worktree: String,
+    pub reason: String,
+    pub at: String,
+}
+
+/// How many recent dispatch-log entries a board read scans for failed sends.
+pub const FAILURE_SCAN: i64 = 300;
+
+/// Pure: the failed sends still standing. For each open card reserved to a lane, its newest
+/// log entry for that lane (`log` is newest first) decides: `failed` is a standing failure;
+/// anything later (a send, a queue, a release) clears it.
+pub fn dispatch_failures(tasks: &[TaskWithDeps], log: &[DispatchLogEntry]) -> Vec<DispatchFailure> {
+    tasks
+        .iter()
+        .filter(|t| t.task.status == "open")
+        .filter_map(|t| {
+            let wt = t.task.assigned_to.as_deref()?;
+            let latest = log
+                .iter()
+                .find(|e| e.task_id == t.task.id && e.worktree == wt)?;
+            (latest.decision == FAILED_DECISION).then(|| DispatchFailure {
+                task_id: t.task.id,
+                worktree: wt.to_string(),
+                reason: latest.rationale.clone(),
+                at: latest.created_at.clone(),
+            })
+        })
+        .collect()
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn resume_worktree_prefers_the_last_worktree_in_the_pool() {
+        let pool = vec![pool("alpha", true, 0, None), pool("bravo", false, 3, None)];
+        let mut t = task();
+        assert_eq!(resume_worktree(&t, &pool), None);
+        t.last_worktree = Some("bravo".to_string());
+        assert_eq!(resume_worktree(&t, &pool), Some("bravo"));
+        t.last_worktree = Some("charlie".to_string());
+        assert_eq!(resume_worktree(&t, &pool), None);
+    }
 
     fn task() -> Task {
         Task {
@@ -377,6 +722,8 @@ mod tests {
             tags: vec![],
             branch: Some("llm/user/keitora/0019".to_string()),
             pr_url: None,
+            pending: None,
+            last_worktree: None,
             created_at: "2026-06-21".to_string(),
             updated_at: "2026-06-21".to_string(),
         }
@@ -557,11 +904,15 @@ mod tests {
         );
         assert_eq!(
             refuse(card("backlog", None, vec![])),
-            "task #19 is in the backlog; reopen it first"
+            "task #19 is in the backlog; reopen it first (`keitora task reopen 19`)"
         );
         assert_eq!(
             refuse(card("active", Some("bravo"), vec![])),
             "task #19 is already active on @bravo"
+        );
+        assert_eq!(
+            refuse(card("review", Some("alpha"), vec![])),
+            "task #19 is in review on @alpha; mark it done once reviewed"
         );
         assert_eq!(
             refuse(card("open", None, vec![3, 4])),
@@ -611,9 +962,12 @@ mod tests {
             line.contains("It crashes on empty input"),
             "desc not collapsed: {line}"
         );
-        // Built-in claim/done guidance preserved.
+        // Built-in claim/review guidance: the agent publishes its work, then stops at
+        // review with the PR recorded, never done.
         assert!(line.contains("./keitora task claim 42"));
-        assert!(line.contains("./keitora task done 42"));
+        assert!(line.contains("push the branch to origin and open a pull request"));
+        assert!(line.contains("./keitora task review 42 --pr <PR URL>"));
+        assert!(!line.contains("./keitora task done"));
         // The submit byte is NOT carried in-band — it is written separately.
         assert!(
             !line.chars().any(|c| c.is_control()),
@@ -632,7 +986,10 @@ mod tests {
             render_steps(&[], &ctx),
             vec![
                 "Please pick up Keitora task #7. Run `./keitora task claim 7` to claim it, then \
-                 implement it: Fix it. It broke. When finished, run `./keitora task done 7`."
+                 implement it: Fix it. It broke. When your work is ready for review, commit \
+                 it on a branch, push the branch to origin and open a pull request (unless \
+                 the task says otherwise), then run `./keitora task review 7 --pr <PR URL>` \
+                 and stop. Don't run `task done`; a human does that after review."
                     .to_string()
             ]
         );
@@ -765,48 +1122,100 @@ mod tests {
         assert_eq!(
             injection_outcome(false, false, "sayo", TERMINATED_DETAIL),
             Injection {
-                decision: "queued",
+                decision: "failed",
                 dispatched: false,
                 reason: Some(
-                    "sayo: reserved — could not inject (session is terminated; launch it to dispatch)"
+                    "could not send to @sayo (session is terminated; launch it to dispatch); \
+                     it stays pending"
                         .into()
                 )
             }
         );
+        assert_eq!(
+            failed_send_reason("sayo", ""),
+            "could not send to @sayo; it stays pending"
+        );
     }
 
     #[test]
-    fn request_refusal_checks_worktree_then_task_then_session() {
+    fn request_refusal_checks_worktree_then_task_never_the_session() {
         let wts = vec!["alpha".to_string(), "bravo".to_string()];
         let open = card("open", None, vec![]);
+        assert_eq!(request_refusal(Some(&open), 19, "alpha", &wts), None);
         assert_eq!(
-            request_refusal(Some(&open), 19, "alpha", &wts, "idle"),
-            None
-        );
-        for state in ["busy", "waiting", "offline"] {
-            let msg = request_refusal(Some(&open), 19, "alpha", &wts, state).expect(state);
-            assert!(msg.starts_with(&format!("@alpha is {state}")), "{msg}");
-        }
-        assert_eq!(
-            request_refusal(Some(&open), 19, "zulu", &wts, "idle"),
+            request_refusal(Some(&open), 19, "zulu", &wts),
             Some("unknown worktree `zulu`; expected one of: alpha, bravo".to_string())
         );
         assert_eq!(
-            request_refusal(None, 9, "alpha", &wts, "idle"),
+            request_refusal(None, 9, "alpha", &wts),
             Some("task #9 not found".to_string())
         );
         assert_eq!(
+            request_refusal(Some(&card("open", None, vec![2])), 19, "alpha", &wts),
+            Some("task #19 is blocked by #2".to_string()),
+        );
+        assert_eq!(
             request_refusal(
-                Some(&card("open", None, vec![2])),
+                Some(&card("open", Some("bravo"), vec![])),
                 19,
                 "alpha",
-                &wts,
-                "busy"
+                &wts
             ),
-            Some("task #19 is blocked by #2".to_string()),
-            "the task's refusal comes before the session's"
+            Some("task #19 is reserved for @bravo; release it first".to_string()),
+            "a request never moves a card between lanes"
         );
-        assert_eq!(request_refusal(Some(&open), 19, "zulu", &[], "idle"), None);
+        assert_eq!(request_refusal(Some(&open), 19, "zulu", &[]), None);
+    }
+
+    #[test]
+    fn board_refusal_lets_a_pending_card_move_but_not_a_sent_one() {
+        let none = HashSet::new();
+        let pending_elsewhere = card("open", Some("bravo"), vec![]);
+        assert_eq!(
+            board_refusal(Some(&pending_elsewhere), 19, "alpha", &none),
+            None
+        );
+        let sent: HashSet<i64> = [19].into();
+        assert_eq!(
+            board_refusal(Some(&pending_elsewhere), 19, "alpha", &sent),
+            Some("task #19 was already sent to @bravo; release it first".to_string())
+        );
+        // Moving keeps the task's other refusals.
+        assert_eq!(
+            board_refusal(
+                Some(&card("open", Some("bravo"), vec![4])),
+                19,
+                "alpha",
+                &none
+            ),
+            Some("task #19 is blocked by #4".to_string())
+        );
+        assert_eq!(
+            board_refusal(Some(&card("backlog", None, vec![])), 19, "alpha", &none),
+            Some("task #19 is in the backlog; reopen it first (`keitora task reopen 19`)".into())
+        );
+        assert_eq!(
+            board_refusal(None, 3, "alpha", &none),
+            Some("task #3 not found".to_string())
+        );
+        // Its own lane: a retry.
+        assert_eq!(
+            board_refusal(
+                Some(&card("open", Some("alpha"), vec![])),
+                19,
+                "alpha",
+                &sent
+            ),
+            None
+        );
+    }
+
+    #[test]
+    fn pool_refusal_names_the_lane_and_the_fix() {
+        assert_eq!(
+            pool_refusal("main"),
+            "@main is not in the dispatch pool, so it takes no tasks; add it from its worktree menu"
+        );
     }
 
     #[test]
@@ -822,34 +1231,11 @@ mod tests {
     }
 
     #[test]
-    fn request_miss_reason_says_what_was_left() {
-        assert_eq!(
-            request_miss_reason("alpha", "no live session", false),
-            "could not send to @alpha (no live session); nothing is left reserved"
-        );
-        assert_eq!(
-            request_miss_reason("alpha", "", true),
-            "could not send to @alpha; it stays queued on the board as before"
-        );
-    }
-
-    #[test]
     fn request_outcome_maps_apply_results() {
+        assert_eq!(request_outcome(Ok(None)), ("applied", String::new()));
         assert_eq!(
-            request_outcome(Ok((true, None))),
-            ("applied", String::new())
-        );
-        assert_eq!(
-            request_outcome(Ok((true, Some("already dispatched".into())))),
-            ("applied", "already dispatched".to_string())
-        );
-        assert_eq!(
-            request_outcome(Ok((false, Some("gone".into())))),
-            ("refused", "gone".to_string())
-        );
-        assert_eq!(
-            request_outcome(Ok((false, None))),
-            ("refused", "nothing was sent".to_string())
+            request_outcome(Ok(Some("pending: @alpha is busy".into()))),
+            ("applied", "pending: @alpha is busy".to_string())
         );
         assert_eq!(
             request_outcome(Err("task #5 is done".into())),
@@ -866,6 +1252,179 @@ mod tests {
         );
     }
 
+    fn lane_card(id: i64, status: &str, wt: Option<&str>, priority: &str) -> TaskWithDeps {
+        let mut c = card(status, wt, vec![]);
+        c.task.id = id;
+        c.task.priority = priority.to_string();
+        c
+    }
+
+    #[test]
+    fn lane_queue_orders_by_priority_then_id_and_skips_sent_blocked_and_others() {
+        let mut blocked = lane_card(1, "open", Some("alpha"), "urgent");
+        blocked.blocked_by = vec![9];
+        let tasks = vec![
+            blocked,
+            lane_card(7, "open", Some("alpha"), "normal"),
+            lane_card(3, "open", Some("alpha"), "normal"),
+            lane_card(9, "open", Some("alpha"), "high"),
+            lane_card(4, "open", Some("alpha"), "urgent"), // sent
+            lane_card(5, "open", Some("bravo"), "urgent"), // another lane
+            lane_card(6, "active", Some("alpha"), "urgent"),
+            lane_card(8, "open", None, "urgent"),
+        ];
+        let sent: HashSet<i64> = [4].into();
+        let ids: Vec<i64> = lane_queue(&tasks, "alpha", &sent)
+            .iter()
+            .map(|t| t.task.id)
+            .collect();
+        assert_eq!(ids, vec![9, 3, 7]);
+    }
+
+    #[test]
+    fn lane_hold_checks_offline_then_active_then_sent_then_state() {
+        let none = HashSet::new();
+        let idle_lane = vec![lane_card(3, "open", Some("alpha"), "normal")];
+        assert_eq!(lane_hold(&idle_lane, "alpha", "idle", &none), None);
+        assert_eq!(
+            lane_hold(&idle_lane, "alpha", "offline", &none),
+            Some(LaneHold::Offline)
+        );
+        for state in ["busy", "waiting"] {
+            assert_eq!(
+                lane_hold(&idle_lane, "alpha", state, &none),
+                Some(LaneHold::Busy(state.to_string()))
+            );
+        }
+        // An active task holds an idle lane (an agent idle between workflow stages).
+        let working = vec![
+            lane_card(3, "open", Some("alpha"), "normal"),
+            lane_card(6, "active", Some("alpha"), "normal"),
+        ];
+        assert_eq!(
+            lane_hold(&working, "alpha", "idle", &none),
+            Some(LaneHold::Working(6))
+        );
+        // A sent, unclaimed card holds it too.
+        let sent: HashSet<i64> = [3].into();
+        assert_eq!(
+            lane_hold(&idle_lane, "alpha", "idle", &sent),
+            Some(LaneHold::AwaitingClaim(3))
+        );
+        // Another lane's active task doesn't hold this one.
+        let other = vec![lane_card(6, "active", Some("bravo"), "normal")];
+        assert_eq!(lane_hold(&other, "alpha", "idle", &none), None);
+        // A card in review stays on the lane but doesn't hold it: the agent is done.
+        let reviewing = vec![
+            lane_card(3, "open", Some("alpha"), "normal"),
+            lane_card(6, "review", Some("alpha"), "normal"),
+        ];
+        assert_eq!(lane_hold(&reviewing, "alpha", "idle", &none), None);
+    }
+
+    #[test]
+    fn pending_reason_names_the_hold_and_the_position() {
+        assert_eq!(
+            pending_reason("alpha", Some(&LaneHold::Busy("busy".into())), 0),
+            "pending: @alpha is busy"
+        );
+        assert_eq!(
+            pending_reason("alpha", Some(&LaneHold::Offline), 2),
+            "pending: @alpha is offline, behind 2 cards"
+        );
+        assert_eq!(
+            pending_reason("alpha", None, 1),
+            "pending: behind 1 card on @alpha"
+        );
+        assert_eq!(
+            pending_reason("alpha", Some(&LaneHold::Working(6)), 0),
+            "pending: @alpha is working on #6"
+        );
+    }
+
+    fn pool(name: &str, free: bool, queue_len: usize, last: Option<&str>) -> PoolLane {
+        PoolLane {
+            worktree: name.to_string(),
+            free,
+            queue_len,
+            last_dispatched: last.map(str::to_string),
+        }
+    }
+
+    #[test]
+    fn pick_prefers_a_free_lane_least_recently_dispatched() {
+        let lanes = vec![
+            pool("a", true, 0, Some("2026-11-10 10:00:00")),
+            pool("b", false, 0, None),
+            pool("c", true, 0, Some("2026-11-10 09:00:00")),
+            pool("d", true, 0, Some("2026-11-10 11:00:00")),
+        ];
+        assert_eq!(pick_worktree(&lanes).unwrap().worktree, "c");
+        // Never dispatched beats any timestamp.
+        let lanes = vec![
+            pool("a", true, 0, Some("2026-11-10 09:00:00")),
+            pool("b", true, 0, None),
+        ];
+        assert_eq!(pick_worktree(&lanes).unwrap().worktree, "b");
+    }
+
+    #[test]
+    fn upstream_requests_refuse_a_session_that_is_not_idle() {
+        let open = card("open", None, vec![]);
+        let wts = vec!["alpha".to_string()];
+        assert_eq!(
+            upstream_request_refusal(Some(&open), 19, "alpha", &wts, "idle"),
+            None
+        );
+        let busy = upstream_request_refusal(Some(&open), 19, "alpha", &wts, "busy").unwrap();
+        assert!(busy.starts_with("@alpha is busy"), "{busy}");
+        // The task's own refusals come first.
+        assert_eq!(
+            upstream_request_refusal(None, 9, "alpha", &wts, "busy").as_deref(),
+            Some("task #9 not found")
+        );
+    }
+
+    #[test]
+    fn upstream_request_outcomes_refuse_a_send_that_missed() {
+        assert_eq!(
+            upstream_request_outcome(Ok((true, None))),
+            ("applied", String::new())
+        );
+        assert_eq!(
+            upstream_request_outcome(Ok((false, None))),
+            ("refused", "nothing was sent".to_string())
+        );
+        assert_eq!(
+            upstream_request_outcome(Err("nope".into())),
+            ("refused", "nope".to_string())
+        );
+        assert_eq!(
+            request_miss_reason("alpha", "pipe closed", false),
+            "could not send to @alpha (pipe closed); nothing is left reserved"
+        );
+        assert_eq!(
+            request_miss_reason("alpha", "", true),
+            "could not send to @alpha; it stays queued on the board as before"
+        );
+    }
+
+    #[test]
+    fn with_the_workflow_off_the_default_line_finishes_with_task_done() {
+        let task = task_fixture(7, "Fix it", "");
+        let ctx = DispatchContext {
+            task: &task,
+            worktree: "alpha",
+        };
+        let line = &render_steps_for(&[], &ctx, false)[0];
+        assert!(
+            line.ends_with("When finished, run `./keitora task done 7`."),
+            "{line}"
+        );
+        assert!(!line.contains("task review"), "{line}");
+        assert_eq!(render_steps_for(&[], &ctx, true), render_steps(&[], &ctx));
+    }
+
     #[test]
     fn session_refusal_truth_table() {
         assert_eq!(session_refusal("idle", "alpha"), None);
@@ -878,5 +1437,99 @@ mod tests {
         let msg = session_refusal("offline", "alpha").expect("refused");
         assert!(msg.starts_with("@alpha is offline"), "{msg}");
         assert!(session_refusal("", "alpha").is_some());
+    }
+
+    #[test]
+    fn pick_falls_back_to_the_shortest_queue() {
+        let lanes = vec![
+            pool("a", false, 2, None),
+            pool("b", false, 1, Some("2026-11-10 10:00:00")),
+            pool("c", false, 1, Some("2026-11-10 09:00:00")),
+            // Free, but already has a queue: not "idle first".
+            pool("d", true, 3, None),
+        ];
+        assert_eq!(pick_worktree(&lanes).unwrap().worktree, "c");
+        // Ties keep config order.
+        let lanes = vec![pool("x", false, 0, None), pool("y", false, 0, None)];
+        assert_eq!(pick_worktree(&lanes).unwrap().worktree, "x");
+        assert_eq!(pick_worktree(&[]), None);
+    }
+
+    fn log_entry(id: i64, task_id: i64, wt: &str, decision: &str) -> DispatchLogEntry {
+        DispatchLogEntry {
+            id,
+            task_id,
+            worktree: wt.to_string(),
+            decision: decision.to_string(),
+            rationale: format!("why {id}"),
+            created_at: format!("2026-11-10 10:00:{id:02}"),
+        }
+    }
+
+    #[test]
+    fn dispatch_failures_keep_only_standing_failures_on_the_current_lane() {
+        let tasks = vec![
+            lane_card(1, "open", Some("alpha"), "normal"), // failed last: standing
+            lane_card(2, "open", Some("alpha"), "normal"), // failed, then sent: cleared
+            lane_card(3, "open", Some("bravo"), "normal"), // failed on alpha, moved: not here
+            lane_card(4, "active", Some("alpha"), "normal"), // claimed: no failure
+            lane_card(5, "open", None, "normal"),
+        ];
+        // Newest first.
+        let log = vec![
+            log_entry(9, 2, "alpha", "dispatched"),
+            log_entry(8, 1, "alpha", "failed"),
+            log_entry(7, 3, "alpha", "failed"),
+            log_entry(6, 2, "alpha", "failed"),
+            log_entry(5, 4, "alpha", "failed"),
+        ];
+        assert_eq!(
+            dispatch_failures(&tasks, &log),
+            vec![DispatchFailure {
+                task_id: 1,
+                worktree: "alpha".into(),
+                reason: "why 8".into(),
+                at: "2026-11-10 10:00:08".into(),
+            }]
+        );
+    }
+
+    #[test]
+    fn last_dispatched_is_the_newest_send_to_that_lane() {
+        let log = vec![
+            log_entry(3, 1, "alpha", "queued"),
+            log_entry(2, 1, "alpha", "dispatched"),
+            log_entry(1, 2, "alpha", "dispatched"),
+            log_entry(4, 2, "bravo", "dispatched"),
+        ];
+        assert_eq!(
+            last_dispatched(&log, "alpha").as_deref(),
+            Some("2026-11-10 10:00:02")
+        );
+        assert_eq!(last_dispatched(&log, "charlie"), None);
+    }
+
+    #[test]
+    fn auto_pick_keeps_a_pending_card_on_its_pool_lane() {
+        let lanes = vec![pool("alpha", false, 2, None), pool("bravo", true, 0, None)];
+        let here = lane_card(5, "open", Some("alpha"), "normal");
+        assert_eq!(auto_pick(&here, &lanes).as_deref(), Some("alpha"));
+        // Off the pool (or unassigned): a fresh pick.
+        let off = lane_card(5, "open", Some("main"), "normal");
+        assert_eq!(auto_pick(&off, &lanes).as_deref(), Some("bravo"));
+        let free = lane_card(5, "open", None, "normal");
+        assert_eq!(auto_pick(&free, &lanes).as_deref(), Some("bravo"));
+        assert_eq!(auto_pick(&free, &[]), None);
+    }
+
+    #[test]
+    fn auto_pick_resumes_a_ready_card_on_the_worktree_it_left() {
+        let lanes = vec![pool("alpha", true, 0, None), pool("bravo", false, 3, None)];
+        let mut back = lane_card(5, "ready", None, "normal");
+        back.task.last_worktree = Some("bravo".to_string());
+        // Busy and queued, but it is where the work is.
+        assert_eq!(auto_pick(&back, &lanes).as_deref(), Some("bravo"));
+        back.task.last_worktree = Some("charlie".to_string());
+        assert_eq!(auto_pick(&back, &lanes).as_deref(), Some("alpha"));
     }
 }

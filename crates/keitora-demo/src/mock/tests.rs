@@ -450,22 +450,57 @@ fn the_cold_scenario_boots_unready() {
 }
 
 #[test]
-fn remove_project_drops_it_and_clears_the_active_one() {
+fn remove_project_drops_it_and_refuses_the_active_one() {
     let (m, _) = mock("normal");
     let mut rx = m.subscribe();
     block_on(m.remove_project("shared-tools")).unwrap();
     assert_eq!(keys(&m), ["my-game", "proj", "other-proj"]);
     assert_eq!(drain(&mut rx), [Event::ProjectsReordered(keys(&m))]);
-    block_on(m.remove_project("my-game")).unwrap();
-    assert_eq!(block_on(m.current_project()).unwrap(), None);
-    assert!(!m.active_ready());
-    let ev = drain(&mut rx);
-    assert_eq!(ev[0], Event::ProjectChanged(None));
-    assert_eq!(*ev.last().unwrap(), Event::ProjectsReordered(keys(&m)));
-    let w = block_on(m.worktrees()).unwrap();
-    assert_eq!((w.project, w.worktrees.len()), (None, 0));
+    let err = block_on(m.remove_project("my-game")).unwrap_err();
+    assert_eq!(
+        err,
+        BackendError::Invalid(seam::REMOVE_ACTIVE_PROJECT.to_string())
+    );
+    assert_eq!(keys(&m), ["my-game", "proj", "other-proj"]);
+    assert_eq!(
+        block_on(m.current_project()).unwrap().unwrap().name,
+        "my-game"
+    );
+    assert_eq!(drain(&mut rx), []);
     assert!(matches!(
-        block_on(m.remove_project("my-game")),
+        block_on(m.remove_project("gone")),
+        Err(BackendError::NotFound(_))
+    ));
+}
+
+/// With no active project, any registered project can go.
+#[test]
+fn remove_project_with_none_active_drops_it() {
+    let world = keitora_surfaces::World::standard().with_active(None);
+    let m = Demo::new(
+        crate::Scenario::from_world(&world),
+        Arc::new(ManualTimer::new()),
+    );
+    block_on(m.remove_project("proj")).unwrap();
+    assert_eq!(keys(&m), ["other-proj", "shared-tools"]);
+    assert_eq!(block_on(m.current_project()).unwrap(), None);
+}
+
+#[test]
+fn park_types_into_a_live_session_only() {
+    let (m, _) = mock("normal");
+    block_on(m.session_park("my-game", "main")).unwrap();
+    assert!(actions(&m).contains(&Action::SessionPark {
+        project: "my-game".into(),
+        worktree: "main".into(),
+    }));
+    block_on(m.session_terminate("my-game", "main")).unwrap();
+    assert!(matches!(
+        block_on(m.session_park("my-game", "main")),
+        Err(BackendError::Unavailable(m)) if m.starts_with("could not park @main")
+    ));
+    assert!(matches!(
+        block_on(m.session_park("my-game", "nope")),
         Err(BackendError::NotFound(_))
     ));
 }
@@ -753,6 +788,27 @@ fn the_log_records_calls_in_order_even_when_they_fail() {
         ]
     );
     assert!(m.action_log().iter().all(|l| !l.failed));
+}
+
+#[test]
+fn restart_advice_is_told_only_while_connected_and_any_stop_clears_it() {
+    let (m, _) = mock("normal");
+    let mut rx = m.subscribe();
+    assert!(!block_on(m.daemon_status()).unwrap().restart_advised);
+    m.set_restart_advised(true);
+    let d = block_on(m.daemon_status()).unwrap();
+    assert!(d.restart_advised && d.state == DaemonState::Connected);
+    assert!(matches!(&drain(&mut rx)[..], [Event::DaemonStatus(d)] if d.restart_advised));
+    // A user restart stops the server: nothing is left to apply.
+    block_on(m.daemon_restart()).unwrap();
+    assert!(!block_on(m.daemon_status()).unwrap().restart_advised);
+    // Nor after a shutdown; and a stopped server is never told.
+    m.tick();
+    m.set_restart_advised(true);
+    block_on(m.daemon_shutdown()).unwrap();
+    assert!(!block_on(m.daemon_status()).unwrap().restart_advised);
+    m.set_restart_advised(true);
+    assert!(!block_on(m.daemon_status()).unwrap().restart_advised);
 }
 
 #[test]
@@ -1109,6 +1165,46 @@ mod diff {
     }
 
     #[test]
+    fn held_activity_reads_resolve_on_release_in_call_order() {
+        let (m, _) = mock("normal");
+        m.hold_activity_reads();
+        let mut first = m.worktree_activity();
+        // A tick moves the builds: the second read answers from the later state.
+        m.tick();
+        let mut second = m.worktree_activity();
+        let waker = futures::task::noop_waker();
+        let mut cx = std::task::Context::from_waker(&waker);
+        assert!(first.as_mut().poll(&mut cx).is_pending());
+        assert!(second.as_mut().poll(&mut cx).is_pending());
+        assert_eq!(m.activity_reads(), 2);
+        m.release_activity_reads();
+        let Poll::Ready(Ok(a)) = first.as_mut().poll(&mut cx) else {
+            panic!("released")
+        };
+        let Poll::Ready(Ok(b)) = second.as_mut().poll(&mut cx) else {
+            panic!("released")
+        };
+        assert!(!a.is_empty());
+        assert_ne!(a, b, "each read answers from the state at its call");
+        // No longer held; an armed failure fails once.
+        assert!(block_on(m.worktree_activity()).is_ok());
+        m.fail_next_activity_read();
+        assert!(block_on(m.worktree_activity()).is_err());
+        assert!(block_on(m.worktree_activity()).is_ok());
+        assert_eq!(m.activity_reads(), 5);
+    }
+
+    #[test]
+    fn announcing_an_activity_change_reaches_subscribers() {
+        let (m, _) = mock("normal");
+        let mut rx = m.subscribe();
+        m.announce_activity_changed();
+        assert!(drain(&mut rx)
+            .iter()
+            .any(|e| matches!(e, Event::ActivityChanged)));
+    }
+
+    #[test]
     fn an_armed_read_failure_fails_once() {
         let (m, _) = mock("normal");
         m.fail_next_diff_read(DiffRead::File);
@@ -1215,6 +1311,25 @@ fn onboarding_refuses_what_core_refuses() {
         format!("Path is not a git repository (no .git): {PLAIN_DIR}")
     );
     assert_eq!(keys(&m), before);
+}
+
+#[test]
+fn git_init_lets_a_plain_folder_be_onboarded() {
+    let (m, _) = mock("normal");
+    let err = block_on(m.git_init_folder("D:/repos/nowhere")).unwrap_err();
+    assert_eq!(err.message(), "Path is not a directory: D:/repos/nowhere");
+    let err = block_on(m.git_init_folder(NEW_PROJ)).unwrap_err();
+    assert_eq!(
+        err.message(),
+        format!("Already a git repository: {NEW_PROJ}")
+    );
+    block_on(m.git_init_folder(PLAIN_DIR)).unwrap();
+    assert!(actions(&m).contains(&Action::GitInitFolder {
+        path: PLAIN_DIR.into()
+    }));
+    let added = block_on(m.onboard_project(PLAIN_DIR)).unwrap();
+    assert_eq!(added.name, "scratch");
+    assert!(block_on(m.git_init_folder(PLAIN_DIR)).is_err(), "once only");
 }
 
 #[test]
@@ -2698,4 +2813,61 @@ fn recovery_start_fresh_replaces_the_conversation_once() {
         project: "proj-core".into(),
         worktree: "alpha".into()
     }));
+}
+
+/// Mark Done on a merged Ready card waits for the PR to read as merged, then finishes the
+/// task and parks the worktree it came from.
+#[test]
+fn mark_merged_done_waits_for_the_merge_then_parks() {
+    let (m, _) = mock("normal");
+    let snap = block_on(m.board_snapshot()).unwrap();
+    let t = snap
+        .tasks
+        .iter()
+        .find(|t| t.status == TaskStatus::Active && t.assigned_to.is_some())
+        .expect("an active task")
+        .task
+        .clone();
+    let wt = t.assigned_to.clone().unwrap();
+    let url = "https://github.com/me/proj/pull/42".to_string();
+    let patch = TaskUpdatePatch {
+        pr_url: Some(url.clone()),
+        ..TaskUpdatePatch::default()
+    };
+    block_on(m.task_update(t.id, patch)).unwrap();
+    block_on(m.task_ready(t.id, None)).unwrap();
+    let pr = |merge: &str| PrStatus {
+        url: url.clone(),
+        merge: merge.into(),
+        ci: "no_ci_push".into(),
+    };
+    m.set_pr_status(pr("open"));
+    assert!(matches!(
+        block_on(m.task_mark_merged_done(t.id)),
+        Err(BackendError::Invalid(why)) if why.contains("not merged")
+    ));
+    m.set_pr_status(pr("merged"));
+    let r = block_on(m.task_mark_merged_done(t.id)).unwrap();
+    assert_eq!(r.done.task.status, TaskStatus::Done);
+    assert_eq!(r.worktree.as_deref(), Some(wt.as_str()));
+    assert_eq!(
+        r.park,
+        Some(ParkOutcome::Parked {
+            branch: format!("llm/me/{}-parking", wt.to_lowercase())
+        })
+    );
+    assert!(actions(&m).contains(&Action::TaskMarkMergedDone { id: t.id }));
+}
+
+/// The mock's agent titles a task from its description's first line, and refuses a blank
+/// one.
+#[test]
+fn suggest_title_answers_from_the_description() {
+    let (m, _) = mock("normal");
+    let title = block_on(m.task_suggest_title("Title: \"Fix the login bug.\"\nmore")).unwrap();
+    assert_eq!(title, "Fix the login bug");
+    assert!(matches!(
+        block_on(m.task_suggest_title("  \n")),
+        Err(BackendError::Invalid(_))
+    ));
 }

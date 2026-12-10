@@ -32,6 +32,7 @@
 
 pub mod activity;
 pub mod agent_updates;
+pub mod auto_title;
 pub mod deps;
 pub mod diff;
 pub use keitora_tasks::digest;
@@ -40,6 +41,7 @@ pub mod emit;
 pub mod headroom;
 pub mod health;
 pub mod herdr_agents;
+pub mod herdr_build;
 pub mod herdr_bundle;
 pub mod hooks;
 pub mod launch_error;

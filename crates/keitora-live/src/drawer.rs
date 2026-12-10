@@ -42,7 +42,7 @@ fn active(s: &State) -> Result<(String, ProjectConfig, UserConfig), BackendError
 /// installed since the last miss shows at once.
 pub(crate) fn get(s: &State) -> Result<SettingsSnapshot, BackendError> {
     let (key, config, user) = active(s)?;
-    keitora_tasks::invalidate_discovery_misses();
+    s.forget_discovery_misses();
     let discover = s.discover();
     let available = keitora_core::providers::cli_availability_with(&user, Some(&config), |cli| {
         discover(cli).is_some()
@@ -120,6 +120,7 @@ pub(crate) fn snapshot(
             available: found,
             auto_check_updates: user.updates.auto_check(),
             agent_update_check_hours: user.updates.agent_check_hours(),
+            dispatch_workflow: user.fork.dispatch_workflow(),
         },
     })
 }
@@ -226,6 +227,19 @@ pub(crate) fn skip_permissions(s: &State, cli: CliKind, enabled: bool) -> Result
     })
 }
 
+/// Persist the user-level `[fork] dispatch_workflow` switch. Every dispatch, pump and
+/// board read loads the registry afresh, so it applies at once; the rail and the board are
+/// told, to show or hide the workflow's controls.
+pub(crate) fn dispatch_workflow(s: &State, enabled: bool) -> Result<(), BackendError> {
+    change_registry(s, |user| {
+        user.fork.dispatch_workflow = Some(enabled);
+        Ok(())
+    })?;
+    keitora_core::projects::registry::emit_worktrees_changed(s);
+    s.send(Event::TasksChanged);
+    Ok(())
+}
+
 /// Write the active project's effective settings to its committed `keitora.toml`: surgically
 /// when there is one, else a new file seeded from the scaffold (never replacing one that
 /// appeared meanwhile); the rail is told.
@@ -255,7 +269,7 @@ pub(crate) fn commit(s: &State) -> Result<(), BackendError> {
 /// The rail's `ProjectChanged`, read through the home's view.
 fn tell_rail(s: &State) -> Result<(), BackendError> {
     let user = s.load()?;
-    s.send(crate::real::project_event(&user));
+    s.send(crate::real::project_event(&user, s.view.roots()));
     Ok(())
 }
 

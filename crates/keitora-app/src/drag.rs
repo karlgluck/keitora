@@ -15,7 +15,7 @@
 use std::borrow::Cow;
 use std::time::Duration;
 
-use gpui_kit::{Context, Task, Window};
+use gpui_kit::{App, Context, Task, Window};
 
 #[cfg(any(test, feature = "screenshot"))]
 use crate::rail::drop::slot_target_y;
@@ -25,6 +25,14 @@ use crate::rail::drop::{insertion_index, is_noop_slot, line_offset, VSpan};
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct GroupDrag {
     pub key: String,
+}
+
+/// What a lane carries while it is dragged to a new place in its group.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct LaneDrag {
+    /// The lane's project (registry key): a lane only lands in its own group.
+    pub key: String,
+    pub name: String,
 }
 
 /// Where the group cards and their headers were laid out at the last prepaint, in window
@@ -232,12 +240,12 @@ pub fn cancel_orphan_drag<V: 'static>(
     this: &V,
     window: &mut Window,
     cx: &mut Context<V>,
-    ours: fn(&V) -> bool,
+    ours: fn(&V, &App) -> bool,
     cancel: fn(&mut V, &mut Window, &mut Context<V>),
 ) {
-    if ours(this) && !cx.has_active_drag() {
+    if ours(this, cx) && !cx.has_active_drag() {
         cx.defer_in(window, move |this, window, cx| {
-            if ours(this) && !cx.has_active_drag() {
+            if ours(this, cx) && !cx.has_active_drag() {
                 cancel(this, window, cx);
             }
         });

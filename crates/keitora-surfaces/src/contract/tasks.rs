@@ -105,6 +105,54 @@ pub fn new_task_appears_and_tells(make: Make) {
     assert!(told_tasks(&drain(&mut rx)) >= 1);
 }
 
+/// A task can go to another registered project without switching to it: it is on that
+/// project's board, not the active one's, and updates by that project's key. An unknown key
+/// is `NotFound`.
+pub fn a_task_goes_to_another_project(make: Make) {
+    let s = make(&tasks_world());
+    let b = &s.keitora;
+    let t = block_on(b.tasks.task_new_in(
+        "other-proj",
+        "Bump the shared dep",
+        "",
+        Priority::Normal,
+        vec!["deps".into()],
+    ))
+    .unwrap();
+    assert_eq!(t.status, TaskStatus::Open);
+    let other = block_on(b.tasks.board_snapshot_in("other-proj")).unwrap();
+    assert_eq!(other.project, "other-proj");
+    assert!(other.tasks.iter().any(|o| o.title == "Bump the shared dep"));
+    let active = block_on(b.tasks.board_snapshot()).unwrap();
+    assert!(!active
+        .tasks
+        .iter()
+        .any(|o| o.title == "Bump the shared dep"));
+
+    let patch = TaskUpdatePatch {
+        pr_url: Some("https://example.com/pull/1".into()),
+        ..Default::default()
+    };
+    block_on(b.tasks.task_update_in("other-proj", t.id, patch)).unwrap();
+    let other = block_on(b.tasks.board_snapshot_in("other-proj")).unwrap();
+    let got = other.tasks.iter().find(|o| o.id == t.id).unwrap();
+    assert_eq!(got.pr_url.as_deref(), Some("https://example.com/pull/1"));
+
+    let active = block_on(b.tasks.board_snapshot_in("proj")).unwrap();
+    assert_eq!(active.project, "proj-core");
+    not_found(
+        "task_new_in",
+        block_on(
+            b.tasks
+                .task_new_in("nope", "x", "", Priority::Normal, Vec::new()),
+        ),
+    );
+    not_found(
+        "board_snapshot_in",
+        block_on(b.tasks.board_snapshot_in("nope")),
+    );
+}
+
 /// An update sets the patch's fields; an empty patch is refused.
 pub fn update_patches_and_refuses_empty(make: Make) {
     let s = make(&tasks_world());
@@ -118,6 +166,36 @@ pub fn update_patches_and_refuses_empty(make: Make) {
     assert!(is_invalid(block_on(
         b.tasks.task_update(1, TaskUpdatePatch::default())
     )));
+}
+
+/// An update replaces the task's whole tag set; an empty set clears it.
+pub fn update_replaces_the_tags(make: Make) {
+    let s = make(&tasks_world());
+    let b = &s.keitora;
+    let tags = |v: &[&str]| TaskUpdatePatch {
+        tags: Some(v.iter().map(|t| t.to_string()).collect()),
+        ..Default::default()
+    };
+    block_on(b.tasks.task_update(1, tags(&["ui", "docs"]))).unwrap();
+    let mut got = task_of(b, 1).tags.clone();
+    got.sort();
+    assert_eq!(got, ["docs", "ui"]);
+    block_on(b.tasks.task_update(1, tags(&[]))).unwrap();
+    assert!(task_of(b, 1).tags.is_empty());
+}
+
+/// Dependencies can be dropped and added after creation; a self-dependency, a cycle and
+/// a duplicate edge are refused.
+pub fn deps_are_edited_and_refuse_cycles(make: Make) {
+    let s = make(&tasks_world());
+    let b = &s.keitora;
+    block_on(b.tasks.task_remove_dep(2, 1)).unwrap();
+    assert!(task_of(b, 2).blocked_by.is_empty());
+    block_on(b.tasks.task_add_dep(2, 1)).unwrap();
+    assert_eq!(task_of(b, 2).blocked_by, [1]);
+    assert!(is_invalid(block_on(b.tasks.task_add_dep(2, 1))), "dup");
+    assert!(is_invalid(block_on(b.tasks.task_add_dep(1, 1))), "self");
+    assert!(is_invalid(block_on(b.tasks.task_add_dep(1, 2))), "cycle");
 }
 
 /// A blocked task can't be claimed; finishing its blocker unblocks it; a re-claim by the
@@ -245,6 +323,127 @@ pub fn dispatch_refuses_blocked_assigned_or_unknown(make: Make) {
     assert_eq!(again.reason.as_deref(), Some(ALREADY_DISPATCHED));
 }
 
+/// Every worktree starts in the dispatch pool, the main checkout included; a lane taken
+/// out takes no dispatch and is never auto-picked, and the board says which lanes are in.
+pub fn dispatch_honours_the_pool(make: Make) {
+    let s = make(&tasks_world().without_server());
+    let b = &s.keitora;
+    let pool = |b: &Keitora| block_on(b.tasks.board_snapshot()).unwrap().pool.unwrap();
+    assert!(pool(b).contains(&"proj".to_string()), "{:?}", pool(b));
+    assert!(pool(b).contains(&"alpha".to_string()), "{:?}", pool(b));
+    block_on(b.projects.set_worktree_dispatch("proj", "proj", false)).unwrap();
+    assert!(!pool(b).contains(&"proj".to_string()), "{:?}", pool(b));
+    match block_on(b.tasks.dispatch_apply("proj", 1)) {
+        Err(BackendError::Invalid(m)) => assert!(m.contains("not in the dispatch pool"), "{m}"),
+        other => panic!("a lane outside the pool: {other:?}"),
+    }
+    // A one-click Dispatch picks a pool lane and says which.
+    let out = block_on(b.tasks.dispatch_apply("", 1)).unwrap();
+    let picked = out.worktree.clone().expect("the picked lane");
+    assert!(pool(b).contains(&picked), "{picked}");
+    assert_ne!(picked, "proj");
+    assert_eq!(task_of(b, 1).assigned_to.as_deref(), Some(picked.as_str()));
+    // Out and in again.
+    block_on(b.projects.set_worktree_dispatch("proj", "alpha", false)).unwrap();
+    assert!(!pool(b).contains(&"alpha".to_string()));
+    assert!(is_invalid(block_on(b.tasks.dispatch_apply("alpha", 1))));
+    block_on(b.projects.set_worktree_dispatch("proj", "alpha", true)).unwrap();
+    assert!(pool(b).contains(&"alpha".to_string()));
+}
+
+/// Backlog moves a task off the board and its lane; reopen brings it back open. Neither
+/// dispatch nor auto-pick takes a backlog task.
+pub fn backlog_and_reopen(make: Make) {
+    let s = make(&tasks_world().without_server());
+    let b = &s.keitora;
+    block_on(b.tasks.task_backlog(1)).unwrap();
+    let snap = block_on(b.tasks.board_snapshot()).unwrap();
+    assert!(snap.tasks.iter().all(|t| t.id != 1));
+    assert!(snap
+        .backlog
+        .iter()
+        .any(|t| t.id == 1 && t.status == TaskStatus::Backlog));
+    assert!(
+        snap.backlog.iter().any(|t| t.id == 5),
+        "the world's own backlog task"
+    );
+    assert!(is_invalid(block_on(b.tasks.dispatch_apply("", 1))));
+    assert!(is_invalid(block_on(b.tasks.dispatch_apply("alpha", 1))));
+    block_on(b.tasks.task_reopen(1)).unwrap();
+    assert_eq!(task_of(b, 1).status, TaskStatus::Open);
+    // Already open and unassigned: nothing to do.
+    block_on(b.tasks.task_reopen(1)).unwrap();
+    assert!(
+        is_invalid(block_on(b.tasks.task_reopen(3))),
+        "an active task is released, not reopened"
+    );
+}
+
+/// Ready takes a task off its lane, remembering the worktree, and records what it waits
+/// on; a one-click Dispatch sends it back to that worktree. A backlog or done task can't go
+/// there.
+pub fn ready_parks_a_task_and_dispatch_resumes_it(make: Make) {
+    use crate::tasks::Pending;
+    let s = make(&tasks_world().without_server());
+    let b = &s.keitora;
+    block_on(b.tasks.task_ready(3, Some(Pending::Merge))).unwrap();
+    let t = task_of(b, 3);
+    assert_eq!(
+        (
+            t.status,
+            t.assigned_to.as_deref(),
+            t.last_worktree.as_deref(),
+            t.pending.as_deref()
+        ),
+        (TaskStatus::Ready, None, Some("alpha"), Some("merge"))
+    );
+    let patch = crate::tasks::TaskUpdatePatch {
+        pending: Some("ci_playtest".into()),
+        ..Default::default()
+    };
+    block_on(b.tasks.task_update(3, patch)).unwrap();
+    assert_eq!(task_of(b, 3).pending.as_deref(), Some("ci_playtest"));
+    let out = block_on(b.tasks.dispatch_apply("", 3)).unwrap();
+    assert_eq!(out.worktree.as_deref(), Some("alpha"));
+    let t = task_of(b, 3);
+    assert_eq!(
+        (t.status, t.assigned_to.as_deref()),
+        (TaskStatus::Open, Some("alpha"))
+    );
+    assert!(is_invalid(block_on(b.tasks.task_ready(5, None))), "backlog");
+    assert!(is_invalid(block_on(b.tasks.task_ready(4, None))), "done");
+}
+
+/// A human's Mark done finishes another worktree's task, keeping its assignee; Reopen then
+/// puts it back to open, unassigned.
+pub fn mark_done_then_reopen(make: Make) {
+    let s = make(&tasks_world());
+    let b = &s.keitora;
+    let done = block_on(b.tasks.task_mark_done(3)).unwrap();
+    assert_eq!(done.task.status, TaskStatus::Done);
+    assert_eq!(done.task.assigned_to.as_deref(), Some("alpha"));
+    assert_eq!(task_of(b, 3).status, TaskStatus::Done);
+    // Already done: fine.
+    block_on(b.tasks.task_mark_done(3)).unwrap();
+    block_on(b.tasks.task_reopen(3)).unwrap();
+    let t = task_of(b, 3);
+    assert_eq!(
+        (t.status, t.assigned_to.as_deref()),
+        (TaskStatus::Open, None)
+    );
+}
+
+/// Mark Done on a merged card refuses a task with no PR before asking `gh`, and leaves
+/// the task as it was.
+pub fn mark_merged_done_refuses_a_task_without_a_pr(make: Make) {
+    let s = make(&tasks_world());
+    let b = &s.keitora;
+    let before = task_of(b, 3);
+    assert!(before.pr_url.is_none());
+    assert!(is_invalid(block_on(b.tasks.task_mark_merged_done(3))));
+    assert_eq!(task_of(b, 3).status, before.status);
+}
+
 /// With no active project the board is empty and there is nothing to write to.
 pub fn no_active_project_has_an_empty_board(make: Make) {
     let s = make(&tasks_world().with_active(None));
@@ -293,7 +492,7 @@ pub fn a_refused_release_is_invalid(make: Make) {
 pub fn a_refused_done_is_invalid(make: Make) {
     let s = make(&tasks_world());
     let err = block_on(s.keitora.tasks.task_done(3, "proj")).unwrap_err();
-    let want = keitora_tasks::rules::done_refusal(3, Some("alpha"), "proj");
+    let want = keitora_tasks::rules::done_refusal(3, "active", Some("alpha"), "proj");
     assert_eq!(err, BackendError::Invalid(want.unwrap()));
 }
 
@@ -332,8 +531,20 @@ macro_rules! tasks_contract {
                 c::tasks::new_task_appears_and_tells(&make);
             }
             #[test]
+            fn a_task_goes_to_another_project() {
+                c::tasks::a_task_goes_to_another_project(&make);
+            }
+            #[test]
             fn update_patches_and_refuses_empty() {
                 c::tasks::update_patches_and_refuses_empty(&make);
+            }
+            #[test]
+            fn update_replaces_the_tags() {
+                c::tasks::update_replaces_the_tags(&make);
+            }
+            #[test]
+            fn deps_are_edited_and_refuse_cycles() {
+                c::tasks::deps_are_edited_and_refuse_cycles(&make);
             }
             #[test]
             fn claim_then_done_unblocks() {
@@ -362,6 +573,26 @@ macro_rules! tasks_contract {
             #[test]
             fn dispatch_refuses_blocked_assigned_or_unknown() {
                 c::tasks::dispatch_refuses_blocked_assigned_or_unknown(&make);
+            }
+            #[test]
+            fn dispatch_honours_the_pool() {
+                c::tasks::dispatch_honours_the_pool(&make);
+            }
+            #[test]
+            fn backlog_and_reopen() {
+                c::tasks::backlog_and_reopen(&make);
+            }
+            #[test]
+            fn ready_parks_a_task_and_dispatch_resumes_it() {
+                c::tasks::ready_parks_a_task_and_dispatch_resumes_it(&make);
+            }
+            #[test]
+            fn mark_done_then_reopen() {
+                c::tasks::mark_done_then_reopen(&make);
+            }
+            #[test]
+            fn mark_merged_done_refuses_a_task_without_a_pr() {
+                c::tasks::mark_merged_done_refuses_a_task_without_a_pr(&make);
             }
             #[test]
             fn no_active_project_has_an_empty_board() {

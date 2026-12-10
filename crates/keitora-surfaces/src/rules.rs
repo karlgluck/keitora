@@ -58,9 +58,25 @@ pub fn dispatch_gate(
 pub const TRANSFER_IN_PROGRESS: &str =
     "a transfer or switch is already in progress for this worktree";
 
+/// Why a one-click Dispatch (no worktree named) is refused while the fork's dispatch
+/// workflow is off.
+pub const WORKFLOW_OFF_AUTO: &str = "one-click Dispatch is part of the fork's dispatch \
+     workflow, which is off in Settings; drop the card on a worktree instead";
+
 /// Why a swap report fails for a swap nothing waits for any more (it timed out, or was
 /// answered).
 pub const SWAP_NOT_WAITING: &str = "the swap is no longer waiting for Keitora";
+
+/// How onboarding refuses a folder with no `.git`, before the folder's path.
+pub const NOT_A_GIT_REPO: &str = "Path is not a git repository (no .git): ";
+
+/// The folder an onboarding refusal names when it was refused for having no `.git` (the
+/// add-project dialog then offers to `git init` it); `None` for any other refusal.
+pub fn not_a_git_repo(refusal: &str) -> Option<&str> {
+    refusal
+        .strip_prefix(NOT_A_GIT_REPO)
+        .filter(|path| !path.is_empty())
+}
 
 /// Why a new project order is refused: it must list every project in `have` exactly once.
 pub fn reorder_refusal(order: &[String], have: &[String]) -> Option<String> {
@@ -74,6 +90,15 @@ pub fn reorder_refusal(order: &[String], have: &[String]) -> Option<String> {
 /// The refusal of a restart of a lane the user terminated: it is launched, not restarted.
 pub fn restart_terminated_refusal(resolved: &str, worktree: &str) -> String {
     format!("{resolved}/{worktree} is terminated; launch it instead")
+}
+
+/// Why removing the active project is refused: the user switches to another one first.
+pub const REMOVE_ACTIVE_PROJECT: &str = "Switch to another project first";
+
+/// Why the project registered as `key` may not be removed while `active` is the active
+/// project's key: the active project stays registered.
+pub fn remove_project_refusal(key: &str, active: Option<&str>) -> Option<String> {
+    (active == Some(key)).then(|| REMOVE_ACTIVE_PROJECT.to_string())
 }
 
 /// Why a herdr pin is refused: a blank path (`None` clears the pin and is no refusal).
@@ -92,6 +117,16 @@ pub fn switch_with_transcript_refusal(mode: TransferMode, jsonl: Option<&str>) -
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_no_git_refusal_names_its_folder() {
+        assert_eq!(
+            not_a_git_repo("Path is not a git repository (no .git): D:/scratch"),
+            Some("D:/scratch")
+        );
+        assert_eq!(not_a_git_repo("Path is not a directory: D:/scratch"), None);
+        assert_eq!(not_a_git_repo(NOT_A_GIT_REPO), None);
+    }
 
     /// A session row as the rail shows it: `state` written by a present agent.
     fn row(state: SessionState) -> WorktreeSession {
@@ -215,6 +250,16 @@ mod tests {
                 "{bad:?}"
             );
         }
+    }
+
+    #[test]
+    fn only_the_active_project_is_refused_removal() {
+        assert_eq!(
+            remove_project_refusal("proj", Some("proj")).as_deref(),
+            Some(REMOVE_ACTIVE_PROJECT)
+        );
+        assert_eq!(remove_project_refusal("other-proj", Some("proj")), None);
+        assert_eq!(remove_project_refusal("proj", None), None);
     }
 
     #[test]

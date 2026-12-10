@@ -26,7 +26,8 @@ Keitora is one Rust workspace; [docs/architecture.md](docs/architecture.md) has 
   registry and the task stores.
 - `crates/keitora-demo` is the Demo world, an in-memory stand-in for demos, screenshots and UI
   tests. A shared contract suite runs against both worlds.
-- `crates/keitora-terminal` and `crates/keitora-stream` draw panes from keitora-herdr's byte stream.
+- `crates/keitora-term` is the general terminal crate: the terminal model, keitora-herdr's byte-stream
+  client, keys, selection and links. `crates/keitora-terminal` is the app's pane crate on top of it.
 - `crates/keitora-core` holds the domain logic. Task logic lives in one place,
   `crates/keitora-tasks`, which both the app and the `keitora` CLI (`crates/keitora-cli`) use, so
   the two always agree on how tasks behave.
@@ -110,7 +111,7 @@ still running, stop it by PID.
 | Command | What it does |
 | --- | --- |
 | `pwsh scripts/test-home.ps1` | Create a Test home (see above) |
-| `pwsh scripts/bundle.ps1` | Build the installer |
+| `pwsh scripts/bundle.ps1 -SidecarDir <sidecar>` | Build the installer (Windows needs the keitora-herdr sidecar or `-NoSidecar`) |
 | `pwsh scripts/perf.ps1` | Perf regression gate |
 | `cargo test --workspace` | Rust tests |
 | `yarn test` | Release-script tests (Vitest) |

@@ -21,7 +21,8 @@
 //! [`agent_updates`], [`updates`], [`transfer`], [`drive`], [`perf`], [`diff`], [`providers`],
 //! the keys the namespace is joined by ([`keys`]), the backend's launch error wording
 //! ([`launch_error`]), and the shared helpers [`brand`], [`format`] and [`clock`].
-//! [`rules`] holds the seam's refusals and the dispatch gate both backends call.
+//! [`rules`] holds the seam's refusals and the dispatch gate both backends call;
+//! [`card_state`] the board's lane rules (each card's one state).
 //!
 //! The mock backend itself lives in `keitora-demo`.
 //!
@@ -29,6 +30,7 @@
 
 pub mod agent_updates;
 pub mod brand;
+pub mod card_state;
 pub mod clock;
 #[cfg(any(test, feature = "contract"))]
 pub mod contract;

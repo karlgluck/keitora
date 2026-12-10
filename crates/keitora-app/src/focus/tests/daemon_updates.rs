@@ -15,7 +15,7 @@ use keitora_surfaces::{CliKind, DaemonRecovery, RecoveryPhase, CLI_KINDS};
 
 use super::*;
 use crate::dialog::agent_update::{AgentUpdate, STARTING, UPDATING};
-use crate::rail::{RESTARTED, RESTART_SLOW};
+use crate::model::{RESTARTED, RESTART_SLOW};
 use crate::settings::daemon::{confirm_stop_line, RESTART, RESTARTING};
 use crate::state_file::AUTO_CHECK_KEY;
 
@@ -87,7 +87,7 @@ impl Rig {
     }
 
     fn watched(&self, cx: &mut TestAppContext) -> bool {
-        cx.read(|cx| self.rail.read(cx).restart_watched())
+        cx.read(|cx| self.model.read(cx).restart_watched())
     }
 
     fn agent_dialog(&self, cx: &mut TestAppContext) -> Option<Entity<AgentUpdate>> {
@@ -244,11 +244,50 @@ fn a_refused_or_cancelled_restart_is_not_watched(cx: &mut TestAppContext) {
     );
 }
 
+/// The restart strip's Restart is the Settings drawer's: the model's confirm (a cancel
+/// restarts nothing), then the watched restart and its toast; the restarted server is no
+/// longer advised, so the strip goes.
+#[gpui::test]
+fn the_restart_strip_restarts_through_the_settings_path(cx: &mut TestAppContext) {
+    let r = open(cx, "normal");
+    cx.update(|cx| cx.set_reduce_motion(true));
+    r.activate(cx);
+    r.mock.set_restart_advised(true);
+    cx.run_until_parked();
+    r.settle(cx);
+    assert!(r.exists(cx, ids::RESTART_ADVISED_BANNER));
+    r.mock.clear_log();
+
+    r.click(cx, ids::RESTART_ADVISED);
+    assert!(r.exists(cx, ids::CONFIRM_OK), "the restart confirm opens");
+    r.click(cx, ids::CONFIRM_CANCEL);
+    r.settle(cx);
+    assert!(!r.watched(cx));
+    assert!(r.actions().is_empty(), "a cancel restarts nothing");
+    assert!(r.exists(cx, ids::RESTART_ADVISED_BANNER));
+
+    r.click(cx, ids::RESTART_ADVISED);
+    assert!(r.exists(cx, ids::CONFIRM_OK));
+    r.click(cx, ids::CONFIRM_OK);
+    r.settle(cx);
+    assert_eq!(r.actions(), vec![Action::DaemonRestart]);
+    assert!(r.watched(cx), "the watched restart, as from Settings");
+    assert!(!r.exists(cx, ids::RESTART_ADVISED_BANNER));
+    for _ in 0..2 {
+        r.mock.tick();
+        cx.run_until_parked();
+    }
+    r.settle(cx);
+    assert_eq!(r.notice_body(cx).as_deref(), Some(RESTARTED));
+    assert!(!r.watched(cx));
+    assert!(!r.exists(cx, ids::RESTART_ADVISED_BANNER));
+}
+
 /// Stop asks inline with the session count; Confirm shuts the daemon down; Cancel doesn't.
 #[gpui::test]
 fn stop_asks_inline_then_shuts_down(cx: &mut TestAppContext) {
     let r = open_drawer(cx, StateFile::memory());
-    let sessions = cx.read(|cx| r.rail.read(cx).store().daemon().unwrap().session_count);
+    let sessions = cx.read(|cx| r.model.read(cx).store().daemon().unwrap().session_count);
     r.click(cx, ids::SETTINGS_DAEMON_STOP);
     assert!(r.shows(cx, &confirm_stop_line(sessions)));
     r.click(cx, ids::SETTINGS_DAEMON_STOP_CANCEL);

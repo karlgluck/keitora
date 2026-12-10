@@ -11,7 +11,9 @@
 //! stamp sink, which this run replaces with [`record`] (every occurrence, in order): the
 //! launch call, the backend's pane create, the agent's run and its first sighting, the
 //! session's binding, the pane stream's open, the first Snapshot on screen and the painted
-//! frame. The herdr CLI calls a launch makes are the `herdr_spawns` counter's delta across
+//! frame. The stamps are unkeyed, so this run must never overlap a recovery: concurrent
+//! resumes stamp their own moments by lane (see `resume_perf`), and those would interleave
+//! with a launch's. The herdr CLI calls a launch makes are the `herdr_spawns` counter's delta across
 //! it. [`session_start_json`] derives the report's numbers from those, without the app.
 
 use std::borrow::Cow;
@@ -26,7 +28,7 @@ use serde_json::{json, Value};
 use keitora_app::boot::{Scenario, ScenarioCtx};
 use keitora_app::harness::focus::probe::Wake;
 use keitora_app::harness::focus::FocusShell;
-use keitora_app::harness::rail::RailView;
+use keitora_app::harness::model::AppModel;
 use keitora_core::run::RunSettings;
 use keitora_live::ServerLanes;
 
@@ -60,6 +62,9 @@ pub const STAGES: [(&str, &str, &str); 7] = [
 /// Every stamp the sink heard since it was last cleared, in order.
 static RECORDED: Mutex<Vec<(&'static str, Instant)>> = Mutex::new(Vec::new());
 
+/// Every keyed stamp the keyed sink heard since it was last cleared, in order.
+static RECORDED_KEYED: Mutex<Vec<(&'static str, String, Instant)>> = Mutex::new(Vec::new());
+
 /// The stamp sink a timed run installs: appends every stamp with the moment it came.
 pub fn record(name: &'static str) {
     if let Ok(mut r) = RECORDED.lock() {
@@ -67,14 +72,27 @@ pub fn record(name: &'static str) {
     }
 }
 
-/// Install [`record`] as the process's stamp sink (replacing the startup phases').
-pub fn install_sink() {
-    keitora_app::harness::stamps::set_sink(Some(record));
+/// The keyed sink a timed run installs: appends every keyed stamp with its key and the
+/// moment it came (several lanes stamp the same name at once, so the key tells them apart).
+pub fn record_keyed(name: &'static str, key: &str) {
+    if let Ok(mut r) = RECORDED_KEYED.lock() {
+        r.push((name, key.to_string(), Instant::now()));
+    }
 }
 
-/// Forget every stamp heard so far.
+/// Install [`record`] as the process's stamp sink (replacing the startup phases') and
+/// [`record_keyed`] as its keyed sink.
+pub fn install_sink() {
+    keitora_app::harness::stamps::set_sink(Some(record));
+    keitora_app::harness::stamps::set_keyed_sink(Some(record_keyed));
+}
+
+/// Forget every stamp heard so far, keyed or not.
 pub fn clear_recorded() {
     if let Ok(mut r) = RECORDED.lock() {
+        r.clear();
+    }
+    if let Ok(mut r) = RECORDED_KEYED.lock() {
         r.clear();
     }
 }
@@ -82,6 +100,11 @@ pub fn clear_recorded() {
 /// Every stamp heard so far, oldest first.
 pub fn recorded() -> Vec<(&'static str, Instant)> {
     RECORDED.lock().map(|r| r.clone()).unwrap_or_default()
+}
+
+/// Every keyed stamp heard so far (name, key, moment), oldest first.
+pub fn recorded_keyed() -> Vec<(&'static str, String, Instant)> {
+    RECORDED_KEYED.lock().map(|r| r.clone()).unwrap_or_default()
 }
 
 /// The `herdr_spawns` counter now (0 in a build without the counters).
@@ -284,11 +307,11 @@ impl Scenario for SessionStart {
 
     fn start(&self, ctx: ScenarioCtx, cx: &mut App) {
         let place = self.place.borrow_mut().take();
-        let rail = ctx.rail.clone();
+        let model = ctx.model.clone();
         match session_smoke::run_parts(ctx, place, self.lane.clone(), self.out.clone()) {
             Some((shell, run)) => {
                 let launches = self.launches;
-                RailView::when_loaded(&rail, cx, move |cx| start(shell, run, launches, cx));
+                AppModel::when_loaded(&model, cx, move |cx| start(shell, run, launches, cx));
             }
             None => {
                 eprintln!(

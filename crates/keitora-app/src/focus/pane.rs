@@ -78,37 +78,35 @@ use gpui_kit::{
     UTF16Selection, Window,
 };
 use keitora_probe_counters::{Counter, Global, Hist, Probe};
-use keitora_stream::{ByteStream, EndReason, Out, Pump, SendError};
+use keitora_term::keys::KeyInput;
+use keitora_term::model::{GridSnapshot, Palette, RowShift, TermModel};
+use keitora_term::paste::paste_input;
+use keitora_term::render::{route_key, KeyRoute};
+use keitora_term::selection::SelectionModel;
+use keitora_term::stream::{ByteStream, EndReason, Out, Pump, SendError};
+use keitora_term::term_fit::{
+    size_to_send, wheel_cell, Dims, FitStabilizer, FitStep, WheelDeltaMode,
+};
+use keitora_term::wheel::{page_key_bytes, route_wheel, ScrollDirection, WheelMods, WheelRoute};
 use keitora_terminal::clip_image::{paste_plan, save_clip_image, ClipboardContent, PastePlan};
 use keitora_terminal::clipboard_keys::{
     clipboard_action_for_key, ctrl_c_outcome, ChordInput, ClipboardKeyOutcome,
 };
 use keitora_terminal::file_drop::injection_text_for_paths;
-use keitora_terminal::keys::KeyInput;
-use keitora_terminal::model::{GridSnapshot, Palette, RowShift, TermModel};
 use keitora_terminal::pane_keys::{
     is_scroll_to_live_key, page_scroll_direction, page_scroll_lines, wheel_scroll,
 };
 use keitora_terminal::pane_status::{
     next_pane_status, stream_end, DaemonState, PaneRecovery, Status,
 };
-use keitora_terminal::paste::paste_input;
 use keitora_terminal::ready_gate::{GateStep, ReadyGate};
-use keitora_terminal::render::{route_key, KeyRoute};
-use keitora_terminal::selection::SelectionModel;
 use keitora_terminal::source::{
     PaneEvent, PaneHandle, PaneSize, Readiness, SourceError, TerminalSource,
-};
-use keitora_terminal::term_fit::{
-    size_to_send, wheel_cell, Dims, FitStabilizer, FitStep, WheelDeltaMode,
 };
 use keitora_terminal::terminal_paste::{
     deliver_paste, prepare_paste_text, PasteHooks, PasteRefusal,
 };
 use keitora_terminal::themes::{ResolvedTheme, TerminalTheme};
-use keitora_terminal::wheel::{
-    page_key_bytes, route_wheel, ScrollDirection, WheelMods, WheelRoute,
-};
 
 use super::element::{self, LineCache, PaneColors, TerminalElement};
 #[cfg(any(test, feature = "perf"))]
@@ -650,7 +648,16 @@ impl TerminalPane {
 
     /// Whether keys and text reach the terminal: only while running.
     pub fn input_allowed(&self) -> bool {
-        self.status == Status::Running && self.session.handle().is_some()
+        self.status == Status::Running && self.session.handle().is_some() && !self.launch_pending()
+    }
+
+    /// Whether this lane's launch is still under way: its pane shows as soon as the agent
+    /// is seen, but may yet exit and be replaced by a fallback, so it takes no input (a
+    /// quit typed into it would read as the agent failing to come back).
+    fn launch_pending(&self) -> bool {
+        self.source
+            .upgrade()
+            .is_some_and(|s| s.launch_pending(&self.lane))
     }
 
     #[cfg(any(test, feature = "screenshot"))]
@@ -1190,7 +1197,7 @@ impl TerminalPane {
         // The reader thread only signals (and a pump that left work over
         // re-arms the same wake); the pump runs here, on the foreground.
         let (wake_tx, wake_rx) = async_channel::bounded::<()>(1);
-        let wake: keitora_stream::Wake = Arc::new(move || {
+        let wake: keitora_term::stream::Wake = Arc::new(move || {
             let _ = wake_tx.try_send(());
         });
         let target = h.stream().clone();
@@ -1325,6 +1332,12 @@ impl TerminalPane {
         self.drop_session(false);
         if self.status == Status::Terminated || self.recovery == Some(PaneRecoveryState::Recovering)
         {
+            return;
+        }
+        // The launch is still under way: its fallback rebinds this lane, so wait for that
+        // pane rather than show an ended session.
+        if self.launch_pending() {
+            self.open_again(true, cx);
             return;
         }
         let end = stream_end(reason);

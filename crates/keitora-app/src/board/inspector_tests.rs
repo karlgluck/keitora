@@ -3,6 +3,7 @@
 use crate::board::inspector_rows::EMPTY;
 use gpui::TestAppContext;
 use keitora_surfaces::tasks::TaskUpdatePatch;
+use keitora_term::links::Opened;
 
 use super::tests::{open, open_with_state, Rig};
 use crate::focus::View;
@@ -78,6 +79,24 @@ fn a_selected_task_shows_its_sections(cx: &mut TestAppContext) {
     assert!(texts.iter().any(|t| t == "✓") && texts.iter().any(|t| t == "•"));
     // No branch on #21.
     assert!(!texts.iter().any(|t| t == "Branch"));
+}
+
+#[gpui::test]
+fn a_task_s_pr_shows_as_a_link_that_opens_it(cx: &mut TestAppContext) {
+    let r = open(cx, View::Board);
+    r.click(cx, ids::card(21));
+    assert!(!r.exists(cx, ids::INSPECTOR_PR), "no PR yet");
+    let url = "https://example.com/pr/21";
+    let patch = TaskUpdatePatch {
+        pr_url: Some(url.into()),
+        ..Default::default()
+    };
+    futures::executor::block_on(r.mock.keitora().tasks.task_update(21, patch)).unwrap();
+    cx.run_until_parked();
+    assert!(r.shows(cx, "PR") && r.shows(cx, url));
+    r.click(cx, ids::INSPECTOR_PR);
+    let opened = cx.read(|cx| r.shell.read(cx).link_openers().recording.calls());
+    assert_eq!(opened, [Opened::Url(url.into())]);
 }
 
 #[gpui::test]
@@ -216,7 +235,7 @@ fn claim_then_done_on_an_open_task(cx: &mut TestAppContext) {
     let r = open(cx, View::Board);
     r.click(cx, ids::card(18));
     assert!(r.exists(cx, ids::INSPECTOR_CLAIM));
-    assert!(!r.exists(cx, ids::INSPECTOR_DONE));
+    assert!(!r.exists(cx, ids::INSPECTOR_MARK_DONE));
     r.mock.clear_log();
     r.click(cx, ids::INSPECTOR_CLAIM);
     assert_eq!(
@@ -229,16 +248,15 @@ fn claim_then_done_on_an_open_task(cx: &mut TestAppContext) {
     assert!(r.status_shown(cx, "active · @main"));
     assert!(!r.exists(cx, ids::INSPECTOR_CLAIM));
     assert!(r.exists(cx, ids::INSPECTOR_UNCLAIM));
-    r.click(cx, ids::INSPECTOR_DONE);
-    assert_eq!(
-        r.actions().last(),
-        Some(&Action::TaskDone {
-            id: 18,
-            actor: "main".into()
-        })
-    );
+    r.click(cx, ids::INSPECTOR_MARK_DONE);
+    assert_eq!(r.actions().last(), Some(&Action::TaskMarkDone { id: 18 }));
     assert!(r.status_shown(cx, "done · @main"));
     assert!(r.shows(cx, "status_changed"));
+    // Finished: Reopen, back to open and unassigned.
+    assert!(!r.exists(cx, ids::INSPECTOR_MARK_DONE));
+    r.click(cx, ids::INSPECTOR_REOPEN);
+    assert_eq!(r.actions().last(), Some(&Action::TaskReopen { id: 18 }));
+    assert!(r.status_shown(cx, "open · unassigned"));
 }
 
 #[gpui::test]
@@ -260,18 +278,25 @@ fn unclaim_gives_back_the_actor_s_task(cx: &mut TestAppContext) {
 #[gpui::test]
 fn the_footer_offers_only_what_applies(cx: &mut TestAppContext) {
     let r = open(cx, View::Board);
-    // Blocked: no Claim. Another worktree's active task: no Done or Unclaim.
-    for id in [21, 14] {
-        r.click(cx, ids::card(id));
-        for btn in [
-            ids::INSPECTOR_CLAIM,
-            ids::INSPECTOR_DONE,
-            ids::INSPECTOR_UNCLAIM,
-        ] {
-            assert!(!r.exists(cx, btn), "#{id}: {btn}");
-        }
-        assert!(r.exists(cx, ids::INSPECTOR_DELETE), "#{id}");
+    // Blocked: no Claim.
+    r.click(cx, ids::card(21));
+    for btn in [
+        ids::INSPECTOR_CLAIM,
+        ids::INSPECTOR_UNCLAIM,
+        ids::INSPECTOR_REOPEN,
+    ] {
+        assert!(!r.exists(cx, btn), "#21: {btn}");
     }
+    assert!(r.exists(cx, ids::INSPECTOR_DELETE), "#21");
+    // Selecting alpha's active task makes alpha current: it is the actor's own task, so
+    // Unclaim shows, with a human's Mark done.
+    r.click(cx, ids::card(14));
+    for btn in [ids::INSPECTOR_CLAIM, ids::INSPECTOR_REOPEN] {
+        assert!(!r.exists(cx, btn), "#14: {btn}");
+    }
+    assert!(r.exists(cx, ids::INSPECTOR_UNCLAIM), "#14");
+    assert!(r.exists(cx, ids::INSPECTOR_DELETE), "#14");
+    assert!(r.exists(cx, ids::INSPECTOR_MARK_DONE), "#14 is active");
 }
 
 #[gpui::test]
@@ -314,14 +339,44 @@ fn a_refused_delete_keeps_the_task_with_the_reason(cx: &mut TestAppContext) {
 #[gpui::test]
 fn a_failed_action_shows_in_the_panel_until_the_next_read(cx: &mut TestAppContext) {
     let r = open(cx, View::Board);
-    r.click(cx, ids::card(18));
-    r.mock.fail_next(ActionKind::TaskClaim);
-    r.click(cx, ids::INSPECTOR_CLAIM);
+    r.click(cx, ids::card(12));
+    r.mock.fail_next(ActionKind::TaskUnclaim);
+    r.click(cx, ids::INSPECTOR_UNCLAIM);
     assert!(r.exists(cx, ids::INSPECTOR_ERROR));
-    assert!(r.shows(cx, "injected failure: TaskClaim"));
+    assert!(r.shows(cx, "injected failure: TaskUnclaim"));
     assert!(!r.exists(cx, ids::BOARD_ERROR));
     // A retry that works clears it.
+    r.click(cx, ids::INSPECTOR_UNCLAIM);
+    assert!(!r.exists(cx, ids::INSPECTOR_ERROR));
+}
+
+#[gpui::test]
+fn the_panel_s_claim_is_the_board_s_claim(cx: &mut TestAppContext) {
+    let r = open(cx, View::Board);
+    r.click(cx, ids::card(18));
+    r.mock
+        .delay(ActionKind::TaskClaim, std::time::Duration::from_secs(1));
+    r.mock.clear_log();
+    // A second click while the first claim is in flight sends nothing.
     r.click(cx, ids::INSPECTOR_CLAIM);
+    r.click(cx, ids::INSPECTOR_CLAIM);
+    r.timer.advance(std::time::Duration::from_secs(1));
+    cx.run_until_parked();
+    assert_eq!(
+        r.actions(),
+        [Action::TaskClaim {
+            id: 18,
+            actor: "main".into()
+        }]
+    );
+    assert!(r.status_shown(cx, "active · @main"));
+    // A failure shows in the board's error line, as a card's claim's does.
+    r.click(cx, ids::card(20));
+    r.mock.fail_next(ActionKind::TaskClaim);
+    r.click(cx, ids::INSPECTOR_CLAIM);
+    r.timer.advance(std::time::Duration::from_secs(1));
+    cx.run_until_parked();
+    assert!(r.exists(cx, ids::BOARD_ERROR));
     assert!(!r.exists(cx, ids::INSPECTOR_ERROR));
 }
 
@@ -381,4 +436,103 @@ fn a_late_delete_leaves_a_newer_selection_alone(cx: &mut TestAppContext) {
             .count(),
         1
     );
+}
+
+// ── Dependency links ─────────────────────────────────────────────────────────
+
+impl Rig {
+    fn selected_card(&self, cx: &mut TestAppContext) -> Option<i64> {
+        cx.read(|cx| self.board.read(cx).store().selected())
+    }
+}
+
+#[gpui::test]
+fn a_dependency_opens_its_task_on_a_click(cx: &mut TestAppContext) {
+    let r = open(cx, View::Board);
+    r.click(cx, ids::card(21));
+    r.click(cx, ids::inspector_dep(18, 0));
+    assert_eq!(r.selected_card(cx), Some(18));
+    assert_eq!(r.inspected(cx), Some(18));
+    assert!(r.shows(cx, "#18") && r.shows(cx, "Crash on level load"));
+    // #18's own dependency is listed now, and opens in turn.
+    r.click(cx, ids::inspector_dep(9, 0));
+    assert_eq!(r.selected_card(cx), Some(9));
+    assert_eq!(r.inspected(cx), Some(9));
+}
+
+#[gpui::test]
+fn a_done_dependency_turns_show_done_on_to_show_its_card(cx: &mut TestAppContext) {
+    let r = open(cx, View::Board);
+    assert!(!r.exists(cx, ids::card(9)), "show done is off");
+    r.click(cx, ids::card(21));
+    r.click(cx, ids::inspector_dep(9, 0));
+    assert!(cx.read(|cx| r.board.read(cx).store().show_done()));
+    assert!(r.exists(cx, ids::card(9)));
+    assert_eq!(r.selected_card(cx), Some(9));
+    assert_eq!(r.inspected(cx), Some(9));
+}
+
+#[gpui::test]
+fn a_backlog_dependency_turns_the_backlog_on(cx: &mut TestAppContext) {
+    let r = open(cx, View::Board);
+    futures::executor::block_on(r.mock.keitora().tasks.task_add_dep(22, 23)).unwrap();
+    cx.run_until_parked();
+    assert!(!r.exists(cx, ids::card(23)), "the backlog is hidden");
+    r.click(cx, ids::card(22));
+    r.click(cx, ids::inspector_dep(23, 0));
+    assert!(cx.read(|cx| r.board.read(cx).store().show_backlog()));
+    assert!(r.exists(cx, ids::card(23)));
+    assert_eq!(r.selected_card(cx), Some(23));
+    assert_eq!(r.inspected(cx), Some(23));
+}
+
+#[gpui::test]
+fn an_archived_dependency_shows_in_the_inspector_off_the_board(cx: &mut TestAppContext) {
+    let r = open(cx, View::Board);
+    r.mock.archive_task("my-game", 9).unwrap();
+    cx.run_until_parked();
+    r.click(cx, ids::card(18));
+    r.click(cx, ids::inspector_dep(9, 0));
+    assert_eq!(r.selected_card(cx), Some(9));
+    assert_eq!(r.inspected(cx), Some(9));
+    assert!(r.shows(cx, "Add the MyGameEditor target"));
+    assert!(!r.exists(cx, ids::card(9)), "no card: it's archived");
+    // A board read keeps it selected and inspected.
+    let revision = |cx: &mut TestAppContext| cx.read(|cx| r.board.read(cx).store().revision());
+    let before = revision(cx);
+    r.mock
+        .edit_task_title("my-game", 20, "Tidy the logs")
+        .unwrap();
+    cx.run_until_parked();
+    assert!(revision(cx) > before, "the board read again");
+    assert_eq!(r.selected_card(cx), Some(9));
+    assert_eq!(r.inspected(cx), Some(9));
+    // A card click moves on as usual.
+    r.click(cx, ids::card(20));
+    assert_eq!(r.inspected(cx), Some(20));
+}
+
+#[gpui::test]
+fn a_dependency_is_a_named_link_that_tab_reaches_and_enter_opens(cx: &mut TestAppContext) {
+    use gpui_kit::Role;
+    let r = open(cx, View::Board);
+    r.click(cx, ids::card(21));
+    let link = ids::inspector_dep(18, 0);
+    let s = r.snapshot(cx, link.clone());
+    assert_eq!(
+        (s.role(), s.label()),
+        (Some(Role::Link), Some("Open task #18: Crash on level load"))
+    );
+    let mut reached = false;
+    for _ in 0..80 {
+        r.press_key(cx, "tab");
+        if r.snapshot(cx, link.clone()).focused() == Some(true) {
+            reached = true;
+            break;
+        }
+    }
+    assert!(reached, "Tab reaches the link");
+    r.press_key(cx, "enter");
+    assert_eq!(r.selected_card(cx), Some(18));
+    assert_eq!(r.inspected(cx), Some(18));
 }
