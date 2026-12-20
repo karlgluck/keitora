@@ -386,6 +386,27 @@ steps = ["/clear", "/workflow {task_number}"]
 `keitora config init` creates one for you. Tasks can also live on a GitHub Projects board instead
 of the local database; see [docs/github-backend.md](docs/github-backend.md).
 
+### A worktree's agent command
+
+A worktree can start its agent with extra arguments. Keitora still adds its own autonomy and
+resume flags, so you only give the extras:
+
+```sh
+# every session of this worktree starts with these
+keitora config agent-command -- claude --model opus
+# only the next session starts with these; then the worktree's own command is back
+keitora config agent-command --project D:/repos/proj --next -- claude --channels plugin:name@marketplace
+# show both, or clear one
+keitora config agent-command --project proj --worktree alpha
+keitora config agent-command --next --clear
+```
+
+`--project` takes a registered name or a folder (a worktree's folder picks that worktree);
+without it, the current folder decides. The command applies when the worktree's agent next starts:
+a restart, a wake, or the app starting it. Arguments are limited to letters, digits and
+`- _ . : @ / =`, and the flags Keitora sets itself (`--resume`, `--continue`,
+`--dangerously-…`) are refused.
+
 ## Contributing
 
 Bug reports and pull requests are welcome. [CONTRIBUTING.md](CONTRIBUTING.md) explains how to run

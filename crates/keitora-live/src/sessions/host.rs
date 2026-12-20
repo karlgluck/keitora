@@ -101,16 +101,13 @@ impl AgentArgs {
     /// A live lane's real CLI line for `d` under the user's `autonomy`:
     /// `keitora_core::resume::build_agent_args` (the launch flags and resume
     /// words, in their order, with hook trust on, since the server refuses a Codex line
-    /// without it). An id the server can't type (see [`RESUME_ID_MAX`]) continues instead,
-    /// as on the home.
-    pub fn launch(cli: CliKind, d: &ResumeDecision, autonomy: bool) -> AgentArgs {
-        AgentArgs {
-            words: keitora_core::resume::build_agent_args(
-                cli,
-                autonomy,
-                &super::degrade(d.clone()),
-            ),
-        }
+    /// without it), then `extra`, the worktree's own launch words. An id the server can't
+    /// type (see [`RESUME_ID_MAX`]) continues instead, as on the home.
+    pub fn launch(cli: CliKind, d: &ResumeDecision, autonomy: bool, extra: &[String]) -> AgentArgs {
+        let mut words =
+            keitora_core::resume::build_agent_args(cli, autonomy, &super::degrade(d.clone()));
+        words.extend_from_slice(extra);
+        AgentArgs { words }
     }
 
     pub fn words(&self) -> &[String] {
@@ -208,7 +205,7 @@ mod tests {
     }
 
     fn launch(cli: CliKind, d: &ResumeDecision, autonomy: bool) -> Vec<String> {
-        AgentArgs::launch(cli, d, autonomy).words().to_vec()
+        AgentArgs::launch(cli, d, autonomy, &[]).words().to_vec()
     }
 
     /// The live line is the core's launch line, with hook trust on.

@@ -350,11 +350,13 @@ impl Sessions {
         }
         let read = s.config_by_key(&t.key);
         let (exe, autonomy) = self.agent_exe(s, t, wt, cli, read.as_ref())?;
+        let extra = Self::agent_extra(s, t, wt, cli, read.as_ref());
         Ok(Agent {
             exe,
             cli,
             decision: ResumeDecision::Resume { cli, id },
             autonomy,
+            extra,
         })
     }
 }

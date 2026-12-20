@@ -243,9 +243,12 @@ mod tests {
         );
         assert!(r.is_run_line(r#""C:\x y\claude.exe" --continue & exit"#));
         assert!(r.is_run_line(r#""C:\x\agy.cmd" & exit"#));
+        // A worktree's own launch words follow Keitora's.
+        assert!(r.is_run_line(r#""C:\x\claude.cmd" --continue --channels plugin:a@b & exit"#));
         for bad in [
             r#""C:\x\claude.exe""#,
-            r#""C:\x\claude.exe" --help & exit"#,
+            r#""C:\x\claude.exe" --resume & exit"#,
+            r#""C:\x\claude.exe" --x=%y% & exit"#,
             r#""C:\x%y\claude.exe" & exit"#,
             r#""C:\x\claude" & exit"#,
             "exec '/b/claude'",
