@@ -242,6 +242,9 @@ struct Agent {
     cli: CliKind,
     decision: ResumeDecision,
     autonomy: bool,
+    /// The worktree's own launch words, typed after Keitora's
+    /// ([`keitora_tasks::ProjectRef::agent_args_for`]).
+    extra: Vec<String>,
 }
 
 /// What running an agent in its pane came to.
@@ -1529,6 +1532,7 @@ impl Sessions {
         let read = s.config_by_key(&t.key);
         let (cli, registry_id) = crate::real::agent_target_of(read.as_ref(), wt);
         let (exe, autonomy) = self.agent_exe(s, t, wt, cli, read.as_ref())?;
+        let extra = Self::agent_extra(s, t, wt, cli, read.as_ref());
         let key = session_key(t, wt);
         let projects = self.paths.claude_projects.as_deref();
         if let (CliKind::Claude, Some(projects)) = (cli, projects) {
@@ -1549,7 +1553,38 @@ impl Sessions {
             cli,
             decision: degrade(decision),
             autonomy,
+            extra,
         })
+    }
+
+    /// The launch words `wt`'s own command adds for `cli` (from `read`, the project's
+    /// registry entry). A one-time command is cleared from the registry as it is taken, so
+    /// only this start uses it; a failed clear is logged and the start goes on.
+    fn agent_extra(
+        s: &State,
+        t: &Target,
+        wt: &str,
+        cli: CliKind,
+        read: Option<&ProjectRead>,
+    ) -> Vec<String> {
+        let Some(pref) = read.and_then(|(user, _)| user.projects.get(&t.key)) else {
+            return Vec::new();
+        };
+        let (extra, once) = pref.agent_args_for(wt, cli);
+        if once {
+            let cleared = s.registry_for_write().and_then(|registry| {
+                #[allow(clippy::disallowed_methods)] // the registry from State::registry_for_write
+                UserConfig::update_at(registry, |user| {
+                    user.take_next_agent_command(&t.key, wt, cli).then_some(())
+                })
+                .map(drop)
+                .map_err(|e| BackendError::Failed(e.to_string()))
+            });
+            if let Err(e) = cleared {
+                log::warn!("{}/{wt}: the one-time launch command stays set: {e}", t.key);
+            }
+        }
+        extra
     }
 
     /// The executable `cli` runs as in `wt` and the project's autonomy for its launch line:
@@ -1619,9 +1654,10 @@ impl Sessions {
             cli,
             decision,
             autonomy,
+            extra,
         } = agent;
         let path = exe.as_path();
-        let args = AgentArgs::launch(cli, &decision, autonomy);
+        let args = AgentArgs::launch(cli, &decision, autonomy, &extra);
         self.host.run_agent(pane, path, args)?;
         keitora_probe_counters::stamps::stamp("run_agent");
         // Registered once the pane exists: no list read before that can call it gone.
@@ -1883,11 +1919,16 @@ impl Sessions {
                 let gen = self.bind_pane(t, wt, pane.clone(), map::LaunchMark::default());
                 break (None, None, gen, pane);
             };
-            let (exe, cli, decision, autonomy) =
-                (a.exe.clone(), a.cli, a.decision.clone(), a.autonomy);
+            let (exe, cli, decision, autonomy, extra) = (
+                a.exe.clone(),
+                a.cli,
+                a.decision.clone(),
+                a.autonomy,
+                a.extra.clone(),
+            );
             tried.push(launch_error::step_label(&decision));
             // Every agent run leaves its record.
-            let args = AgentArgs::launch(cli, &decision, autonomy);
+            let args = AgentArgs::launch(cli, &decision, autonomy, &extra);
             self.note_launch(&key, live_launch_record(cli, &args, &env));
             match self.run_agent(&pane, a, &still) {
                 Ok(Ran::Up(l)) => {
@@ -1935,6 +1976,7 @@ impl Sessions {
                 cli,
                 decision: next,
                 autonomy,
+                extra,
             });
         };
         // A plain shell comes up new.

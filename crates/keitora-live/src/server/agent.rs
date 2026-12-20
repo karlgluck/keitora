@@ -243,14 +243,15 @@ pub(crate) fn says_utf8(vars: &[(OsString, OsString)]) -> bool {
         })
 }
 
-/// Whether `word` can follow an agent's path on a typed line: letters, digits, `_`, `.`, `=`
-/// and `-` only, and no `=` first (zsh looks a program up for it).
+/// Whether `word` can follow an agent's path on a typed line: letters, digits, `_`, `.`, `=`,
+/// `-`, and (for a worktree's own launch words, `plugin:x@y`) `:`, `@` and `/`, none of
+/// which zsh, bash or fish read inside a word; and none of `=`, `:`, `@` or `/` first (zsh
+/// looks a program up for a leading `=`).
 fn tail_word_ok(word: &str) -> bool {
-    !word.is_empty()
-        && !word.starts_with('=')
+    word.bytes().next().is_some_and(|b| !b"=:@/".contains(&b))
         && word
             .bytes()
-            .all(|b| b.is_ascii_alphanumeric() || b"_.=-".contains(&b))
+            .all(|b| b.is_ascii_alphanumeric() || b"_.=-:@/".contains(&b))
 }
 
 /// The line that runs the agent at `path` with the words of `tail` in zsh, bash or fish:
@@ -314,9 +315,10 @@ pub(crate) fn live_stem_in(flavor: Flavor, path: &str) -> Option<String> {
 /// Whether `rest` is a tail a live lane's real CLI takes, word for word: exactly the line
 /// `keitora_core::resume::agent_args` builds for it with hook trust on, for either
 /// autonomy and a fresh start, a continue, or a resume of an id the server types
-/// ([`resume_id`]). Any stem but [`LIVE_AGENT_STEMS`]' takes nothing, not even an empty tail.
+/// ([`resume_id`]), then the worktree's own extra words, if any, which
+/// [`keitora_tasks::check_agent_args`] passes. Any stem but [`LIVE_AGENT_STEMS`]' takes
+/// nothing, not even an empty tail.
 pub fn live_tail_ok(stem: &str, rest: &[&str]) -> bool {
-    use keitora_core::resume::{build_agent_args, ResumeDecision};
     let Some(cli) = LIVE_AGENT_STEMS
         .contains(&stem)
         .then(|| CliKind::from_name(stem))
@@ -324,6 +326,16 @@ pub fn live_tail_ok(stem: &str, rest: &[&str]) -> bool {
     else {
         return false;
     };
+    (0..=rest.len()).rev().any(|k| {
+        let (own, extra) = rest.split_at(k);
+        keitora_tasks::check_agent_args(cli, extra).is_ok() && exact_tail_ok(cli, own)
+    })
+}
+
+/// Whether `rest` is exactly a line `keitora_core::resume::build_agent_args` builds for
+/// `cli` (see [`live_tail_ok`]).
+fn exact_tail_ok(cli: CliKind, rest: &[&str]) -> bool {
+    use keitora_core::resume::{build_agent_args, ResumeDecision};
     let resumes = rest
         .iter()
         .filter(|w| resume_id(w))
@@ -683,10 +695,13 @@ mod tests {
             assert!(unix_run_line(bad, &[]).is_err(), "{bad:?}");
         }
         for bad in [
-            "", "a b", "a;b", "$x", "a'b", "a\"b", "a\nb", "=ls", "a&", "~", "*", "é", "a/b",
+            "", "a b", "a;b", "$x", "a'b", "a\"b", "a\nb", "=ls", "a&", "~", "*", "é", "/b", ":b",
+            "@b",
         ] {
             assert!(unix_run_line("/b/claude", &[bad]).is_err(), "{bad:?}");
         }
+        // A worktree's own launch words may hold `:`, `@` and `/` after their first byte.
+        assert!(unix_run_line("/b/claude", &["plugin:a@b/c"]).is_ok());
     }
 
     #[test]
@@ -705,7 +720,8 @@ mod tests {
             "exec '/b/claude'--continue",
             "exec '/b/claude' --continue\n",
             "exec '/b/claude'\nls",
-            "exec '/b/claude' --help",
+            "exec '/b/claude' --resume",
+            "exec '/b/claude' --continue --continue",
             "exec '/b/claude' '--continue'",
             "exec '/b/it'\\''s/claude'",
             "exec '/b/../claude'",

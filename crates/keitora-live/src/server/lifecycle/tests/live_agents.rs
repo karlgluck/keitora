@@ -337,6 +337,33 @@ fn the_live_grammar_is_exactly_agent_args_words_in_its_order() {
 }
 
 #[test]
+fn the_live_grammar_takes_a_worktrees_own_words_after_the_line() {
+    let own = [
+        "--channels",
+        "plugin:discord@claude-plugins-official",
+        "--x=y/z",
+    ];
+    for (cli, words) in every_live_line() {
+        let mut tail = strs(&words);
+        tail.extend(own);
+        assert!(live_tail_ok(stem_of(cli), &tail), "{tail:?}");
+        let typed = live_line(&format!("{}.cmd", stem_of(cli)), &tail);
+        assert!(
+            classify_call(&WindowsRules, &["pane", "run", "p1", &typed]).is_ok(),
+            "{typed}"
+        );
+        let path = format!("/Users/me/bin/{}", stem_of(cli));
+        let line = crate::server::agent::unix_run_line(&path, &tail).unwrap();
+        assert!(crate::server::agent::is_unix_run_line(&line), "{line}");
+    }
+    // At most the checked count of own words.
+    let mut tail = vec!["-v"; keitora_tasks::AGENT_ARGS_MAX + 1];
+    assert!(!live_tail_ok("claude", &tail));
+    tail.pop();
+    assert!(live_tail_ok("claude", &tail));
+}
+
+#[test]
 fn the_live_grammar_refuses_extra_reordered_and_unknown_words() {
     for (cli, words) in every_live_line() {
         let stem = stem_of(cli);
@@ -349,16 +376,28 @@ fn the_live_grammar_refuses_extra_reordered_and_unknown_words() {
                 bad.push(w);
             }
         }
-        // Words neither CLI's live line ends or starts with.
-        for extra in ["--x", "x", "--dangerously-bypass-hook-trust", "--print"] {
+        // Before the line, no word; after it, never a flag Keitora types itself, nor a
+        // word a shell would read (a worktree's own launch words are checked words).
+        for extra in ["--x", "x", "--print"] {
+            if !words.is_empty() {
+                let mut head = vec![extra];
+                head.extend(&words);
+                bad.push(head);
+            }
+        }
+        for extra in [
+            "--dangerously-bypass-hook-trust",
+            "--dangerously-skip-permissions",
+            "--dangerously-bypass-approvals-and-sandbox",
+            "a&b",
+            "$x",
+            "%x%",
+        ] {
             let mut tail = words.clone();
             tail.push(extra);
             bad.push(tail);
-            let mut head = vec![extra];
-            head.extend(&words);
-            bad.push(head);
         }
-        if let Some(last) = words.last() {
+        if let Some(last) = words.last().filter(|w| !resume_id(w)) {
             let mut doubled = words.clone();
             doubled.push(last);
             bad.push(doubled);
@@ -367,6 +406,8 @@ fn the_live_grammar_refuses_extra_reordered_and_unknown_words() {
             // Its last word is the hook trust, which every live Codex line carries.
             bad.push(words[..words.len() - 1].to_vec());
         }
+        let real = every_live_line();
+        bad.retain(|w| !real.iter().any(|(c, l)| *c == cli && strs(l) == *w));
         for w in &bad {
             assert!(!live_tail_ok(stem, w), "{stem} {w:?}");
             let typed = live_line(&format!("{stem}.exe"), w);

@@ -5,6 +5,7 @@
 //! (TOCTOU-safe), dependency gating with cycle detection, and `done` reporting
 //! newly-unblocked tasks.
 
+pub mod agent_command;
 mod backend;
 pub mod codex_trust;
 mod config;
@@ -46,6 +47,10 @@ pub mod transcript;
 #[cfg(test)]
 pub(crate) mod backend_tests;
 
+pub use agent_command::{
+    check_agent_args, is_safe_agent_arg, parse_agent_command, AgentCommand, AGENT_ARGS_MAX,
+    AGENT_ARG_LEN_MAX,
+};
 pub use backend::{
     BackendError, BackendResult, BoardSnapshot, ClaimOutcome, Consistency, DoneOutcome,
     Reservation, ReserveOutcome, TaskBackend,

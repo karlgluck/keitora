@@ -989,15 +989,41 @@ pub struct ProjectRef {
     /// Each worktree's emoji, by worktree name. Last, being a table. Omitted when empty.
     #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
     pub worktree_emoji: BTreeMap<String, String>,
+    /// Each worktree's own agent launch command, by worktree name: every session it
+    /// starts on that CLI gets the command's extra arguments. Omitted when empty.
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub agent_command: BTreeMap<String, crate::AgentCommand>,
+    /// A one-time launch command, by worktree name: the worktree's next session on that
+    /// CLI starts with it in place of [`Self::agent_command`], and the start clears it.
+    /// Omitted when empty.
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub next_agent_command: BTreeMap<String, crate::AgentCommand>,
 }
 
 impl ProjectRef {
+    /// The extra arguments a session of `worktree` on `cli` starts with, and whether they
+    /// are the one-time command (which the start then clears): the one-time command when
+    /// it is for `cli`, else the worktree's own command when that is, else none.
+    pub fn agent_args_for(&self, worktree: &str, cli: CliKind) -> (Vec<String>, bool) {
+        let of = |m: &BTreeMap<String, crate::AgentCommand>| {
+            m.get(worktree)
+                .filter(|c| c.cli == cli)
+                .map(|c| c.args.clone())
+        };
+        if let Some(args) = of(&self.next_agent_command) {
+            return (args, true);
+        }
+        (of(&self.agent_command).unwrap_or_default(), false)
+    }
+
     /// A bare registry entry for `path` with no overrides set (all fall back to the
     /// committed file / scaffold defaults).
     pub fn new(path: PathBuf) -> Self {
         ProjectRef {
             worktree_order: Vec::new(),
             worktree_emoji: BTreeMap::new(),
+            agent_command: BTreeMap::new(),
+            next_agent_command: BTreeMap::new(),
             path,
             worktrees: None,
             db_path: None,
@@ -1427,6 +1453,50 @@ impl UserConfig {
                 Ok(())
             }
         }
+    }
+
+    /// Set (`Some`) or clear (`None`) a worktree's launch command in the project
+    /// registered as `key`: its own (`once == false`) or the one-time one its next start
+    /// uses (`once`). Errors when no project has that key or the command's arguments
+    /// can't be typed ([`crate::check_agent_args`]).
+    pub fn set_agent_command(
+        &mut self,
+        key: &str,
+        worktree: &str,
+        command: Option<crate::AgentCommand>,
+        once: bool,
+    ) -> Result<(), String> {
+        let pref = self
+            .projects
+            .get_mut(key)
+            .ok_or_else(|| format!("no project named {key}"))?;
+        let map = if once {
+            &mut pref.next_agent_command
+        } else {
+            &mut pref.agent_command
+        };
+        match command {
+            Some(c) => {
+                crate::check_agent_args(c.cli, &c.args)?;
+                map.insert(worktree.to_string(), c);
+            }
+            None => {
+                map.remove(worktree);
+            }
+        }
+        Ok(())
+    }
+
+    /// Clear the one-time launch command of `worktree` in the project registered as
+    /// `key`, if it is for `cli` (a start on that CLI used it). Whether one was cleared.
+    pub fn take_next_agent_command(&mut self, key: &str, worktree: &str, cli: CliKind) -> bool {
+        let Some(pref) = self.projects.get_mut(key) else {
+            return false;
+        };
+        if pref.next_agent_command.get(worktree).map(|c| c.cli) != Some(cli) {
+            return false;
+        }
+        pref.next_agent_command.remove(worktree).is_some()
     }
 
     /// Record the user-level `claude` path (from discovery or an explicit set).

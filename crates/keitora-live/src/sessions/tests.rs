@@ -4204,6 +4204,62 @@ mod live_agents {
         }
     }
 
+    /// A worktree's own launch command adds its words after Keitora's line; a one-time
+    /// command wins for one start, is cleared from the registry, and the worktree's own
+    /// command is back on the start after it.
+    #[test]
+    fn a_live_start_types_the_worktrees_own_and_one_time_launch_words() {
+        use keitora_core::resume::{agent_args, AgentArgsOpts};
+        use keitora_tasks::{parse_agent_command, CliKind};
+        use std::path::Path;
+        let (tmp, sb) = bare_test_home();
+        let host = Arc::new(FakeHost::default());
+        let b = live_backend(&sb, &tmp, &host, Some(launcher(&tmp)), None);
+        let words = |s: &str| s.split(' ').map(String::from).collect::<Vec<_>>();
+        let mut user = UserConfig::load_from(&sb.registry()).unwrap();
+        for (line, once) in [
+            ("claude --model opus", false),
+            (
+                "claude --channels plugin:discord@claude-plugins-official",
+                true,
+            ),
+        ] {
+            let c = parse_agent_command(&words(line)).unwrap();
+            user.set_agent_command("proj", W, Some(c), once).unwrap();
+        }
+        #[allow(clippy::disallowed_methods)] // a test sandbox's own registry
+        user.save_to(&sb.registry()).unwrap();
+        let exe = claude_exe(&tmp);
+        let base = agent_args(
+            CliKind::Claude,
+            &ResumeDecision::Fresh,
+            &AgentArgsOpts {
+                autonomy: false,
+                hook_trust: true,
+            },
+        );
+        let with = |extra: &str| [base.clone(), words(extra)].concat();
+
+        block_on(b.session_launch(P, W, true)).unwrap();
+        assert_eq!(
+            last_run(&host),
+            line(
+                Path::new(&exe),
+                &with("--channels plugin:discord@claude-plugins-official")
+            )
+        );
+        let user = UserConfig::load_from(&sb.registry()).unwrap();
+        assert!(user.projects["proj"].next_agent_command.is_empty());
+        assert!(user.projects["proj"].agent_command.contains_key(W));
+
+        host.clear();
+        block_on(b.session_restart(P, W, true)).unwrap();
+        assert_eq!(
+            last_run(&host),
+            line(Path::new(&exe), &with("--model opus"))
+        );
+    }
+
     /// A live Restart resumes Claude's newest transcript in the live projects folder with
     /// `--resume <id>`, and a Fresh then clears it and starts a new conversation.
     #[test]

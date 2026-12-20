@@ -4,6 +4,7 @@
 //! `wait`, …) from the terminal.
 #![allow(clippy::disallowed_methods)] // this crate is its own process: it reads its environment
 
+mod agent_cmd;
 mod drive;
 mod gate;
 mod hook_log;
@@ -286,6 +287,9 @@ enum ConfigCmd {
         /// The name of a registered project (as shown by `config projects`)
         name: String,
     },
+    /// Show or set the command a worktree's agent sessions start with, or the one its
+    /// next session starts with (`--next`)
+    AgentCommand(agent_cmd::AgentCommandArgs),
 }
 
 // ---- ANSI helpers ----
@@ -1786,6 +1790,16 @@ fn run_config(roots: &PathRoots, sub: &ConfigCmd, json: bool) -> Result<(), Box<
         ConfigCmd::Migrate => cmd_config_migrate(roots, json),
         ConfigCmd::Projects => cmd_config_projects(roots, json),
         ConfigCmd::Use { name } => cmd_config_use(roots, name, json),
+        ConfigCmd::AgentCommand(args) => {
+            let cwd = std::env::current_dir()?;
+            let (v, text) = agent_cmd::run(roots, args, &cwd)?;
+            if json {
+                println!("{}", serde_json::to_string_pretty(&v)?);
+            } else {
+                println!("{text}");
+            }
+            Ok(())
+        }
     }
 }
 
@@ -2038,6 +2052,47 @@ mod tests {
             Cli::try_parse_from(["keitora", "session", "idle", "--if-fully-idle"]).is_err(),
             "--if-fully-idle requires --stdin-payload"
         );
+    }
+
+    #[test]
+    fn parses_config_agent_command_with_the_command_after_dashes() {
+        let cli = Cli::try_parse_from([
+            "keitora",
+            "config",
+            "agent-command",
+            "--project",
+            "D:/repos/proj",
+            "--next",
+            "--",
+            "claude",
+            "--channels",
+            "plugin:discord@claude-plugins-official",
+        ])
+        .unwrap();
+        match cli.cmd {
+            Cmd::Config(ConfigCmd::AgentCommand(a)) => {
+                assert_eq!(a.project.as_deref(), Some("D:/repos/proj"));
+                assert!(a.next && !a.clear);
+                assert_eq!(
+                    a.command,
+                    [
+                        "claude",
+                        "--channels",
+                        "plugin:discord@claude-plugins-official"
+                    ]
+                );
+            }
+            _ => panic!("expected `config agent-command`"),
+        }
+        assert!(Cli::try_parse_from([
+            "keitora",
+            "config",
+            "agent-command",
+            "--clear",
+            "--",
+            "claude"
+        ])
+        .is_err());
     }
 
     #[test]
