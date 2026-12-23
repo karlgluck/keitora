@@ -427,7 +427,7 @@ fn lane_clear(
         let cwd = cwd.to_string_lossy();
         if crate::server::lifecycle::overlaps(rules, Path::new(&*cwd), Path::new(&*lane)) {
             return Err(format!(
-                "the live herdr already has a pane there ({})",
+                "the old desktop app's herdr still has a session there ({}): end it there, or stop that server, first",
                 p.pane_id
             ));
         }

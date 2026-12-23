@@ -358,7 +358,7 @@ fn a_stock_herdr_in_another_home_does_not_hide_a_running_old_herdr() {
     assert_eq!(f.calls(), 2);
     // ... and a pane in the worktree refuses.
     f.panes.as_mut().unwrap().1[1].cwd = Some(LANE.into());
-    assert!(refused(&f).contains("already has a pane there"));
+    assert!(refused(&f).contains("still has a session there"));
 }
 
 #[test]

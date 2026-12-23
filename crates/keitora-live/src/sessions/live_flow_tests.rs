@@ -620,7 +620,7 @@ fn a_live_switch_to_antigravity_fills_its_hook_and_trust_before_the_relaunch() {
         "the switch itself writes nothing global"
     );
 
-    let gate = "the live herdr already has a pane there (p1)";
+    let gate = "the old desktop app's herdr still has a session there (p1): end it there, or stop that server, first";
     *keitora_core::locks::lock(&l.host.refuse_create) = Some(HostError::Refused(gate.into()));
     l.host.clear();
     let m = refused(block_on(l.b.session_launch(P, W, true)));
@@ -1727,7 +1727,7 @@ fn a_live_reset_the_gate_refuses_keeps_the_lane_s_shell() {
     let map = l.b.session_map().unwrap();
     let before = map.get("proj", W).expect("running").pane();
     *keitora_core::locks::lock(&l.host.refuse_create) = Some(crate::sessions::HostError::Failed(
-        "the live herdr already has a pane there".into(),
+        "the old desktop app's herdr still has a session there".into(),
     ));
     let id = file_kind(&*l.th, "reset", serde_json::json!({}));
     let row = l.served(id, resolved);

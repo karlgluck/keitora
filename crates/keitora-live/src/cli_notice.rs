@@ -4,8 +4,9 @@
 //! is on PATH: they fall back to the copy shipped beside this app. What PATH changes is
 //! whether the user can type `keitora` in a terminal. So, once per launch and only when
 //! it isn't there:
-//! - on Windows, a toast says where the shipped CLI is (`keitora-cli.exe`) and that
-//!   adding that folder to PATH makes it typeable as `keitora-cli`. Nothing is copied: the
+//! - on Windows, a toast names the folder to add to PATH: the managed copy's
+//!   (`%LOCALAPPDATA%\Keitora\bin\keitora.exe`, typeable as `keitora`) when it is there,
+//!   else the shipped CLI's (`keitora-cli.exe`, typeable as `keitora-cli`). Nothing is copied: the
 //!   managed copy under
 //!   `%LOCALAPPDATA%\keitora\bin` is its own, and a second writer would leave it stale
 //!   (a build with the installed Keitora's identity owns that copy instead, and its health
@@ -19,8 +20,8 @@ use std::path::{Path, PathBuf};
 /// no CLI).
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum CliNotice {
-    /// Windows: the shipped CLI's folder, to add to PATH.
-    AddToPath { dir: PathBuf },
+    /// Windows: the folder to add to PATH, and the command it makes typeable there.
+    AddToPath { dir: PathBuf, command: &'static str },
     /// Elsewhere: offer to link `link` to the shipped CLI at `src`.
     OfferLink { src: PathBuf, link: PathBuf },
 }
@@ -38,11 +39,13 @@ fn on_path(path: Option<&OsStr>, shipped_dir: Option<&Path>) -> bool {
         })
 }
 
-/// The notice for a build shipping its CLI at `bundled` (`None`: none), with the process
-/// `path` and the user's `home`.
+/// The notice for a build shipping its CLI at `bundled` (`None`: none), the managed copy
+/// at `managed` (Windows; `None`: no managed copy for this run), with the process `path` and
+/// the user's `home`.
 pub fn decide(
     windows: bool,
     bundled: Option<&Path>,
+    managed: Option<&Path>,
     path: Option<&OsStr>,
     home: Option<&Path>,
 ) -> Option<CliNotice> {
@@ -51,8 +54,16 @@ pub fn decide(
         return None;
     }
     if windows {
+        // The managed copy is `keitora` itself and keeps the app's own folder off PATH.
+        if let Some(dir) = managed.filter(|m| m.is_file()).and_then(Path::parent) {
+            return Some(CliNotice::AddToPath {
+                dir: dir.to_path_buf(),
+                command: "keitora",
+            });
+        }
         return src.parent().map(|dir| CliNotice::AddToPath {
             dir: dir.to_path_buf(),
+            command: "keitora-cli",
         });
     }
     let link = home?.join(".local").join("bin").join("keitora");
@@ -68,9 +79,16 @@ pub fn decide(
 /// the settings turn the notice on ([`keitora_core::run::Homes::cli_notice`]).
 pub fn for_this_app(settings: &keitora_core::run::RunSettings) -> Option<CliNotice> {
     let bundled = crate::hooks::shipped_cli();
+    let homes = settings.homes.as_ref();
+    let managed = crate::managed_cli::managed_dir(
+        cfg!(windows),
+        homes.and_then(|h| h.managed_cli_base.clone()),
+    )
+    .map(|d| d.join(crate::managed_cli::MANAGED_NAME));
     decide(
         cfg!(windows),
         bundled.as_deref(),
+        managed.as_deref(),
         settings.spawn_env.path(),
         settings.homes.as_ref().map(|h| h.user.home.as_path()),
     )
@@ -79,10 +97,10 @@ pub fn for_this_app(settings: &keitora_core::run::RunSettings) -> Option<CliNoti
 /// The toast's text and its action's label.
 pub fn toast_text(notice: &CliNotice) -> (String, Option<&'static str>) {
     match notice {
-        CliNotice::AddToPath { dir } => (
+        CliNotice::AddToPath { dir, command } => (
             format!(
                 "Session hooks use the keitora CLI in {}. Add that folder to PATH to run \
-                 it as `keitora-cli` in a terminal.",
+                 it as `{command}` in a terminal.",
                 dir.display()
             ),
             None,
@@ -113,18 +131,18 @@ mod tests {
     fn a_dev_build_or_a_cli_on_path_says_nothing() {
         let tmp = tempfile::tempdir().unwrap();
         let cli = exe(&tmp.path().join("app"), "keitora-cli.exe");
-        assert_eq!(decide(true, None, None, None), None);
+        assert_eq!(decide(true, None, None, None, None), None);
         assert_eq!(
-            decide(true, Some(&tmp.path().join("missing")), None, None),
+            decide(true, Some(&tmp.path().join("missing")), None, None, None),
             None
         );
         let bin = tmp.path().join("bin");
         exe(&bin, "keitora.exe");
         exe(&bin, "keitora");
         let path = std::env::join_paths([tmp.path().join("other"), bin]).unwrap();
-        assert_eq!(decide(true, Some(&cli), Some(&path), None), None);
+        assert_eq!(decide(true, Some(&cli), None, Some(&path), None), None);
         assert_eq!(
-            decide(false, Some(&cli), Some(&path), Some(tmp.path())),
+            decide(false, Some(&cli), None, Some(&path), Some(tmp.path())),
             None
         );
     }
@@ -136,18 +154,59 @@ mod tests {
         let cli = exe(&app, "keitora-cli.exe");
         let path = std::env::join_paths([tmp.path().join("elsewhere")]).unwrap();
         assert_eq!(
-            decide(true, Some(&cli), Some(&path), Some(tmp.path())),
-            Some(CliNotice::AddToPath { dir: app.clone() })
+            decide(true, Some(&cli), None, Some(&path), Some(tmp.path())),
+            Some(CliNotice::AddToPath {
+                dir: app.clone(),
+                command: "keitora-cli"
+            })
         );
-        let (text, action) = toast_text(&CliNotice::AddToPath { dir: app.clone() });
+        let (text, action) = toast_text(&CliNotice::AddToPath {
+            dir: app.clone(),
+            command: "keitora-cli",
+        });
         assert!(
             text.contains("Keitora") && text.contains("`keitora-cli`"),
             "{text}"
         );
         // Once the user has added the folder, the toast stops coming back.
         let added = std::env::join_paths([app]).unwrap();
-        assert_eq!(decide(true, Some(&cli), Some(&added), None), None);
+        assert_eq!(decide(true, Some(&cli), None, Some(&added), None), None);
         assert_eq!(action, None, "an informational toast");
+    }
+
+    /// With the managed copy there, Windows names its folder (typeable as `keitora`), and
+    /// that folder on PATH ends the notice.
+    #[test]
+    fn windows_names_the_managed_copy_s_folder_when_it_is_there() {
+        let tmp = tempfile::tempdir().unwrap();
+        let cli = exe(&tmp.path().join("Keitora"), "keitora-cli.exe");
+        let bin = tmp.path().join("Keitora").join("bin");
+        let managed = bin.join("keitora.exe");
+        let path = std::env::join_paths([tmp.path().join("elsewhere")]).unwrap();
+        // Not written yet: the shipped CLI's folder, as before.
+        assert_eq!(
+            decide(true, Some(&cli), Some(&managed), Some(&path), None),
+            Some(CliNotice::AddToPath {
+                dir: tmp.path().join("Keitora"),
+                command: "keitora-cli"
+            })
+        );
+        exe(&bin, "keitora.exe");
+        let notice = decide(true, Some(&cli), Some(&managed), Some(&path), None).unwrap();
+        assert_eq!(
+            notice,
+            CliNotice::AddToPath {
+                dir: bin.clone(),
+                command: "keitora"
+            }
+        );
+        let (text, _) = toast_text(&notice);
+        assert!(text.contains("run it as `keitora` in"), "{text}");
+        let added = std::env::join_paths([bin]).unwrap();
+        assert_eq!(
+            decide(true, Some(&cli), Some(&managed), Some(&added), None),
+            None
+        );
     }
 
     #[test]
@@ -157,7 +216,7 @@ mod tests {
         let home = tmp.path().join("home");
         let link = home.join(".local").join("bin").join("keitora");
         assert_eq!(
-            decide(false, Some(&cli), None, Some(&home)),
+            decide(false, Some(&cli), None, None, Some(&home)),
             Some(CliNotice::OfferLink {
                 src: cli.clone(),
                 link: link.clone()
@@ -165,17 +224,17 @@ mod tests {
         );
         // Something already there (another app's link, the user's file): left alone.
         exe(link.parent().unwrap(), "keitora");
-        assert_eq!(decide(false, Some(&cli), None, Some(&home)), None);
+        assert_eq!(decide(false, Some(&cli), None, None, Some(&home)), None);
         #[cfg(unix)]
         {
             // A link that works is left alone; once the app moved away, it is offered again.
             std::fs::remove_file(&link).unwrap();
             std::os::unix::fs::symlink(&cli, &link).unwrap();
-            assert_eq!(decide(false, Some(&cli), None, Some(&home)), None);
+            assert_eq!(decide(false, Some(&cli), None, None, Some(&home)), None);
             std::fs::remove_file(&link).unwrap();
             std::os::unix::fs::symlink(tmp.path().join("old-app/keitora-cli"), &link).unwrap();
             assert_eq!(
-                decide(false, Some(&cli), None, Some(&home)),
+                decide(false, Some(&cli), None, None, Some(&home)),
                 Some(CliNotice::OfferLink {
                     src: cli.clone(),
                     link: link.clone()
