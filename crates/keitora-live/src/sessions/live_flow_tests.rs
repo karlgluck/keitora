@@ -1778,15 +1778,18 @@ fn a_live_wake_over_an_unreadable_pane_starts_nothing() {
     assert_eq!(l.host.runs().len(), before, "nothing started");
 }
 
-/// A wake of a terminated live lane (no shell of the app's there) is left for the user's
-/// own launch, as any lane the app has no shell in.
+/// A wake of a terminated live lane (no shell of the app's there) starts nothing: it is
+/// left for the user's own launch, as any lane the app has no shell in, and waits noted
+/// with why until the pass expires it.
 #[test]
-fn a_live_wake_of_a_terminated_lane_is_left_alone() {
+fn a_live_wake_of_a_terminated_lane_starts_nothing_and_says_why() {
     let l = drive_live();
     l.agent(TasksCli::Claude);
     block_on(l.b.session_terminate(P, W)).unwrap();
     let before = l.host.runs().len();
     let id = file_kind(&*l.th, "wake", serde_json::json!({}));
-    l.untouched(id);
+    let row = l.served(id, |r| !r.wait_reason.is_empty());
+    assert_eq!(row.status, "pending", "{row:?}");
+    assert!(row.wait_reason.contains("shell"), "{row:?}");
     assert_eq!(l.host.runs().len(), before, "nothing started");
 }

@@ -21,9 +21,10 @@ use clap::{Args, ValueEnum};
 pub use keitora_tasks::EngineRead;
 use keitora_tasks::{
     age_text, clock_text, freshness, overlay_sessions, qualify_worktree, split_qualified,
-    sqlite_utc_to_ms, AppProject, Delivery, Drive, DrivePrompt, DriveRequest, DriveTurn, Freshness,
-    LocalStore, PromptDecision, SessionReply, StatusReader, StatusSession, DRIVE_READ_LINES_MAX,
-    DRIVE_READ_RESULT_MAX, DRIVE_SEND_TEXT_MAX, PRESENCE_TOUCH_LAG_MS, SESSION_REPLY_MAX,
+    sqlite_utc_to_ms, AppProject, Delivery, Drive, DrivePrompt, DriveReleased, DriveRequest,
+    DriveTurn, Freshness, LocalStore, PromptDecision, SessionReply, StatusReader, StatusSession,
+    DRIVE_READ_LINES_MAX, DRIVE_READ_RESULT_MAX, DRIVE_SEND_TEXT_MAX, PRESENCE_TOUCH_LAG_MS,
+    SESSION_REPLY_MAX,
 };
 use serde_json::{json, Value};
 
@@ -653,6 +654,7 @@ fn cmd_drive(ctx: &Ctx, a: &DriveArgs) -> R<Output> {
         "paused": d.paused,
         "forced_from": bind.previous_driver,
         "escalated_prompts": bind.escalated_prompts,
+        "withdrawn_requests": bind.withdrawn_requests,
         "hook_gate_installed": gate,
         "warnings": warnings,
     });
@@ -665,6 +667,12 @@ fn cmd_drive(ctx: &Ctx, a: &DriveArgs) -> R<Output> {
             " (took over from @{prev}; {} escalated)",
             plural(bind.escalated_prompts, "prompt")
         ));
+        if bind.withdrawn_requests > 0 {
+            human.push_str(&format!(
+                " (withdrew its {} the app hadn't applied)",
+                plural(bind.withdrawn_requests, "request")
+            ));
+        }
     }
     for w in &warnings {
         human.push_str(&format!("\n  warning: {w}"));
@@ -673,21 +681,25 @@ fn cmd_drive(ctx: &Ctx, a: &DriveArgs) -> R<Output> {
 }
 
 fn cmd_release(ctx: &Ctx, a: &ReleaseArgs) -> R<Output> {
-    let released: Vec<(String, usize)> = if a.all {
+    let released: Vec<(String, DriveReleased)> = if a.all {
         ctx.local.drive_release_all(&ctx.me)?
     } else {
         let wt = a.worktree.as_deref().unwrap_or_default();
         authorize(ctx, wt)?;
         vec![(wt.to_string(), ctx.local.drive_release(&ctx.me, wt)?)]
     };
-    let released: Vec<(String, usize)> = released
+    let released: Vec<(String, DriveReleased)> = released
         .into_iter()
-        .map(|(w, n)| (ctx.shown(&w), n))
+        .map(|(w, r)| (ctx.shown(&w), r))
         .collect();
     let value = json!({
         "released": released
             .iter()
-            .map(|(w, n)| json!({"driven": w, "escalated_prompts": n}))
+            .map(|(w, r)| json!({
+                "driven": w,
+                "escalated_prompts": r.escalated_prompts,
+                "withdrawn_requests": r.withdrawn_requests,
+            }))
             .collect::<Vec<_>>(),
     });
     let human = if released.is_empty() {
@@ -695,20 +707,34 @@ fn cmd_release(ctx: &Ctx, a: &ReleaseArgs) -> R<Output> {
     } else {
         released
             .iter()
-            .map(|(w, n)| {
-                if *n == 0 {
-                    format!("  Released @{w}")
-                } else {
-                    format!(
-                        "  Released @{w} ({} escalated to you)",
-                        plural(*n, "pending prompt")
-                    )
-                }
-            })
+            .map(|(w, r)| release_line(w, r))
             .collect::<Vec<_>>()
             .join("\n")
     };
     Ok(Output::ok(value, human))
+}
+
+/// Pure: the human line for releasing `@w`: what it escalated, and the requests it
+/// withdrew (a send the app hadn't applied yet never will be).
+fn release_line(w: &str, r: &DriveReleased) -> String {
+    let mut notes = Vec::new();
+    if r.escalated_prompts > 0 {
+        notes.push(format!(
+            "{} escalated to you",
+            plural(r.escalated_prompts, "pending prompt")
+        ));
+    }
+    if r.withdrawn_requests > 0 {
+        notes.push(format!(
+            "withdrew {} the app hadn't applied",
+            plural(r.withdrawn_requests, "request")
+        ));
+    }
+    if notes.is_empty() {
+        format!("  Released @{w}")
+    } else {
+        format!("  Released @{w} ({})", notes.join("; "))
+    }
 }
 
 fn cmd_drives(ctx: &Ctx) -> R<Output> {

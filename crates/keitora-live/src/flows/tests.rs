@@ -2318,6 +2318,51 @@ mod on_the_home {
         assert_eq!(delivery.awaiting_turn, Some(1));
     }
 
+    /// A row past the drive age is expired by the pass, with why it waited, and never
+    /// holds back a fresh send filed after it, which is delivered on the same pass.
+    #[test]
+    fn a_stale_row_is_expired_and_a_fresh_send_behind_it_still_lands() {
+        let f = fixture(&World::standard());
+        let (b, host) = driven_lane(&f);
+        let stale = file_send(&f, "old", true);
+        rusqlite::Connection::open(f.sb.task_db("proj"))
+            .unwrap()
+            .execute(
+                "UPDATE drive_requests SET created_at = datetime('now', '-27 hours') WHERE id = ?1",
+                [stale],
+            )
+            .unwrap();
+        let fresh = file_send(&f, "new", false);
+        b.poll_sessions_once();
+        let row = drive_row(&f, stale);
+        assert_eq!(row.status, "refused");
+        assert_eq!(row.reason, "expired after 600s: the app never examined it");
+        assert_eq!(drive_row(&f, fresh).status, "applied");
+        assert_eq!(prompted(&host), ["new"]);
+    }
+
+    /// A direct send to a lane with no agent is refused at once, not left pending.
+    #[test]
+    fn a_direct_send_to_a_shell_with_no_agent_is_refused_at_once() {
+        let f = fixture(&World::standard());
+        let (b, host, _fakes) = on_sessions(&f);
+        f.sb.bind_drive("proj", "proj", W, 0).unwrap();
+        let id = drive_store(&f)
+            .drive_request_add(
+                "send",
+                W,
+                "proj",
+                &serde_json::json!({ "text": "now", "wake": false }),
+                false,
+            )
+            .unwrap()
+            .id;
+        b.poll_sessions_once();
+        let row = drive_row(&f, id);
+        assert_eq!(row.status, "refused", "{row:?}");
+        assert!(prompted(&host).is_empty());
+    }
+
     #[test]
     fn a_second_send_waits_for_the_first_turn_to_start() {
         let f = fixture(&World::standard());

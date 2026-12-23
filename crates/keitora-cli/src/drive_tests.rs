@@ -1761,15 +1761,26 @@ fn human_lines_for_each_verb() {
     );
     assert_eq!(
         out.value,
-        json!({"released": [{"driven": "bravo", "escalated_prompts": 1}]})
+        json!({"released": [
+            {"driven": "bravo", "escalated_prompts": 1, "withdrawn_requests": 0}
+        ]})
     );
     let out = env.cli("alpha", &["release", "--all"]).unwrap();
     assert_eq!((out.code, out.human.as_str()), (0, "  Nothing to release"));
     assert_eq!(out.value, json!({"released": []}));
     env.bind("alpha", "bravo");
     env.bind("alpha", "charlie");
+    // A send the app hasn't applied is withdrawn by the release, and says so.
+    env.cli("alpha", &["send", "bravo", "go"]).unwrap();
+    let sent = last_request(&env.local).id;
     let out = env.cli("alpha", &["release", "--all"]).unwrap();
-    assert_eq!(out.human, "  Released @bravo\n  Released @charlie");
+    assert_eq!(
+        out.human,
+        "  Released @bravo (withdrew 1 request the app hadn't applied)\n  Released @charlie"
+    );
+    assert_eq!(out.value["released"][0]["withdrawn_requests"], 1);
+    let row = env.local.drive_request_get(sent).unwrap().unwrap();
+    assert_eq!(row.status, "refused");
     // JSON rendering is pretty-printed.
     assert!(out.render(true).contains("\n  \"released\""));
 }

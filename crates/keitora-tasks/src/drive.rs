@@ -433,6 +433,17 @@ pub struct DriveBind {
     pub previous_driver: Option<String>,
     /// Pending prompts escalated to the human by a forced take-over.
     pub escalated_prompts: usize,
+    /// The replaced driver's requests the app hadn't begun, refused by a forced take-over.
+    pub withdrawn_requests: usize,
+}
+
+/// The outcome of releasing one drive.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+pub struct DriveReleased {
+    /// Pending prompts escalated to the human.
+    pub escalated_prompts: usize,
+    /// Requests the app hadn't begun, refused: no longer driven, they could never apply.
+    pub withdrawn_requests: usize,
 }
 
 /// A driver's decision on a brokered prompt.
