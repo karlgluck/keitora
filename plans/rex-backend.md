@@ -79,13 +79,13 @@ terminal_id }`, `agents()` returning `herdr_agents::AgentInfo`, `rules()` return
 2. **Neutral seam types.** Remove the herdr-shaped types from `SessionHost` and `PaneIo`.
 3. **`RexHost`.** Create, close, list, process facts, typed input, screen read; the backend
    setting; a "is rex present and reachable" check replacing the herdr dependency rows.
-4. **Status from rex.** Decide the reporter (see the inventory), then feed lane state from
-   `program_status` events instead of the 2.5 s poll.
-5. **Recovery on rex.** Let rex restore and resume; keep a small unreachable/reconnecting state.
+4. **Status from rex.** Hooks report with OSC 7501 (the reporting half is additive and comes
+   first); then lane state is fed from `program_status` events instead of the 2.5 s poll.
+5. **Recovery on rex.** Waits on the deferred resume decision.
 6. **Delete herdr.** Everything the inventory marks "retire with herdr".
 7. **Remote hosts.** A design of its own: see "What rex does not solve".
 
-Stages 2 onward are sequenced after the inventory's open decisions are made.
+Drive's removal precedes stage 2, because it shrinks what `PaneIo` must carry.
 
 ## Inventory: what rerouting through rex retires
 
@@ -113,9 +113,10 @@ Rough total: 45,000 to 55,000 lines of about 419,000.
 banners and pane states. Today Keitora turns herdr's own restore off and resumes conversations
 itself, with backoff, a crash-loop breaker, a memory headroom gate and staggered resume. rex
 restores sessions and re-runs programs from its resume records.
-- **Open (user):** let rex resume. Keitora keeps only "server unreachable, reconnecting".
-  What is lost: memory-aware staggered resume, and Keitora choosing which conversation to resume.
-  Only one of the two may resume, or a conversation starts twice.
+- **Deferred (user):** who resumes is decided later; the leaning is that Keitora keeps doing it.
+  Until then rex's own resume must stay off for Keitora's sessions, as herdr's is today, so that
+  only one of the two resumes a conversation. If Keitora keeps it, the recovery machine stays and
+  is re-pointed at rex; what goes is only the herdr-specific server restart.
 - Depends on: whether rex's `claude` trust rule resumes the right conversation, and what it does
   for Codex and Antigravity. **Not verified.**
 
@@ -124,11 +125,11 @@ restores sessions and re-runs programs from its resume records.
 hook rows from `tasks.db`, found by a 2.5 s poll; a second engine derives state from herdr's agent
 list for the command line and drive.
 - With rex, one source is enough: `program_status`, delivered as events.
-- **Open (user): who reports.** Either the agents emit OSC 7501 themselves (**not verified** for
-  any of them), or Keitora's existing hooks emit it. The second is in Keitora's control and keeps
-  working if an agent never adopts the protocol. **Verified** on Windows: a captured child of the
-  foreground program reports by writing to the console. Pairs are joined with `:`; `title` and
-  `msg` are base64.
+- **Decision (user): Keitora's hooks report.** Each hook writes an OSC 7501 report to the console
+  after recording its event. It is in Keitora's control and does not wait on the agents adopting
+  the protocol. **Verified** on Windows: a captured child of the foreground program reports by
+  writing to `CONOUT$`; rex attributes the record to the foreground program and drops it when
+  that program exits. Pairs are joined with `:`; `title` and `msg` are base64.
 - What stays either way: the hooks that capture session ids and last replies, and the board rules
   that consume state.
 - A side benefit: build progress (`keitora-core/src/activity/progress/`, tailing the Unreal build
@@ -147,10 +148,17 @@ Drive is four things, and rex replaces only the first:
 | Answering the driven agent's permission prompts and questions from the driver | None. rex reports `blocked` with kind `permission`; it does not broker an answer. A driver could type the answer with `rex send`. |
 | Who may drive whom, take over, pause, release | None. |
 
-- **Open (user): keep, thin or drop.** Dropping it means agents coordinate with the rex command
-  line directly, with no brokered permissions, no exactly-once reply, and no take-over control in
-  the app. Thinning it means keeping the binding and the permission gate and moving the transport
-  to rex. This is a workflow decision, not a technical one.
+- **Decision (user): drop drive.** Coordination between agents is rebuilt on rex's command line
+  later, as its own design. The removal is its own change off `main`, independent of rex.
+- What a replacement must not forget. The permission gate (`keitora-cli/src/gate.rs`) is the one
+  piece with no screen-level equivalent: it is a hook that hands the driven agent's permission
+  request to the driver as data and returns the decision to the agent before any dialog is drawn.
+  With rex alone a driver can still answer, by reading the screen and pressing a key, but that
+  depends on each agent's dialog layout. The gate does not depend on herdr and can be lifted into
+  whatever replaces drive.
+- Already-installed hooks call `keitora session gate`. The removal must leave that entry point
+  answering "no decision" so a stale hook falls through to the agent's own dialog, and the hook
+  fill must take the gate entries out.
 - Note: there is no general agent-to-agent messaging in Keitora today. Drive and dispatch are the
   only cross-worktree paths, and both go through rows in `tasks.db` that the app serves on its
   poll. rex's command line is the first general one.
@@ -201,11 +209,16 @@ execution through rex. That is stage 7 and wants its own proposal.
 - **Two resumers.** Until B1 is decided, running both backends' resume logic against one lane
   would start a conversation twice.
 
-## Open questions, in the order they block work
+## Decisions and open questions
 
-1. B3: keep, thin or drop drive? (Blocks how much of `PaneIo` stage 3 must carry.)
-2. B2: do agents report status, or do Keitora's hooks? (Blocks stage 4.)
-3. B1: does rex resume, or Keitora? (Blocks stage 5.)
+Decided by the user:
+1. Drive is dropped (B3). Removal is its own change off `main`.
+2. Lane status comes from Keitora's hooks reporting to rex (B2).
+
+Deferred:
+3. Who resumes sessions after a restart (B1). Leaning: Keitora.
+
+Open:
 4. Which seam leaks to fix first. (Blocks stage 2.)
 5. Whether to take over the upstream repository or fork and rename, since releases and updates
    point at the original author's.
