@@ -10,10 +10,10 @@ use rusqlite::{params, OptionalExtension, Transaction, TransactionBehavior};
 
 use crate::drive::{
     truncate_bytes, truncate_chars, Baseline, Delivery, Drive, DriveBind, DrivePrompt,
-    DriveRequest, DriveTurn, NewDrivePrompt, NewDriveTurn, PromptDecision, SessionReply,
-    DRIVE_CONFIRM_MAX_AGE_SECS, DRIVE_DEFAULT_ESCALATE_AFTER_S, DRIVE_ESCALATE_AFTER_MAX_S,
-    DRIVE_ESCALATE_AFTER_MIN_S, DRIVE_PERMISSION_INPUT_MAX, DRIVE_PROMPT_KINDS,
-    DRIVE_PROMPT_STALE_SLACK_S, DRIVE_QUESTION_INPUT_MAX, DRIVE_READ_LINES_MAX,
+    DriveReleased, DriveRequest, DriveTurn, NewDrivePrompt, NewDriveTurn, PromptDecision,
+    SessionReply, DRIVE_CONFIRM_MAX_AGE_SECS, DRIVE_DEFAULT_ESCALATE_AFTER_S,
+    DRIVE_ESCALATE_AFTER_MAX_S, DRIVE_ESCALATE_AFTER_MIN_S, DRIVE_PERMISSION_INPUT_MAX,
+    DRIVE_PROMPT_KINDS, DRIVE_PROMPT_STALE_SLACK_S, DRIVE_QUESTION_INPUT_MAX, DRIVE_READ_LINES_MAX,
     DRIVE_REQUEST_KINDS, DRIVE_REQUEST_OUTCOMES, DRIVE_SEND_TEXT_MAX, DRIVE_SUMMARY_MAX,
     DRIVE_TABLES, DRIVE_TURNS_KEEP_PER_WORKTREE, DRIVE_TURNS_RETENTION_DAYS, SESSION_REPLY_MAX,
 };
@@ -247,6 +247,33 @@ impl LocalStore {
         Ok(n)
     }
 
+    /// Refuse `driven`'s requests the app hasn't begun, because the drive they were
+    /// filed under ended (`why`): the app would refuse each one later anyway, long after
+    /// the requester stopped looking. A begun request is left to finish.
+    fn withdraw_requests(&self, driven: &str, why: &str) -> Result<usize> {
+        let n = self.conn.execute(
+            "UPDATE drive_requests \
+             SET status = 'refused', reason = ?2, resolved_at = datetime('now') \
+             WHERE worktree = ?1 AND status = 'pending'",
+            params![driven, format!("{why} before Keitora applied it")],
+        )?;
+        Ok(n)
+    }
+
+    /// End `driven`'s drive inside the caller's transaction: escalate its pending prompts
+    /// for `reason`, refuse its requests the app hasn't begun, and drop the binding.
+    fn end_drive(&self, driven: &str, reason: &str) -> Result<DriveReleased> {
+        let escalated_prompts = self.escalate_pending(driven, "system", reason)?;
+        let withdrawn_requests =
+            self.withdraw_requests(driven, &format!("the drive of @{driven} was {reason}"))?;
+        self.conn
+            .execute("DELETE FROM drives WHERE driven = ?1", params![driven])?;
+        Ok(DriveReleased {
+            escalated_prompts,
+            withdrawn_requests,
+        })
+    }
+
     // ---- Drives ----
 
     /// Bind `driver` to drive `driven`. Drives are one level deep, a worktree can't
@@ -284,6 +311,7 @@ impl LocalStore {
         let existing = self.drive_get(driven)?;
         let mut previous_driver = None;
         let mut escalated_prompts = 0;
+        let mut withdrawn_requests = 0;
         match existing {
             None => {
                 tx.execute(
@@ -312,6 +340,10 @@ impl LocalStore {
                     "system",
                     &format!("drive taken over by @{driver}"),
                 )?;
+                withdrawn_requests = self.withdraw_requests(
+                    driven,
+                    &format!("the drive of @{driven} was taken over by @{driver}"),
+                )?;
                 tx.execute(
                     "UPDATE drives SET driver = ?2, forced_from = ?3, since = datetime('now'), \
                        paused = 0, awaiting_turn = NULL, escalate_after_s = ?4 \
@@ -334,6 +366,7 @@ impl LocalStore {
             drive,
             previous_driver,
             escalated_prompts,
+            withdrawn_requests,
         })
     }
 
@@ -381,44 +414,41 @@ impl LocalStore {
         Ok(rows)
     }
 
-    /// `driver` stops driving `driven`. Its pending prompts go to the human. Returns
-    /// how many were escalated.
-    pub fn drive_release(&self, driver: &str, driven: &str) -> Result<usize> {
+    /// `driver` stops driving `driven`. Its pending prompts go to the human, and its
+    /// requests the app hasn't begun are refused.
+    pub fn drive_release(&self, driver: &str, driven: &str) -> Result<DriveReleased> {
         let tx = self.drive_tx()?;
         match self.drive_get(driven)? {
             Some(d) if d.driver == driver => {}
             _ => return conflict(format!("@{driven} isn't driven by @{driver}")),
         }
-        let n = self.escalate_pending(driven, "system", &format!("released by @{driver}"))?;
-        tx.execute("DELETE FROM drives WHERE driven = ?1", params![driven])?;
+        let released = self.end_drive(driven, &format!("released by @{driver}"))?;
         tx.commit()?;
-        Ok(n)
+        Ok(released)
     }
 
-    /// Release every worktree `driver` drives: `(driven, escalated_prompts)` by name.
-    /// Empty (not an error) when it drives none.
-    pub fn drive_release_all(&self, driver: &str) -> Result<Vec<(String, usize)>> {
+    /// Release every worktree `driver` drives, by name. Empty (not an error) when it
+    /// drives none.
+    pub fn drive_release_all(&self, driver: &str) -> Result<Vec<(String, DriveReleased)>> {
         let tx = self.drive_tx()?;
         let reason = format!("released by @{driver}");
         let mut out = Vec::new();
         for d in self.drives_by_driver(driver)? {
-            let n = self.escalate_pending(&d.driven, "system", &reason)?;
-            tx.execute("DELETE FROM drives WHERE driven = ?1", params![d.driven])?;
-            out.push((d.driven, n));
+            let released = self.end_drive(&d.driven, &reason)?;
+            out.push((d.driven, released));
         }
         tx.commit()?;
         Ok(out)
     }
 
     /// The human ends `driven`'s drive, whoever drives it. Returns how many pending
-    /// prompts were escalated.
+    /// prompts were escalated; its requests the app hasn't begun are refused.
     pub fn drive_end(&self, driven: &str) -> Result<usize> {
         let tx = self.drive_tx()?;
         if self.drive_get(driven)?.is_none() {
             return conflict(format!("@{driven} isn't driven"));
         }
-        let n = self.escalate_pending(driven, "system", "released by you")?;
-        tx.execute("DELETE FROM drives WHERE driven = ?1", params![driven])?;
+        let n = self.end_drive(driven, "released by you")?.escalated_prompts;
         tx.commit()?;
         Ok(n)
     }
@@ -1263,17 +1293,8 @@ impl LocalStore {
     /// the human's confirm window short). `running` requests are never expired by
     /// age. Returns the total.
     pub fn drive_requests_expire(&self, max_age_secs: i64) -> Result<usize> {
-        let age = format!("-{max_age_secs} seconds");
+        let a = self.drive_requests_expire_pending(max_age_secs)?;
         let confirm_age = format!("-{DRIVE_CONFIRM_MAX_AGE_SECS} seconds");
-        let a = self.conn.execute(
-            "UPDATE drive_requests \
-             SET status = 'refused', resolved_at = datetime('now'), \
-                 reason = 'expired after ' || ?2 || 's: ' || \
-                   CASE WHEN wait_reason = '' THEN 'the app never examined it' \
-                        ELSE wait_reason END \
-             WHERE status = 'pending' AND created_at < datetime('now', ?1)",
-            params![age, max_age_secs],
-        )?;
         let b = self.conn.execute(
             "UPDATE drive_requests \
              SET status = 'refused', resolved_at = datetime('now'), \
@@ -1283,6 +1304,26 @@ impl LocalStore {
             params![confirm_age],
         )?;
         Ok(a + b)
+    }
+
+    /// Refuse `pending` requests older than `max_age_secs`, each with why the app left
+    /// it waiting (or that it never examined it); confirms and begun requests are left
+    /// alone. Returns how many.
+    pub fn drive_requests_expire_pending(&self, max_age_secs: i64) -> Result<usize> {
+        if !self.drive_tables_exist()? {
+            return Ok(0);
+        }
+        let age = format!("-{max_age_secs} seconds");
+        let n = self.conn.execute(
+            "UPDATE drive_requests \
+             SET status = 'refused', resolved_at = datetime('now'), \
+                 reason = 'expired after ' || ?2 || 's: ' || \
+                   CASE WHEN wait_reason = '' THEN 'the app never examined it' \
+                        ELSE wait_reason END \
+             WHERE status = 'pending' AND created_at < datetime('now', ?1)",
+            params![age, max_age_secs],
+        )?;
+        Ok(n)
     }
 
     // ---- Session replies, polling, purge ----

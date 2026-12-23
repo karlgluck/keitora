@@ -6,8 +6,9 @@ use std::sync::{Arc, Barrier};
 use rusqlite::params;
 
 use crate::drive::{
-    NewDrivePrompt, PromptDecision, DRIVE_CONFIRM_MAX_AGE_SECS, DRIVE_PERMISSION_INPUT_MAX,
-    DRIVE_QUESTION_INPUT_MAX, DRIVE_RETENTION_SECS, DRIVE_SUMMARY_MAX, SESSION_REPLY_MAX,
+    DriveReleased, NewDrivePrompt, PromptDecision, DRIVE_CONFIRM_MAX_AGE_SECS,
+    DRIVE_PERMISSION_INPUT_MAX, DRIVE_QUESTION_INPUT_MAX, DRIVE_RETENTION_SECS, DRIVE_SUMMARY_MAX,
+    SESSION_REPLY_MAX,
 };
 use crate::local_store::LocalStore;
 use crate::test_env::TempDb;
@@ -227,6 +228,116 @@ fn drive_bind_force_steals_and_escalates() {
     );
 }
 
+/// Ending a drive, by release, release-all, the human or a forced take-over, refuses the
+/// driven worktree's requests the app hasn't begun, saying why; a begun one is left to
+/// finish, and another worktree's is untouched.
+#[test]
+fn ending_a_drive_withdraws_its_requests_not_yet_begun() {
+    let db = TempDb::new();
+    let ls = db.open();
+    let add = |driver: &str, driven: &str| {
+        ls.drive_request_add("send", driven, driver, &send("go"), false)
+            .unwrap()
+            .id
+    };
+    let status = |id| {
+        let r = ls.drive_request_get(id).unwrap().unwrap();
+        (r.status, r.reason)
+    };
+
+    ls.drive_bind("alpha", "bravo", None, false).unwrap();
+    ls.drive_bind("alpha", "charlie", None, false).unwrap();
+    let pending = add("alpha", "bravo");
+    let begun = add("alpha", "bravo");
+    assert!(ls.drive_request_begin(begun).unwrap());
+    let other = add("alpha", "charlie");
+    assert_eq!(
+        ls.drive_release("alpha", "bravo").unwrap(),
+        DriveReleased {
+            escalated_prompts: 0,
+            withdrawn_requests: 1
+        }
+    );
+    assert_eq!(
+        status(pending),
+        (
+            "refused".into(),
+            "the drive of @bravo was released by @alpha before Keitora applied it".into()
+        )
+    );
+    assert_eq!(status(begun).0, "running");
+    assert_eq!(status(other).0, "pending");
+
+    let all = ls.drive_release_all("alpha").unwrap();
+    assert_eq!(all[0].1.withdrawn_requests, 1);
+    assert_eq!(status(other).0, "refused");
+
+    ls.drive_bind("alpha", "bravo", None, false).unwrap();
+    let ended = add("alpha", "bravo");
+    ls.drive_end("bravo").unwrap();
+    assert_eq!(
+        status(ended).1,
+        "the drive of @bravo was released by you before Keitora applied it"
+    );
+
+    ls.drive_bind("alpha", "bravo", None, false).unwrap();
+    let taken = add("alpha", "bravo");
+    let b = ls.drive_bind("delta", "bravo", None, true).unwrap();
+    assert_eq!(b.withdrawn_requests, 1);
+    assert_eq!(
+        status(taken).1,
+        "the drive of @bravo was taken over by @delta before Keitora applied it"
+    );
+}
+
+/// Expiring only pending rows leaves a swap's confirm and a begun row alone.
+#[test]
+fn expiring_pending_rows_leaves_confirms_and_begun_rows() {
+    let db = TempDb::new();
+    let ls = db.open();
+    ls.drive_bind("alpha", "bravo", None, false).unwrap();
+    let waited = ls
+        .drive_request_add("send", "bravo", "alpha", &send("go"), true)
+        .unwrap();
+    ls.drive_request_note_wait(waited.id, "waiting for @bravo to be idle (busy)")
+        .unwrap();
+    let unseen = ls
+        .drive_request_add("send", "bravo", "alpha", &send("go"), false)
+        .unwrap();
+    let begun = ls
+        .drive_request_add("read", "bravo", "alpha", &serde_json::json!({}), false)
+        .unwrap();
+    ls.drive_request_begin(begun.id).unwrap();
+    let confirm = ls
+        .drive_request_add(
+            "swap",
+            "bravo",
+            "alpha",
+            &serde_json::json!({"to": "codex"}),
+            false,
+        )
+        .unwrap();
+    ls.drive_request_begin(confirm.id).unwrap();
+    ls.drive_request_await_confirm(confirm.id).unwrap();
+    assert_eq!(ls.drive_requests_expire_pending(600).unwrap(), 0);
+    for id in [waited.id, unseen.id, begun.id, confirm.id] {
+        backdate_request(&ls, id, 601);
+    }
+    backdate_confirm(&ls, confirm.id, DRIVE_CONFIRM_MAX_AGE_SECS + 1);
+    assert_eq!(ls.drive_requests_expire_pending(600).unwrap(), 2);
+    let row = |id| ls.drive_request_get(id).unwrap().unwrap();
+    assert_eq!(
+        row(waited.id).reason,
+        "expired after 600s: waiting for @bravo to be idle (busy)"
+    );
+    assert_eq!(
+        row(unseen.id).reason,
+        "expired after 600s: the app never examined it"
+    );
+    assert_eq!(row(begun.id).status, "running");
+    assert_eq!(row(confirm.id).status, "pending_confirm");
+}
+
 #[test]
 fn drive_bind_same_driver_is_idempotent_and_keeps_state() {
     let db = TempDb::new();
@@ -297,7 +408,13 @@ fn drive_release_requires_matching_driver_and_escalates_prompts() {
     assert!(ls.drive_get("bravo").unwrap().is_some());
     assert_eq!(status_of(&ls, id).0, "pending");
 
-    assert_eq!(ls.drive_release("alpha", "bravo").unwrap(), 1);
+    assert_eq!(
+        ls.drive_release("alpha", "bravo").unwrap(),
+        DriveReleased {
+            escalated_prompts: 1,
+            withdrawn_requests: 0
+        }
+    );
     assert!(ls.drive_get("bravo").unwrap().is_none());
     assert_eq!(
         status_of(&ls, id),
@@ -325,9 +442,16 @@ fn drive_release_all_returns_each_worktree_and_empty_is_ok() {
         .unwrap();
     ls.drive_prompt_insert(&new_prompt("charlie", "question"))
         .unwrap();
+    let released = |escalated_prompts| DriveReleased {
+        escalated_prompts,
+        withdrawn_requests: 0,
+    };
     assert_eq!(
         ls.drive_release_all("alpha").unwrap(),
-        vec![("bravo".to_string(), 0), ("charlie".to_string(), 2)]
+        vec![
+            ("bravo".to_string(), released(0)),
+            ("charlie".to_string(), released(2))
+        ]
     );
     let left = ls.drives_list().unwrap();
     assert_eq!(left.len(), 1);

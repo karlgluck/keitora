@@ -2575,15 +2575,21 @@ mod real_projects {
         assert!(claims.trim().is_empty(), "{claims:?}");
     }
 
+    /// A queued send to a bare shell waits noted and unclaimed; a direct one is refused at
+    /// once, so its driver isn't left waiting on a send that can't land.
     #[test]
     fn a_bare_shell_s_row_waits_noted_and_unclaimed() {
         let (r, _status) = drive_rig();
         r.shell(MAIN, SessionState::Idle);
         install_hooks(&r);
-        let id = file(&r, "send", serde_json::json!({ "text": "go" }));
+        let id = file_queued(&r, "go");
         let row = served(&r, id, true);
         assert_eq!(row.status, "pending");
         assert!(row.wait_reason.contains("an agent in @proj"), "{row:?}");
+        let direct = file(&r, "send", serde_json::json!({ "text": "go" }));
+        let row = served(&r, direct, false);
+        assert_eq!(row.status, "refused");
+        assert!(row.reason.contains("no agent runs in @proj"), "{row:?}");
         assert!(r.host.prompts().is_empty());
         assert!(r.typed().is_empty());
     }
@@ -2787,9 +2793,13 @@ mod real_projects {
         let (r, _status) = drive_rig();
         r.shell(MAIN, SessionState::Idle);
         r.runs(CLAUDE);
-        let id = file(&r, "send", serde_json::json!({ "text": "go" }));
+        let id = file_queued(&r, "go");
         let row = served(&r, id, true);
         assert!(row.wait_reason.contains("hooks"), "{row:?}");
+        let direct = file(&r, "send", serde_json::json!({ "text": "go" }));
+        let row = served(&r, direct, false);
+        assert_eq!(row.status, "refused");
+        assert!(row.reason.contains("hooks"), "{row:?}");
         assert!(r.host.prompts().is_empty());
     }
 

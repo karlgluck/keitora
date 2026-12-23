@@ -3,16 +3,16 @@
 //! other Keitora app holds their `status.db`
 //! ([`crate::real::Home::live_requests_open`], read again before each row).
 //!
-//! - A row is the app's only when it is fresh (filed within the drive age) and for a
-//!   worktree the app runs a shell in. Every other row is left exactly as it is, for the
-//!   user's Keitora: not noted, not claimed, never expired or swept.
-//! - Of the app's rows: a `reset` or `wake` is refused (the app never starts or
-//!   restarts the user's agent), as is a waking `send` to a shell with no agent, and a
-//!   `swap` without the live flows (the transfer it confirms runs only with them); any
-//!   other row for a shell with no agent, or a `send` into a worktree without Keitora's
-//!   hooks (a `wait` would never see its turn end), waits with why; the rest are served,
-//!   whichever agent (Claude, Codex or Antigravity) runs there. A swap is served by
-//!   [`super::drive_swap`]: the app confirms it and runs its live transfer.
+//! - A row older than the drive age is expired by the pass (refused with why it waited),
+//!   so a stuck row never lingers `pending`; the rest are judged.
+//! - A `reset` or `wake` without the live flows is refused (the app can't start the user's
+//!   agent then), as is a waking `send` to a shell with no agent, and a `swap` without the
+//!   live flows (the transfer it confirms runs only with them). A row for a worktree the
+//!   app runs no shell in, or for a shell with no agent, or a `send` into a worktree
+//!   without Keitora's hooks (a `wait` would never see its turn end), waits with why, but
+//!   a direct (unqueued) `send` is refused for it at once, as one to a busy lane is. The
+//!   rest are served, whichever agent (Claude, Codex or Antigravity) runs there. A swap is
+//!   served by [`super::drive_swap`]: the app confirms it and runs its live transfer.
 //! - Each id is recorded in the app's data folder before it is claimed and cleared once
 //!   it is resolved, so a later run refuses only its own leftovers, never another app's.
 
@@ -42,7 +42,7 @@ pub(crate) const APP_RUNNING_SWAP: &str = "your Keitora app is running: swap the
 /// What a pass does with a pending row on real projects.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(crate) enum Live {
-    /// Not the app's: untouched.
+    /// Past the drive age: not judged, left to the pass's expiry.
     Leave,
     /// The app's, not now: noted with why, never claimed.
     Wait(String),
@@ -69,7 +69,8 @@ pub(crate) struct Facts {
 
 /// Pure: what a pass does with the row `req` (its kind and payload) given `facts`.
 pub(crate) fn judge(req: &DriveRequest, facts: Facts) -> Live {
-    if !facts.fresh || !facts.own {
+    // An old row is expired by the pass, with the reason it waited.
+    if !facts.fresh {
         return Live::Leave;
     }
     let wt = &req.worktree;
@@ -79,25 +80,46 @@ pub(crate) fn judge(req: &DriveRequest, facts: Facts) -> Live {
         Err(e) => return Live::Refuse(e),
     };
     match &parsed {
-        // A reset or wake starts the agent itself: it needs the live flows, never an agent
-        // already there.
+        // A reset or wake starts the agent itself: it needs the live flows.
         Parsed::Restart { .. } if !facts.flows => return Live::Refuse(NO_AGENT_LAUNCH.into()),
-        Parsed::Restart { .. } => return Live::Take,
         Parsed::Swap { .. } if !facts.flows => {
             return Live::Refuse(crate::flows::drive::NO_SWAP.into())
         }
+        _ => {}
+    }
+    // A direct send is refused where the lane isn't ready for it, as a busy lane's is: its
+    // driver fails loudly now rather than waiting out the request's age. A queued send, and
+    // any other row, waits with why.
+    let direct_send = matches!(parsed, Parsed::Send { .. }) && !req.queue;
+    let not_ready = |wait: String, refuse: String| match direct_send {
+        true => Live::Refuse(refuse),
+        false => Live::Wait(wait),
+    };
+    if !facts.own {
+        return not_ready(
+            format!("waiting for Keitora to open @{wt}'s {OWN_SHELL}"),
+            format!("Keitora has no {OWN_SHELL} open in @{wt}"),
+        );
+    }
+    match &parsed {
+        // Never an agent already there.
+        Parsed::Restart { .. } => return Live::Take,
         Parsed::Send { wake: true, .. } if !facts.agent => {
             return Live::Refuse(NO_AGENT_TO_WAKE.into())
         }
         _ => {}
     }
     if !facts.agent {
-        return Live::Wait(format!("waiting for an agent in @{wt}'s {OWN_SHELL}"));
+        return not_ready(
+            format!("waiting for an agent in @{wt}'s {OWN_SHELL}"),
+            format!("no agent runs in @{wt}'s {OWN_SHELL}"),
+        );
     }
     if matches!(parsed, Parsed::Send { .. }) && !facts.hooks {
-        return Live::Wait(format!(
+        let why = format!(
             "Keitora's hooks aren't installed in @{wt}, so a wait couldn't see the turn end"
-        ));
+        );
+        return not_ready(why.clone(), why);
     }
     Live::Take
 }
@@ -117,7 +139,7 @@ pub(crate) fn decision(
         now,
         keitora_tasks::DRIVE_REQUEST_MAX_AGE_SECS,
     );
-    // An old row is the user's Keitora's: nothing more is looked up for it.
+    // An old row is only expired: nothing more is looked up for it.
     if !fresh {
         return Live::Leave;
     }
@@ -328,8 +350,17 @@ mod tests {
         flows: true,
     };
 
+    /// A send to `alpha` filed with `--queue`.
+    fn queued(payload: serde_json::Value) -> DriveRequest {
+        DriveRequest {
+            queue: true,
+            ..req("send", payload)
+        }
+    }
+
+    /// Only an old row is left alone (the pass expires it), whatever else holds.
     #[test]
-    fn only_a_fresh_row_for_the_app_s_own_shell_is_touched() {
+    fn only_an_old_row_is_left_for_expiry() {
         let send = req("send", serde_json::json!({ "text": "go" }));
         assert_eq!(judge(&send, ALL), Live::Take);
         for facts in [
@@ -337,7 +368,6 @@ mod tests {
                 fresh: false,
                 ..ALL
             },
-            Facts { own: false, ..ALL },
             Facts {
                 fresh: false,
                 own: false,
@@ -348,6 +378,39 @@ mod tests {
         ] {
             assert_eq!(judge(&send, facts), Live::Leave, "{facts:?}");
         }
+    }
+
+    /// A row for a worktree the app runs no shell in is noted, never left unexamined: a
+    /// queued send or a read waits with why, a direct send is refused at once.
+    #[test]
+    fn a_row_for_a_worktree_with_no_shell_says_why() {
+        let theirs = Facts { own: false, ..ALL };
+        let direct = req("send", serde_json::json!({ "text": "go" }));
+        assert_eq!(
+            judge(&direct, theirs),
+            Live::Refuse("Keitora has no shell open in @alpha".into())
+        );
+        let waiting = Live::Wait("waiting for Keitora to open @alpha's shell".into());
+        assert_eq!(
+            judge(&queued(serde_json::json!({ "text": "go" })), theirs),
+            waiting
+        );
+        let read = req("read", serde_json::json!({ "lines": 10 }));
+        assert_eq!(judge(&read, theirs), waiting);
+        // What can never be served is still refused at once, shell or not.
+        let never = Facts {
+            own: false,
+            flows: false,
+            ..ALL
+        };
+        assert_eq!(
+            judge(&req("swap", serde_json::json!({ "to": "codex" })), never),
+            Live::Refuse(crate::flows::drive::NO_SWAP.into())
+        );
+        assert_eq!(
+            judge(&req("reset", serde_json::json!({})), never),
+            Live::Refuse(NO_AGENT_LAUNCH.into())
+        );
     }
 
     /// A reset or wake is taken with the permission to launch agents (agent or not: a wake
@@ -390,8 +453,14 @@ mod tests {
             Live::Take,
             "awake already: a plain send"
         );
-        let send = req("send", serde_json::json!({ "text": "go" }));
+        let send = queued(serde_json::json!({ "text": "go" }));
         assert!(matches!(judge(&send, bare), Live::Wait(w) if w.contains("an agent in @alpha")));
+        let direct = req("send", serde_json::json!({ "text": "go" }));
+        assert_eq!(
+            judge(&direct, bare),
+            Live::Refuse("no agent runs in @alpha's shell".into()),
+            "a direct send fails loudly, as one to an offline lane does"
+        );
         let read = req("read", serde_json::json!({ "lines": 10 }));
         assert!(
             matches!(judge(&read, bare), Live::Wait(_)),
@@ -447,21 +516,25 @@ mod tests {
             ..ALL
         };
         assert_eq!(judge(&swap, no_hooks), Live::Take, "no turn to wait for");
-        // Still nothing for a row that isn't the app's.
+        // A worktree the app runs no shell in waits for one.
         let theirs = Facts { own: false, ..ALL };
-        assert_eq!(judge(&swap, theirs), Live::Leave);
+        assert!(matches!(judge(&swap, theirs), Live::Wait(_)));
         // The live flows admit a relaunch too.
         assert_eq!(judge(&req("reset", serde_json::json!({})), ALL), Live::Take);
     }
 
+    /// Without the hooks a queued send waits, a direct one is refused with the same why,
+    /// and a read (which waits for no turn) is served.
     #[test]
-    fn a_send_without_the_hooks_waits_but_a_read_is_served() {
+    fn a_send_without_the_hooks_is_held_back_but_a_read_is_served() {
         let no_hooks = Facts {
             hooks: false,
             ..ALL
         };
-        let send = req("send", serde_json::json!({ "text": "go" }));
+        let send = queued(serde_json::json!({ "text": "go" }));
         assert!(matches!(judge(&send, no_hooks), Live::Wait(w) if w.contains("hooks")));
+        let direct = req("send", serde_json::json!({ "text": "go" }));
+        assert!(matches!(judge(&direct, no_hooks), Live::Refuse(w) if w.contains("hooks")));
         let read = req("read", serde_json::json!({ "lines": 10 }));
         assert_eq!(judge(&read, no_hooks), Live::Take);
     }
@@ -532,7 +605,7 @@ mod tests {
             hooks: false,
             ..ALL
         };
-        assert!(matches!(judge(&send, no_hooks), Live::Wait(w) if w.contains("hooks")));
+        assert!(matches!(judge(&send, no_hooks), Live::Refuse(w) if w.contains("hooks")));
     }
 
     #[test]

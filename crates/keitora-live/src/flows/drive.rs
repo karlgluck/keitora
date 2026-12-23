@@ -18,7 +18,7 @@ use keitora_core::drive::request::{parse_request, resolve_row, tail_cap, Outcome
 use keitora_core::drive::{self as core_drive, drive_views};
 use keitora_surfaces::BackendError;
 use keitora_surfaces::DriveView;
-use keitora_tasks::{DriveRequest, LocalStore, DRIVE_READ_RESULT_MAX};
+use keitora_tasks::{DriveRequest, LocalStore, DRIVE_READ_RESULT_MAX, DRIVE_REQUEST_MAX_AGE_SECS};
 
 use crate::real::{map_rows, open_task_db, State};
 
@@ -157,17 +157,26 @@ fn serve_live_project(state: &State, name: &str) -> Result<(), BackendError> {
                 let d = live::decision(state, name, project.as_ref(), &r, now);
                 (r, d)
             })
-            .filter(|(_, d)| *d != Live::Leave)
             .collect(),
         None => return Ok(()),
     };
+    // A row past the drive age is expired, never left pending: no later pass would take
+    // it, and its driver's `wait` and the health checks would read it forever.
+    let (stale, rows): (Vec<_>, Vec<_>) = rows.into_iter().partition(|(_, d)| *d == Live::Leave);
     let leftovers = state.drive_rt.needs_sweep(&db) && claims.has(&db);
-    if rows.is_empty() && !leftovers {
+    if rows.is_empty() && stale.is_empty() && !leftovers {
         return Ok(());
     }
     let local = live::open_store(&db)?;
     if state.drive_rt.first_sweep(&db) {
         claims.sweep(&db, &local);
+    }
+    if !stale.is_empty() && state.home().live_requests_open() {
+        match local.drive_requests_expire_pending(DRIVE_REQUEST_MAX_AGE_SECS) {
+            Ok(0) => {}
+            Ok(n) => log::info!("drive requests: {n} expired in {name}"),
+            Err(e) => eprintln!("keitora-app: couldn't expire the drive requests of {name}: {e}"),
+        }
     }
     for (req, d) in rows {
         if !state.is_live() {
