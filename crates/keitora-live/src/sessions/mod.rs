@@ -1448,6 +1448,10 @@ impl Sessions {
             .launch_held(s, t, wt, plan, flag, &mut hold)
             .map_err(|f| self.stop_or(Some(&hold), f));
         let took = launched.is_ok() && !hold.resume();
+        // Before the release tells the pane source, so an open waiting on the lane names it.
+        if let Err(LaunchFail::Error(e)) = &launched {
+            self.map.fail(&t.key, wt, e.message());
+        }
         // Settled by its commit, or released here.
         drop(hold);
         if took {

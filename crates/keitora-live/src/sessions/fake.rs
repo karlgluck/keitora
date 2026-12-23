@@ -1121,7 +1121,7 @@ mod tests {
     fn a_refused_create_makes_no_pane_until_cleared() {
         let (_tmp, host, _projects, cwd) = rig();
         host.clear();
-        let refusal = HostError::Refused("the live herdr already has a pane there (p1)".into());
+        let refusal = HostError::Refused("the old desktop app's herdr still has a session there (p1): end it there, or stop that server, first".into());
         *lock(&host.refuse_create) = Some(refusal.clone());
         assert_eq!(host.create(&cwd, &[], None), Err(refusal.clone()));
         assert_eq!(host.create(&cwd, &[], None), Err(refusal));

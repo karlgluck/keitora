@@ -429,6 +429,27 @@ fn hook_state(sb: &TestHome) -> Option<String> {
         .map(|r| r.state)
 }
 
+/// A launch the server refuses leaves its reason on the lane for the pane to show, until a
+/// launch binds a pane there.
+#[test]
+fn a_refused_launch_leaves_its_reason_on_the_lane() {
+    let (_tmp, sb) = test_home();
+    let host = Arc::new(FakeHost::default());
+    let b = backend(&sb, &host);
+    let why = "the old app's terminal server still runs a session here (pane p9)";
+    *keitora_core::locks::lock(&host.refuse_create) =
+        Some(crate::sessions::HostError::Refused(why.into()));
+    assert!(block_on(b.session_launch(P, W, false)).is_err());
+    let map = b.session_map().unwrap();
+    let failure = map.failure("proj", W).expect("the refusal is kept");
+    if cfg!(windows) {
+        assert!(failure.contains(why), "{failure}");
+    }
+    *keitora_core::locks::lock(&host.refuse_create) = None;
+    block_on(b.session_launch(P, W, false)).unwrap();
+    assert_eq!(map.failure("proj", W), None);
+}
+
 /// A relaunch creates the new pane first, then closes the old pane and resets the lane's
 /// hook row, then runs the agent: while the new pane is made the old one and its row are
 /// as they were, and a create the server refuses leaves both. Windows-only: a live agent's
@@ -3426,7 +3447,7 @@ mod live_agents {
     use super::*;
 
     /// The live gate's refusal of a lane another Keitora has a pane in.
-    const GATE: &str = "the live herdr already has a pane there (p1)";
+    const GATE: &str = "the old desktop app's herdr still has a session there (p1): end it there, or stop that server, first";
 
     /// The app on real projects over `sb`'s registry (never the user's), its server's
     /// data under `<tmp>\data`, its agents launched by `launcher`

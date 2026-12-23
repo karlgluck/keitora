@@ -60,6 +60,8 @@ struct MapInner {
     gens: HashMap<Key, u64>,
     /// The lanes whose launch is under way, and who launches each.
     pending: HashMap<Key, Holder>,
+    /// Why each lane's last launch or resume failed, until a pane binds there.
+    failures: HashMap<Key, String>,
     subscribers: Vec<UnboundedSender<Key>>,
 }
 
@@ -287,6 +289,7 @@ impl SessionMap {
         mark: LaunchMark,
     ) -> u64 {
         let mut inner = lock(&self.0);
+        inner.failures.remove(&k(key, wt));
         let gen = {
             let g = inner.gens.entry(k(key, wt)).or_insert(0);
             *g += 1;
@@ -323,6 +326,7 @@ impl SessionMap {
         mark: LaunchMark,
     ) {
         let mut inner = lock(&self.0);
+        inner.failures.remove(&k(key, wt));
         let g = inner.gens.entry(k(key, wt)).or_insert(0);
         *g = (*g).max(gen);
         inner.bindings.insert(
@@ -338,6 +342,19 @@ impl SessionMap {
             },
         );
         Self::tell(&mut inner, k(key, wt));
+    }
+
+    /// Record why `key`/`wt`'s launch or resume failed: an open of its pane names it, until a
+    /// pane binds there. Subscribers hear it.
+    pub(crate) fn fail(&self, key: &str, wt: &str, why: &str) {
+        let mut inner = lock(&self.0);
+        inner.failures.insert(k(key, wt), why.to_string());
+        Self::tell(&mut inner, k(key, wt));
+    }
+
+    /// Why `key`/`wt`'s last launch or resume failed, while no pane has bound there since.
+    pub fn failure(&self, key: &str, wt: &str) -> Option<String> {
+        lock(&self.0).failures.get(&k(key, wt)).cloned()
     }
 
     pub(crate) fn unbind(&self, key: &str, wt: &str) -> Option<Binding> {
@@ -375,6 +392,10 @@ impl BindingFeed for SessionMap {
         SessionMap::pending(self, key, worktree)
     }
 
+    fn failure(&self, key: &str, worktree: &str) -> Option<String> {
+        SessionMap::failure(self, key, worktree)
+    }
+
     fn changes(&self) -> BoxStream<'static, (String, String)> {
         self.subscribe().boxed()
     }
@@ -408,6 +429,28 @@ mod tests {
         fn set_pending(&self, key: &str, worktree: &str, pending: bool) {
             self.0.set_pending(key, worktree, pending);
         }
+    }
+
+    /// A lane's failure is told, read back, and gone once a pane binds there.
+    #[test]
+    fn a_failure_lasts_until_a_pane_binds() {
+        let map = SessionMap::default();
+        let mut heard = map.subscribe();
+        assert_eq!(map.failure("proj", "alpha"), None);
+        map.fail("proj", "alpha", "refused");
+        assert_eq!(map.failure("proj", "alpha").as_deref(), Some("refused"));
+        assert_eq!(
+            BindingFeed::failure(&map, "proj", "alpha").as_deref(),
+            Some("refused")
+        );
+        assert_eq!(map.failure("proj", "bravo"), None);
+        assert_eq!(heard.try_recv().unwrap(), k("proj", "alpha"));
+        let pane = HostPane {
+            pane_id: "p1".into(),
+            terminal_id: "t1".into(),
+        };
+        map.bind("proj", "alpha", pane, "proj".into(), "proj");
+        assert_eq!(map.failure("proj", "alpha"), None);
     }
 
     #[test]

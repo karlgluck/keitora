@@ -1882,7 +1882,7 @@ fn a_lane_under_a_live_pane_is_refused_with_the_gates_text_and_runs_nothing() {
     server.ensure().unwrap();
     fake.w().log.clear();
     let says = why(server.create(Path::new("/t/repos/proj"), &pane_vars(), None));
-    assert_eq!(says, "the live herdr already has a pane there (p7)");
+    assert_eq!(says, "the old desktop app's herdr still has a session there (p7): end it there, or stop that server, first");
     untouched(&fake);
 }
 

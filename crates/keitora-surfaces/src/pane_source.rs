@@ -61,6 +61,10 @@ pub trait BindingFeed: Send + Sync {
     fn binding(&self, key: &str, worktree: &str) -> Option<PaneBinding>;
     /// Whether a launch or restart of that session is under way.
     fn pending(&self, key: &str, worktree: &str) -> bool;
+    /// Why that session's last launch or resume failed, while none has started since.
+    fn failure(&self, _key: &str, _worktree: &str) -> Option<String> {
+        None
+    }
     /// Every change of a session (bound, unbound, pending or settled), as its
     /// `(key, worktree)`.
     fn changes(&self) -> BoxStream<'static, (String, String)>;
@@ -243,9 +247,11 @@ impl TerminalSource for PaneSource {
         }
         if floor.is_none() && !shared.feed.pending(&key, &wt) {
             shared.forget(lane, ticket);
-            return ready(Err(SourceError::Create(format!(
-                "no session runs in {wt}: launch it"
-            ))));
+            let why = match shared.feed.failure(&key, &wt) {
+                Some(why) => format!("{wt} didn't start: {why}"),
+                None => format!("no session runs in {wt}: launch it"),
+            };
+            return ready(Err(SourceError::Create(why)));
         }
         let (lane, timer, wait) = (lane.to_string(), Arc::clone(&self.timer), self.wait);
         Box::pin(async move {
@@ -257,7 +263,10 @@ impl TerminalSource for PaneSource {
                 }
                 // The launch or restart settled without a newer session.
                 if heard && !shared.feed.pending(&key, &wt) {
-                    let why = format!("no session started in {wt}");
+                    let why = match shared.feed.failure(&key, &wt) {
+                        Some(why) => format!("{wt} didn't start: {why}"),
+                        None => format!("no session started in {wt}"),
+                    };
                     return match floor {
                         Some(_) => shared.give_up(&lane, ticket, (&key, &wt), &why),
                         None => {
@@ -361,6 +370,7 @@ struct StaticInner {
     bindings: HashMap<(String, String), PaneBinding>,
     gens: HashMap<(String, String), u64>,
     pending: std::collections::HashSet<(String, String)>,
+    failures: HashMap<(String, String), String>,
     subscribers: Vec<futures::channel::mpsc::UnboundedSender<(String, String)>>,
 }
 
@@ -404,6 +414,17 @@ impl StaticFeed {
         gone
     }
 
+    /// Why that session's last launch failed (`None`: it didn't, or one started since).
+    pub fn set_failure(&self, key: &str, worktree: &str, why: Option<&str>) {
+        let k = (key.to_string(), worktree.to_string());
+        let mut inner = lock(&self.inner);
+        match why {
+            Some(why) => inner.failures.insert(k.clone(), why.to_string()),
+            None => inner.failures.remove(&k),
+        };
+        inner.tell(k);
+    }
+
     /// A launch of that session is (or is no longer) under way.
     pub fn set_pending(&self, key: &str, worktree: &str, pending: bool) {
         let k = (key.to_string(), worktree.to_string());
@@ -429,6 +450,13 @@ impl BindingFeed for StaticFeed {
         lock(&self.inner)
             .pending
             .contains(&(key.to_string(), worktree.to_string()))
+    }
+
+    fn failure(&self, key: &str, worktree: &str) -> Option<String> {
+        lock(&self.inner)
+            .failures
+            .get(&(key.to_string(), worktree.to_string()))
+            .cloned()
     }
 
     fn changes(&self) -> BoxStream<'static, (String, String)> {

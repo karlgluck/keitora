@@ -2085,7 +2085,7 @@ fn a_lane_under_a_live_pane_is_refused_with_the_gate_s_text_and_runs_nothing() {
         let Err(ServerError::Refused(m)) = r else {
             panic!("{cwd}: {r:?}");
         };
-        assert_eq!(m, "the live herdr already has a pane there (p1)", "{cwd}");
+        assert_eq!(m, "the old desktop app's herdr still has a session there (p1): end it there, or stop that server, first", "{cwd}");
         assert_eq!(creates(&fake), 0, "{cwd}");
         assert!(server.last_exclusive().is_none(), "{cwd}");
     }

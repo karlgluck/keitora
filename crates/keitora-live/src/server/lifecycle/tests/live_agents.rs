@@ -853,7 +853,7 @@ fn a_live_run_is_refused_when_the_gate_no_longer_clears_the_lane() {
     let Err(ServerError::Refused(m)) = r.server.run_agent(&pane.pane_id, &exe, &[]) else {
         panic!("not refused");
     };
-    assert_eq!(m, "the live herdr already has a pane there (p9)");
+    assert_eq!(m, "the old desktop app's herdr still has a session there (p9): end it there, or stop that server, first");
     assert!(r.runs().is_empty(), "nothing typed");
 }
 

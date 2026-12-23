@@ -324,7 +324,7 @@ fn an_agent_is_not_typed_once_the_gate_no_longer_clears_the_lane() {
     r.live.is_busy.store(true, Ordering::SeqCst);
     assert_eq!(
         why(r.server.run_agent(&pane.pane_id, &exe, &[])),
-        "the live herdr already has a pane there (p9)"
+        "the old desktop app's herdr still has a session there (p9): end it there, or stop that server, first"
     );
     r.typed_nothing();
     assert!(r.create(&exe).is_err());

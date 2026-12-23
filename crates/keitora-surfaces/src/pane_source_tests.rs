@@ -95,6 +95,31 @@ fn with_no_session_and_none_coming_the_open_fails_at_once() {
     ));
 }
 
+/// A lane whose last launch failed names why, instead of asking for a launch.
+#[test]
+fn with_no_session_the_open_names_why_the_last_launch_failed() {
+    let (feed, src, _timer) = source();
+    let why = "the old app's terminal server still runs a session here (pane p1)";
+    feed.set_failure("proj", "alpha", Some(why));
+    let err = block_on(src.open(LANE, SIZE)).unwrap_err().to_string();
+    assert!(err.contains(&format!("alpha didn't start: {why}")), "{err}");
+    assert!(!err.contains("launch it"), "{err}");
+    assert!(src.lanes().is_empty());
+}
+
+/// A launch that settles having failed: the waiting open names the failure.
+#[test]
+fn a_launch_that_settles_failed_names_its_failure() {
+    let (feed, src, timer) = source();
+    feed.set_pending("proj", "alpha", true);
+    let open = spawn_open(src.open(LANE, SIZE));
+    waiting(&timer);
+    feed.set_failure("proj", "alpha", Some("refused"));
+    feed.set_pending("proj", "alpha", false);
+    let err = open.join().unwrap().unwrap_err().to_string();
+    assert!(err.contains("alpha didn't start: refused"), "{err}");
+}
+
 #[test]
 fn a_pending_launch_is_awaited() {
     let (feed, src, timer) = source();
