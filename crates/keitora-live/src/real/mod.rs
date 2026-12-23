@@ -235,7 +235,9 @@ impl Home {
         let dirs = LiveDirs::from_settings(homes, &host);
         let mut home = Home::on_dirs(homes.registry(), dirs, &homes.data_dir, host)?;
         home.scan_processes = homes.scan_processes;
-        home.tools.herdr_bin = homes.herdr.bin.clone();
+        // The deps settings judge a stock herdr; the app's own build is `server_bin`.
+        home.tools.herdr_bin =
+            crate::settings::stock_herdr(homes.herdr.stock_bin.clone(), settings.spawn_env.pairs());
         home.tools.server_bin = keitora_core::herdr_bundle::bundled_or_pinned(
             homes.herdr.bin.clone(),
             std::env::current_exe().ok().as_deref(),

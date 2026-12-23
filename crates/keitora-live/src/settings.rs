@@ -80,7 +80,8 @@ pub(crate) struct Tools {
     pub(crate) codex_home: Option<PathBuf>,
     /// The Keitora home a dependency install downloads into; `None`: no dependency service.
     pub(crate) keitora_home: Option<PathBuf>,
-    /// The herdr the Run settings name, used when the registry pins none.
+    /// The user's stock herdr (named by `KEITORA_HERDR_BIN`, else found: [`stock_herdr`]),
+    /// used when the registry pins none.
     pub(crate) herdr_bin: Option<PathBuf>,
     /// The keitora-herdr build the app's own terminal server runs (the one bundled beside
     /// the app, or `--herdr-bin`'s): with it there, herdr is never missing.
@@ -399,6 +400,20 @@ fn http_fetch(url: &str) -> Option<String> {
 }
 
 // ── Dependencies ─────────────────────────────────────────────────────────────
+
+/// The user's own stock herdr, as the deps settings show it when no herdr is pinned:
+/// `KEITORA_HERDR_BIN` as the Run settings read it (`stock_bin`), else what the live gate's
+/// discovery finds over `vars` (`KEITORA_HERDR_BIN`, `herdr` on `PATH`, the newest standalone
+/// release). Never the app's bundled keitora-herdr, which the stock floor would call too old.
+pub(crate) fn stock_herdr(
+    stock_bin: Option<PathBuf>,
+    vars: &[(std::ffi::OsString, std::ffi::OsString)],
+) -> Option<PathBuf> {
+    use crate::server::herdr::{discover_exe, DiscoveryInputs};
+    stock_bin
+        .filter(|p| p.is_file())
+        .or_else(|| discover_exe(&DiscoveryInputs::from_process(vars)))
+}
 
 /// The pin in the home's registry, and herdr found as the pin (any path) or as the herdr
 /// the Run settings name.
@@ -1044,6 +1059,31 @@ mod tests {
     }
 
     use super::*;
+
+    /// With nothing named or on PATH, the newest standalone release under the profile is
+    /// found; a named stock herdr comes first.
+    #[test]
+    fn the_stock_herdr_is_found_in_the_standalone_releases() {
+        let tmp = tempfile::tempdir().unwrap();
+        let profile = tmp.path().join("u");
+        let releases = keitora_core::deps::releases::herdr_releases_dir_with_home(&profile);
+        let name = if cfg!(windows) { "herdr.exe" } else { "herdr" };
+        let release = releases.join("0.9.5-x86_64-pc-windows-msvc");
+        std::fs::create_dir_all(&release).unwrap();
+        std::fs::write(release.join(name), "").unwrap();
+        let var = if cfg!(windows) { "USERPROFILE" } else { "HOME" };
+        let vars = [
+            (var.into(), profile.clone().into_os_string()),
+            ("PATH".into(), tmp.path().join("empty").into_os_string()),
+        ];
+        assert_eq!(stock_herdr(None, &vars), Some(release.join(name)));
+        let named = tmp.path().join(name);
+        std::fs::write(&named, "").unwrap();
+        assert_eq!(stock_herdr(Some(named.clone()), &vars), Some(named));
+        let gone = tmp.path().join("gone").join(name);
+        assert_eq!(stock_herdr(Some(gone), &vars), Some(release.join(name)));
+        assert_eq!(stock_herdr(None, &[]), None);
+    }
 
     /// The app's own server build beside it is herdr enough: no "not installed" card while
     /// no stock herdr is pinned or found.
