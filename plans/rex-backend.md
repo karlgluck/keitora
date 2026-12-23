@@ -81,7 +81,7 @@ terminal_id }`, `agents()` returning `herdr_agents::AgentInfo`, `rules()` return
    setting; a "is rex present and reachable" check replacing the herdr dependency rows.
 4. **Status from rex.** Hooks report with OSC 7501 (the reporting half is additive and comes
    first); then lane state is fed from `program_status` events instead of the 2.5 s poll.
-5. **Recovery on rex.** Waits on the deferred resume decision.
+5. **Recovery on rex.** Keitora's recovery machine re-pointed at rex, with rex's own resume off.
 6. **Delete herdr.** Everything the inventory marks "retire with herdr".
 7. **Remote hosts.** A design of its own: see "What rex does not solve".
 
@@ -113,12 +113,11 @@ Rough total: 45,000 to 55,000 lines of about 419,000.
 banners and pane states. Today Keitora turns herdr's own restore off and resumes conversations
 itself, with backoff, a crash-loop breaker, a memory headroom gate and staggered resume. rex
 restores sessions and re-runs programs from its resume records.
-- **Deferred (user):** who resumes is decided later; the leaning is that Keitora keeps doing it.
-  Until then rex's own resume must stay off for Keitora's sessions, as herdr's is today, so that
-  only one of the two resumes a conversation. If Keitora keeps it, the recovery machine stays and
-  is re-pointed at rex; what goes is only the herdr-specific server restart.
-- Depends on: whether rex's `claude` trust rule resumes the right conversation, and what it does
-  for Codex and Antigravity. **Not verified.**
+- **Decision (user): Keitora resumes.** rex's own resume stays off for Keitora's sessions, as
+  herdr's is today, so that only one of the two resumes a conversation. The recovery machine stays
+  and is re-pointed at rex; what goes is only the herdr-specific server restart.
+- Open: how to keep rex from resuming a program itself (its `claude` trust rule applies without
+  any report from the program). **Not verified.**
 
 **B2. The status engine.** `keitora-core/src/status/` (4,800), `keitora-live/src/flows/turns.rs`,
 `keitora-tasks/src/status_store.rs` (1,400). There are two state pipelines today: the rail reads
@@ -206,17 +205,15 @@ execution through rex. That is stage 7 and wants its own proposal.
   requests for rex's authors.
 - **Trust model.** rex trusts a caller by how it connects; fuller authentication is planned by its
   authors. Never use an anonymous listener.
-- **Two resumers.** Until B1 is decided, running both backends' resume logic against one lane
-  would start a conversation twice.
+- **Two resumers.** If rex's own resume is not switched off for Keitora's sessions, a conversation
+  would be started twice.
 
 ## Decisions and open questions
 
 Decided by the user:
 1. Drive is dropped (B3). Removal is its own change off `main`.
 2. Lane status comes from Keitora's hooks reporting to rex (B2).
-
-Deferred:
-3. Who resumes sessions after a restart (B1). Leaning: Keitora.
+3. Keitora resumes sessions after a restart; rex's own resume stays off (B1).
 
 Open:
 4. Which seam leaks to fix first. (Blocks stage 2.)
