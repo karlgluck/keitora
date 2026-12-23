@@ -5,10 +5,12 @@
 //! path, which an agent reads as "no decision" and answers by showing its own dialog.
 //!
 //! For Codex this hook is also where a lane is recorded as waiting on a permission
-//! prompt, so that is kept. Claude records waiting from another hook, so its gate
+//! prompt, so that is kept, with its report to a rex terminal. Claude records waiting from another hook, so its gate
 //! records nothing. The hook's payload is never read.
 
 use keitora_tasks::{current_worktree, resolve, Config, LocalStore, PathRoots};
+
+use crate::program_status::{self, Agent, Kind, State};
 
 /// What a gate call does besides exiting.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -52,8 +54,18 @@ fn gate(roots: &PathRoots, provider: Option<&str>) {
                         .map_err(|e| format!("gate: store open failed: {e}"))
                 })
                 .and_then(|local| {
-                    record_waiting(&local, &current_worktree())
-                        .map_err(|e| format!("gate: recording waiting failed: {e}"))
+                    let me = current_worktree();
+                    record_waiting(&local, &me)
+                        .map_err(|e| format!("gate: recording waiting failed: {e}"))?;
+                    // Inside a rex terminal the prompt is reported there too.
+                    program_status::report(
+                        roots,
+                        &local,
+                        &me,
+                        Some(State::Blocked(Some(Kind::Permission))),
+                        Some(Agent::Codex),
+                    );
+                    Ok(())
                 });
             if let Err(message) = recorded {
                 log(&message);

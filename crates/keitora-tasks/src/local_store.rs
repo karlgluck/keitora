@@ -234,6 +234,19 @@ impl LocalStore {
         Ok(id)
     }
 
+    /// The title of the task [`Self::active_task_id`] names; as cheap.
+    pub fn active_task_title(&self, worktree: &str) -> Result<Option<String>> {
+        let title = self
+            .conn
+            .query_row(
+                "SELECT title FROM tasks WHERE assigned_to = ?1 AND status = 'active' ORDER BY id LIMIT 1",
+                params![worktree],
+                |r| r.get::<_, String>(0),
+            )
+            .optional()?;
+        Ok(title)
+    }
+
     /// Every worktree's active task, by worktree name. A worktree with more than one
     /// gets its lowest id, matching [`Self::active_task_id`].
     pub fn active_tasks(&self) -> Result<Vec<ActiveTask>> {
@@ -1117,8 +1130,15 @@ mod tests {
         let path = db.path.to_str().unwrap().to_string();
         let ls = db.open();
         assert_eq!(ls.active_task_id("wt-a").unwrap(), None);
+        assert_eq!(ls.active_task_title("wt-a").unwrap(), None);
         let tid = seed_claimed(&path, "wt-a", "work").await;
+        seed_claimed(&path, "wt-a", "later").await;
         assert_eq!(ls.active_task_id("wt-a").unwrap(), Some(tid));
+        assert_eq!(
+            ls.active_task_title("wt-a").unwrap().as_deref(),
+            Some("work"),
+            "the title of the same task"
+        );
         assert_eq!(
             ls.active_task_id("wt-b").unwrap(),
             None,

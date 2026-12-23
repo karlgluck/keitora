@@ -10,9 +10,11 @@ mod dispatch_wait;
 mod gate;
 mod hook_log;
 mod output;
+mod program_status;
 mod registry;
 mod roots;
 mod status;
+mod terminal_device;
 
 use std::error::Error;
 use std::io::IsTerminal;
@@ -24,6 +26,7 @@ use keitora_tasks::{
     ProjectConfig, ResolveError, Task, TaskBackend, TaskUpdate, UserConfig, WorktreeSession,
     PENDING, PRIORITIES, STATUSES,
 };
+use program_status::{Agent, TurnEnd};
 use serde_json::json;
 
 #[cfg(test)]
@@ -516,9 +519,11 @@ async fn run_resolved(roots: &PathRoots, cli: Cli, turn_end: bool) -> Result<(),
             stdin,
             failed,
             payload_session,
+            stdin_payload,
             ..
         } => {
             return run_session(
+                roots,
                 &config,
                 &state,
                 provider.as_deref(),
@@ -528,6 +533,7 @@ async fn run_resolved(roots: &PathRoots, cli: Cli, turn_end: bool) -> Result<(),
                     turn_end,
                     payload_session,
                 },
+                Agent::from_flags(stdin_payload, failed),
                 cli.json,
             )
         }
@@ -579,26 +585,52 @@ const SESSION_STDIN_CAP: u64 = 64 * 1024;
 const SESSION_STDIN_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(1);
 
 /// `keitora session <state>`: the hook entry point. Runs on every turn, so keep it
-/// cheap: one targeted query for the active task id, no full list scan.
+/// cheap: one targeted query for the active task id, no full list scan. Inside a rex
+/// terminal the recorded state is then also reported to it; `agent` is the agent the
+/// flags name, if they do.
 fn run_session(
+    roots: &PathRoots,
     config: &Config,
     state: &str,
     provider: Option<&str>,
     cap: SessionCapture,
+    agent: Option<Agent>,
     json: bool,
 ) -> Result<(), Box<dyn Error>> {
     check_session_flags(state, provider, cap.stdin, cap.failed)?;
     let local = LocalStore::open(&config.db_path)?;
     let me = cli_actor();
+    let agent = std::cell::Cell::new(agent);
     let quiet = record_session(&local, &me, state, &cap, || {
         let input = std::io::stdin();
         let terminal = input.is_terminal();
-        bounded_read::read_bounded(input, SESSION_STDIN_CAP, SESSION_STDIN_TIMEOUT, terminal)
+        let raw =
+            bounded_read::read_bounded(input, SESSION_STDIN_CAP, SESSION_STDIN_TIMEOUT, terminal);
+        agent.set(agent.get().or_else(|| Agent::from_payload(&raw)));
+        raw
     })?;
+    program_status::report(roots, &local, &me, reported_state(state, &cap), agent.get());
     if !quiet {
         emit_ok(json, &format!("  {me} session → {state}"))?;
     }
     Ok(())
+}
+
+/// What a `keitora session <state>` call reports to a rex terminal. A bare `idle` may be
+/// a session's start or, from an older install or a fallback, a turn's end; it reads as
+/// `idle`. The only `waiting` hooks with a payload are permission prompts.
+fn reported_state(state: &str, cap: &SessionCapture) -> Option<program_status::State> {
+    let turn = if cap.failed {
+        TurnEnd::Failed
+    } else if cap.stdin || cap.turn_end {
+        TurnEnd::Finished
+    } else {
+        TurnEnd::None
+    };
+    let kind = cap
+        .payload_session
+        .then_some(program_status::Kind::Permission);
+    program_status::state_for(state, turn, kind)
 }
 
 /// Record `me`'s session `state`, reading stdin through `read_stdin` at most once and
@@ -2026,6 +2058,42 @@ mod tests {
             stdin,
             payload_session,
             ..SessionCapture::default()
+        }
+    }
+
+    #[test]
+    fn each_hook_form_reports_its_state() {
+        use program_status::{Kind, State};
+        let failed = SessionCapture {
+            failed: true,
+            ..capture(false, false)
+        };
+        let agy_stop = SessionCapture {
+            turn_end: true,
+            ..capture(false, false)
+        };
+        for (name, state, cap, want) in [
+            ("session start", "idle", capture(false, true), State::Idle),
+            ("bare idle", "idle", capture(false, false), State::Idle),
+            ("stop", "idle", capture(true, false), State::Done),
+            ("fully idle stop", "idle", agy_stop, State::Done),
+            ("failed stop", "idle", failed, State::Error),
+            ("prompt", "busy", capture(false, true), State::Working),
+            (
+                "permission prompt",
+                "waiting",
+                capture(false, true),
+                State::Blocked(Some(Kind::Permission)),
+            ),
+            (
+                "bare waiting",
+                "waiting",
+                capture(false, false),
+                State::Blocked(None),
+            ),
+            ("session end", "offline", capture(false, true), State::Clear),
+        ] {
+            assert_eq!(reported_state(state, &cap), Some(want), "{name}");
         }
     }
 

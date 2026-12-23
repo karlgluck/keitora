@@ -11,11 +11,21 @@ path = "src/main.rs"
 
 [dependencies]
 keitora-tasks = { path = "../keitora-tasks" }
+base64 = "0.22"
 chrono = { version = "0.4", default-features = false, features = ["clock", "std"] }
 clap = { version = "4", features = ["derive"] }
 dirs = "6"
 serde_json = "1"
 tokio = { version = "1", features = ["macros", "rt"] }
+
+# Windows: writing to the agent's console from a hook that runs on a hidden one.
+[target.'cfg(windows)'.dependencies]
+windows-sys = { version = "0.61", features = [
+    "Win32_Foundation",
+    "Win32_System_Console",
+    "Win32_System_Diagnostics_ToolHelp",
+    "Win32_System_Threading",
+] }
 
 [dev-dependencies]
 keitora-tasks = { path = "../keitora-tasks", features = ["test-support", "live-path-guard"] }
