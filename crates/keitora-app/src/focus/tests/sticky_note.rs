@@ -254,3 +254,25 @@ fn the_worktree_emoji_switch_saves_and_the_rail_follows(cx: &mut TestAppContext)
     assert!(emoji_on(&r, cx));
     assert!(StateFile::at(&file).load_rail_view().emoji);
 }
+
+/// The text fills the note: a click near the note's bottom edge, well below the first
+/// line, lands in the text and gives it the keyboard.
+#[gpui::test]
+fn the_text_fills_the_whole_note(cx: &mut TestAppContext) {
+    let (_dir, r) = open_on(cx);
+    r.press(cx, &chord("shift-n"));
+    let note = r.win(cx, |w, cx| {
+        w.render_frame(cx);
+        w.find(ids::STICKY_NOTE).bounds()
+    });
+    let field = cx.read(|cx| {
+        let s = r.shell.read(cx).sticky().read(cx);
+        gpui_kit::Focusable::focus_handle(s.text_state().read(cx), cx)
+    });
+    let low = point(note.center().x, note.bottom() - px(14.));
+    r.down(cx, low);
+    r.up(cx, low);
+    r.win(cx, |w, _| {
+        assert!(field.is_focused(w), "a click low in the note types into it")
+    });
+}
