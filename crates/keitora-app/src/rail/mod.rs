@@ -23,7 +23,6 @@ pub mod announce;
 pub mod attention;
 pub mod badges;
 pub mod counts;
-pub mod drive_badge;
 pub mod drop;
 pub mod expand;
 pub mod group_view;
@@ -1133,16 +1132,9 @@ impl RailView {
         item: WorktreeMenuItem,
         cx: &mut Context<Self>,
     ) {
-        let Some(g) = self.model.read(cx).store().group(key) else {
+        if self.model.read(cx).store().group(key).is_none() {
             return;
-        };
-        let resolved = g.resolved_name.clone();
-        let driver = g
-            .lanes
-            .iter()
-            .find(|l| l.name == name)
-            .and_then(|l| l.drive.as_ref()?.driven_by.clone())
-            .unwrap_or_default();
+        }
         // The picker opens on the lane, in its group's view.
         if matches!(item, WorktreeMenuItem::SetEmoji) {
             self.open_emoji_picker(key, name, cx);
@@ -1161,8 +1153,6 @@ impl RailView {
                 },
                 cx,
             ),
-            // Drive entries write the task store only: never switch the project.
-            WorktreeMenuItem::Drive(d) => m.drive_action(&resolved, name, d, driver, cx),
             _ => {
                 if let Some(action) = lane_menu_action(item) {
                     m.lane_action(key, Some(name), action, cx);

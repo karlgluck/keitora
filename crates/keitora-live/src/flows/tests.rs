@@ -362,92 +362,6 @@ fn every_outcome_maps() {
     }
 }
 
-// ── Drive ────────────────────────────────────────────────────────────────────
-
-/// A core drive view reads as the rail's, field by field, with the keys the CLI
-/// reads.
-#[test]
-fn drive_view_wire_parity() {
-    let core = keitora_core::drive::DriveView {
-        driven: "alpha".into(),
-        driver: "proj".into(),
-        since: "2026-01-01 12:00:00".into(),
-        forced_from: Some("bravo".into()),
-        paused: true,
-        escalate_after_s: 600,
-        awaiting_turn: Some(4),
-        pending: vec![
-            keitora_core::drive::PendingPromptView {
-                id: 1,
-                kind: "permission".into(),
-                tool_name: "Bash".into(),
-                summary: "run a command".into(),
-                created_at: "2026-01-01 12:00:01".into(),
-            },
-            keitora_core::drive::PendingPromptView {
-                id: 2,
-                kind: "question".into(),
-                tool_name: "AskUserQuestion".into(),
-                summary: "which one?".into(),
-                created_at: "2026-01-01 12:00:02".into(),
-            },
-        ],
-    };
-    let json = serde_json::to_value(&core).unwrap();
-    let keys: Vec<&str> = json
-        .as_object()
-        .unwrap()
-        .keys()
-        .map(String::as_str)
-        .collect();
-    for k in [
-        "driven",
-        "driver",
-        "since",
-        "forced_from",
-        "paused",
-        "escalate_after_s",
-        "awaiting_turn",
-        "pending",
-    ] {
-        assert!(keys.contains(&k), "{k} in {keys:?}");
-    }
-    let model: keitora_surfaces::DriveView = serde_json::from_value(json).unwrap();
-    assert_eq!(model.driven, "alpha");
-    assert_eq!(model.driver, "proj");
-    assert_eq!(model.since, "2026-01-01 12:00:00");
-    assert_eq!(model.forced_from.as_deref(), Some("bravo"));
-    assert!(model.paused);
-    assert_eq!(model.escalate_after_s, 600);
-    assert_eq!(model.awaiting_turn, Some(4));
-    assert_eq!(model.pending.len(), 2);
-    assert_eq!(
-        model.pending[0].kind,
-        keitora_surfaces::PromptKind::Permission
-    );
-    assert_eq!(
-        model.pending[1].kind,
-        keitora_surfaces::PromptKind::Question
-    );
-    assert_eq!(model.pending[1].tool_name, "AskUserQuestion");
-    assert_eq!(model.pending[1].summary, "which one?");
-    assert_eq!(model.pending[1].created_at, "2026-01-01 12:00:02");
-    assert_eq!(model.pending[1].id, 2);
-}
-
-/// A world's drives are bound in the Test home it builds.
-#[test]
-fn a_world_s_drives_are_seeded_in_the_test_home() {
-    let f = fixture(&World::standard().with_drive("proj", "proj", "alpha", 2));
-    let (b, _fakes) = plain(&f);
-    let drives = block_on(b.drives_list(PROJECT)).unwrap();
-    assert_eq!(drives.len(), 1);
-    assert_eq!(
-        (drives[0].driver.as_str(), drives[0].pending.len()),
-        ("proj", 2)
-    );
-}
-
 // ── Agent updates ────────────────────────────────────────────────────────────
 
 // ── The Test home's sessions: the send rule, the hold, launch by CLI ──────────
@@ -1789,18 +1703,10 @@ mod on_the_home {
         f.sb.bind_drive("proj", "proj", "alpha", 0).unwrap();
         block_on(b.session_launch(PROJECT, "alpha", false)).unwrap();
         b.poll_sessions_once();
-        let mut rx = b.subscribe();
         let id = read_filed(&f);
         *keitora_core::locks::lock(&_host.read_answer) = Some(Ok("text".into()));
         b.poll_sessions_once();
         assert_eq!(served(&f, id).0, "applied");
-        let events: Vec<_> = std::iter::from_fn(|| rx.try_recv().ok()).collect();
-        assert!(
-            events.contains(&keitora_surfaces::Event::DrivesChanged {
-                project: PROJECT.into()
-            }),
-            "{events:?}"
-        );
     }
 
     /// A row filed while a serve is in flight (its tick skipped the serve) is served by a
@@ -2205,9 +2111,7 @@ mod on_the_home {
         assert!(host.calls().iter().any(|c| c.starts_with("create ")));
     }
 
-    // ── Drive sends, relaunches and swaps on a running lane ──────────────────
-
-    use keitora_surfaces::drive::{DriveSwapAsk, SwapReport};
+    // ── Drive sends and relaunches on a running lane ─────────────────────────
 
     /// The driven lane.
     const W: &str = "alpha";
@@ -2246,11 +2150,6 @@ mod on_the_home {
     /// Row `id` once resolved (applied or refused).
     fn drive_row(f: &Fixture, id: i64) -> keitora_tasks::DriveRequest {
         wait_row(f, id, |r| r.status == "applied" || r.status == "refused")
-    }
-
-    /// Row `id` once it reads `status`.
-    fn row_reads(f: &Fixture, id: i64, status: &str) -> keitora_tasks::DriveRequest {
-        wait_row(f, id, |r| r.status == status)
     }
 
     /// Row `id` once noted with why it waits: its status and reason.
@@ -2483,272 +2382,15 @@ mod on_the_home {
         );
     }
 
-    /// A driven lane whose app confirms swaps (or not), with test-short timeouts.
-    fn swap_lane(f: &Fixture, confirmer: bool, confirm: Duration, run: Duration) -> Arc<Live> {
-        let (b, _host) = driven_lane(f);
-        if confirmer {
-            block_on(b.drive_swaps_confirmed_here()).unwrap();
-        }
-        b.state().drive_rt.swaps.set_timeouts(confirm, run);
-        b
-    }
-
-    const LONG: Duration = Duration::from_secs(30);
-
-    /// A cancel's text, as the app sends it.
-    const CANCELLED: &str = "swap cancelled";
-
-    /// File a swap to `to`, serve it, and wait for its ask (bounded).
-    fn ask_swap(f: &Fixture, b: &Live, to: &str) -> (i64, DriveSwapAsk) {
-        let mut rx = b.subscribe();
-        let id = file_kind(f, "swap", serde_json::json!({ "to": to }));
-        b.poll_sessions_once();
-        let until = Instant::now() + Duration::from_secs(10);
-        loop {
-            while let Ok(ev) = rx.try_recv() {
-                if let keitora_surfaces::Event::DriveSwap(ask) = ev {
-                    return (id, ask);
-                }
-            }
-            assert!(Instant::now() < until, "no ask: {:?}", drive_get(f, id));
-            std::thread::sleep(Duration::from_millis(20));
-        }
-    }
-
     #[test]
-    fn a_confirmed_swap_waits_for_its_transfer_then_resolves_applied() {
+    fn a_swap_is_refused_at_once() {
         let f = fixture(&World::standard());
-        let b = swap_lane(&f, true, LONG, LONG);
-        let (id, ask) = ask_swap(&f, &b, "codex");
-        assert_eq!(
-            ask,
-            DriveSwapAsk {
-                request_id: id,
-                project: PROJECT.into(),
-                worktree: W.into(),
-                driver: "proj".into(),
-                to: CliKind::Codex,
-            }
-        );
-        row_reads(&f, id, "pending_confirm");
-        block_on(b.drive_swap_report(PROJECT, id, SwapReport::Accepted)).unwrap();
-        row_reads(&f, id, "running");
-        block_on(b.drive_swap_report(PROJECT, id, SwapReport::Applied("Transferred.".into())))
-            .unwrap();
-        let row = drive_row(&f, id);
-        assert_eq!(row.status, "applied", "{row:?}");
-        assert_eq!(row.result, r#"{"provider":"codex"}"#);
-        let e = block_on(b.drive_swap_report(PROJECT, id, SwapReport::Applied("again".into())))
-            .unwrap_err();
-        assert!(
-            matches!(&e, BackendError::Unavailable(m) if m == keitora_surfaces::SWAP_NOT_WAITING),
-            "{e:?}"
-        );
-        // The lane's slot is free again: a reset runs.
-        let reset = file_kind(&f, "reset", serde_json::json!({}));
-        b.poll_sessions_once();
-        assert_eq!(drive_row(&f, reset).status, "applied");
-    }
-
-    /// A report that ends the swap takes its waiter out at once: one sent right after it,
-    /// before the waiter thread has even recorded the row, is refused rather than accepted
-    /// and dropped; and once the row reads settled the lane is free for the next swap.
-    #[test]
-    fn a_report_right_after_the_one_that_ended_the_swap_is_refused() {
-        let f = fixture(&World::standard());
-        let b = swap_lane(&f, true, LONG, LONG);
-        for last in [
-            SwapReport::Refused(CANCELLED.into()),
-            SwapReport::Applied("Transferred.".into()),
-        ] {
-            let (id, _) = ask_swap(&f, &b, "codex");
-            if matches!(last, SwapReport::Applied(_)) {
-                block_on(b.drive_swap_report(PROJECT, id, SwapReport::Accepted)).unwrap();
-            }
-            block_on(b.drive_swap_report(PROJECT, id, last.clone())).unwrap();
-            for late in [
-                SwapReport::Accepted,
-                SwapReport::Refused(CANCELLED.into()),
-                SwapReport::Applied("again".into()),
-            ] {
-                let e = block_on(b.drive_swap_report(PROJECT, id, late)).unwrap_err();
-                assert!(
-                    matches!(&e, BackendError::Unavailable(m) if m == keitora_surfaces::SWAP_NOT_WAITING),
-                    "{e:?}"
-                );
-            }
-            drive_row(&f, id);
-        }
-    }
-
-    #[test]
-    fn a_cancelled_or_failed_swap_resolves_refused_with_why() {
-        let f = fixture(&World::standard());
-        let b = swap_lane(&f, true, LONG, LONG);
-        let (id, _) = ask_swap(&f, &b, "codex");
-        block_on(b.drive_swap_report(PROJECT, id, SwapReport::Refused(CANCELLED.into()))).unwrap();
-        let row = drive_row(&f, id);
-        assert_eq!(
-            (row.status.as_str(), row.reason.as_str()),
-            ("refused", CANCELLED)
-        );
-        let (id, _) = ask_swap(&f, &b, "codex");
-        block_on(b.drive_swap_report(PROJECT, id, SwapReport::Accepted)).unwrap();
-        block_on(b.drive_swap_report(
-            PROJECT,
-            id,
-            SwapReport::Refused("Transfer cancelled.".into()),
-        ))
-        .unwrap();
-        assert_eq!(drive_row(&f, id).reason, "Transfer cancelled.");
-    }
-
-    #[test]
-    fn a_swap_confirmed_twice_is_refused() {
-        let f = fixture(&World::standard());
-        let b = swap_lane(&f, true, LONG, LONG);
-        let (id, _) = ask_swap(&f, &b, "codex");
-        block_on(b.drive_swap_report(PROJECT, id, SwapReport::Accepted)).unwrap();
-        block_on(b.drive_swap_report(PROJECT, id, SwapReport::Accepted)).unwrap();
-        assert_eq!(drive_row(&f, id).reason, "the swap was confirmed twice");
-    }
-
-    #[test]
-    fn an_unanswered_swap_and_an_unfinished_transfer_time_out() {
-        let f = fixture(&World::standard());
-        let short = Duration::from_millis(300);
-        let b = swap_lane(&f, true, short, LONG);
-        let (id, _) = ask_swap(&f, &b, "codex");
-        let row = drive_row(&f, id);
-        assert_eq!(row.status, "refused");
-        assert!(
-            row.reason.starts_with(&format!(
-                "swap was not confirmed in {} within",
-                keitora_surfaces::brand::APP_NAME
-            )),
-            "{row:?}"
-        );
-        // A late confirm is refused: the app starts nothing.
-        assert!(block_on(b.drive_swap_report(PROJECT, id, SwapReport::Accepted)).is_err());
-
-        b.state().drive_rt.swaps.set_timeouts(LONG, short);
-        let (id, _) = ask_swap(&f, &b, "codex");
-        block_on(b.drive_swap_report(PROJECT, id, SwapReport::Accepted)).unwrap();
-        let row = drive_row(&f, id);
-        assert!(
-            row.reason.starts_with("the transfer did not finish within"),
-            "{row:?}"
-        );
-        assert!(row.reason.ends_with("check @alpha's pane"), "{row:?}");
-    }
-
-    /// A report that lands as the deadline passes is honoured or refused, never both: when
-    /// it was accepted, the row says what it said.
-    #[test]
-    fn a_report_at_the_deadline_is_honoured_or_refused_never_dropped() {
-        for _ in 0..5 {
-            let f = fixture(&World::standard());
-            let b = swap_lane(&f, true, Duration::from_millis(150), LONG);
-            let (id, _) = ask_swap(&f, &b, "codex");
-            std::thread::sleep(Duration::from_millis(140));
-            let sent = block_on(b.drive_swap_report(PROJECT, id, SwapReport::Refused("no".into())));
-            let row = drive_row(&f, id);
-            match sent {
-                Ok(()) => assert_eq!(row.reason, "no", "{row:?}"),
-                Err(_) => assert!(row.reason.starts_with("swap was not confirmed"), "{row:?}"),
-            }
-        }
-    }
-
-    #[test]
-    fn a_swap_with_no_app_to_confirm_it_is_refused_at_once() {
-        let f = fixture(&World::standard());
-        let b = swap_lane(&f, false, LONG, LONG);
+        let (b, _host) = driven_lane(&f);
         let id = file_kind(&f, "swap", serde_json::json!({ "to": "codex" }));
         b.poll_sessions_once();
         assert_eq!(
             drive_row(&f, id).reason,
-            crate::flows::drive_swap::NO_CONFIRMER
+            crate::flows::drive_serve::NO_CONFIRMER
         );
-    }
-
-    #[test]
-    fn a_swap_to_the_lane_s_own_agent_or_on_a_busy_lane_is_refused() {
-        let f = fixture(&World::standard());
-        let b = swap_lane(&f, true, LONG, LONG);
-        let id = file_kind(&f, "swap", serde_json::json!({ "to": "claude" }));
-        b.poll_sessions_once();
-        assert_eq!(drive_row(&f, id).reason, "@alpha is already on claude");
-        let id = file_kind(&f, "swap", serde_json::json!({ "to": "agy" }));
-        b.poll_sessions_once();
-        assert!(
-            drive_row(&f, id).reason.contains("antigravity"),
-            "{:?}",
-            drive_get(&f, id)
-        );
-        // While one swap holds the lane, a second is refused and a reset waits.
-        let (first, _) = ask_swap(&f, &b, "codex");
-        let second = file_kind(&f, "swap", serde_json::json!({ "to": "codex" }));
-        b.poll_sessions_once();
-        assert_eq!(
-            drive_row(&f, second).reason,
-            "another reset, swap or wake is in progress for @alpha"
-        );
-        let reset = file_kind(&f, "reset", serde_json::json!({}));
-        b.poll_sessions_once();
-        let (status, reason) = drive_noted(&f, reset);
-        assert_eq!(status, "pending");
-        assert!(!reason.is_empty());
-        block_on(b.drive_swap_report(PROJECT, first, SwapReport::Refused("no".into()))).unwrap();
-        drive_row(&f, first);
-    }
-
-    /// An `Accepted` for a lane the backend sees transferring (a transfer the user started)
-    /// is refused, and so is the row: the swap never adopts the user's transfer.
-    #[test]
-    fn a_confirm_while_the_lane_transfers_is_refused() {
-        let f = fixture(&World::standard());
-        let b = swap_lane(&f, true, LONG, LONG);
-        let (id, _) = ask_swap(&f, &b, "codex");
-        let held = b.state().transfers.begin_owned(PROJECT, W).unwrap();
-        let e = block_on(b.drive_swap_report(PROJECT, id, SwapReport::Accepted)).unwrap_err();
-        let want = "a transfer or switch is in progress for @alpha";
-        assert!(
-            matches!(&e, BackendError::Unavailable(m) if m == want),
-            "{e:?}"
-        );
-        assert_eq!(drive_row(&f, id).reason, want);
-        drop(held);
-    }
-
-    /// A confirm for a row that left `pending_confirm` meanwhile (expired, or resolved by
-    /// another pass) is refused before the app starts a transfer for it.
-    #[test]
-    fn a_confirm_for_a_row_resolved_meanwhile_starts_nothing() {
-        let f = fixture(&World::standard());
-        let b = swap_lane(&f, true, LONG, LONG);
-        let (id, _) = ask_swap(&f, &b, "codex");
-        row_reads(&f, id, "pending_confirm");
-        let expired = "expired: the confirm wasn't answered in time";
-        drive_store(&f)
-            .drive_request_resolve(id, "refused", expired, "")
-            .unwrap();
-        let e = block_on(b.drive_swap_report(PROJECT, id, SwapReport::Accepted)).unwrap_err();
-        assert!(
-            matches!(&e, BackendError::Unavailable(m) if m == keitora_surfaces::SWAP_NOT_WAITING),
-            "{e:?}"
-        );
-        assert_eq!(drive_row(&f, id).reason, expired, "the expiry stands");
-    }
-
-    /// Stopping the backend answers the driver at once.
-    #[test]
-    fn stopping_the_backend_refuses_a_waiting_swap() {
-        let f = fixture(&World::standard());
-        let b = swap_lane(&f, true, LONG, LONG);
-        let (id, _) = ask_swap(&f, &b, "codex");
-        drop(b);
-        let row = drive_row(&f, id);
-        assert_eq!(row.reason, crate::flows::drive_serve::LEFTOVER, "{row:?}");
     }
 }

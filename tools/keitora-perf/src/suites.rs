@@ -1112,7 +1112,7 @@ pub const SCALE_HOME_SUITES: [&str; 4] = [
 pub const SCALE_HOME_RESUME: &str = "scale-home-resume";
 
 /// The startup phases a run on a home stamps (Windows only), reported for information.
-pub const SCALE_HOME_PHASES: [&str; 28] = [
+pub const SCALE_HOME_PHASES: [&str; 27] = [
     "home_open",
     "live_open",
     "status_publisher_open_start",
@@ -1135,7 +1135,6 @@ pub const SCALE_HOME_PHASES: [&str; 28] = [
     "read_deps",
     "read_providers",
     "read_active_tasks",
-    "read_drives",
     "first_rail_apply",
     "activity_compute_start",
     "activity_compute_done",

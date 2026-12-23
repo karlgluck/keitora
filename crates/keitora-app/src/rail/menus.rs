@@ -6,7 +6,6 @@ use crate::board::lane_state::{
     action_disabled_reason, session_item_disabled_reason, worktree_menu_items, LaneAction,
     WorktreeMenuItem,
 };
-use crate::rail::drive_badge::{drive_menu_disabled_reason, LaneDrive};
 use crate::rail::worktree_order::{RailViewPrefs, WorktreeSort};
 use crate::rail::OpenTarget;
 use keitora_surfaces::providers::{cli_title, ByCli};
@@ -54,7 +53,6 @@ impl<I: Copy> MenuRow<I> {
 
 /// A worktree menu entry's label (`WORKTREE_ITEM_LABEL`, plus the provider moves).
 pub fn worktree_item_label(item: WorktreeMenuItem) -> String {
-    use crate::rail::drive_badge::DriveMenuItem as D;
     match item {
         WorktreeMenuItem::Focus => "Focus".into(),
         WorktreeMenuItem::Restart => "Restart session".into(),
@@ -65,10 +63,6 @@ pub fn worktree_item_label(item: WorktreeMenuItem) -> String {
         WorktreeMenuItem::LaunchFresh => "Launch fresh".into(),
         WorktreeMenuItem::Transfer(to) => format!("Transfer to {}", cli_title(to)),
         WorktreeMenuItem::Switch(to) => format!("Switch to {}", cli_title(to)),
-        WorktreeMenuItem::Drive(D::TakeOver) => "Take over".into(),
-        WorktreeMenuItem::Drive(D::PauseDriver) => "Pause driver".into(),
-        WorktreeMenuItem::Drive(D::ResumeDriver) => "Resume driver".into(),
-        WorktreeMenuItem::Drive(D::Release) => "Release".into(),
         WorktreeMenuItem::DispatchPool(true) => format!("✓ {DISPATCH_POOL_LABEL}"),
         WorktreeMenuItem::DispatchPool(false) => DISPATCH_POOL_LABEL.into(),
         WorktreeMenuItem::Open(OpenTarget::Folder) => "Open folder".into(),
@@ -90,7 +84,6 @@ pub struct WorktreeMenuInput<'a> {
     pub terminated: bool,
     /// The lane's project is not the active one.
     pub inactive: bool,
-    pub drive: Option<&'a LaneDrive>,
     /// Which providers are installed.
     pub available: &'a ByCli<bool>,
     /// A transfer or switch is already in flight for this worktree.
@@ -105,7 +98,6 @@ pub struct WorktreeMenuInput<'a> {
 /// Why a worktree menu entry is disabled, or `None`.
 pub fn worktree_item_disabled_reason(
     item: WorktreeMenuItem,
-    drive: Option<&LaneDrive>,
     available: &ByCli<bool>,
     transfer_busy: bool,
 ) -> Option<String> {
@@ -116,16 +108,13 @@ pub fn worktree_item_disabled_reason(
         WorktreeMenuItem::Switch(to) => {
             action_disabled_reason(LaneAction::Switch, to, available, transfer_busy)
         }
-        WorktreeMenuItem::Drive(d) => {
-            drive.and_then(|lane| drive_menu_disabled_reason(d, lane).map(str::to_string))
-        }
         _ => session_item_disabled_reason(item, transfer_busy).map(str::to_string),
     }
 }
 
 /// The worktree menu's rows: a heading naming the lane on an inactive project's lane, then
-/// the entries of `worktree_menu_items`, with a separator after "Focus" and before the
-/// drive entries; after a separator, "Open folder" and "Open terminal here" (any
+/// the entries of `worktree_menu_items`, with a separator after "Focus";
+/// after a separator, "Open folder" and "Open terminal here" (any
 /// project's lane); with worktree emoji on, after a separator, "Set emoji…"; and last,
 /// after a separator, the dispatch pool toggle (an active project's lane only).
 pub fn worktree_menu_rows(i: &WorktreeMenuInput<'_>) -> Vec<MenuRow<WorktreeMenuItem>> {
@@ -137,17 +126,11 @@ pub fn worktree_menu_rows(i: &WorktreeMenuInput<'_>) -> Vec<MenuRow<WorktreeMenu
             text,
         });
     }
-    for item in worktree_menu_items(i.cli, i.terminated, i.inactive, i.drive) {
-        if matches!(
-            item,
-            WorktreeMenuItem::Drive(crate::rail::drive_badge::DriveMenuItem::TakeOver)
-        ) {
-            rows.push(MenuRow::Separator);
-        }
+    for item in worktree_menu_items(i.cli, i.terminated, i.inactive) {
         rows.push(MenuRow::Entry {
             item,
             label: worktree_item_label(item),
-            disabled: worktree_item_disabled_reason(item, i.drive, i.available, i.transfer_busy),
+            disabled: worktree_item_disabled_reason(item, i.available, i.transfer_busy),
             emphasis: if item == WorktreeMenuItem::Focus {
                 Emphasis::Strong
             } else {
@@ -325,7 +308,6 @@ pub fn project_menu_rows(
 mod tests {
     use super::*;
     use crate::board::lane_state::PendingAction;
-    use crate::rail::drive_badge::DriveMenuItem;
     use CliKind::*;
     use WorktreeMenuItem as M;
 
@@ -344,7 +326,6 @@ mod tests {
             cli,
             terminated: false,
             inactive: false,
-            drive: None,
             available,
             transfer_busy: false,
             dispatch: None,
@@ -414,7 +395,7 @@ mod tests {
                 .all(|r| r.item() != Some(M::Park)));
         }
         assert_eq!(
-            worktree_item_disabled_reason(M::Park, None, &a, true).as_deref(),
+            worktree_item_disabled_reason(M::Park, &a, true).as_deref(),
             Some("A transfer or switch is in progress")
         );
         assert_eq!(lane_menu_action_of(M::Park), Some(PendingAction::Park));
@@ -465,57 +446,6 @@ mod tests {
     }
 
     #[test]
-    fn a_driven_lane_ends_with_the_drive_entries_after_a_separator() {
-        let a = avail(true, true);
-        let drive = LaneDrive {
-            driven_by: Some("bravo".into()),
-            drives: vec![],
-            pending_prompts: 0,
-            paused: false,
-            brokered: false,
-            escalated_reason: None,
-        };
-        let i = WorktreeMenuInput {
-            drive: Some(&drive),
-            ..input(Codex, &a)
-        };
-        let f = flat(&worktree_menu_rows(&i));
-        let f = &f[..f.len() - OPEN.len()];
-        assert_eq!(
-            f[f.len() - 4..],
-            s(&[
-                ("---", false),
-                ("Take over", false),
-                ("Pause driver", true),
-                ("Release", true),
-            ])[..]
-        );
-        assert_eq!(
-            worktree_item_disabled_reason(
-                M::Drive(DriveMenuItem::TakeOver),
-                Some(&drive),
-                &a,
-                false
-            )
-            .as_deref(),
-            Some("No pending prompts")
-        );
-        let paused = LaneDrive {
-            paused: true,
-            pending_prompts: 2,
-            ..drive
-        };
-        let i = WorktreeMenuInput {
-            drive: Some(&paused),
-            ..input(Codex, &a)
-        };
-        let f = flat(&worktree_menu_rows(&i));
-        let f = &f[..f.len() - OPEN.len()];
-        assert_eq!(f[f.len() - 3], ("Take over".to_string(), true));
-        assert_eq!(f[f.len() - 2], ("Resume driver".to_string(), true));
-    }
-
-    #[test]
     fn a_busy_transfer_disables_the_session_killers_and_the_moves() {
         let a = avail(true, true);
         let i = WorktreeMenuInput {
@@ -533,11 +463,11 @@ mod tests {
             "opening still works"
         );
         assert_eq!(
-            worktree_item_disabled_reason(M::Transfer(Codex), None, &a, true).as_deref(),
+            worktree_item_disabled_reason(M::Transfer(Codex), &a, true).as_deref(),
             Some("A transfer is already in progress")
         );
         assert_eq!(
-            worktree_item_disabled_reason(M::Terminate, None, &a, true).as_deref(),
+            worktree_item_disabled_reason(M::Terminate, &a, true).as_deref(),
             Some("A transfer or switch is in progress")
         );
     }
@@ -650,10 +580,6 @@ mod tests {
         assert_eq!(
             worktree_item_label(M::Transfer(Claude)),
             "Transfer to Claude"
-        );
-        assert_eq!(
-            worktree_item_label(M::Drive(DriveMenuItem::ResumeDriver)),
-            "Resume driver"
         );
     }
 

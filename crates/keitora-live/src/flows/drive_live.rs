@@ -12,7 +12,7 @@
 //!   other row for a shell with no agent, or a `send` into a worktree without Keitora's
 //!   hooks (a `wait` would never see its turn end), waits with why; the rest are served,
 //!   whichever agent (Claude, Codex or Antigravity) runs there. A swap is served by
-//!   [`super::drive_swap`]: the app confirms it and runs its live transfer.
+//!   the serving pass, which refuses it: no window confirms a swap.
 //! - Each id is recorded in the app's data folder before it is claimed and cleared once
 //!   it is resolved, so a later run refuses only its own leftovers, never another app's.
 
@@ -33,11 +33,6 @@ pub(crate) const NO_AGENT_TO_WAKE: &str = "no agent runs in the worktree: run `k
 pub(crate) const NO_AGENT_LAUNCH: &str = "Keitora can't launch agents on this platform";
 /// The refusal of a leftover a crashed run claimed (a home's sweep says the same).
 pub(crate) const LEFTOVER: &str = crate::flows::drive_serve::LEFTOVER;
-/// Why the drive banner's actions are refused on real projects while an app runs.
-pub(crate) const APP_RUNNING: &str =
-    "your Keitora app is running: take over, pause or release this drive there";
-/// Why a swap confirmed on real projects is refused when an app started meanwhile.
-pub(crate) const APP_RUNNING_SWAP: &str = "your Keitora app is running: swap there";
 
 /// What a pass does with a pending row on real projects.
 #[derive(Debug, Clone, PartialEq, Eq)]

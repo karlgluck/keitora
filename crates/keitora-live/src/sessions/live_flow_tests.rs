@@ -3,10 +3,9 @@
 //! launcher and a scripted Codex (nothing is spawned), write the registry only through the
 //! narrow write, type an update only as an absolute vetted program in the user's home, and
 //! relaunch through the live launch (Antigravity's filling its global hook and trust files,
-//! here the test's own, first). With the permission to drive too, a driver's swap is
-//! confirmed in the app and runs as the same live transfer.
+//! here the test's own, first).
 
-use keitora_surfaces::{AgentUpdates as _, Events as _, Sessions as _};
+use keitora_surfaces::{AgentUpdates as _, Sessions as _};
 use std::ffi::OsString;
 use std::path::{Path, PathBuf};
 
@@ -47,8 +46,7 @@ struct Opts<'a> {
     status: bool,
     /// The user's home folder as the app finds it.
     user_home: UserHome<'a>,
-    /// The user's `status.db` at `<tmp>\status.db`, `DRIVER` bound to drive `W`, and an app
-    /// that confirms swaps.
+    /// The user's `status.db` at `<tmp>\status.db`, and `DRIVER` bound to drive `W`.
     drive: bool,
 }
 
@@ -212,7 +210,6 @@ impl Rig {
         block_on(b.wait_for_sessions()).unwrap();
         if drive {
             th.bind_drive("proj", DRIVER, W, 0).unwrap();
-            block_on(b.drive_swaps_confirmed_here()).unwrap();
         }
         Rig {
             tmp,
@@ -1348,278 +1345,6 @@ impl Rig {
 /// Resolved, applied or refused.
 fn resolved(r: &keitora_tasks::DriveRequest) -> bool {
     r.status == "applied" || r.status == "refused"
-}
-
-/// Whether a swap ask reached the app.
-fn asked_swap(rx: &mut keitora_surfaces::EventReceiver) -> bool {
-    drain(rx)
-        .iter()
-        .any(|e| matches!(e, keitora_surfaces::Event::DriveSwap(_)))
-}
-
-/// Claude -> Codex, confirmed: the row waits for the confirm (recorded as this run's claim
-/// meanwhile), goes back to running on OK, the app's transfer runs the vetted Codex and
-/// writes only the lane's agent and ids, and the transfer's report resolves the row applied
-/// with the provider; the claim is forgotten.
-#[test]
-fn a_live_swap_to_codex_is_confirmed_transferred_and_applied() {
-    let l = drive_live();
-    l.agent(TasksCli::Claude);
-    let old = l.entry();
-    let (id, ask) = ask_swap(&*l.th, &l.b, "codex");
-    assert_eq!(
-        ask,
-        DriveSwapAsk {
-            request_id: id,
-            project: P.into(),
-            worktree: W.into(),
-            driver: DRIVER.into(),
-            to: CliKind::Codex,
-        }
-    );
-    row_reads(&*l.th, id, "pending_confirm");
-    assert!(
-        l.claimed(id),
-        "the waiter holds the claim: {:?}",
-        l.claims()
-    );
-    block_on(l.b.drive_swap_report(P, id, SwapReport::Accepted)).unwrap();
-    row_reads(&*l.th, id, "running");
-    let out = block_on(l.b.transfer(
-        P,
-        W,
-        CliKind::Codex,
-        keitora_surfaces::transfer::TransferMode::Transfer,
-        None,
-    ))
-    .unwrap();
-    assert_eq!(
-        out,
-        ModelOutcome::Imported {
-            thread_id: THREAD.into()
-        }
-    );
-    let codex = l.exe(TasksCli::Codex);
-    let handed = l.codex.handed();
-    assert!(!handed.is_empty());
-    assert!(handed.iter().all(|h| h.exe == codex), "{handed:?}");
-    let entry = l.entry();
-    assert_eq!(entry.cli, Some(TasksCli::Codex));
-    assert_eq!(entry.codex_thread_id.as_deref(), Some(THREAD));
-    let mut back = entry.clone();
-    back.cli = old.cli;
-    back.codex_thread_id = old.codex_thread_id.clone();
-    back.claude_session_id = old.claude_session_id.clone();
-    assert_eq!(back, old, "only the lane's agent and ids changed");
-    block_on(l.b.drive_swap_report(P, id, SwapReport::Applied("Transferred.".into()))).unwrap();
-    let row = swap_row(&*l.th, id);
-    assert_eq!(row.status, "applied", "{row:?}");
-    assert_eq!(row.result, r#"{"provider":"codex"}"#);
-    if let Some(d) = drive_store(&*l.th).drive_delivery_get(W).unwrap() {
-        assert_eq!(d.awaiting_turn, None, "the old agent's turn is over");
-    }
-    wait_until("the claim is forgotten", WAIT, POLL, || !l.claimed(id));
-}
-
-/// Codex -> Claude, confirmed: after the transfer the summary, and only it, is typed into
-/// the relaunched lane.
-#[test]
-fn a_live_swap_to_claude_types_only_its_summary_into_the_relaunched_lane() {
-    let l = drive_live();
-    l.agent(TasksCli::Codex);
-    let (id, ask) = ask_swap(&*l.th, &l.b, "claude");
-    assert_eq!(ask.to, CliKind::Claude);
-    block_on(l.b.drive_swap_report(P, id, SwapReport::Accepted)).unwrap();
-    let out = block_on(l.b.transfer(
-        P,
-        W,
-        CliKind::Claude,
-        keitora_surfaces::transfer::TransferMode::Transfer,
-        None,
-    ))
-    .unwrap();
-    assert_eq!(out, ModelOutcome::Done);
-    assert_eq!(l.entry().cli, Some(TasksCli::Claude));
-    block_on(l.b.session_restart(P, W, false)).unwrap();
-    assert!(last_run(&l.host).starts_with(&l.exe(TasksCli::Claude).display().to_string()));
-    assert!(block_on(l.b.inject_handoff_summary(P, W)).unwrap());
-    let sent = l.host.sent();
-    assert_eq!(sent.len(), 1, "{sent:?}");
-    assert!(
-        sent[0].1.starts_with("Resuming from a Codex session"),
-        "{sent:?}"
-    );
-    block_on(l.b.drive_swap_report(P, id, SwapReport::Applied("Transferred.".into()))).unwrap();
-    let row = swap_row(&*l.th, id);
-    assert_eq!(row.result, r#"{"provider":"claude"}"#, "{row:?}");
-}
-
-/// A cancel in the app resolves the row refused with its text, and the claim is forgotten.
-#[test]
-fn a_cancelled_live_swap_is_refused_and_its_claim_forgotten() {
-    let l = drive_live();
-    l.agent(TasksCli::Claude);
-    let before = l.registry();
-    let (id, _) = ask_swap(&*l.th, &l.b, "codex");
-    block_on(l.b.drive_swap_report(P, id, SwapReport::Refused("swap cancelled".into()))).unwrap();
-    let row = swap_row(&*l.th, id);
-    assert_eq!(
-        (row.status.as_str(), row.reason.as_str()),
-        ("refused", "swap cancelled")
-    );
-    wait_until("the claim is forgotten", WAIT, POLL, || !l.claimed(id));
-    assert!(l.codex.calls().is_empty());
-    assert_eq!(l.registry(), before);
-}
-
-/// A swap to Antigravity carries no context (only Claude and Codex transfer): on a live lane
-/// it is refused naming the switch in the app (which now runs to Antigravity), never a
-/// `reset`; no ask, nothing written.
-#[test]
-fn a_live_swap_to_antigravity_is_refused_without_an_ask() {
-    let l = drive_live();
-    l.agent(TasksCli::Claude);
-    let before = l.registry();
-    let mut rx = l.b.subscribe();
-    let id = file_kind(&*l.th, "swap", serde_json::json!({ "to": "agy" }));
-    let row = l.served(id, resolved);
-    assert_eq!(
-        (row.status.as_str(), row.reason.as_str()),
-        (
-            "refused",
-            format!(
-                "swap can't carry context to antigravity; switch @{W}'s agent to antigravity in {} \
-                 instead",
-                keitora_surfaces::brand::APP_NAME
-            )
-            .as_str()
-        )
-    );
-    assert!(!asked_swap(&mut rx));
-    assert_eq!(l.registry(), before);
-    assert!(!l.claimed(id));
-}
-
-/// A launcher that finds Claude for the lanes but no Codex anywhere.
-struct NoCodex(PathBuf);
-
-impl LiveAgentLauncher for NoCodex {
-    fn can_launch(&self) -> bool {
-        true
-    }
-
-    fn exe_for(
-        &self,
-        cli: TasksCli,
-        _lane: &LiveLane,
-        _configured: Option<&str>,
-    ) -> Result<PathBuf, BackendError> {
-        match cli {
-            TasksCli::Claude => Ok(self.0.join(keitora_test_home::exe_name("claude"))),
-            _ => Err(BackendError::Unavailable(
-                "codex wasn't found: set its path in Settings".into(),
-            )),
-        }
-    }
-}
-
-/// A swap whose target the lane's launcher refuses is refused with the launcher's reason
-/// before the human is asked.
-#[test]
-fn a_live_swap_the_launcher_can_t_run_is_refused_before_any_ask() {
-    let l = Rig::build(Opts {
-        drive: true,
-        launcher: &|tmp| Some(Arc::new(NoCodex(tmp.join("live-bin")))),
-        ..Opts::default()
-    });
-    l.agent(TasksCli::Claude);
-    let mut rx = l.b.subscribe();
-    let id = file_kind(&*l.th, "swap", serde_json::json!({ "to": "codex" }));
-    let row = l.served(id, resolved);
-    assert_eq!(
-        (row.status.as_str(), row.reason.as_str()),
-        ("refused", "codex wasn't found: set its path in Settings")
-    );
-    assert!(!asked_swap(&mut rx));
-    assert!(l.codex.calls().is_empty());
-}
-
-/// While a Keitora app holds the user's `status.db` the row is never claimed; one that
-/// starts between the ask and the OK refuses the OK and the row, and no transfer runs.
-#[test]
-fn a_running_keitora_app_keeps_or_refuses_a_live_swap() {
-    let l = drive_live();
-    l.agent(TasksCli::Claude);
-    let app = l.app_holds();
-    let id = file_kind(&*l.th, "swap", serde_json::json!({ "to": "codex" }));
-    l.untouched(id);
-    drop(app);
-
-    let l = drive_live();
-    l.agent(TasksCli::Claude);
-    let before = l.registry();
-    let (id, _) = ask_swap(&*l.th, &l.b, "codex");
-    let app = l.app_holds();
-    let e = block_on(l.b.drive_swap_report(P, id, SwapReport::Accepted)).unwrap_err();
-    assert!(
-        matches!(&e, BackendError::Unavailable(m) if m == crate::flows::drive_live::APP_RUNNING_SWAP),
-        "{e:?}"
-    );
-    let row = swap_row(&*l.th, id);
-    assert_eq!(
-        (row.status.as_str(), row.reason.as_str()),
-        ("refused", crate::flows::drive_live::APP_RUNNING_SWAP)
-    );
-    assert!(l.codex.calls().is_empty());
-    assert_eq!(l.registry(), before);
-    drop(app);
-}
-
-/// A swap for a shell with no agent running waits, noted, and is never claimed.
-#[test]
-fn a_live_swap_to_a_bare_shell_waits_unclaimed() {
-    let l = drive_live();
-    l.agent(TasksCli::Claude);
-    *keitora_core::locks::lock(&l.host.procs) = fake::Procs::Fixed(Ok(pane_io::PaneProcesses {
-        shell_pid: Some(fake::BARE_SHELL),
-        pids: vec![],
-    }));
-    let id = file_kind(&*l.th, "swap", serde_json::json!({ "to": "codex" }));
-    let row = l.served(id, |r| !r.wait_reason.is_empty());
-    assert_eq!(row.status, "pending", "{row:?}");
-    assert!(row.wait_reason.contains("an agent in @alpha"), "{row:?}");
-    assert!(!l.claimed(id));
-}
-
-/// A swap this run recorded and left waiting for its confirm is refused as a leftover on
-/// the next run's first pass; another app's row waiting for its confirm is left alone.
-#[test]
-fn a_leftover_swap_awaiting_its_confirm_is_refused_at_the_next_start() {
-    let l = drive_live();
-    l.agent(TasksCli::Claude);
-    let store = drive_store(&*l.th);
-    let ours = file_kind(&*l.th, "swap", serde_json::json!({ "to": "codex" }));
-    let theirs = file_kind(&*l.th, "swap", serde_json::json!({ "to": "codex" }));
-    for id in [ours, theirs] {
-        assert!(store.drive_request_begin(id).unwrap());
-        assert!(store.drive_request_await_confirm(id).unwrap());
-    }
-    let file = l.b.state().home().drive_claims_file().unwrap();
-    std::fs::create_dir_all(file.parent().unwrap()).unwrap();
-    std::fs::write(
-        &file,
-        format!("{ours}\t{}\n", l.th.task_db("proj").display()),
-    )
-    .unwrap();
-    // Something pending, so the pass opens the store.
-    let send = file_kind(&*l.th, "read", serde_json::json!({ "lines": 5 }));
-    let _ = l.served(send, resolved);
-    let row = drive_get(&*l.th, ours);
-    assert_eq!(
-        (row.status.as_str(), row.reason.as_str()),
-        ("refused", crate::flows::drive_live::LEFTOVER)
-    );
-    assert_eq!(drive_get(&*l.th, theirs).status, "pending_confirm");
 }
 
 /// How long a test here waits for a claim to go, and how often it looks.

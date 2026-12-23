@@ -271,49 +271,6 @@ fn help_open(cx: &mut TestAppContext) {
 
 // ── The pane overlays ────────────────────────────────────────────────────────
 
-/// `overlay:drive`: a driven pane with nothing pending (Take over disabled).
-#[gpui::test]
-fn overlay_drive(cx: &mut TestAppContext) {
-    let r = run(cx, "overlay:drive");
-    assert!(r.exists(cx, ids::pane_drive_banner("my-game/alpha")));
-    let texts = r.texts(cx);
-    assert!(
-        has(&texts, "Driven by bravo — what you type here"),
-        "{texts:?}"
-    );
-    assert!(!has(&texts, "is deciding"));
-}
-
-/// `overlay:drive-deciding`: the fixture's two pending prompts.
-#[gpui::test]
-fn overlay_drive_deciding(cx: &mut TestAppContext) {
-    let r = run(cx, "overlay:drive-deciding");
-    let texts = r.texts(cx);
-    assert!(has(&texts, "bravo is deciding: Bash"), "{texts:?}");
-    assert!(has(&texts, "(+1 more)"));
-}
-
-/// `overlay:drive-paused`: paused, with Resume and the took-over note.
-#[gpui::test]
-fn overlay_drive_paused(cx: &mut TestAppContext) {
-    let r = run(cx, "overlay:drive-paused");
-    let texts = r.texts(cx);
-    assert!(has(&texts, "Driven by bravo (paused)"), "{texts:?}");
-    assert!(has(&texts, "Took over from charlie."));
-    assert!(r.exists(cx, ids::pane_drive_button("my-game/alpha", "resume")));
-}
-
-/// `overlay:drive-escalated`: the escalation reason in the waiting colours.
-#[gpui::test]
-fn overlay_drive_escalated(cx: &mut TestAppContext) {
-    let r = run(cx, "overlay:drive-escalated");
-    let texts = r.texts(cx);
-    assert!(
-        has(&texts, "bravo escalated: needs prod credentials"),
-        "{texts:?}"
-    );
-}
-
 /// `overlay:update-prompt`: the prompt hint over `main`.
 #[gpui::test]
 fn overlay_update_prompt(cx: &mut TestAppContext) {
@@ -357,18 +314,6 @@ fn overlay_transfer_restarting(cx: &mut TestAppContext) {
 fn overlay_switching(cx: &mut TestAppContext) {
     let r = run(cx, "overlay:switching");
     assert!(has(&r.texts(cx), "Switching to Antigravity…"));
-}
-
-/// `overlay:stack`: the deciding banner with the prompt hint under it.
-#[gpui::test]
-fn overlay_stack(cx: &mut TestAppContext) {
-    let r = run(cx, "overlay:stack");
-    assert!(r.exists(cx, ids::pane_drive_banner("my-game/alpha")));
-    assert!(r.exists(cx, ids::pane_update_hint("my-game/alpha")));
-    assert!(
-        r.top(cx, ids::pane_update_hint("my-game/alpha"))
-            > r.top(cx, ids::pane_drive_banner("my-game/alpha"))
-    );
 }
 
 /// `keys:rail`: the keyboard on the first group's toggle, in keyboard mode (its ring shows).

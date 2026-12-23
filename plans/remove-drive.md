@@ -156,7 +156,8 @@ Each stage leaves the workspace building and the tests green. The order is consu
 
 1. **App, demo and the surface contract.** Drive's UI, demos and fixtures; the four trait
    methods, two events and the view types in `keitora-surfaces`; their implementations in
-   `keitora-live` and `keitora-demo` reduced to nothing.
+   `keitora-live` and `keitora-demo` reduced to nothing; the swap flow, which is built on those
+   types; the perf suite's `read_drives` startup phase and its baselines.
 2. **The live side.** The four drive flow files, the serve worker, the poll's drive step, the
    turn-tracking half, the seam methods.
 3. **Commands, gate and hooks.** The drive commands, the gate stub, hook fill's removal and
@@ -164,8 +165,7 @@ Each stage leaves the workspace building and the tests green. The order is consu
 4. **Core and the store.** `keitora-core/src/drive`, turns, transcripts, the activity cache, the
    health checks, the `keitora-tasks` drive store, the table drop.
 5. **Documentation and baselines.** README ("Driving other worktrees" and the rows that mention
-   brokering), `docs/architecture.md`, `packaging/README.md`, a note in `docs/build-plan.md`, the
-   perf suite's `read_drives` phase and baselines.
+   brokering), `docs/architecture.md`, `packaging/README.md`, a note in `docs/build-plan.md`.
 
 ## Verification
 

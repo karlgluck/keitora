@@ -143,13 +143,6 @@ pub enum TransferEffect {
         project: String,
         worktree: String,
     },
-    /// How the transfer ended, for a driver that asked for it.
-    Report {
-        project: String,
-        worktree: String,
-        ok: bool,
-        message: String,
-    },
 }
 
 /// One reduction: whether the map changed, and the effects to run in order.
@@ -259,7 +252,6 @@ pub fn transfer_reduce(map: &mut TransferMap, event: TransferEvent) -> TransferS
                     "Transfer cancelled.".into(),
                     ToastKind::Info,
                     false,
-                    false,
                 ),
                 TransferOutcome::Switched { .. } => {
                     if e.mode != TransferMode::Switch {
@@ -275,7 +267,7 @@ pub fn transfer_reduce(map: &mut TransferMap, event: TransferEvent) -> TransferS
                 return TransferStep::default();
             }
             let diagnostics = codex_diagnostics(e);
-            finish(map, &key, error, ToastKind::Error, diagnostics, false)
+            finish(map, &key, error, ToastKind::Error, diagnostics)
         }
         TransferEvent::SpawnSettled { result, .. } => {
             // A switch's restart has not been asked for before its outcome arrived.
@@ -295,7 +287,7 @@ pub fn transfer_reduce(map: &mut TransferMap, event: TransferEvent) -> TransferS
                     };
                     let done = e.result == Some(TransferResult::Done);
                     let message = result_toast(e);
-                    let mut step = finish(map, &key, message, tone, diagnostics, true);
+                    let mut step = finish(map, &key, message, tone, diagnostics);
                     if done {
                         step.effects.push(TransferEffect::InjectHandoff {
                             project: target.0,
@@ -306,7 +298,7 @@ pub fn transfer_reduce(map: &mut TransferMap, event: TransferEvent) -> TransferS
                 }
                 SpawnResult::Err(error) => {
                     let diagnostics = codex_diagnostics(e);
-                    finish(map, &key, error, ToastKind::Error, diagnostics, false)
+                    finish(map, &key, error, ToastKind::Error, diagnostics)
                 }
             }
         }
@@ -327,7 +319,7 @@ pub fn transfer_reduce(map: &mut TransferMap, event: TransferEvent) -> TransferS
             }
             let diagnostics = codex_diagnostics(e);
             let message = backstop_message(e);
-            finish(map, &key, message, ToastKind::Error, diagnostics, false)
+            finish(map, &key, message, ToastKind::Error, diagnostics)
         }
     }
 }
@@ -353,15 +345,13 @@ fn codex_diagnostics(e: &TransferEntry) -> bool {
     e.mode == TransferMode::Transfer && e.to == CliKind::Codex
 }
 
-/// Remove the entry, toast `message`, settle and report (`ok` only for a restart that
-/// spawned). Every terminal path goes through here.
+/// Remove the entry, toast `message` and settle. Every terminal path goes through here.
 fn finish(
     map: &mut TransferMap,
     key: &str,
     message: String,
     tone: ToastKind,
     diagnostics: bool,
-    ok: bool,
 ) -> TransferStep {
     let Some(e) = map.remove(key) else {
         return TransferStep::default();
@@ -369,19 +359,13 @@ fn finish(
     let diagnostics = diagnostics.then(|| (e.project.clone(), e.worktree.clone()));
     changed(vec![
         TransferEffect::Toast {
-            message: message.clone(),
+            message,
             tone,
             diagnostics,
         },
         TransferEffect::Settle {
-            project: e.project.clone(),
-            worktree: e.worktree.clone(),
-        },
-        TransferEffect::Report {
             project: e.project,
             worktree: e.worktree,
-            ok,
-            message,
         },
     ])
 }

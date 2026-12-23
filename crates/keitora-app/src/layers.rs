@@ -3,7 +3,7 @@
 //! priority. gpui-component already paints at fixed priorities, written here as reference
 //! constants (values it picks, not ones we choose); [`MODAL`] and [`TOAST`] are ours.
 //!
-//! The in-flow banners need no layer. The pane overlays (the drive banner, the update hint,
+//! The in-flow banners need no layer. The pane overlays (the update hint,
 //! the transfer overlay) need none either: they are absolute children of the stage pane,
 //! painted after the cached pane (React's z-12 and z-15 inside `.pane`), and they are not
 //! deferred, so every dialog, popup, [`MODAL`] and [`TOAST`] paints above them. The perf overlay is an absolute child of the body

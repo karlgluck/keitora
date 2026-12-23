@@ -29,7 +29,6 @@ fn test_home(parent: &Path, db_path: &str) -> (PathBuf, Vec<(String, OsString)>)
     world.workflows.clear();
     world.tasks.clear();
     world.deps.clear();
-    world.drives.clear();
     world.active = Some(KEY.into());
     let th = TestHome::create(&parent.join("th"), &world).unwrap();
     th.install_fake_agents(FakeSource::Exe(FAKE.into()))

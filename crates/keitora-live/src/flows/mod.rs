@@ -27,7 +27,6 @@ pub mod agent_update;
 pub mod drive;
 pub(crate) mod drive_live;
 pub(crate) mod drive_serve;
-pub(crate) mod drive_swap;
 #[cfg(test)]
 pub(crate) mod fakes;
 pub mod guard;

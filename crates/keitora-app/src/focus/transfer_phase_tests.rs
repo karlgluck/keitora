@@ -135,15 +135,6 @@ fn settle() -> TransferEffect {
     }
 }
 
-fn report(ok: bool, message: &str) -> TransferEffect {
-    TransferEffect::Report {
-        project: "proj".into(),
-        worktree: "alpha".into(),
-        ok,
-        message: message.into(),
-    }
-}
-
 fn restart(fresh: bool) -> TransferEffect {
     TransferEffect::Restart {
         project: "proj".into(),
@@ -298,7 +289,6 @@ fn outcome_cancelled_removes_the_entry_toasts_and_settles() {
         [
             toast("Transfer cancelled.", ToastKind::Info, false),
             settle(),
-            report(false, "Transfer cancelled."),
         ]
     );
 }
@@ -307,23 +297,9 @@ fn outcome_cancelled_removes_the_entry_toasts_and_settles() {
 fn failed_removes_the_entry_toasts_the_error_verbatim_and_settles() {
     let (map, effects) = run(vec![begin(Codex), failed("boom")]);
     assert!(!map.contains_key(KEY));
-    assert_eq!(
-        effects,
-        [
-            toast("boom", ToastKind::Error, true),
-            settle(),
-            report(false, "boom")
-        ]
-    );
+    assert_eq!(effects, [toast("boom", ToastKind::Error, true), settle(),]);
     let (_, claude) = run(vec![begin(Claude), failed("boom")]);
-    assert_eq!(
-        claude,
-        [
-            toast("boom", ToastKind::Error, false),
-            settle(),
-            report(false, "boom")
-        ]
-    );
+    assert_eq!(claude, [toast("boom", ToastKind::Error, false), settle(),]);
 }
 
 #[test]
@@ -335,7 +311,6 @@ fn spawn_settled_ok_after_imported_toasts_transferred_and_settles() {
         [
             toast("Transferred alpha to Codex.", ToastKind::Success, true),
             settle(),
-            report(true, "Transferred alpha to Codex."),
         ]
     );
 }
@@ -353,7 +328,6 @@ fn spawn_settled_ok_after_done_toasts_and_injects_the_handoff() {
         [
             toast("Transferred alpha to Claude.", ToastKind::Success, false),
             settle(),
-            report(true, "Transferred alpha to Claude."),
             TransferEffect::InjectHandoff {
                 project: "proj".into(),
                 worktree: "alpha".into()
@@ -383,14 +357,7 @@ fn spawn_settled_not_ok_after_done_never_injects_the_handoff() {
 fn spawn_settled_ok_after_fresh_toasts_the_fresh_copy_with_diagnostics() {
     let msg = "Couldn't carry the Claude history over (Codex did not start in time). Started a fresh Codex session.";
     let (_, effects) = run(vec![begin(Codex), outcome(fresh()), settled(true)]);
-    assert_eq!(
-        effects[1..],
-        [
-            toast(msg, ToastKind::Info, true),
-            settle(),
-            report(true, msg)
-        ]
-    );
+    assert_eq!(effects[1..], [toast(msg, ToastKind::Info, true), settle(),]);
 }
 
 #[test]
@@ -400,11 +367,7 @@ fn spawn_settled_not_ok_toasts_the_error_verbatim_with_diagnostics_for_codex() {
     assert!(!map.contains_key(KEY));
     assert_eq!(
         effects[1..],
-        [
-            toast(err, ToastKind::Error, true),
-            settle(),
-            report(false, err)
-        ]
+        [toast(err, ToastKind::Error, true), settle(),]
     );
 }
 
@@ -417,14 +380,7 @@ fn resume_notice_fell_back_turns_an_imported_result_into_the_fallback_fresh_toas
         resume(true),
         settled(true),
     ]);
-    assert_eq!(
-        effects[1..],
-        [
-            toast(msg, ToastKind::Info, true),
-            settle(),
-            report(true, msg)
-        ]
-    );
+    assert_eq!(effects[1..], [toast(msg, ToastKind::Info, true), settle(),]);
 }
 
 #[test]
@@ -491,38 +447,8 @@ fn backstop_on_a_restarting_entry_toasts_the_timeout_copy_and_settles() {
     assert!(!map.contains_key(KEY));
     assert_eq!(
         effects[1..],
-        [
-            toast(msg, ToastKind::Error, true),
-            settle(),
-            report(false, msg)
-        ]
+        [toast(msg, ToastKind::Error, true), settle(),]
     );
-}
-
-#[test]
-fn report_is_ok_only_for_a_restart_that_spawned_and_every_terminal_path_reports_once() {
-    let reports = |events| -> Vec<TransferEffect> {
-        run(events)
-            .1
-            .into_iter()
-            .filter(|e| matches!(e, TransferEffect::Report { .. }))
-            .collect()
-    };
-    assert_eq!(
-        reports(vec![begin(Codex), outcome(imported()), settled(true)]),
-        [report(true, "Transferred alpha to Codex.")]
-    );
-    for events in [
-        vec![begin(Codex), failed("boom")],
-        vec![begin(Codex), outcome(TransferOutcome::Cancelled)],
-        vec![begin(Codex), outcome(imported()), settled(false)],
-        vec![begin(Codex), outcome(imported()), backstop()],
-    ] {
-        let r = reports(events);
-        assert_eq!(r.len(), 1);
-        assert!(matches!(r[0], TransferEffect::Report { ok: false, .. }));
-    }
-    assert!(reports(vec![begin(Codex), outcome(imported())]).is_empty());
 }
 
 #[test]
@@ -542,9 +468,7 @@ fn same_worktree_name_in_two_projects_is_isolated() {
     assert!(!map.contains_key(KEY));
     assert_eq!(map[&other].phase, EntryPhase::Importing);
     for e in &effects {
-        if let TransferEffect::Restart { project, .. }
-        | TransferEffect::Settle { project, .. }
-        | TransferEffect::Report { project, .. } = e
+        if let TransferEffect::Restart { project, .. } | TransferEffect::Settle { project, .. } = e
         {
             assert_eq!(project, "proj");
         }
@@ -602,7 +526,6 @@ fn switch_failure_finishes_with_the_error_and_no_diagnostics() {
         [
             toast("Antigravity isn't installed", ToastKind::Error, false),
             settle(),
-            report(false, "Antigravity isn't installed"),
         ]
     );
 }
@@ -636,7 +559,6 @@ fn switch_spawn_settled_ok_toasts_switched_and_settles() {
         [
             toast("Switched alpha to Antigravity.", ToastKind::Success, false),
             settle(),
-            report(true, "Switched alpha to Antigravity."),
         ]
     );
 }
@@ -656,14 +578,7 @@ fn switch_backstop_names_the_target() {
     let msg =
         "Antigravity did not report that it started within 120 seconds. Check the alpha pane.";
     let (_, effects) = run(vec![begin_switch(Antigravity), backstop()]);
-    assert_eq!(
-        effects,
-        [
-            toast(msg, ToastKind::Error, false),
-            settle(),
-            report(false, msg)
-        ]
-    );
+    assert_eq!(effects, [toast(msg, ToastKind::Error, false), settle(),]);
 }
 
 // ── transfer helpers ─────────────────────────────────────────────────────────

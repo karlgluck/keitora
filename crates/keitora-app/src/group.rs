@@ -1,5 +1,5 @@
 //! One project group (`ProjectGroup.tsx` + `Lane.tsx`): the hue card with its header
-//! (monogram tile, name, health glyph, needs-input ring, driven count, work dot, live
+//! (monogram tile, name, health glyph, needs-input ring, work dot, live
 //! count, subtitle, collapsed dot strip) and, while open, its lanes.
 //!
 //! Each group is its own entity, drawn by the rail as a cached view at the height the
@@ -33,7 +33,6 @@ use crate::board::lane_state::{block_animates, DotState};
 use crate::rail::activity::{
     format_actions, format_eta, stage_chip_text, stage_chip_tone, StageTone,
 };
-use crate::rail::drive_badge::{drive_tag, DriveKind, DriveTag, DriveTagStyle};
 use crate::rail::group_view::{
     group_aria_label, header_view, lane_hint_badges, HeaderView, WorkDot,
 };
@@ -41,8 +40,8 @@ use crate::rail::groups::{GroupModel, LaneModel};
 use crate::rail::layout::{header_height, lane_height, lane_rows, RailMetrics};
 use crate::rail::menus::ProjectMenuItem;
 use crate::rail::titles::{
-    ago_title, driven_title, lane_name_title, live_count_title, stage_title, work_title,
-    TERMINATED_LABEL, WAITING_LABEL,
+    ago_title, lane_name_title, live_count_title, stage_title, work_title, TERMINATED_LABEL,
+    WAITING_LABEL,
 };
 use crate::settings::health_rows::{GlyphTone, GlyphView};
 use crate::theme::color::{Rgba, TRANSPARENT};
@@ -132,7 +131,7 @@ pub fn state_color(t: &RailTheme, s: DotState) -> Rgba {
     match s {
         DotState::Idle => t.idle,
         DotState::Busy => t.busy,
-        DotState::Waiting | DotState::Brokered => t.waiting,
+        DotState::Waiting => t.waiting,
         DotState::Offline | DotState::Terminated => t.offline,
         DotState::Working => t.accent2,
     }
@@ -265,7 +264,6 @@ struct GroupIds {
 struct HeadTips {
     name: SharedString,
     wait: SharedString,
-    driven: SharedString,
     work: SharedString,
     count: SharedString,
     path: SharedString,
@@ -302,12 +300,11 @@ struct LaneLabels {
     /// The work dot: static, and as pulse sprites.
     dot: SharedString,
     dot_pulse: SharedString,
-    /// The hover targets carrying the lane's titles: its name, status block, work dot,
-    /// drive chip and stage chip.
+    /// The hover targets carrying the lane's titles: its name, status block, work dot
+    /// and stage chip.
     name_tip: SharedString,
     status_tip: SharedString,
     work_tip: SharedString,
-    drive_tip: SharedString,
     stage_tip: SharedString,
     /// The stage chip's title, when it has one.
     stage_title: Option<SharedString>,
@@ -354,7 +351,6 @@ impl LaneLabels {
             name_tip: ids::lane_name(key, n),
             status_tip: ids::lane_status(key, n),
             work_tip: ids::lane_work(key, n),
-            drive_tip: ids::lane_drive(key, n),
             stage_tip: ids::lane_stage(key, n),
             stage_title: act
                 .and_then(|a| a.workflow.as_ref())
@@ -459,7 +455,6 @@ impl Cache {
                 tips: HeadTips {
                     name: ids::group_name(k),
                     wait: ids::group_wait(k),
-                    driven: ids::group_driven(k),
                     work: ids::group_work(k),
                     count: ids::group_count(k),
                     path: ids::group_path(k),
@@ -1447,7 +1442,7 @@ fn head_text(p: &GroupProps, c: &Ctx<'_>) -> Div {
         .when(view.show_dots, |d| d.child(dot_strip(p, t, m)))
 }
 
-/// The title row's right end: the driven count, the work dot and the live count.
+/// The title row's right end: the work dot and the live count.
 fn head_meta(p: &GroupProps, c: &Ctx<'_>) -> Div {
     let (t, view) = (c.t, &c.c.head);
     let work_color = match view.work {
@@ -1461,17 +1456,6 @@ fn head_meta(p: &GroupProps, c: &Ctx<'_>) -> Div {
         .ml_auto()
         .items_center()
         .gap(px(8.))
-        .when(view.driven > 0, |d| {
-            d.child(titled(
-                div()
-                    .flex_none()
-                    .text_size(px(10.))
-                    .text_color(hsla(t.tx3))
-                    .child(format!("{} driven", view.driven)),
-                c.c.ids.tips.driven.clone(),
-                driven_title(view.driven),
-            ))
-        })
         .child({
             let dot = work_dot(
                 work_color,
@@ -1863,7 +1847,6 @@ fn summary_dot(s: DotState, focused: bool, t: &RailTheme) -> Div {
     let color = state_color(t, s);
     let d = div().relative().flex_none().size(px(size)).rounded_full();
     let d = match s {
-        DotState::Brokered => d.border_1().border_dashed().border_color(hsla(t.waiting)),
         DotState::Terminated => d.bg(hsla(color)).opacity(0.45),
         _ => d.bg(hsla(color)),
     };
@@ -2011,7 +1994,7 @@ fn status_block(
     let attn = !lane.terminated && block_animates(lane.attn);
     let pulsing = !matches!(
         s,
-        DotState::Offline | DotState::Terminated | DotState::Brokered | DotState::Working
+        DotState::Offline | DotState::Terminated | DotState::Working
     ) && attn;
     if let (true, Some(clock)) = (pulsing, clock) {
         // The block stretches with its lane card, whose height the metrics fix.
@@ -2051,11 +2034,6 @@ fn status_block(
     let mut d = match s {
         DotState::Offline => d.bg(hsla(color)),
         DotState::Terminated => d.bg(hsla(color)).opacity(0.45),
-        DotState::Brokered => d
-            .bg(hsla(c.x.waiting_wash))
-            .map(|d| border_px(d, 1.5))
-            .border_dashed()
-            .border_color(hsla(t.waiting)),
         DotState::Working => d.bg(hsla(color)).shadow(vec![glow(t.accent2, 9.0, -1.0)]),
         _ => {
             let shadow = if attn {
@@ -2276,7 +2254,6 @@ fn lane_card(row: &LaneRow<'_>, c: &Ctx<'_>) -> Div {
     }
     card = card.child(lane_head(row, c));
     if rows.meta {
-        let tag = drive_tag(lane.drive.as_ref(), lane.session_state);
         let stage = act
             .and_then(|a| a.workflow.as_ref())
             .zip(l.stage.clone())
@@ -2288,13 +2265,6 @@ fn lane_card(row: &LaneRow<'_>, c: &Ctx<'_>) -> Div {
                 .gap(px(4.))
                 .h(px(m.lane_meta_row))
                 .min_w_0()
-                .when_some(tag, |d, tag| {
-                    d.child(titled(
-                        drive_chip(&tag, c),
-                        l.drive_tip.clone(),
-                        tag.title.clone(),
-                    ))
-                })
                 .when_some(stage, |d, (w, text)| {
                     let chip = stage_chip(w, text, c);
                     d.child(match &l.stage_title {
@@ -2630,52 +2600,6 @@ impl Render for LaneDragPreview {
             .opacity(0.9)
             .child(self.name.clone())
             .test_support()
-    }
-}
-
-/// The lane's drive badge (driven) or chip (driver).
-fn drive_chip(tag: &DriveTag, c: &Ctx<'_>) -> Div {
-    let (t, x, pal) = (c.t, c.x, &c.c.pal);
-    let base = div()
-        .flex_none()
-        .max_w(relative(0.45))
-        .h_full()
-        .flex()
-        .items_center()
-        .px(px(7.))
-        .rounded(px(4.))
-        .border_1()
-        .text_size(px(9.5))
-        .line_height(px(12.))
-        .font_weight(FontWeight::SEMIBOLD)
-        .whitespace_nowrap()
-        .overflow_hidden()
-        .text_ellipsis()
-        .child(tag.text.clone());
-    match tag.style {
-        DriveTagStyle::Chip => base.text_color(hsla(t.tx2)).border_color(hsla(t.line)),
-        DriveTagStyle::Badge { kind, paused } => {
-            let d = match kind {
-                DriveKind::Driven => base
-                    .text_color(hsla(pal.proj))
-                    .bg(hsla(pal.badge_bg))
-                    .border_color(hsla(pal.badge_border)),
-                DriveKind::Deciding => base
-                    .text_color(hsla(t.waiting))
-                    .border_dashed()
-                    .border_color(hsla(x.deciding_border)),
-                DriveKind::Escalated => base
-                    .text_color(hsla(t.waiting))
-                    .bg(hsla(x.waiting_wash))
-                    .border_color(hsla(t.waiting)),
-            };
-            // `dotted` has no GPUI border style; paused reads through the fade.
-            if paused {
-                d.opacity(0.75).border_dashed()
-            } else {
-                d
-            }
-        }
     }
 }
 
@@ -3050,7 +2974,6 @@ mod tests {
     fn states_map_to_the_css_colours() {
         let t = RailTheme::dark();
         assert_eq!(state_color(&t, DotState::Working), t.accent2);
-        assert_eq!(state_color(&t, DotState::Brokered), t.waiting);
         assert_eq!(state_color(&t, DotState::Terminated), t.offline);
         assert_eq!(state_color(&t, DotState::Idle), t.idle);
     }

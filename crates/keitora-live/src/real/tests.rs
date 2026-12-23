@@ -573,7 +573,6 @@ fn subject_with(backend: Arc<Live>, tmp: HomeDir, fakes: Fakes) -> Subject {
     let rx = std::sync::Mutex::new(keitora.subscribe());
     let registry = fakes.sb.registry();
     let fixture = fakes.sb.clone();
-    let home = fakes.sb.clone();
     let release = fakes.gate.clone();
     let handoffs = fakes.host.clone();
     let lines = fakes.flows.as_ref().map(|f| Arc::clone(&f.pane));
@@ -634,9 +633,6 @@ fn subject_with(backend: Arc<Live>, tmp: HomeDir, fakes: Fakes) -> Subject {
             // The reply itself waits on the transfer thread.
             Until::Settled => {}
             Until::Steps(n) => std::thread::sleep(Duration::from_millis(10 * u64::from(n))),
-        }),
-        seed_drive: Box::new(move |key, driver, driven, pending| {
-            home.bind_drive(key, driver, driven, pending).unwrap()
         }),
         saved: Box::new(move || settings::saved_at(&registry)),
         herdr_fixture: Box::new(move || settings::tool(&fixture, "herdr").display().to_string()),
@@ -963,9 +959,6 @@ fn skeleton_surfaces_answer_empty_or_unavailable() {
         .unwrap()
         .is_empty());
     assert!(block_on(b.settings.health_list()).unwrap().is_empty());
-    assert!(block_on(b.sessions.drives_list("proj-core"))
-        .unwrap()
-        .is_empty());
     let unavailable = |r: Result<(), BackendError>| matches!(r, Err(BackendError::Unavailable(_)));
     assert!(unavailable(block_on(
         b.sessions.session_terminate("proj-core", "proj")
@@ -1028,35 +1021,6 @@ fn a_project_s_first_hook_row_tells_sessions_changed() {
     assert_eq!(told, 1);
 }
 
-/// The poll tells the banner of a drive change made by a CLI: the baseline tells nothing,
-/// a bind and a pause each tell that project only, and a tick with no write tells nothing.
-#[test]
-fn the_poll_tells_drives_changed_for_the_project_a_cli_wrote() {
-    let (b, _, tmp) = real_backend(&World::standard());
-    let sb = th_of(&tmp);
-    let mut rx = b.subscribe();
-    b.poll_sessions_once();
-    let drives = |rx: &mut keitora_surfaces::EventReceiver| -> Vec<String> {
-        std::iter::from_fn(|| rx.try_recv().ok())
-            .filter_map(|e| match e {
-                Event::DrivesChanged { project } => Some(project),
-                _ => None,
-            })
-            .collect()
-    };
-    assert!(drives(&mut rx).is_empty(), "the baseline tells nothing");
-    sb.bind_drive("proj", "proj", "alpha", 0).unwrap();
-    b.poll_sessions_once();
-    assert_eq!(drives(&mut rx), ["proj-core"]);
-    b.poll_sessions_once();
-    assert!(drives(&mut rx).is_empty(), "no write, nothing told");
-    #[allow(clippy::disallowed_methods)] // the sandbox's own DB, as the CLI writes it
-    let cli = LocalStore::open(&sb.task_db("proj").to_string_lossy()).unwrap();
-    cli.drive_set_paused("alpha", true).unwrap();
-    b.poll_sessions_once();
-    assert_eq!(drives(&mut rx), ["proj-core"]);
-}
-
 #[test]
 fn an_unreadable_registry_skips_a_tick_and_keeps_the_last_view() {
     let (b, _, tmp) = real_backend(&World::standard());
@@ -1085,17 +1049,13 @@ fn an_unreadable_registry_skips_a_tick_and_keeps_the_last_view() {
 
 // ── Registry refresh ─────────────────────────────────────────────────────────
 
-/// How many `ProjectsChanged` the receiver holds, and the projects its `DrivesChanged` name.
-fn projects_told(rx: &mut keitora_surfaces::EventReceiver) -> (usize, Vec<String>) {
-    let (mut told, mut drives) = (0, Vec::new());
+/// How many `ProjectsChanged` the receiver holds.
+fn projects_told(rx: &mut keitora_surfaces::EventReceiver) -> usize {
+    let mut told = 0;
     while let Ok(e) = rx.try_recv() {
-        match e {
-            Event::ProjectsChanged => told += 1,
-            Event::DrivesChanged { project } => drives.push(project),
-            _ => {}
-        }
+        told += usize::from(matches!(e, Event::ProjectsChanged));
     }
-    (told, drives)
+    told
 }
 
 /// Append a line to `path` (its length moves, so a write within one timestamp tick still
@@ -1112,7 +1072,7 @@ fn the_baseline_tick_and_a_quiet_tick_tell_no_projects_changed() {
     let mut rx = b.subscribe();
     b.poll_sessions_once();
     b.poll_sessions_once();
-    assert_eq!(projects_told(&mut rx), (0, vec![]));
+    assert_eq!(projects_told(&mut rx), 0);
 }
 
 #[test]
@@ -1123,9 +1083,9 @@ fn a_rewritten_registry_tells_projects_changed_once() {
     let mut rx = b.subscribe();
     touch(&sb.registry(), "\n");
     b.poll_sessions_once();
-    assert_eq!(projects_told(&mut rx).0, 1);
+    assert_eq!(projects_told(&mut rx), 1);
     b.poll_sessions_once();
-    assert_eq!(projects_told(&mut rx).0, 0, "no write, nothing told");
+    assert_eq!(projects_told(&mut rx), 0, "no write, nothing told");
 }
 
 #[test]
@@ -1142,40 +1102,9 @@ fn a_changed_project_keitora_toml_tells_projects_changed() {
         "# edited by hand\n",
     );
     b.poll_sessions_once();
-    assert_eq!(projects_told(&mut rx).0, 1);
+    assert_eq!(projects_told(&mut rx), 1);
     b.poll_sessions_once();
-    assert_eq!(projects_told(&mut rx).0, 0);
-}
-
-#[test]
-fn projects_changed_also_tells_drives_changed_for_every_project() {
-    let (b, _, tmp) = real_backend(&World::standard());
-    let sb = th_of(&tmp);
-    b.poll_sessions_once();
-    let mut rx = b.subscribe();
-    touch(&sb.registry(), "\n");
-    b.poll_sessions_once();
-    let (told, mut drives) = projects_told(&mut rx);
-    drives.sort();
-    assert_eq!(told, 1);
-    assert_eq!(drives, ["other-proj", "proj-core", "shared-tools"]);
-}
-
-/// A tick whose projects and one project's drives both moved tells that project's
-/// `DrivesChanged` once, not twice.
-#[test]
-fn projects_and_drives_moving_together_tell_each_project_s_drives_once() {
-    let (b, _, tmp) = real_backend(&World::standard());
-    let sb = th_of(&tmp);
-    b.poll_sessions_once();
-    let mut rx = b.subscribe();
-    sb.bind_drive("proj", "proj", "alpha", 0).unwrap();
-    touch(&sb.registry(), "\n");
-    b.poll_sessions_once();
-    let (told, mut drives) = projects_told(&mut rx);
-    drives.sort();
-    assert_eq!(told, 1);
-    assert_eq!(drives, ["other-proj", "proj-core", "shared-tools"]);
+    assert_eq!(projects_told(&mut rx), 0);
 }
 
 /// The app's own registry writes tell their own events: the next tick tells no
@@ -1188,7 +1117,7 @@ fn an_app_registry_write_tells_no_projects_changed_but_an_outside_one_does() {
     let mut rx = b.subscribe();
     block_on(b.set_active_project("other-proj")).unwrap();
     b.poll_sessions_once();
-    assert_eq!(projects_told(&mut rx).0, 0, "setting the active project");
+    assert_eq!(projects_told(&mut rx), 0, "setting the active project");
     let mut order: Vec<String> = block_on(b.list_projects())
         .unwrap()
         .into_iter()
@@ -1197,18 +1126,18 @@ fn an_app_registry_write_tells_no_projects_changed_but_an_outside_one_does() {
     order.reverse();
     block_on(b.reorder_projects(&order)).unwrap();
     b.poll_sessions_once();
-    assert_eq!(projects_told(&mut rx).0, 0, "reordering the projects");
+    assert_eq!(projects_told(&mut rx), 0, "reordering the projects");
     block_on(b.remove_project("shared-tools")).unwrap();
     assert_eq!(
-        projects_told(&mut rx).0,
+        projects_told(&mut rx),
         1,
         "removing a project tells its own"
     );
     b.poll_sessions_once();
-    assert_eq!(projects_told(&mut rx).0, 0, "removing a project");
+    assert_eq!(projects_told(&mut rx), 0, "removing a project");
     touch(&sb.registry(), "\n");
     b.poll_sessions_once();
-    assert_eq!(projects_told(&mut rx).0, 1, "a write from outside the app");
+    assert_eq!(projects_told(&mut rx), 1, "a write from outside the app");
     assert_eq!(b.session_poll_panics(), 0);
 }
 
@@ -1238,9 +1167,7 @@ fn an_outside_write_before_an_app_write_in_one_tick_is_still_told() {
     order.reverse();
     block_on(b.reorder_projects(&order)).unwrap();
     b.poll_sessions_once();
-    let (told, drives) = projects_told(&mut rx);
-    assert_eq!(told, 1, "the CLI's add is told");
-    assert!(drives.iter().any(|p| p == "my-game"), "{drives:?}");
+    assert_eq!(projects_told(&mut rx), 1, "the CLI's add is told");
     assert_eq!(b.session_poll_panics(), 0);
 }
 
@@ -1256,7 +1183,7 @@ fn removing_a_project_that_is_not_active_tells_projects_changed() {
         Some("shared-tools".to_string())
     );
     block_on(b.remove_project("shared-tools")).unwrap();
-    assert_eq!(projects_told(&mut rx).0, 1);
+    assert_eq!(projects_told(&mut rx), 1);
 }
 
 #[test]
@@ -1268,16 +1195,12 @@ fn an_unreadable_registry_still_tells_projects_changed_when_its_file_changed_and
     let registry = std::fs::read(sb.registry()).unwrap();
     std::fs::write(sb.registry(), "not toml [").unwrap();
     b.poll_sessions_once();
-    assert_eq!(
-        projects_told(&mut rx),
-        (1, vec![]),
-        "the file moved; no project can be named"
-    );
+    assert_eq!(projects_told(&mut rx), 1, "the file moved");
     b.poll_sessions_once();
-    assert_eq!(projects_told(&mut rx).0, 0, "still broken, but unchanged");
+    assert_eq!(projects_told(&mut rx), 0, "still broken, but unchanged");
     std::fs::write(sb.registry(), &registry).unwrap();
     b.poll_sessions_once();
-    assert_eq!(projects_told(&mut rx).0, 1, "repaired");
+    assert_eq!(projects_told(&mut rx), 1, "repaired");
     assert_eq!(b.session_poll_panics(), 0);
 }
 
@@ -1300,9 +1223,7 @@ fn a_project_added_from_the_cli_appears_after_the_next_tick() {
     )
     .unwrap();
     b.poll_sessions_once();
-    let (told, drives) = projects_told(&mut rx);
-    assert_eq!(told, 1);
-    assert!(drives.iter().any(|p| p == "my-game"), "{drives:?}");
+    assert_eq!(projects_told(&mut rx), 1);
     let names: Vec<String> = block_on(b.list_projects())
         .unwrap()
         .into_iter()
@@ -1496,7 +1417,7 @@ fn reordering_skips_a_project_whose_config_cannot_load() {
 }
 
 #[test]
-fn a_live_project_without_a_committed_config_reads_its_drives() {
+fn a_live_project_without_a_committed_config_resolves_by_name() {
     let _env = keitora_tasks::test_env::EnvOverride::isolated();
     let tmp = tempfile::TempDir::new().unwrap();
     let sb = TestHome::create(&tmp.path().join("sb"), &World::standard()).unwrap();
@@ -1526,8 +1447,11 @@ fn a_live_project_without_a_committed_config_reads_its_drives() {
             .collect();
     assert_eq!(names.len(), 3, "{names:?}");
     for name in names {
-        let drives = block_on(b.drives_list(&name));
-        assert!(drives.is_ok(), "{name}: {drives:?}");
+        let found = block_on(b.job({
+            let name = name.clone();
+            move |s| s.project_config_by_name(&name).map(drop)
+        }));
+        assert!(found.is_ok(), "{name}: {found:?}");
     }
     b.quiesce();
 }
@@ -3246,11 +3170,10 @@ fn user_facing_texts_name_no_mode() {
         crate::flows::drive_live::NO_AGENT_LAUNCH,
         crate::flows::drive_live::NO_AGENT_TO_WAKE,
         crate::flows::drive::NO_SWAP,
-        crate::flows::drive_swap::NO_CONFIRMER,
+        crate::flows::drive_serve::NO_CONFIRMER,
         crate::health::NOT_REPAIRED_CLI,
         crate::hooks::FILL_NOT_SHOWN,
         crate::flows::NO_PANES,
-        keitora_surfaces::SWAP_NOT_WAITING,
     ];
     for t in texts {
         let lower = t.to_ascii_lowercase();

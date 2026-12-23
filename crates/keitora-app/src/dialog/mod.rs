@@ -222,7 +222,9 @@ impl Host {
     }
 
     /// The front window's host when it has one, else the oldest window's: where a dialog
-    /// no view asked for (a driver's swap) opens. `None` before any window made one.
+    /// no view asked for (the migration's question) opens. `None` before any window made one.
+    /// Only the macOS migration asks one.
+    #[cfg_attr(not(target_os = "macos"), allow(dead_code))]
     pub fn active_or_any(cx: &App) -> Option<Host> {
         let hosts = &cx.try_global::<Hosts>()?.0;
         cx.active_window()

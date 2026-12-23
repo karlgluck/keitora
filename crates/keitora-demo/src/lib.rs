@@ -64,7 +64,7 @@ mod mock_contract {
         let rx = std::sync::Mutex::new(keitora.subscribe());
         let m = || Arc::clone(&mock);
         let (writer, editor, crasher, stepper) = (m(), m(), m(), m());
-        let (ticker, typed, finisher, seeder, saved) = (m(), m(), m(), m(), m());
+        let (ticker, typed, finisher, saved) = (m(), m(), m(), m());
         Subject {
             keitora,
             keep: Box::new(()),
@@ -119,9 +119,6 @@ mod mock_contract {
                         }
                     }
                 }
-            }),
-            seed_drive: Box::new(move |key, driver, driven, pending| {
-                seeder.add_drive(key, driver, driven, pending).unwrap()
             }),
             saved: Box::new(move || saved.saved()),
             herdr_fixture: Box::new(|| "D:/scratch/herdr.exe".to_string()),

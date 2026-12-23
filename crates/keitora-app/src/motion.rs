@@ -205,14 +205,14 @@ pub fn sprite_motion(spec: PulseSpec, clock: PulseClock) -> TimedTransformation 
 
 /// Whether a lane's status block pulses while motion runs: it needs input
 /// (`blockAnimates`), it is not the selected lane, and its block shows the attention glow
-/// (the offline, terminated, brokered and working blocks have their own fixed look).
+/// (the offline, terminated and working blocks have their own fixed look).
 pub fn block_pulses(lane: &LaneModel, selected: bool) -> bool {
     !selected
         && !lane.terminated
         && block_animates(lane.attn)
         && !matches!(
             lane.block_state,
-            DotState::Offline | DotState::Terminated | DotState::Brokered | DotState::Working
+            DotState::Offline | DotState::Terminated | DotState::Working
         )
 }
 
@@ -416,7 +416,6 @@ mod tests {
             working: false,
             block_state: state,
             stale: false,
-            drive: None,
             emoji: None,
         }
     }
@@ -429,7 +428,7 @@ mod tests {
         assert!(!block_pulses(&lane(Some(Finished), DotState::Idle), false));
         assert!(!block_pulses(&lane(None, DotState::Busy), false));
         assert!(!block_pulses(
-            &lane(Some(Waiting), DotState::Brokered),
+            &lane(Some(Waiting), DotState::Working),
             false
         ));
         let mut t = lane(Some(Waiting), DotState::Waiting);

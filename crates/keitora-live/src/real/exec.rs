@@ -7,13 +7,12 @@ use futures::future::{self, FutureExt};
 use keitora_core::locks::lock;
 use keitora_core::projects;
 use keitora_surfaces::transfer::TransferOutcome;
-use keitora_surfaces::{BackendError, BackendFuture, CliKind, Event, EventReceiver, Events};
+use keitora_surfaces::{BackendError, BackendFuture, CliKind, EventReceiver, Events};
 
 use super::{
     failed, live_app_env, no_sessions, on_thread, quit_hook, recovery_settled, start_recovery,
     transcript_source, Home, State, Worker, SETTLE_CAP, SETTLE_POLL,
 };
-use crate::flows::drive as flow_drive;
 use crate::flows::transfer::{self as flow_transfer, Mode};
 use crate::flows::FlowParts;
 use crate::health::{HealthMonitor, HealthParts};
@@ -490,23 +489,6 @@ impl Exec {
             Err(e) => return future::ready(Err(e)).boxed(),
         };
         flow_transfer::spawn(&self.state, project, worktree, mode(to))
-    }
-
-    /// A drive action on the rail worker; the banner and the lanes are told once it
-    /// wrote.
-    pub(crate) fn drive_flow(
-        &self,
-        project: &str,
-        driven: &str,
-        action: flow_drive::Action,
-    ) -> BackendFuture<u32> {
-        let (project, driven) = (project.to_string(), driven.to_string());
-        self.job(move |s| {
-            let n = flow_drive::act(s, &project, &driven, action)?;
-            s.send(Event::DrivesChanged { project });
-            s.send(Event::SessionsChanged);
-            Ok(n)
-        })
     }
 
     pub(crate) fn open(&self, key: &str, worktree: &str, shell: bool) -> BackendFuture<()> {

@@ -1,6 +1,5 @@
-//! The overlays drawn over the shown terminal pane (`TerminalPane.tsx`): the drive banner,
-//! the agent update hint and the transfer overlay, from a [`PaneOverlaySpec`] the shell
-//! composes. The shell holds this view only while the
+//! The overlays drawn over the shown terminal pane (`TerminalPane.tsx`): the agent update
+//! hint and the transfer overlay, from a [`PaneOverlaySpec`] the shell composes. The shell holds this view only while the
 //! spec isn't empty and draws it cached, as the stage pane's last child: with nothing to
 //! show the stage gains no child at all, and pane output never re-renders it.
 //!
@@ -19,7 +18,6 @@ use std::time::Duration;
 use crate::banners::agent_update::{restart_notice_copy, update_prompt_hint};
 use crate::focus::pane_overlays::compose::{PaneOverlaySpec, UpdateHint};
 use crate::focus::transfer_phase::{transfer_overlay_view, TransferEntry};
-use crate::rail::drive_badge::{DriveBannerAction, DriveBannerView};
 use gpui_kit::base::TestTextExt;
 use gpui_kit::prelude::*;
 use gpui_kit::{
@@ -30,7 +28,6 @@ use keitora_surfaces::clock::Clock;
 use keitora_surfaces::CliKind;
 
 use crate::a11y::A11yFlagsExt as _;
-use crate::assets::MONO_FONT;
 use crate::banners::Button;
 use crate::ids;
 use crate::spinner::spinner;
@@ -39,7 +36,6 @@ use crate::theme::{hsla, mix, RailTheme};
 /// What a click asks of the shell.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum PaneOverlaysEvent {
-    Drive(DriveBannerAction),
     /// The prompt hint's `update {cli}`: the AgentUpdate dialog.
     UpdateNow(CliKind),
     DismissPrompt,
@@ -160,108 +156,6 @@ impl PaneOverlays {
         self.renders
     }
 
-    fn drive_banner(
-        &self,
-        d: &DriveBannerView,
-        t: &RailTheme,
-        cx: &mut Context<Self>,
-    ) -> AnyElement {
-        let lane = self.lane.as_str();
-        let (bg, edge) = if d.escalated || d.deciding {
-            (mix(t.waiting, 14.0, t.bg2), mix(t.waiting, 55.0, t.line))
-        } else {
-            (mix(t.accent2, 14.0, t.bg2), mix(t.accent2, 40.0, t.line))
-        };
-        let buttons: Vec<AnyElement> = d
-            .buttons
-            .iter()
-            .map(|b| {
-                let action = b.action;
-                let mut btn = Button::new(
-                    ids::pane_drive_button(lane, action.id()),
-                    action.label(),
-                    hsla(t.line),
-                )
-                .padding_x(8.)
-                .enabled(!b.disabled)
-                .disabled_opacity(0.45);
-                if let Some(title) = b.title {
-                    btn = btn.tooltip(title);
-                }
-                btn.render(
-                    t,
-                    cx.listener(move |_, _, _, cx| cx.emit(PaneOverlaysEvent::Drive(action))),
-                )
-                .into_any_element()
-            })
-            .collect();
-        let pending = d.pending_line.as_ref().map(|p| {
-            div()
-                .id(ids::pane_drive_pending(lane))
-                .w_full()
-                .flex()
-                .flex_wrap()
-                .gap(px(4.))
-                .text_color(hsla(t.tx2))
-                .child(SharedString::from(p.lead.clone()))
-                .child(
-                    div()
-                        .font_family(MONO_FONT)
-                        .text_color(hsla(t.tx1))
-                        .child(SharedString::from(p.summary.clone())),
-                )
-                .when(!p.more.is_empty(), |d| {
-                    d.child(SharedString::from(p.more.trim_start().to_string()))
-                })
-                .test_text(format!("{} {}{}", p.lead, p.summary, p.more))
-                .test_support()
-        });
-        let note = d.note.as_ref().map(|n| {
-            div()
-                .id(ids::pane_drive_note(lane))
-                .w_full()
-                .text_color(hsla(t.tx2))
-                .child(SharedString::from(n.clone()))
-                .test_text(n.clone())
-                .test_support()
-        });
-        div()
-            .id(ids::pane_drive_banner(lane))
-            .role(Role::Status)
-            .aria_label(d.text.clone())
-            .w_full()
-            .flex()
-            .flex_wrap()
-            .items_center()
-            .gap_x(px(10.))
-            .gap_y(px(4.))
-            .px(px(8.))
-            .py(px(4.))
-            .text_size(px(12.))
-            .text_color(hsla(t.tx1))
-            .bg(hsla(bg))
-            .border_b_1()
-            .border_color(hsla(edge))
-            // A click on the banner is the banner's, not the terminal's.
-            .occlude()
-            .child(
-                div()
-                    .id(ids::pane_drive_text(lane))
-                    .flex_1()
-                    .min_w_0()
-                    .child(SharedString::from(d.text.clone()))
-                    .test_text(d.text.clone())
-                    .test_support(),
-            )
-            .children(buttons)
-            .children(pending)
-            .children(note)
-            .test_support()
-            .into_any_element()
-    }
-}
-
-impl PaneOverlays {
     fn hint(&self, h: &UpdateHint, t: &RailTheme, cx: &mut Context<Self>) -> AnyElement {
         let lane = self.lane.as_str();
         let (text, label, which, act, dismiss) = match h {
@@ -423,9 +317,8 @@ impl Render for PaneOverlays {
         }
         let t = *RailTheme::of(cx);
         let spec = self.spec.clone();
-        let drive = spec.drive.as_ref().map(|d| self.drive_banner(d, &t, cx));
         let transfer = spec.transfer.as_ref().map(|e| self.transfer(e, &t, cx));
-        // Centred under the top edge, or 8px under the banner.
+        // Centred under the top edge.
         let hint = spec.hint.as_ref().map(|h| {
             div()
                 .w_full()
@@ -442,8 +335,7 @@ impl Render for PaneOverlays {
             .flex()
             .flex_col()
             .gap(px(8.))
-            .when(spec.drive.is_none(), |d| d.pt(px(8.)))
-            .children(drive)
+            .pt(px(8.))
             .children(hint)
             .children(transfer)
             .test_support()

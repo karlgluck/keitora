@@ -987,7 +987,6 @@ mod real_projects {
     use futures::executor::block_on;
     use keitora_surfaces::contract::World;
     use keitora_surfaces::tasks::Priority;
-    use keitora_surfaces::BackendError;
     use keitora_surfaces::SessionState;
     use keitora_tasks::{SqliteBackend, TaskBackend};
 
@@ -2592,34 +2591,10 @@ mod real_projects {
     fn nothing_is_touched_while_a_keitora_app_holds_the_status_file() {
         let (r, status) = drive_rig();
         agent_lane(&r);
-        // With no app, the banner may stop a driver from the app.
-        block_on(r.b.drive(
-            P,
-            MAIN,
-            keitora_surfaces::drive::DriveAction::Pause { paused: true },
-        ))
-        .unwrap();
-        block_on(r.b.drive(
-            P,
-            MAIN,
-            keitora_surfaces::drive::DriveAction::Pause { paused: false },
-        ))
-        .unwrap();
         let w = app_holds(&status);
         let id = file(&r, "send", serde_json::json!({ "text": "go" }));
         untouched(&r, id);
         assert!(r.host.prompts().is_empty());
-        // Nor may the banner change a drive under the running app.
-        let e = block_on(r.b.drive(
-            P,
-            MAIN,
-            keitora_surfaces::drive::DriveAction::Pause { paused: true },
-        ))
-        .unwrap_err();
-        assert!(
-            matches!(&e, BackendError::Unavailable(m) if m.contains("your Keitora app is running")),
-            "{e:?}"
-        );
         drop(w);
     }
 

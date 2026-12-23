@@ -35,6 +35,8 @@ const PANE_SEND_MAX: usize = 8 * 1024;
 /// The refusal of a `swap` on real projects without the live flows (the transfer it
 /// confirms runs on a live lane only with them).
 pub const NO_SWAP: &str = "Keitora can't swap on this platform";
+/// The refusal of a swap no window can confirm.
+pub const NO_CONFIRMER: &str = "Keitora can't confirm a swap in this window";
 /// The refusal of a row whose deciding hit a bug.
 pub const SERVE_BUG: &str = "could not serve the request";
 /// The refusal of a row an earlier run claimed and never finished.
@@ -77,8 +79,6 @@ pub(crate) struct DriveRuntime {
     runner: Mutex<Option<Runner>>,
     /// Task stores whose rows left running by an earlier run were already refused.
     swept: Mutex<HashSet<PathBuf>>,
-    /// Swaps waiting for the app.
-    pub(crate) swaps: super::drive_swap::SwapRuntime,
 }
 
 impl DriveRuntime {
@@ -106,11 +106,6 @@ impl DriveRuntime {
             lock(&self.slots).remove(&lane);
         }
         started
-    }
-
-    /// Claim the lane's slot for a swap; `false` when a reset, swap or wake holds it.
-    pub(crate) fn claim_slot(&self, resolved: &str, wt: &str) -> bool {
-        lock(&self.slots).insert((resolved.to_string(), wt.to_string()))
     }
 
     pub(crate) fn release(&self, resolved: &str, wt: &str) {

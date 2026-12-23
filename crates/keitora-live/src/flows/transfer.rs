@@ -177,22 +177,6 @@ fn take(state: &State, project: &str, worktree: &str, mode: &Mode) -> Result<Tak
     })
 }
 
-/// Whether a transfer of `worktree` of the project resolved as `project`, a live lane, to
-/// `to` could run now, checked as [`live_env`] checks it when it runs (the target passes the
-/// lane's own launcher, and the Codex it runs the flow's vet): nothing is marked or held.
-/// A drive swap asks this before the human confirms it.
-pub(crate) fn live_ready(
-    state: &State,
-    project: &str,
-    worktree: &str,
-    to: CliKind,
-) -> Result<(), BackendError> {
-    let user = state.load()?;
-    let (key, config) = resolve(state, &user, project)?;
-    let mode = Mode::Transfer { to, jsonl: None };
-    live_env(state, key, worktree, &user, &config, &mode).map(drop)
-}
-
 /// On the live lane `worktree` of the project registered as `key`, what `mode` runs with,
 /// before anything runs: a transfer's pair must be one a transfer carries
 /// ([`check_transfer_pair`]: Claude and Codex, so a transfer to or from Antigravity is

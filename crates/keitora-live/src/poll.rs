@@ -1,14 +1,12 @@
-//! `SessionsChanged`, `TasksChanged` and `DrivesChanged` from the task DBs: each project's
-//! session, task and drive revisions are read on a period, and the rail is told once per
-//! tick in which any of them moved (`DrivesChanged` once per project whose drives moved).
+//! `SessionsChanged` and `TasksChanged` from the task DBs: each project's session and task
+//! revisions are read on a period, and the rail is told once per tick in which either moved.
 //! Every project's DB is polled read-only, so the overview's lanes stay current with no file
 //! watcher.
 //!
 //! Each tick first stamps the registry file and every project's `keitora.toml` (their size
 //! and modified time, read with `metadata` only). While the stamp holds, the tick reuses the
 //! registry and the configs it last parsed; when it moved, it parses them again and tells
-//! `ProjectsChanged`, with `DrivesChanged` for every project, so a project added from the CLI
-//! shows without a restart. Each file is stamped before it is parsed, so a write landing
+//! `ProjectsChanged`, so a project added from the CLI shows without a restart. Each file is stamped before it is parsed, so a write landing
 //! mid-parse is parsed on the next tick. A project whose config doesn't resolve is parsed
 //! again on every tick until it does. The app's own registry writes restamp the poll
 //! ([`Poller::own_write`]): they tell their own events, so only an outside write counts
@@ -22,7 +20,7 @@
 //! dropped (its stop channel disconnects). Each timed tick then calls its `after_tick` hook
 //! (the backend's: queue a check for agents the user quit on the session worker).
 
-use std::collections::{BTreeMap, BTreeSet};
+use std::collections::BTreeMap;
 use std::panic::{catch_unwind, AssertUnwindSafe};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
@@ -41,14 +39,11 @@ pub(crate) type AfterTick = Arc<dyn Fn() + Send + Sync>;
 /// How often the task DBs are read.
 pub(crate) const PERIOD: Duration = Duration::from_millis(2500);
 
-/// A task DB's revisions: its sessions', its tasks' and its drives', and the resolved name
-/// of the project it belongs to.
+/// A task DB's revisions: its sessions' and its tasks'.
 #[derive(Clone, Debug, Default, PartialEq)]
 struct DbRevisions {
-    name: String,
     sessions: String,
     tasks: String,
-    drives: String,
 }
 
 /// A file as a tick last saw it: its modified time and length (both, since two writes
@@ -106,9 +101,6 @@ struct Moved {
     projects: bool,
     sessions: bool,
     tasks: bool,
-    /// The resolved names of the projects whose drives moved (a DB that appeared or went
-    /// counts as moved).
-    drives: BTreeSet<String>,
     /// Every project's resolved name, read this tick.
     names: Vec<String>,
     /// The registry and configs this tick read; `None` when the registry can't be read.
@@ -216,19 +208,17 @@ impl Revisions {
         let names: Vec<String> = dbs.iter().map(|(name, _)| name.clone()).collect();
         let next: BTreeMap<PathBuf, DbRevisions> = dbs
             .into_iter()
-            .map(|(name, db)| {
+            .map(|(_, db)| {
                 let last = self
                     .dbs
                     .as_ref()
                     .and_then(|l| l.get(&db))
                     .cloned()
                     .unwrap_or_default();
-                let (sessions, tasks, drives) = revisions(&db);
+                let (sessions, tasks) = revisions(&db);
                 let rev = DbRevisions {
-                    name,
                     sessions: sessions.unwrap_or(last.sessions),
                     tasks: tasks.unwrap_or(last.tasks),
-                    drives: drives.unwrap_or(last.drives),
                 };
                 (db, rev)
             })
@@ -243,20 +233,9 @@ impl Revisions {
                     next.len() != last.len()
                         || next.iter().any(|(db, r)| last.get(db).map(f) != Some(f(r)))
                 };
-                let mut drives: BTreeSet<String> = next
-                    .iter()
-                    .filter(|(db, r)| last.get(*db).map(|l| &l.drives) != Some(&r.drives))
-                    .map(|(_, r)| r.name.clone())
-                    .collect();
-                drives.extend(
-                    last.iter()
-                        .filter(|(db, _)| !next.contains_key(*db))
-                        .map(|(_, r)| r.name.clone()),
-                );
                 Moved {
                     sessions: half(|r| &r.sessions),
                     tasks: half(|r| &r.tasks),
-                    drives,
                     names,
                     ..Moved::default()
                 }
@@ -276,17 +255,13 @@ pub(crate) fn task_dbs(configs: &[(String, ProjectConfig)]) -> Vec<(String, Path
         .collect()
 }
 
-/// `db`'s session, task and drive revisions: `""` (`"0"` for the drives) before anything
-/// created it, `None` for one that can't be read.
-fn revisions(db: &std::path::Path) -> (Option<String>, Option<String>, Option<String>) {
+/// `db`'s session and task revisions: `""` before anything created it, `None` for one that
+/// can't be read.
+fn revisions(db: &std::path::Path) -> (Option<String>, Option<String>) {
     match open_task_db(db) {
-        Ok(Some(local)) => (
-            local.session_revision().ok(),
-            local.task_revision().ok(),
-            local.drives_revision().ok(),
-        ),
-        Ok(None) => (Some(String::new()), Some(String::new()), Some("0".into())),
-        Err(_) => (None, None, None),
+        Ok(Some(local)) => (local.session_revision().ok(), local.task_revision().ok()),
+        Ok(None) => (Some(String::new()), Some(String::new())),
+        Err(_) => (None, None),
     }
 }
 
@@ -335,9 +310,7 @@ impl Poller {
 
     /// One tick over `state`: `ProjectsChanged` when the registry or a project's
     /// `keitora.toml` moved, `SessionsChanged` and `TasksChanged` to the subscribers, each
-    /// when its half moved, and `DrivesChanged` once for each project whose drives moved
-    /// (every project when the projects moved); then every project's pending drive requests
-    /// are served.
+    /// when its half moved; then every project's pending drive requests are served.
     pub(crate) fn run_once(&self, state: &State) {
         if self.quiet.load(Ordering::SeqCst) {
             return;
@@ -352,21 +325,14 @@ impl Poller {
                 if keitora_probe_counters::ENABLED && !self.ticked.swap(true, Ordering::Relaxed) {
                     keitora_probe_counters::stamps::stamp("first_poll_tick");
                 }
-                // Every project's drives when the projects moved, else those that moved:
-                // each told once.
-                let mut drives = moved.drives;
                 if moved.projects {
                     state.send(Event::ProjectsChanged);
-                    drives.extend(moved.names.iter().cloned());
                 }
                 if moved.sessions {
                     state.send(Event::SessionsChanged);
                 }
                 if moved.tasks {
                     state.send(Event::TasksChanged);
-                }
-                for project in drives {
-                    state.send(Event::DrivesChanged { project });
                 }
                 let names = moved.names;
                 // Whether no other Keitora app holds the status.db, read once for both serves

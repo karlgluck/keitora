@@ -1,10 +1,9 @@
 //! The attention rules from `attention.ts`: when a worktree needs the human (a prompt, or a
 //! finished turn latched from its busy/waiting→idle transition: `latchIdleFromTurn`,
 //! `needsInput`, `classifyAttention`), when the user has seen it (`nextAcknowledged`), when
-//! its need is news (`AttentionLatch`, `useAttention` without React), which
+//! its need is news (`AttentionLatch`, `useAttention` without React), and which
 //! worktree never toasts because the user is looking at it (`isWorktreeFocused`,
-//! `shouldSuppressNotification`), and what a driven session's escalation says
-//! (`escalationBody`).
+//! `shouldSuppressNotification`).
 
 use std::collections::{HashMap, HashSet};
 
@@ -50,42 +49,15 @@ pub fn latch_state(s: &WorktreeSession) -> SessionState {
     }
 }
 
-/// The facts of a session's drive that decide whether it needs the human.
-#[derive(Clone, Debug, PartialEq, Eq)]
-pub struct DriveFacts {
-    pub driven_by: String,
-    pub brokered: bool,
-}
-
-/// The session's drive facts; `None` when it is not driven.
-pub fn drive_facts(s: Option<&WorktreeSession>) -> Option<DriveFacts> {
-    let s = s?;
-    Some(DriveFacts {
-        driven_by: s.driven_by.clone()?,
-        brokered: s.brokered,
-    })
-}
-
-/// The ball is in the user's court: a prompt, or an idle latched from a finished turn. A
-/// driven worktree is quieter: its driver decides a brokered prompt and reads its finished
-/// turns; an escalated prompt (driven, waiting, not brokered) still needs the human.
-pub fn needs_input(state: SessionState, idle_from_turn: bool, drive: Option<&DriveFacts>) -> bool {
-    if let Some(d) = drive {
-        if (state == SessionState::Waiting && d.brokered) || state == SessionState::Idle {
-            return false;
-        }
-    }
+/// The ball is in the user's court: a prompt, or an idle latched from a finished turn.
+pub fn needs_input(state: SessionState, idle_from_turn: bool) -> bool {
     state == SessionState::Waiting || (state == SessionState::Idle && idle_from_turn)
 }
 
 /// Which kind of attention a worktree needs: `Some` exactly when [`needs_input`] holds; a
 /// prompt is `Waiting`, a finished turn `Finished`.
-pub fn classify_attention(
-    state: SessionState,
-    idle_from_turn: bool,
-    drive: Option<&DriveFacts>,
-) -> Option<AttentionKind> {
-    needs_input(state, idle_from_turn, drive).then_some(if state == SessionState::Waiting {
+pub fn classify_attention(state: SessionState, idle_from_turn: bool) -> Option<AttentionKind> {
+    needs_input(state, idle_from_turn).then_some(if state == SessionState::Waiting {
         AttentionKind::Waiting
     } else {
         AttentionKind::Finished
@@ -112,22 +84,6 @@ pub fn next_acknowledged(
 /// The active project changed, so attention tracking resets and seeds again.
 pub fn project_changed(prev: Option<&str>, next: Option<&str>) -> bool {
     prev != next
-}
-
-/// Longest escalation reason (in chars) a notification body carries before it is cut.
-const BODY_REASON_MAX: usize = 140;
-
-/// The body for a driven session waiting on an escalated prompt with a reason
-/// (`alpha escalated: reason`), or `None` when the usual task-title body applies.
-pub fn escalation_body(s: &WorktreeSession) -> Option<String> {
-    let (driver, reason) = (s.driven_by.as_ref()?, s.escalated_reason.as_ref()?);
-    if s.state != SessionState::Waiting {
-        return None;
-    }
-    Some(format!(
-        "{driver} escalated: {}",
-        keitora_surfaces::format::cut_chars(reason, BODY_REASON_MAX)
-    ))
 }
 
 /// The toast for a worktree that newly needs input (`useAttention`'s `fire`): one per
@@ -229,7 +185,7 @@ pub struct AttentionView {
 }
 
 /// `useAttention`'s state without React: per worktree, the state it last fed the latch,
-/// the latch, its drive facts then, and whether the user has seen its need. Each
+/// the latch, and whether the user has seen its need. Each
 /// [`AttentionLatch::update`] looks at the active project's sessions:
 /// - a project change, or no sessions, resets it, and the next look seeds silently (only a
 ///   prompt shows; a finished turn can't be known from one look);
@@ -247,7 +203,6 @@ pub struct AttentionLatch {
     /// `None` until the first non-empty look seeds it.
     prev: Option<HashMap<String, SessionState>>,
     latch: HashMap<String, bool>,
-    drive: HashMap<String, Option<DriveFacts>>,
     acknowledged: HashSet<String>,
 }
 
@@ -283,11 +238,9 @@ impl AttentionLatch {
             for s in &sessions {
                 seed.insert(s.worktree.clone(), latch_state(s));
                 self.latch.insert(s.worktree.clone(), false);
-                let facts = drive_facts(Some(s));
-                if let Some(kind) = classify_attention(s.state, false, facts.as_ref()) {
+                if let Some(kind) = classify_attention(s.state, false) {
                     kinds.insert(s.worktree.clone(), kind);
                 }
-                self.drive.insert(s.worktree.clone(), facts);
             }
             self.prev = Some(seed);
             return AttentionView {
@@ -300,35 +253,31 @@ impl AttentionLatch {
         for s in &sessions {
             let name = &s.worktree;
             let latch_in = latch_state(s);
-            let facts = drive_facts(Some(s));
             let Some(&prev_state) = prev.get(name) else {
                 // A baseline, not a transition.
                 prev.insert(name.clone(), latch_in);
                 self.latch.insert(name.clone(), false);
                 self.acknowledged.remove(name);
-                if let Some(kind) = classify_attention(s.state, false, facts.as_ref()) {
+                if let Some(kind) = classify_attention(s.state, false) {
                     kinds.insert(name.clone(), kind);
                 }
-                self.drive.insert(name.clone(), facts);
                 continue;
             };
             let was = self.latch.get(name).copied().unwrap_or(false);
-            let prev_drive = self.drive.get(name).and_then(Option::as_ref);
             if s.stale {
-                if let Some(kind) = classify_attention(prev_state, was, prev_drive) {
+                if let Some(kind) = classify_attention(prev_state, was) {
                     kinds.insert(name.clone(), kind);
                 }
                 continue;
             }
-            let before = needs_input(prev_state, was, prev_drive);
+            let before = needs_input(prev_state, was);
             let next = latch_idle_from_turn(Some(prev_state), latch_in, was);
-            let now = needs_input(s.state, next, facts.as_ref());
+            let now = needs_input(s.state, next);
             self.latch.insert(name.clone(), next);
             prev.insert(name.clone(), latch_in);
-            if let Some(kind) = classify_attention(s.state, next, facts.as_ref()) {
+            if let Some(kind) = classify_attention(s.state, next) {
                 kinds.insert(name.clone(), kind);
             }
-            self.drive.insert(name.clone(), facts);
             let focused = viewing == Some(name.as_str());
             if next_acknowledged(self.acknowledged.contains(name), s.state, now, focused) {
                 self.acknowledged.insert(name.clone());
@@ -342,7 +291,6 @@ impl AttentionLatch {
         let present: HashSet<&str> = sessions.iter().map(|s| s.worktree.as_str()).collect();
         prev.retain(|w, _| present.contains(w.as_str()));
         self.latch.retain(|w, _| present.contains(w.as_str()));
-        self.drive.retain(|w, _| present.contains(w.as_str()));
         self.acknowledged.retain(|w| present.contains(w.as_str()));
         AttentionView {
             badge: self.badge(&kinds),
@@ -354,7 +302,6 @@ impl AttentionLatch {
     fn reset(&mut self) {
         self.prev = None;
         self.latch.clear();
-        self.drive.clear();
         self.acknowledged.clear();
     }
 
@@ -417,63 +364,6 @@ mod tests {
         assert!(!should_suppress_notification(true, Board, Some("a"), "a"));
     }
 
-    // ── escalationBody ───────────────────────────────────────────────────────
-
-    fn sess(driven_by: Option<&str>, reason: Option<&str>, state: SessionState) -> WorktreeSession {
-        let mut s = WorktreeSession::new("proj", "main", state);
-        s.driven_by = driven_by.map(str::to_string);
-        s.escalated_reason = reason.map(str::to_string);
-        s
-    }
-
-    #[test]
-    fn names_the_driver_and_the_reason_for_an_escalated_waiting_session() {
-        let s = sess(
-            Some("alpha"),
-            Some("needs prod credentials"),
-            SessionState::Waiting,
-        );
-        assert_eq!(
-            escalation_body(&s).as_deref(),
-            Some("alpha escalated: needs prod credentials")
-        );
-    }
-
-    #[test]
-    fn no_escalation_without_a_driver_a_reason_or_a_waiting_state() {
-        assert_eq!(
-            escalation_body(&sess(None, Some("why"), SessionState::Waiting)),
-            None
-        );
-        assert_eq!(
-            escalation_body(&sess(Some("alpha"), None, SessionState::Waiting)),
-            None
-        );
-        assert_eq!(
-            escalation_body(&sess(Some("alpha"), Some("why"), SessionState::Idle)),
-            None
-        );
-    }
-
-    #[test]
-    fn cuts_a_long_reason_at_140_characters_without_splitting_a_character() {
-        let reason = format!("{}{}", "a".repeat(139), "\u{2603}".repeat(5));
-        let s = sess(Some("alpha"), Some(&reason), SessionState::Waiting);
-        assert_eq!(
-            escalation_body(&s),
-            Some(format!(
-                "alpha escalated: {}\u{2603}\u{2026}",
-                "a".repeat(139)
-            ))
-        );
-        let exact = "b".repeat(140);
-        let s = sess(Some("alpha"), Some(&exact), SessionState::Waiting);
-        assert_eq!(
-            escalation_body(&s),
-            Some(format!("alpha escalated: {exact}"))
-        );
-    }
-
     #[test]
     fn the_attention_toast_is_keyed_by_worktree() {
         let t = attention_toast("bravo", "Fix the flaky login test");
@@ -533,7 +423,7 @@ mod tests {
     }
 }
 
-/// `attention.test.ts`'s latch, drive and acknowledgement cases.
+/// `attention.test.ts`'s latch and acknowledgement cases.
 #[cfg(test)]
 mod latch_tests {
     use super::*;
@@ -637,20 +527,20 @@ mod latch_tests {
 
     #[test]
     fn waiting_needs_input_regardless_of_the_latch() {
-        assert!(needs_input(Waiting, false, None));
-        assert!(needs_input(Waiting, true, None));
+        assert!(needs_input(Waiting, false));
+        assert!(needs_input(Waiting, true));
     }
 
     #[test]
     fn idle_needs_input_only_when_latched_from_a_turn() {
-        assert!(needs_input(Idle, true, None));
-        assert!(!needs_input(Idle, false, None));
+        assert!(needs_input(Idle, true));
+        assert!(!needs_input(Idle, false));
     }
 
     #[test]
     fn busy_and_offline_never_need_input() {
-        assert!(!needs_input(Busy, true, None));
-        assert!(!needs_input(Offline, true, None));
+        assert!(!needs_input(Busy, true));
+        assert!(!needs_input(Offline, true));
     }
 
     // ── classifyAttention ────────────────────────────────────────────────────
@@ -658,11 +548,11 @@ mod latch_tests {
     #[test]
     fn classifies_waiting_regardless_of_the_latch() {
         assert_eq!(
-            classify_attention(Waiting, false, None),
+            classify_attention(Waiting, false),
             Some(AttentionKind::Waiting)
         );
         assert_eq!(
-            classify_attention(Waiting, true, None),
+            classify_attention(Waiting, true),
             Some(AttentionKind::Waiting)
         );
     }
@@ -670,16 +560,16 @@ mod latch_tests {
     #[test]
     fn classifies_idle_as_finished_only_when_latched_from_a_turn() {
         assert_eq!(
-            classify_attention(Idle, true, None),
+            classify_attention(Idle, true),
             Some(AttentionKind::Finished)
         );
-        assert_eq!(classify_attention(Idle, false, None), None);
+        assert_eq!(classify_attention(Idle, false), None);
     }
 
     #[test]
     fn classifies_busy_and_offline_as_nothing() {
-        assert_eq!(classify_attention(Busy, true, None), None);
-        assert_eq!(classify_attention(Offline, true, None), None);
+        assert_eq!(classify_attention(Busy, true), None);
+        assert_eq!(classify_attention(Offline, true), None);
     }
 
     #[test]
@@ -687,8 +577,8 @@ mod latch_tests {
         for state in STATES {
             for latch in [false, true] {
                 assert_eq!(
-                    classify_attention(state, latch, None).is_some(),
-                    needs_input(state, latch, None),
+                    classify_attention(state, latch).is_some(),
+                    needs_input(state, latch),
                     "{state:?} {latch}"
                 );
             }
@@ -751,157 +641,15 @@ mod latch_tests {
 
     #[test]
     fn a_seeded_idle_is_never_finished() {
-        assert_eq!(classify_attention(Idle, false, None), None);
+        assert_eq!(classify_attention(Idle, false), None);
     }
 
     #[test]
     fn a_seeded_waiting_is_still_waiting() {
         assert_eq!(
-            classify_attention(Waiting, false, None),
+            classify_attention(Waiting, false),
             Some(AttentionKind::Waiting)
         );
-    }
-
-    // ── driven sessions ──────────────────────────────────────────────────────
-
-    fn brokered() -> DriveFacts {
-        DriveFacts {
-            driven_by: "alpha".into(),
-            brokered: true,
-        }
-    }
-
-    fn escalated() -> DriveFacts {
-        DriveFacts {
-            driven_by: "alpha".into(),
-            brokered: false,
-        }
-    }
-
-    type Row = (
-        &'static str,
-        SessionState,
-        bool,
-        Option<DriveFacts>,
-        bool,
-        Option<AttentionKind>,
-    );
-
-    #[test]
-    fn a_drive_quiets_what_its_driver_handles() {
-        use AttentionKind::{Finished, Waiting as W};
-        let rows: [Row; 7] = [
-            ("not driven, waiting", Waiting, false, None, true, Some(W)),
-            (
-                "driven, waiting, brokered",
-                Waiting,
-                false,
-                Some(brokered()),
-                false,
-                None,
-            ),
-            (
-                "driven, waiting, escalated",
-                Waiting,
-                false,
-                Some(escalated()),
-                true,
-                Some(W),
-            ),
-            (
-                "driven, idle after a turn",
-                Idle,
-                true,
-                Some(escalated()),
-                false,
-                None,
-            ),
-            ("driven, busy", Busy, true, Some(escalated()), false, None),
-            (
-                "driven, offline",
-                Offline,
-                false,
-                Some(escalated()),
-                false,
-                None,
-            ),
-            (
-                "not driven, idle after a turn",
-                Idle,
-                true,
-                None,
-                true,
-                Some(Finished),
-            ),
-        ];
-        for (label, state, latch, drive, needs, kind) in rows {
-            assert_eq!(needs_input(state, latch, drive.as_ref()), needs, "{label}");
-            assert_eq!(
-                classify_attention(state, latch, drive.as_ref()),
-                kind,
-                "{label}"
-            );
-        }
-    }
-
-    #[test]
-    fn a_kind_exactly_when_input_is_needed_with_and_without_a_drive() {
-        for drive in [None, Some(brokered()), Some(escalated())] {
-            for state in STATES {
-                for latch in [false, true] {
-                    assert_eq!(
-                        classify_attention(state, latch, drive.as_ref()).is_some(),
-                        needs_input(state, latch, drive.as_ref()),
-                        "{state:?} {latch} {drive:?}"
-                    );
-                }
-            }
-        }
-    }
-
-    #[test]
-    fn a_driven_idle_is_never_finished_even_latched() {
-        assert_eq!(classify_attention(Idle, true, Some(&brokered())), None);
-        assert_eq!(classify_attention(Idle, true, Some(&escalated())), None);
-    }
-
-    #[test]
-    fn a_brokered_waiting_session_seeds_without_attention() {
-        assert_eq!(classify_attention(Waiting, false, Some(&brokered())), None);
-        assert_eq!(
-            classify_attention(Waiting, false, Some(&escalated())),
-            Some(AttentionKind::Waiting)
-        );
-    }
-
-    #[test]
-    fn brokered_without_a_driver_is_no_drive() {
-        let mut s = WorktreeSession::new("my-game", "bravo", Waiting);
-        s.brokered = true;
-        assert_eq!(drive_facts(Some(&s)), None);
-        assert!(needs_input(Waiting, false, drive_facts(Some(&s)).as_ref()));
-    }
-
-    // ── driveFacts ───────────────────────────────────────────────────────────
-
-    #[test]
-    fn no_drive_facts_for_a_missing_or_undriven_session() {
-        assert_eq!(drive_facts(None), None);
-        let s = WorktreeSession::new("my-game", "bravo", Waiting);
-        assert_eq!(drive_facts(Some(&s)), None);
-        let mut brokered_only = s.clone();
-        brokered_only.brokered = true;
-        assert_eq!(drive_facts(Some(&brokered_only)), None);
-    }
-
-    #[test]
-    fn drive_facts_carry_the_driver_and_whether_a_prompt_is_brokered() {
-        let mut s = WorktreeSession::new("my-game", "bravo", Waiting);
-        s.driven_by = Some("alpha".into());
-        s.brokered = true;
-        assert_eq!(drive_facts(Some(&s)), Some(brokered()));
-        s.brokered = false;
-        assert_eq!(drive_facts(Some(&s)), Some(escalated()));
     }
 }
 

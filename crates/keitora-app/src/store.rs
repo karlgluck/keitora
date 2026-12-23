@@ -25,11 +25,10 @@ use crate::drag::{track, DragState, DropGeometry};
 use crate::model::View;
 use crate::rail::announce::Announcer;
 use crate::rail::attention::{
-    attention_toast, background_attention_toast, background_notification_title, escalation_body,
+    attention_toast, background_attention_toast, background_notification_title,
     is_worktree_focused, notification_title, should_suppress_notification, AttentionLatch,
 };
 use crate::rail::counts::counts_by_project;
-use crate::rail::drive_badge::{pane_drive, PaneDrive};
 use crate::rail::drop::{line_offset, step_slot, VSpan};
 use crate::rail::expand::{apply_expanded, ensure_expanded, ExpandedSet};
 use crate::rail::group_view::{header_pins, lane_hint_badges, last_activity_label_until, PinCard};
@@ -54,8 +53,8 @@ use keitora_surfaces::keys::activity_key;
 use keitora_surfaces::providers::{initial_availability, with_claude_available, ByCli};
 use keitora_surfaces::{
     ActiveTask, AttentionKind, DaemonInfo, DaemonRecovery, DaemonState, DaemonStats,
-    DepsProgressEvent, DepsStatus, DriveView, HealthFinding, ProjectOverview, ProjectSummary,
-    RecoveryPhase, SessionHint, TaskRef, WorktreeActivity, WorktreeSession, WorktreeStatus,
+    DepsProgressEvent, DepsStatus, HealthFinding, ProjectOverview, ProjectSummary, RecoveryPhase,
+    SessionHint, TaskRef, WorktreeActivity, WorktreeSession, WorktreeStatus,
 };
 use keitora_surfaces::{BackendError, Event, Keitora, ProjectWorktrees};
 
@@ -91,12 +90,9 @@ macro_rules! reads {
         #[derive(Clone, Debug, PartialEq, Eq, Hash, PartialOrd, Ord)]
         pub enum Read {
             $($name,)*
-            /// A project's drive bindings, by resolved name.
-            Drives(String),
         }
 
-        /// The reads the rail makes once at startup: every argument-free one. Drive
-        /// bindings follow once the active project is known.
+        /// The reads the rail makes once at startup.
         pub fn initial_reads() -> Vec<Read> {
             vec![$(Read::$name),*]
         }
@@ -106,7 +102,6 @@ macro_rules! reads {
             pub fn phase(&self) -> &'static str {
                 match self {
                     $(Read::$name => $phase,)*
-                    Read::Drives(_) => "read_drives",
                 }
             }
         }
@@ -115,10 +110,6 @@ macro_rules! reads {
         pub async fn load(keitora: &Keitora, read: Read) -> Result<Update, BackendError> {
             Ok(match read {
                 $(Read::$name => Update::$name(keitora.$surface.$call().await?),)*
-                Read::Drives(project) => Update::Drives {
-                    drives: keitora.sessions.drives_list(&project).await?,
-                    project,
-                },
             })
         }
     };
@@ -164,10 +155,6 @@ pub enum Update {
     Recovery(DaemonRecovery),
     Hints(Vec<SessionHint>),
     Health(Vec<HealthFinding>),
-    Drives {
-        project: String,
-        drives: Vec<DriveView>,
-    },
     Deps(DepsStatus),
     /// `deps://progress`: the running install's latest step (the settings drawer and the
     /// upgrade dialog show its download progress; the rail's line does not).
@@ -192,7 +179,6 @@ pub enum Slot {
     Recovery,
     Hints,
     Health,
-    Drives,
     Deps,
     DepsProgress,
     Providers,
@@ -201,7 +187,7 @@ pub enum Slot {
 
 impl Slot {
     #[cfg(test)]
-    pub const ALL: [Slot; 16] = [
+    pub const ALL: [Slot; 15] = [
         Slot::Projects,
         Slot::Current,
         Slot::Overview,
@@ -213,7 +199,6 @@ impl Slot {
         Slot::Recovery,
         Slot::Hints,
         Slot::Health,
-        Slot::Drives,
         Slot::Deps,
         Slot::DepsProgress,
         Slot::Providers,
@@ -221,7 +206,7 @@ impl Slot {
     ];
 
     /// The groups read it: `build_input` (projects, the active project, its worktrees,
-    /// sessions, tasks and drives, the overview, activity and the live
+    /// sessions and tasks, the overview, activity and the live
     /// counts from the hints), `props_for` (health), and
     /// `settle_ui` (the active project and its worktrees).
     pub fn feeds_groups(self) -> bool {
@@ -271,7 +256,6 @@ impl Update {
             Update::Recovery(_) => Slot::Recovery,
             Update::Hints(_) => Slot::Hints,
             Update::Health(_) => Slot::Health,
-            Update::Drives { .. } => Slot::Drives,
             Update::Deps(_) => Slot::Deps,
             Update::DepsProgress(_) => Slot::DepsProgress,
             Update::Providers(_) => Slot::Providers,
@@ -284,8 +268,7 @@ impl Update {
 pub fn route_event(event: Event) -> (Vec<Update>, Vec<Read>) {
     match event {
         Event::ProjectsReordered(_) => (vec![], vec![Read::Projects]),
-        // The registry changed under the app: every project-wide read again (the drives
-        // follow through each project's `DrivesChanged`).
+        // The registry changed under the app: every project-wide read again.
         Event::ProjectsChanged => (
             vec![],
             vec![
@@ -299,17 +282,13 @@ pub fn route_event(event: Event) -> (Vec<Update>, Vec<Read>) {
             ],
         ),
         Event::ProjectChanged(current) => {
-            let mut reads = vec![
+            let reads = vec![
                 Read::Projects,
                 Read::Worktrees,
                 Read::Sessions,
                 Read::ActiveTasks,
                 Read::Overview,
             ];
-            // The new project's drive bindings feed its lanes.
-            if let Some(p) = &current {
-                reads.push(Read::Drives(p.resolved_name.clone()));
-            }
             (vec![Update::Current(current)], reads)
         }
         Event::WorktreesChanged => (vec![], vec![Read::Worktrees, Read::Overview]),
@@ -320,7 +299,6 @@ pub fn route_event(event: Event) -> (Vec<Update>, Vec<Read>) {
         Event::DaemonRecovery(r) => (vec![Update::Recovery(r)], vec![]),
         Event::DepsStatus(s) => (vec![Update::Deps(s)], vec![]),
         Event::DepsProgress(p) => (vec![Update::DepsProgress(p)], vec![]),
-        Event::DrivesChanged { project } => (vec![], vec![Read::Drives(project)]),
         // A background workflow discovery changed a selection: the stage rows read again.
         // The rail takes this event before routing, to run the read off its event loop and
         // coalesce a burst of them into one.
@@ -339,8 +317,7 @@ pub fn route_event(event: Event) -> (Vec<Update>, Vec<Read>) {
         | Event::TransferProgress(_)
         | Event::AgentUpdatePrompt { .. }
         | Event::ResumeNotice { .. }
-        | Event::PlainShellNotice { .. }
-        | Event::DriveSwap(_) => (vec![], vec![]),
+        | Event::PlainShellNotice { .. } => (vec![], vec![]),
     }
 }
 
@@ -380,7 +357,6 @@ pub struct Snapshot {
     pub recovery: Option<DaemonRecovery>,
     pub hints: Vec<SessionHint>,
     pub health: Vec<HealthFinding>,
-    pub drives: HashMap<String, Vec<DriveView>>,
     pub deps: Option<DepsStatus>,
     pub deps_progress: Option<DepsProgressEvent>,
     pub home: Option<String>,
@@ -683,8 +659,6 @@ pub struct Slices {
     pub focus: bool,
     /// What the board reads ([`RailStore::board_inputs`]).
     pub board: bool,
-    /// A stage lane's drive banner facts ([`RailStore::pane_drive`]).
-    pub drive: bool,
     /// The health findings.
     pub health: bool,
     /// The deps snapshot or its install progress.
@@ -701,7 +675,6 @@ impl Slices {
     pub fn any(&self) -> bool {
         self.focus
             || self.board
-            || self.drive
             || self.health
             || self.deps
             || self.daemon
@@ -715,7 +688,6 @@ impl Slices {
 struct Emitted {
     focus: (FocusTarget, Option<DaemonState>),
     board: BoardInputs,
-    drive: Vec<Option<PaneDrive>>,
     badge: usize,
     daemon: Option<DaemonInfo>,
     recovery: Option<DaemonRecovery>,
@@ -840,22 +812,12 @@ impl AttentionNews {
     }
 }
 
-/// A worktree's attention toast body: its escalation, else its task's title, else
-/// `needs attention`.
-fn news_body<'a>(
-    mut sessions: impl Iterator<Item = &'a WorktreeSession>,
-    tasks: &[ActiveTask],
-    worktree: &str,
-) -> String {
-    sessions
-        .find(|s| s.worktree == worktree)
-        .and_then(escalation_body)
-        .or_else(|| {
-            tasks
-                .iter()
-                .find(|t| t.worktree == worktree)
-                .map(|t| t.title.clone())
-        })
+/// A worktree's attention toast body: its task's title, else `needs attention`.
+fn news_body(tasks: &[ActiveTask], worktree: &str) -> String {
+    tasks
+        .iter()
+        .find(|t| t.worktree == worktree)
+        .map(|t| t.title.clone())
         .unwrap_or_else(|| "needs attention".to_string())
 }
 
@@ -1024,11 +986,7 @@ impl RailStore {
         }
         if let Some(key) = active_key {
             for worktree in view.news {
-                let body = news_body(
-                    self.snap.sessions.iter().filter(own),
-                    &self.snap.active_tasks,
-                    &worktree,
-                );
+                let body = news_body(&self.snap.active_tasks, &worktree);
                 let suppressed = should_suppress_notification(
                     self.app_focused,
                     self.viewing,
@@ -1126,7 +1084,7 @@ impl RailStore {
             }
             let view = bg.latch.update(Some(&bg.id), true, &entry.sessions, None);
             for worktree in view.news {
-                let body = news_body(entry.sessions.iter(), &entry.active_tasks, &worktree);
+                let body = news_body(&entry.active_tasks, &worktree);
                 self.news.push(AttentionNews {
                     key: bg.id.clone(),
                     worktree,
@@ -1362,7 +1320,6 @@ impl RailStore {
             cli: lane.cli,
             terminated: lane.terminated,
             inactive: !g.is_active,
-            drive: lane.drive.as_ref(),
             available: &self.snap.providers,
             // No transfer runs in the rail yet (`transferBusyKeys` is a stub).
             transfer_busy: false,
@@ -1491,20 +1448,6 @@ impl RailStore {
                 s.board = true;
             }
         }
-        // A few row lookups per lane, on folds only (never per pane batch or frame): every
-        // lane the stage can show (the grid shows all of them).
-        let drive: Vec<Option<PaneDrive>> = self
-            .emitted
-            .focus
-            .0
-            .lanes
-            .iter()
-            .map(|l| self.pane_drive(l))
-            .collect();
-        if drive != self.emitted.drive {
-            self.emitted.drive = drive;
-            s.drive = true;
-        }
         s.health = self.take_health_dirty();
         s.deps = self.take_deps_dirty();
         if self.daemon() != self.emitted.daemon.as_ref() {
@@ -1522,28 +1465,6 @@ impl RailStore {
     /// and overlay state use.
     pub fn resolved_of(&self, lane: &StageLane) -> Option<String> {
         self.group(&lane.project).map(|g| g.resolved_name.clone())
-    }
-
-    /// The drive banner's facts for `lane` (`paneDrive`): its session and activity rows and
-    /// its drive binding, all read by the lane's resolved name.
-    pub fn pane_drive(&self, lane: &StageLane) -> Option<PaneDrive> {
-        let resolved = self.resolved_of(lane)?;
-        let session = self
-            .snap
-            .sessions
-            .iter()
-            .find(|s| s.project == resolved && s.worktree == lane.worktree);
-        let activity = self
-            .snap
-            .activity
-            .iter()
-            .find(|a| a.project == resolved && a.worktree == lane.worktree);
-        let view = self
-            .snap
-            .drives
-            .get(&resolved)
-            .and_then(|vs| vs.iter().find(|v| v.driven == lane.worktree));
-        pane_drive(activity, session, view)
     }
 
     /// Whether the health findings changed since the last call.
@@ -1667,12 +1588,6 @@ impl RailStore {
             Update::Recovery(v) => put(&mut s.recovery, Some(v)),
             Update::Hints(v) => put(&mut s.hints, v),
             Update::Health(v) => put(&mut s.health, v),
-            Update::Drives { project, drives } => {
-                s.drives.get(&project) != Some(&drives) && {
-                    s.drives.insert(project, drives);
-                    true
-                }
-            }
             Update::Deps(v) => put(&mut s.deps, Some(v)),
             Update::DepsProgress(v) => put(&mut s.deps_progress, Some(v)),
             Update::Providers(v) => put(&mut s.providers, with_claude_available(v)),
@@ -1843,18 +1758,6 @@ impl RailStore {
                 .iter()
                 .map(|a| (activity_key(&a.project, &a.worktree), a.clone()))
                 .collect(),
-            // Only the active project's bindings (a late answer for another project
-            // never shows), keyed by driven worktree (`drivesFor`).
-            drives: active
-                .as_deref()
-                .and_then(|p| s.drives.get(p))
-                .map(|views| {
-                    views
-                        .iter()
-                        .map(|v| (v.driven.clone(), v.clone()))
-                        .collect()
-                })
-                .unwrap_or_default(),
             live_counts: counts_by_project(&s.hints),
             selected: self.ui.selected.clone(),
             max_dots: MAX_DOTS,
@@ -2642,8 +2545,7 @@ mod tests {
 
     #[test]
     fn read_phase_names_are_distinct_and_cover_initial_reads() {
-        let mut reads = initial_reads();
-        reads.push(Read::Drives("proj".into()));
+        let reads = initial_reads();
         let names: Vec<&str> = reads.iter().map(Read::phase).collect();
         let mut unique = names.clone();
         unique.sort_unstable();
@@ -2657,7 +2559,6 @@ mod tests {
             );
         }
         assert_eq!(Read::Projects.phase(), "read_projects");
-        assert_eq!(Read::Drives("x".into()).phase(), "read_drives");
         assert!(names.contains(&"read_activity"));
     }
 
@@ -2676,9 +2577,10 @@ mod tests {
     #[test]
     fn load_all_keeps_the_order_asked_and_skips_failures() {
         let m = mock("normal");
+        m.fail_next_activity_read();
         let ups = block_on(load_all(
             &m.keitora(),
-            vec![Read::Deps, Read::Drives("nope".into()), Read::Daemon],
+            vec![Read::Deps, Read::Activity, Read::Daemon],
         ));
         assert!(
             matches!(ups[..], [Update::Deps(_), Update::Daemon(_)]),
@@ -2773,17 +2675,13 @@ mod tests {
         ] {
             assert!(reads.contains(&read), "{read:?} in {reads:?}");
         }
-        // As the backend tells it: the event, then each project's drives.
+        // As the backend tells it: the one event.
         let m = mock("normal");
         let (mut store, _) = loaded(&m);
         let mut rx = m.keitora().subscribe();
         m.registry_changed();
         assert!(matches!(rx.try_recv(), Ok(Event::ProjectsChanged)));
-        let mut drives = 0;
-        while let Ok(ev) = rx.try_recv() {
-            drives += usize::from(matches!(ev, Event::DrivesChanged { .. }));
-        }
-        assert_eq!(drives, keys(&store).len());
+        assert!(rx.try_recv().is_err());
         let changes = store.apply_all(block_on(load_all(&m.keitora(), reads)));
         assert!(changes.changed.is_empty(), "nothing moved on disk");
     }
@@ -2793,11 +2691,6 @@ mod tests {
         let (ups, reads) = route_event(Event::WorktreesChanged);
         assert!(ups.is_empty());
         assert_eq!(reads, vec![Read::Worktrees, Read::Overview]);
-        let (ups, reads) = route_event(Event::DrivesChanged {
-            project: "proj".into(),
-        });
-        assert!(ups.is_empty());
-        assert_eq!(reads, vec![Read::Drives("proj".into())]);
         let (ups, reads) = route_event(Event::ProjectChanged(None));
         assert_eq!(ups, vec![Update::Current(None)]);
         assert!(reads.contains(&Read::Worktrees) && reads.contains(&Read::Projects));
@@ -2908,64 +2801,6 @@ mod tests {
             let (ups, reads) = route_event(ev.clone());
             assert!(ups.is_empty() && reads.is_empty(), "{ev:?}");
         }
-    }
-
-    #[test]
-    fn a_project_change_rereads_the_new_projects_drives() {
-        let m = mock("normal");
-        let current = block_on(m.keitora().projects.current_project()).unwrap();
-        let resolved = current.as_ref().unwrap().resolved_name.clone();
-        let (_, reads) = route_event(Event::ProjectChanged(current));
-        assert_eq!(reads.last(), Some(&Read::Drives(resolved)));
-        let (_, reads) = route_event(Event::ProjectChanged(None));
-        assert!(!reads.iter().any(|r| matches!(r, Read::Drives(_))));
-    }
-
-    #[test]
-    fn a_drives_changed_event_updates_the_lanes_drive_chip() {
-        use crate::rail::drive_badge::drive_tag;
-        let m = mock("normal");
-        let (mut store, _) = loaded(&m);
-        // The rail reads the active project's bindings once it is known.
-        let active = store.active_resolved().unwrap().to_string();
-        store.apply_all(block_on(load_all(
-            &m.keitora(),
-            vec![Read::Drives(active.clone())],
-        )));
-        let alpha = |s: &RailStore| {
-            s.props()[0]
-                .group
-                .lanes
-                .iter()
-                .find(|l| l.name == "alpha")
-                .cloned()
-                .unwrap()
-        };
-        let chip = |s: &RailStore| {
-            let l = alpha(s);
-            drive_tag(l.drive.as_ref(), l.session_state).unwrap().text
-        };
-        assert_eq!(alpha(&store).drive.unwrap().pending_prompts, 2);
-        assert!(!chip(&store).contains("paused"), "{}", chip(&store));
-
-        // Pausing the driver pushes only `DrivesChanged`: no activity poll runs here.
-        let mut rx = m.keitora().subscribe();
-        block_on(m.keitora().sessions.drive(
-            &active,
-            "alpha",
-            keitora_surfaces::drive::DriveAction::Pause { paused: true },
-        ))
-        .unwrap();
-        let mut changes = Changes::default();
-        while let Ok(ev) = rx.try_recv() {
-            assert!(matches!(ev, Event::DrivesChanged { .. }), "{ev:?}");
-            let (ups, reads) = route_event(ev);
-            changes.merge(store.apply_all(ups));
-            changes.merge(store.apply_all(block_on(load_all(&m.keitora(), reads))));
-        }
-        assert!(alpha(&store).drive.unwrap().paused);
-        assert!(chip(&store).contains("paused"), "{}", chip(&store));
-        assert!(changes.changed.contains("my-game"));
     }
 
     #[test]
@@ -3136,6 +2971,7 @@ mod tests {
         let m = mock("normal");
         let (mut store, mut rx) = tracking(&m);
         assert_eq!(store.active_key().as_deref(), Some("my-game"));
+        let badge = store.badge();
         assert!(step(&mut store, &m, &mut rx, "shared-tools", "alpha", Busy).is_empty());
         let n = step(&mut store, &m, &mut rx, "shared-tools", "alpha", Waiting);
         assert_eq!(news_of(&n), [("shared-tools", "alpha", true)]);
@@ -3146,7 +2982,7 @@ mod tests {
         let n = step(&mut store, &m, &mut rx, "shared-tools", "alpha", Idle);
         assert_eq!(news_of(&n), [("shared-tools", "alpha", true)]);
         // The badge stays the active project's.
-        assert_eq!(store.badge(), 0);
+        assert_eq!(store.badge(), badge);
     }
 
     #[test]
@@ -3778,7 +3614,6 @@ mod tests {
             (Recovery, false, false, false),
             (Hints, true, false, false),
             (Health, true, false, false),
-            (Drives, true, false, false),
             (Deps, false, false, false),
             (DepsProgress, false, false, false),
             (Providers, false, false, false),
@@ -3792,14 +3627,6 @@ mod tests {
         // Every update writes the slot of its own name.
         let m = mock("normal");
         let mut ups = block_on(load_all(&m.keitora(), initial_reads()));
-        let active = ups.iter().find_map(|u| match u {
-            Update::Current(Some(p)) => Some(p.resolved_name.clone()),
-            _ => None,
-        });
-        ups.extend(block_on(load_all(
-            &m.keitora(),
-            vec![Read::Drives(active.unwrap())],
-        )));
         // The install progress has no read: it only arrives as `deps://progress`.
         ups.push(Update::DepsProgress(keitora_surfaces::DepsProgressEvent {
             run_id: 1,

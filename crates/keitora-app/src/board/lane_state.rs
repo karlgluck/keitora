@@ -1,7 +1,6 @@
 //! Lane state shared by the rail's lane rows, group summaries and the worktree menu
 //! (`src/lib/laneState.ts`).
 
-use crate::rail::drive_badge::{drive_menu_items, is_quiet_waiting, DriveMenuItem, LaneDrive};
 use crate::rail::OpenTarget;
 use keitora_surfaces::providers::{cli_title, switch_targets, transfer_targets, ByCli};
 use keitora_surfaces::types::{AttentionKind, CliKind, SessionState, WorktreeSession};
@@ -12,7 +11,6 @@ pub enum DotState {
     Idle,
     Busy,
     Waiting,
-    Brokered,
     Offline,
     Working,
     Terminated,
@@ -26,7 +24,6 @@ impl DotState {
             DotState::Idle => "idle",
             DotState::Busy => "busy",
             DotState::Waiting => "waiting",
-            DotState::Brokered => "brokered",
             DotState::Offline => "offline",
             DotState::Working => "working",
             DotState::Terminated => "terminated",
@@ -46,7 +43,7 @@ impl From<SessionState> for DotState {
 }
 
 /// The colour of a worktree's status block. Terminated wins over everything, then a
-/// brokered (quiet) wait, then a `waiting` attention, then a running build, then the live
+/// `waiting` attention, then a running build, then the live
 /// session state, then the filesystem status. A `finished` attention deliberately falls
 /// through to the live state.
 pub fn block_state_cls(
@@ -58,9 +55,6 @@ pub fn block_state_cls(
 ) -> DotState {
     if terminated {
         return DotState::Terminated;
-    }
-    if is_quiet_waiting(session) {
-        return DotState::Brokered;
     }
     if attn == Some(AttentionKind::Waiting) {
         return DotState::Waiting;
@@ -113,7 +107,6 @@ pub enum WorktreeMenuItem {
     LaunchFresh,
     Transfer(CliKind),
     Switch(CliKind),
-    Drive(DriveMenuItem),
     /// "Accept dispatched tasks": put the worktree in or out of the dispatch pool (it is
     /// in when `true`).
     DispatchPool(bool),
@@ -138,7 +131,6 @@ impl WorktreeMenuItem {
             WorktreeMenuItem::LaunchFresh => "launch-fresh",
             WorktreeMenuItem::Transfer(_) => "transfer",
             WorktreeMenuItem::Switch(_) => "switch",
-            WorktreeMenuItem::Drive(d) => d.as_str(),
             WorktreeMenuItem::DispatchPool(_) => "dispatch-pool",
             WorktreeMenuItem::Open(OpenTarget::Folder) => "open-folder",
             WorktreeMenuItem::Open(OpenTarget::Shell) => "open-terminal",
@@ -161,13 +153,11 @@ pub fn menu_item_key(item: WorktreeMenuItem) -> String {
 
 /// The worktree context menu for a worktree running `cli`, in order. A terminated session
 /// can only be launched; a live one offers restart, fresh, its transfers, its switches,
-/// Park (Claude only, whose `/park` command it types) and terminate. An inactive project's lane leads with focus; a driven lane ends with its
-/// drive entries.
+/// Park (Claude only, whose `/park` command it types) and terminate. An inactive project's lane leads with focus.
 pub fn worktree_menu_items(
     cli: CliKind,
     terminated: bool,
     inactive: bool,
-    drive: Option<&LaneDrive>,
 ) -> Vec<WorktreeMenuItem> {
     let mut items = Vec::new();
     if inactive {
@@ -192,11 +182,6 @@ pub fn worktree_menu_items(
         }
         items.push(WorktreeMenuItem::Terminate);
     }
-    items.extend(
-        drive_menu_items(drive)
-            .into_iter()
-            .map(WorktreeMenuItem::Drive),
-    );
     items
 }
 
@@ -242,13 +227,11 @@ impl PendingAction {
     }
 }
 
-/// The lane action a menu entry runs; `None` for focus (it only selects the lane), the
-/// drive entries (they write the task store without touching the pane), the dispatch
+/// The lane action a menu entry runs; `None` for focus (it only selects the lane), the dispatch
 /// pool toggle (it writes the registry) and the open entries (they act in place).
 pub fn lane_menu_action(item: WorktreeMenuItem) -> Option<PendingAction> {
     match item {
         WorktreeMenuItem::Focus
-        | WorktreeMenuItem::Drive(_)
         | WorktreeMenuItem::DispatchPool(_)
         | WorktreeMenuItem::Open(_)
         | WorktreeMenuItem::SetEmoji => None,
@@ -313,8 +296,6 @@ pub fn session_item_disabled_reason(
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::rail::drive_badge::DrivenSummary;
-    use crate::rail::drive_badge::DrivenVisual;
     use keitora_surfaces::types::CLI_KINDS;
     use std::collections::HashSet;
     use AttentionKind::{Finished, Waiting};
@@ -486,7 +467,7 @@ mod tests {
     #[test]
     fn claude_transfers_to_codex_and_switches_to_antigravity() {
         assert_eq!(
-            worktree_menu_items(Claude, false, false, None),
+            worktree_menu_items(Claude, false, false),
             [
                 M::Restart,
                 M::Fresh,
@@ -501,7 +482,7 @@ mod tests {
     #[test]
     fn codex_transfers_to_claude_and_switches_to_antigravity() {
         assert_eq!(
-            worktree_menu_items(Codex, false, false, None),
+            worktree_menu_items(Codex, false, false),
             [
                 M::Restart,
                 M::Fresh,
@@ -515,7 +496,7 @@ mod tests {
     #[test]
     fn antigravity_only_switches() {
         assert_eq!(
-            worktree_menu_items(Antigravity, false, false, None),
+            worktree_menu_items(Antigravity, false, false),
             [
                 M::Restart,
                 M::Fresh,
@@ -530,7 +511,7 @@ mod tests {
     fn terminated_offers_only_launch_and_launch_fresh() {
         for cli in CLI_KINDS {
             assert_eq!(
-                worktree_menu_items(cli, true, false, None),
+                worktree_menu_items(cli, true, false),
                 [M::Launch, M::LaunchFresh]
             );
         }
@@ -539,7 +520,7 @@ mod tests {
     #[test]
     fn leads_with_focus_for_a_live_session_in_an_inactive_project() {
         assert_eq!(
-            worktree_menu_items(Claude, false, true, None),
+            worktree_menu_items(Claude, false, true),
             [
                 M::Focus,
                 M::Restart,
@@ -555,19 +536,16 @@ mod tests {
     #[test]
     fn leads_with_focus_for_a_terminated_session_in_an_inactive_project() {
         assert_eq!(
-            worktree_menu_items(Claude, true, true, None),
+            worktree_menu_items(Claude, true, true),
             [M::Focus, M::Launch, M::LaunchFresh]
         );
     }
 
     #[test]
     fn omits_focus_when_the_project_is_active() {
+        assert_eq!(worktree_menu_items(Codex, false, false)[0], M::Restart);
         assert_eq!(
-            worktree_menu_items(Codex, false, false, None)[0],
-            M::Restart
-        );
-        assert_eq!(
-            worktree_menu_items(Claude, true, false, None),
+            worktree_menu_items(Claude, true, false),
             [M::Launch, M::LaunchFresh]
         );
     }
@@ -584,7 +562,7 @@ mod tests {
     fn key_is_unique_within_every_providers_menu() {
         for cli in CLI_KINDS {
             for terminated in [false, true] {
-                let keys: Vec<_> = worktree_menu_items(cli, terminated, true, None)
+                let keys: Vec<_> = worktree_menu_items(cli, terminated, true)
                     .into_iter()
                     .map(menu_item_key)
                     .collect();
@@ -659,7 +637,7 @@ mod tests {
         ];
         for cli in CLI_KINDS {
             for terminated in [false, true] {
-                for item in worktree_menu_items(cli, terminated, true, None) {
+                for item in worktree_menu_items(cli, terminated, true) {
                     if let Some(a) = lane_menu_action(item) {
                         assert!(kinds.contains(&a.kind()));
                     }
@@ -742,142 +720,5 @@ mod tests {
         ] {
             assert_eq!(session_item_disabled_reason(item, true), None);
         }
-    }
-
-    // driving
-    fn driven_session(state: SessionState, brokered: bool) -> WorktreeSession {
-        WorktreeSession {
-            driven_by: Some("alpha".into()),
-            brokered,
-            ..session(state)
-        }
-    }
-
-    fn drive() -> LaneDrive {
-        LaneDrive {
-            driven_by: Some("alpha".into()),
-            drives: Vec::new(),
-            pending_prompts: 0,
-            paused: false,
-            brokered: false,
-            escalated_reason: None,
-        }
-    }
-
-    fn live() -> Vec<WorktreeMenuItem> {
-        worktree_menu_items(Claude, false, false, None)
-    }
-
-    fn d(items: &[DriveMenuItem]) -> Vec<WorktreeMenuItem> {
-        items.iter().copied().map(M::Drive).collect()
-    }
-
-    #[test]
-    fn colours_a_driven_brokered_waiting_session_brokered() {
-        let s = driven_session(SessionState::Waiting, true);
-        assert_eq!(
-            block_state_cls(None, Some(&s), true, false, false),
-            DotState::Brokered
-        );
-        assert_eq!(
-            block_state_cls(Some(Waiting), Some(&s), true, false, false),
-            DotState::Brokered
-        );
-    }
-
-    #[test]
-    fn colours_an_escalated_driven_session_waiting() {
-        let s = driven_session(SessionState::Waiting, false);
-        assert_eq!(
-            block_state_cls(Some(Waiting), Some(&s), true, false, false),
-            DotState::Waiting
-        );
-    }
-
-    #[test]
-    fn terminated_wins_over_brokered() {
-        let s = driven_session(SessionState::Waiting, true);
-        assert_eq!(
-            block_state_cls(None, Some(&s), true, false, true),
-            DotState::Terminated
-        );
-    }
-
-    #[test]
-    fn never_animates_a_brokered_lane() {
-        assert!(!block_animates(None));
-    }
-
-    #[test]
-    fn appends_the_drive_items_only_for_a_driven_lane() {
-        use DriveMenuItem::*;
-        assert_eq!(worktree_menu_items(Claude, false, false, None), live());
-        let driver = LaneDrive {
-            driven_by: None,
-            drives: vec![DrivenSummary {
-                name: "bravo".into(),
-                visual: DrivenVisual::Idle,
-                pending: 0,
-            }],
-            ..drive()
-        };
-        assert_eq!(
-            worktree_menu_items(Claude, false, false, Some(&driver)),
-            live()
-        );
-        let mut want = live();
-        want.extend(d(&[TakeOver, PauseDriver, Release]));
-        assert_eq!(
-            worktree_menu_items(Claude, false, false, Some(&drive())),
-            want
-        );
-    }
-
-    #[test]
-    fn keeps_the_drive_items_on_a_terminated_and_an_inactive_lane() {
-        use DriveMenuItem::*;
-        let mut want = vec![M::Launch, M::LaunchFresh];
-        want.extend(d(&[TakeOver, PauseDriver, Release]));
-        assert_eq!(
-            worktree_menu_items(Claude, true, false, Some(&drive())),
-            want
-        );
-        let mut want = vec![M::Focus];
-        want.extend(live());
-        want.extend(d(&[TakeOver, PauseDriver, Release]));
-        assert_eq!(
-            worktree_menu_items(Claude, false, true, Some(&drive())),
-            want
-        );
-    }
-
-    #[test]
-    fn offers_resume_instead_of_pause_while_paused() {
-        use DriveMenuItem::*;
-        let paused = LaneDrive {
-            paused: true,
-            ..drive()
-        };
-        let mut want = vec![M::Launch, M::LaunchFresh];
-        want.extend(d(&[TakeOver, ResumeDriver, Release]));
-        assert_eq!(
-            worktree_menu_items(Claude, true, false, Some(&paused)),
-            want
-        );
-    }
-
-    #[test]
-    fn runs_no_lane_action_for_the_drive_items() {
-        for item in crate::rail::drive_badge::DRIVE_MENU_ITEMS {
-            assert_eq!(lane_menu_action(M::Drive(item)), None);
-        }
-    }
-
-    #[test]
-    fn never_disables_a_drive_item_for_a_transfer() {
-        assert_eq!(
-            session_item_disabled_reason(M::Drive(DriveMenuItem::Release), true),
-            None
-        );
     }
 }

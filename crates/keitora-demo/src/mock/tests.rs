@@ -104,12 +104,6 @@ fn normal_reads_serve_the_active_project() {
         hints.len()
     );
 
-    let drives = block_on(m.drives_list("my-game")).unwrap();
-    assert_eq!(drives[0].pending.len(), 2);
-    assert!(matches!(
-        block_on(m.drives_list("nope")),
-        Err(BackendError::NotFound(_))
-    ));
     assert_eq!(m.user_home().as_deref(), Some("C:/Users/x"));
     let av = block_on(m.available_providers()).unwrap();
     assert!(av.claude && av.codex && !av.antigravity);
@@ -184,7 +178,7 @@ fn busy_turns_finish_and_idle_sessions_wake() {
     assert!(ev.contains(&Event::SessionsChanged));
     assert!(ev.iter().any(|e| matches!(e, Event::DaemonStats(_))));
 
-    // Tick 6 wakes the stalest idle, undriven session in each project.
+    // Tick 6 wakes the stalest idle session in each project.
     for _ in 0..2 {
         m.tick();
     }
@@ -604,143 +598,6 @@ fn session_actions_check_their_target() {
         block_on(off.session_launch("proj", "main", false)),
         Err(BackendError::Unavailable(_))
     ));
-}
-
-#[test]
-fn drive_pause_and_release_update_the_lane_facts() {
-    let (m, _) = mock("normal");
-    let mut rx = m.subscribe();
-    block_on(m.drive(
-        "my-game",
-        "alpha",
-        keitora_surfaces::drive::DriveAction::Pause { paused: true },
-    ))
-    .unwrap();
-    assert!(block_on(m.drives_list("my-game")).unwrap()[0].paused);
-    assert!(activity(&m, "my-game", "alpha").drive_paused);
-    assert_eq!(
-        drain(&mut rx),
-        [Event::DrivesChanged {
-            project: "my-game".into()
-        }]
-    );
-
-    block_on(m.drive(
-        "my-game",
-        "alpha",
-        keitora_surfaces::drive::DriveAction::Release,
-    ))
-    .unwrap();
-    assert!(block_on(m.drives_list("my-game")).unwrap().is_empty());
-    let alpha = activity(&m, "my-game", "alpha");
-    assert_eq!(
-        (alpha.driven_by, alpha.pending_prompts, alpha.drive_paused),
-        (None, 0, false)
-    );
-    assert!(activity(&m, "my-game", "bravo").drives.is_empty());
-    let s = session(&m, "my-game", "alpha");
-    assert!(s.driven_by.is_none() && !s.brokered);
-    assert_eq!(
-        drain(&mut rx),
-        [
-            Event::DrivesChanged {
-                project: "my-game".into()
-            },
-            Event::SessionsChanged
-        ]
-    );
-    assert_eq!(
-        block_on(m.drive(
-            "my-game",
-            "alpha",
-            keitora_surfaces::drive::DriveAction::Release
-        )),
-        Err(BackendError::Failed("@alpha isn't driven".into()))
-    );
-    assert_eq!(
-        block_on(m.drive(
-            "my-game",
-            "alpha",
-            keitora_surfaces::drive::DriveAction::Pause { paused: true }
-        )),
-        Err(BackendError::Failed("@alpha isn't driven".into()))
-    );
-}
-
-#[test]
-fn drive_take_over_hands_back_the_pending_prompts() {
-    let (m, _) = mock("normal");
-    let mut rx = m.subscribe();
-    assert_eq!(
-        block_on(m.drive(
-            "my-game",
-            "alpha",
-            keitora_surfaces::drive::DriveAction::TakeOver
-        ))
-        .unwrap(),
-        2
-    );
-    let drives = block_on(m.drives_list("my-game")).unwrap();
-    assert_eq!(drives.len(), 1, "the binding stays");
-    assert!(drives[0].pending.is_empty());
-    let alpha = activity(&m, "my-game", "alpha");
-    assert!(alpha.driven_by.is_some());
-    assert_eq!(alpha.pending_prompts, 0);
-    assert!(!session(&m, "my-game", "alpha").brokered);
-    assert_eq!(
-        drain(&mut rx),
-        [
-            Event::DrivesChanged {
-                project: "my-game".into()
-            },
-            Event::SessionsChanged
-        ]
-    );
-    assert_eq!(
-        block_on(m.drive(
-            "my-game",
-            "bravo",
-            keitora_surfaces::drive::DriveAction::TakeOver
-        ))
-        .unwrap(),
-        0
-    );
-}
-
-#[test]
-fn add_drive_binds_with_its_pending_prompts() {
-    let (m, _) = mock("normal");
-    let mut rx = m.subscribe();
-    m.add_drive("my-game", "charlie", "main", 2).unwrap();
-    let drives = block_on(m.drives_list("my-game")).unwrap();
-    let d = drives.iter().find(|d| d.driven == "main").unwrap();
-    assert_eq!(d.driver, "charlie");
-    assert_eq!(d.pending.len(), 2);
-    assert!(d
-        .pending
-        .iter()
-        .all(|p| p.kind == keitora_surfaces::PromptKind::Permission));
-    assert_eq!(
-        session(&m, "my-game", "main").driven_by.as_deref(),
-        Some("charlie")
-    );
-    let events = drain(&mut rx);
-    assert!(events.contains(&Event::DrivesChanged {
-        project: "my-game".into()
-    }));
-    assert!(events.contains(&Event::SessionsChanged));
-}
-
-#[test]
-fn a_drive_conflict_reads_as_the_store_words() {
-    let (m, _) = mock("normal");
-    m.add_drive("my-game", "charlie", "main", 0).unwrap();
-    assert_eq!(
-        m.add_drive("my-game", "alpha", "main", 0),
-        Err(BackendError::Invalid(
-            keitora_tasks::rules::already_driven_refusal("main", "charlie")
-        ))
-    );
 }
 
 #[test]

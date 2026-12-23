@@ -113,15 +113,6 @@ pub struct WorktreeSession {
     /// The last hook event (SQLite UTC `YYYY-MM-DD HH:MM:SS`); empty without one.
     #[serde(default)]
     pub last_heartbeat: String,
-    /// The worktree driving this one; `None` when it is not driven.
-    #[serde(default)]
-    pub driven_by: Option<String>,
-    /// Waiting on a brokered prompt the driver is deciding.
-    #[serde(default)]
-    pub brokered: bool,
-    /// While waiting on a prompt escalated to the human, why it was escalated.
-    #[serde(default)]
-    pub escalated_reason: Option<String>,
     #[serde(default)]
     pub agent: Option<AgentPresence>,
     #[serde(default)]
@@ -132,7 +123,7 @@ pub struct WorktreeSession {
 }
 
 impl WorktreeSession {
-    /// A bare session row: no task, pid, heartbeat or drive.
+    /// A bare session row: no task, pid or heartbeat.
     pub fn new(project: &str, worktree: &str, state: SessionState) -> Self {
         WorktreeSession {
             project: project.to_string(),
@@ -141,9 +132,6 @@ impl WorktreeSession {
             current_task_id: None,
             pid: None,
             last_heartbeat: String::new(),
-            driven_by: None,
-            brokered: false,
-            escalated_reason: None,
             agent: None,
             herdr_status: None,
             stale: false,
@@ -331,22 +319,10 @@ pub struct WorktreeActivity {
     #[serde(default)]
     pub build: Option<BuildProgress>,
     pub working: bool,
-    /// The worktree driving this one; `None` when it is not driven.
-    #[serde(default, alias = "driven_by")]
-    pub driven_by: Option<String>,
-    /// Worktrees this one drives (sorted).
-    #[serde(default)]
-    pub drives: Vec<String>,
-    /// Brokered prompts pending a driver decision for this worktree.
-    #[serde(default, alias = "pending_prompts")]
-    pub pending_prompts: u32,
-    /// This worktree's drive is paused.
-    #[serde(default, alias = "drive_paused")]
-    pub drive_paused: bool,
 }
 
 impl WorktreeActivity {
-    /// Activity with nothing going on: no branch, workflow, build or drive.
+    /// Activity with nothing going on: no branch, workflow or build.
     pub fn new(project: &str, worktree: &str) -> Self {
         WorktreeActivity {
             project: project.to_string(),
@@ -356,48 +332,8 @@ impl WorktreeActivity {
             workflow: None,
             build: None,
             working: false,
-            driven_by: None,
-            drives: Vec::new(),
-            pending_prompts: 0,
-            drive_paused: false,
         }
     }
-}
-
-// ── Driving ──────────────────────────────────────────────────────────────────
-
-/// What a brokered prompt asks.
-#[derive(Serialize, Deserialize, Clone, Copy, Debug, PartialEq, Eq, Hash)]
-#[serde(rename_all = "lowercase")]
-pub enum PromptKind {
-    Permission,
-    Question,
-}
-
-/// A brokered prompt waiting on the driver's decision. Keeps the wire's snake_case.
-#[derive(Serialize, Deserialize, Clone, Debug, PartialEq)]
-pub struct PendingPromptView {
-    pub id: i64,
-    pub kind: PromptKind,
-    pub tool_name: String,
-    pub summary: String,
-    pub created_at: String,
-}
-
-/// One drive binding of a project, with its pending prompts (oldest first).
-#[derive(Serialize, Deserialize, Clone, Debug, PartialEq)]
-pub struct DriveView {
-    pub driven: String,
-    pub driver: String,
-    pub since: String,
-    #[serde(default)]
-    pub forced_from: Option<String>,
-    pub paused: bool,
-    pub escalate_after_s: u64,
-    #[serde(default)]
-    pub awaiting_turn: Option<i64>,
-    #[serde(default)]
-    pub pending: Vec<PendingPromptView>,
 }
 
 // ── Daemon ───────────────────────────────────────────────────────────────────
@@ -985,15 +921,13 @@ mod tests {
         assert_eq!(s.state, SessionState::Waiting);
         assert_eq!(s.agent, Some(AgentPresence::Starting));
         assert_eq!(s.project, "");
-        assert!(!s.brokered && !s.stale);
-        assert_eq!(s.driven_by, None);
+        assert!(!s.stale);
     }
 
     #[test]
     fn activity_reads_both_raw_and_normalised_shapes() {
         let raw: WorktreeActivity = serde_json::from_value(json!({
             "project": "my-game", "worktree": "alpha", "cli": "claude", "working": true,
-            "driven_by": "bravo", "pending_prompts": 2, "drive_paused": true,
             "build": {
                 "adapter": "ubt", "label": "UBT", "done": 1, "total": 4, "state": "running",
                 "started_at": 5, "percent": 25
@@ -1005,8 +939,6 @@ mod tests {
         }))
         .unwrap();
         let normalised = serde_json::to_value(&raw).unwrap();
-        assert_eq!(normalised["drivenBy"], "bravo");
-        assert_eq!(normalised["pendingPrompts"], 2);
         assert_eq!(normalised["build"]["startedAt"], 5);
         assert_eq!(normalised["build"]["etaSecs"], serde_json::Value::Null);
         assert_eq!(normalised["workflow"]["prUrl"], "u");
@@ -1079,16 +1011,7 @@ mod tests {
     }
 
     #[test]
-    fn drive_view_and_deps_status_read_the_wire() {
-        let v: DriveView = serde_json::from_value(json!({
-            "driven": "bravo", "driver": "alpha", "since": "2026-01-01 00:00:00",
-            "forced_from": null, "paused": false, "escalate_after_s": 300,
-            "awaiting_turn": null,
-            "pending": [{ "id": 1, "kind": "question", "tool_name": "AskUserQuestion",
-                          "summary": "which?", "created_at": "" }]
-        }))
-        .unwrap();
-        assert_eq!(v.pending[0].kind, PromptKind::Question);
+    fn deps_status_reads_the_wire() {
         let d: DepsStatus = serde_json::from_value(json!({
             "herdr_installed": true,
             "floor": { "type": "protocol_mismatch", "found": 21, "want": 22, "newer": false },

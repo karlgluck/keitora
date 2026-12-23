@@ -13,7 +13,6 @@ use gpui_kit::test::TestWindowExt;
 use gpui_kit::{px, AppContext, Entity};
 use keitora_demo::{Action, ActionKind, Demo, SCRIPT_STEP};
 use keitora_surfaces::clock::FixedClock;
-use keitora_surfaces::drive::{DriveSwapAsk, SwapReport};
 use keitora_surfaces::{keys::transfer_key, transfer::TransferMode};
 use keitora_surfaces::{CliKind, ResumeOutcome};
 use keitora_surfaces::{Event, ManualTimer, Timer};
@@ -131,18 +130,6 @@ impl Rig {
             window.try_find(id).is_some()
         })
         .unwrap()
-    }
-
-    /// The swap reports the store sent, in order.
-    fn swap_reports(&self) -> Vec<SwapReport> {
-        self.mock
-            .action_log()
-            .into_iter()
-            .filter_map(|l| match l.action {
-                Action::DriveSwapReport { report, .. } => Some(report),
-                _ => None,
-            })
-            .collect()
     }
 
     fn kinds(&self) -> Vec<ActionKind> {
@@ -936,149 +923,4 @@ fn a_fallen_back_notice_reduces_a_codex_transfer(cx: &mut TestAppContext) {
         Some(TransferResult::Fresh { reason_text: None })
     );
     assert_eq!(r.line(cx, MAIN).as_deref(), Some(FELL_BACK_LINE));
-}
-
-// ── Drive swaps ──────────────────────────────────────────────────────────────
-
-fn swap_ask(id: i64, to: CliKind) -> DriveSwapAsk {
-    DriveSwapAsk {
-        request_id: id,
-        project: "my-game".into(),
-        worktree: "main".into(),
-        driver: "alpha".into(),
-        to,
-    }
-}
-
-impl Rig {
-    fn ask(&self, cx: &mut TestAppContext, ask: DriveSwapAsk) {
-        self.mock.ask_drive_swap(ask);
-        cx.run_until_parked();
-    }
-}
-
-#[test]
-fn a_swap_confirm_says_who_asked_and_what_it_costs() {
-    let c = drive_swap_confirm(&swap_ask(1, CliKind::Codex));
-    assert_eq!(c.title.as_ref(), "Transfer main to Codex?");
-    assert!(
-        c.body
-            .starts_with("alpha asked to transfer main in my-game to Codex."),
-        "{}",
-        c.body
-    );
-    assert!(c.body.contains("can't be undone"), "{}", c.body);
-    assert_eq!(c.confirm_label.as_ref(), "Transfer to Codex");
-    let c = drive_swap_confirm(&swap_ask(1, CliKind::Claude));
-    assert_eq!(c.confirm_label.as_ref(), "Transfer to Claude");
-    assert!(c.body.contains("summary"), "{}", c.body);
-}
-
-// The store tells the backend it shows swaps, once it listens for them.
-#[gpui::test]
-fn the_store_says_it_confirms_swaps(cx: &mut TestAppContext) {
-    let r = open(cx);
-    assert!(r.kinds().contains(&ActionKind::DriveSwapsConfirmedHere));
-}
-
-#[gpui::test]
-fn a_cancelled_swap_is_refused_and_starts_nothing(cx: &mut TestAppContext) {
-    let r = open(cx);
-    r.ask(cx, swap_ask(7, CliKind::Codex));
-    assert!(r.shows(cx, crate::ids::CONFIRM_OK), "the confirm is up");
-    r.click(cx, crate::ids::CONFIRM_CANCEL);
-    assert_eq!(
-        r.swap_reports(),
-        [SwapReport::Refused(SWAP_CANCELLED.into())]
-    );
-    assert!(!r.mock.drive_swap_waiting("my-game", 7));
-    assert!(r.entry(cx, MAIN).is_none());
-}
-
-#[gpui::test]
-fn a_confirmed_swap_runs_the_transfer_and_reports_how_it_ended(cx: &mut TestAppContext) {
-    let r = open(cx);
-    r.ask(cx, swap_ask(7, CliKind::Codex));
-    r.click(cx, crate::ids::CONFIRM_OK);
-    assert_eq!(r.swap_reports(), [SwapReport::Accepted]);
-    assert_eq!(
-        r.entry(cx, MAIN).map(|e| e.phase),
-        Some(EntryPhase::Importing)
-    );
-    r.steps(cx, CODEX_STEPS);
-    assert!(r.entry(cx, MAIN).is_none());
-    assert_eq!(
-        r.swap_reports(),
-        [
-            SwapReport::Accepted,
-            SwapReport::Applied("Transferred main to Codex.".into())
-        ]
-    );
-    assert!(!r.mock.drive_swap_waiting("my-game", 7));
-}
-
-#[gpui::test]
-fn a_swap_whose_transfer_fails_is_refused_with_why(cx: &mut TestAppContext) {
-    let r = open(cx);
-    r.mock
-        .refuse_next(ActionKind::Transfer, BackendError::Failed("broken".into()));
-    r.ask(cx, swap_ask(7, CliKind::Codex));
-    r.click(cx, crate::ids::CONFIRM_OK);
-    r.steps(cx, 2);
-    let reports = r.swap_reports();
-    assert_eq!(reports.len(), 2, "{reports:?}");
-    assert!(
-        matches!(&reports[1], SwapReport::Refused(m) if m.contains("broken")),
-        "{reports:?}"
-    );
-}
-
-// A confirm the backend no longer waits for starts nothing and says it expired.
-#[gpui::test]
-fn a_swap_confirmed_too_late_starts_nothing(cx: &mut TestAppContext) {
-    let r = open(cx);
-    r.ask(cx, swap_ask(7, CliKind::Codex));
-    r.mock.refuse_next(
-        ActionKind::DriveSwapReport,
-        BackendError::Unavailable(keitora_surfaces::SWAP_NOT_WAITING.into()),
-    );
-    r.click(cx, crate::ids::CONFIRM_OK);
-    assert!(r.entry(cx, MAIN).is_none(), "no transfer");
-    assert_eq!(r.toast(cx), Some((ToastKind::Info, SWAP_EXPIRED.into())));
-}
-
-// A swap for a worktree already transferring is refused without asking; the human's own
-// transfer reports nothing to the backend.
-#[gpui::test]
-fn a_swap_for_a_transferring_worktree_is_refused_and_own_transfers_report_nothing(
-    cx: &mut TestAppContext,
-) {
-    let r = open(cx);
-    r.begin(cx, "main", CliKind::Codex, TransferMode::Transfer);
-    r.ask(cx, swap_ask(7, CliKind::Codex));
-    assert!(!r.shows(cx, crate::ids::CONFIRM_OK), "no confirm");
-    assert_eq!(
-        r.swap_reports(),
-        [SwapReport::Refused(
-            "a transfer or switch is in progress for @main".into()
-        )]
-    );
-    r.steps(cx, CODEX_STEPS);
-    assert!(r.entry(cx, MAIN).is_none());
-    assert_eq!(
-        r.swap_reports().len(),
-        1,
-        "the own transfer reported nothing"
-    );
-}
-
-/// No swap text the app shows names a mode: never the preview, a sandbox or a sign-off.
-#[test]
-fn user_facing_texts_name_no_mode() {
-    for t in [super::SWAP_CANCELLED, super::SWAP_NO_WINDOW] {
-        let lower = t.to_ascii_lowercase();
-        for word in ["preview", "sandbox", "sign-off", "signoff", "sign off"] {
-            assert!(!lower.contains(word), "{t:?} names {word}");
-        }
-    }
 }

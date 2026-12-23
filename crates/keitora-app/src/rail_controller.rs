@@ -5,12 +5,10 @@
 
 use futures::future::BoxFuture;
 use futures::{FutureExt, TryFutureExt};
-use keitora_surfaces::drive::DriveAction;
 use keitora_surfaces::transfer::{TransferMode, TransferPreview};
 use keitora_surfaces::{BackendError, BackendFuture, CliKind, DepsStatus, EventReceiver, Keitora};
 
 use crate::dialog::copy::SessionKill;
-use crate::rail::drive_badge::DriveMenuItem;
 use crate::rail::OpenTarget;
 use crate::store::{load_all, Read, Update};
 
@@ -40,13 +38,6 @@ pub enum RailIntent {
     StartFresh { resolved: String, worktree: String },
     /// Recovery resumes a suspended session ahead of its queue.
     RecoveryFocus { resolved: String, worktree: String },
-    /// A drive menu entry on `driven`, driven by `driver`.
-    Drive {
-        item: DriveMenuItem,
-        resolved: String,
-        driven: String,
-        driver: String,
-    },
     /// Read the Claude transcript a transfer to Codex would import, for its confirm.
     TransferPreview { resolved: String, worktree: String },
     /// A transfer or switch with no pane overlay store to run its phases; `jsonl` is the
@@ -91,8 +82,6 @@ pub enum RailIntent {
 pub enum Done {
     Unit(Result<(), BackendError>),
     Launched(Result<u64, BackendError>),
-    /// A drive action: how many sessions it touched.
-    Count(Result<u32, BackendError>),
     /// Start fresh: whether recovery took it.
     Fresh(Result<bool, BackendError>),
     /// Restart to finish: the deps status it left.
@@ -107,7 +96,6 @@ impl Done {
         match self {
             Done::Unit(r) => r.as_ref().err(),
             Done::Launched(r) => r.as_ref().err(),
-            Done::Count(r) => r.as_ref().err(),
             Done::Fresh(r) => r.as_ref().err(),
             Done::Deps(r) => r.as_ref().err(),
             Done::Preview(r) => r.as_ref().err(),
@@ -185,23 +173,6 @@ impl RailController {
                 .boxed(),
             RailIntent::RecoveryFocus { resolved, worktree } => {
                 unit(k.sessions.recovery_focus(resolved, worktree))
-            }
-            RailIntent::Drive {
-                item,
-                resolved,
-                driven,
-                ..
-            } => {
-                let action = match item {
-                    DriveMenuItem::TakeOver => DriveAction::TakeOver,
-                    DriveMenuItem::PauseDriver => DriveAction::Pause { paused: true },
-                    DriveMenuItem::ResumeDriver => DriveAction::Pause { paused: false },
-                    DriveMenuItem::Release => DriveAction::Release,
-                };
-                k.sessions
-                    .drive(resolved, driven, action)
-                    .map(Done::Count)
-                    .boxed()
             }
             RailIntent::TransferPreview { resolved, worktree } => k
                 .sessions

@@ -293,16 +293,16 @@ impl Rig {
 fn the_badge_counts_the_worktrees_needing_input(cx: &mut TestAppContext) {
     let r = open(cx, "normal");
     r.enable_badge(cx);
-    // The scenario's only prompt is alpha's, brokered by its driver: nothing to count.
-    assert_eq!(r.badge(cx), Some(0));
+    // The scenario's only prompt is alpha's.
+    assert_eq!(r.badge(cx), Some(1));
     r.set_attention(cx, "bravo", Some(Waiting));
-    assert_eq!(r.badge(cx), Some(1));
-    r.set_attention(cx, "charlie", Some(Finished));
     assert_eq!(r.badge(cx), Some(2));
+    r.set_attention(cx, "charlie", Some(Finished));
+    assert_eq!(r.badge(cx), Some(3));
     r.set_attention(cx, "bravo", None);
-    assert_eq!(r.badge(cx), Some(1));
+    assert_eq!(r.badge(cx), Some(2));
     r.set_attention(cx, "charlie", None);
-    assert_eq!(r.badge(cx), Some(0));
+    assert_eq!(r.badge(cx), Some(1));
 }
 
 #[gpui::test]

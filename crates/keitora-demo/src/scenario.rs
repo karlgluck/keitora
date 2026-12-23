@@ -8,8 +8,8 @@ use keitora_surfaces::tasks::{LogEntry, Priority, Reservation, Task, TaskStatus,
 use keitora_surfaces::SessionState;
 use keitora_surfaces::{
     ActiveTask, AgentPresence, BuildProgress, BuildState, CliKind, DaemonInfo, DaemonRecovery,
-    DaemonState, DaemonStats, DepsRunState, DepsStatus, DriveView, FloorState, HealthFinding,
-    WorkflowState, WorktreeActivity, WorktreeInfo, WorktreeSession, WorktreeStatus,
+    DaemonState, DaemonStats, DepsRunState, DepsStatus, FloorState, HealthFinding, WorkflowState,
+    WorktreeActivity, WorktreeInfo, WorktreeSession, WorktreeStatus,
 };
 use serde::Deserialize;
 
@@ -86,8 +86,6 @@ pub struct ProjectFixture {
     /// Activity rows; `project` is stamped to the resolved name on load.
     #[serde(default)]
     pub activity: Vec<WorktreeActivity>,
-    #[serde(default)]
-    pub drives: Vec<DriveView>,
     /// Ticks until a busy session finishes its turn; absent means the default.
     #[serde(default)]
     pub busy_for: BTreeMap<String, u32>,
@@ -146,7 +144,6 @@ impl ProjectFixture {
             sessions: Vec::new(),
             active_tasks: Vec::new(),
             activity: Vec::new(),
-            drives: Vec::new(),
             busy_for: BTreeMap::new(),
             tasks: None,
             reservations: Vec::new(),
@@ -395,7 +392,6 @@ fn generated(counts: &[usize], board: bool) -> Scenario {
                 sessions: Vec::new(),
                 active_tasks: Vec::new(),
                 activity: Vec::new(),
-                drives: Vec::new(),
                 busy_for: BTreeMap::new(),
                 tasks: None,
                 reservations: Vec::new(),
@@ -766,11 +762,6 @@ mod tests {
         let severities: Vec<_> = s.health.iter().map(|h| h.severity).collect();
         assert!(severities.contains(&keitora_surfaces::Severity::Warn));
         assert!(severities.contains(&keitora_surfaces::Severity::Error));
-        assert!(s
-            .projects
-            .iter()
-            .flat_map(|p| &p.drives)
-            .any(|d| !d.pending.is_empty()));
     }
 
     #[test]
@@ -811,7 +802,7 @@ mod tests {
         let rendered = format!("{:#?}", Scenario::large());
         assert_eq!(
             fnv1a(rendered.as_bytes()),
-            0xcd00_fc7d_84c2_3621,
+            0x8c15_5166_ef19_b60f,
             "len {}",
             rendered.len()
         );

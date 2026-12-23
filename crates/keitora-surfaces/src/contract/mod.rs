@@ -70,9 +70,6 @@ pub struct Subject {
     pub finish_run: Box<dyn Fn(CliKind, i32)>,
     /// Run the world until the condition holds (bounded; a test fails on the outcome).
     pub run_until: Box<dyn Fn(Until)>,
-    /// `(registry key, driver, driven, pending prompts)`: bind a drive as a CLI
-    /// `keitora drive` would, with the driven agent's hook filing the prompts.
-    pub seed_drive: SeedDrive,
     /// What the settings writes saved so far.
     pub saved: Box<dyn Fn() -> Saved>,
     /// A herdr a pin is accepted for (a file the world's probe reads as herdr 0.9.6).
@@ -344,14 +341,8 @@ pub struct FakePanes {
     pub update_lines: Box<dyn Fn() -> Option<Vec<String>>>,
 }
 
-/// `(registry key, driver, driven, pending prompts)`.
-pub type SeedDrive = Box<dyn Fn(&str, &str, &str, u32)>;
-
-/// The worktree the transfer cases move, and the drive cases' driver.
+/// The worktree the transfer cases move.
 const MAIN: &str = "proj";
-
-/// The drive cases' driven worktree.
-const DRIVEN: &str = "alpha";
 
 /// Events from `rx`, waiting up to 10 s for one that `want` accepts; every event told until
 /// then (that one last).
@@ -449,13 +440,6 @@ fn phases(events: &[Event]) -> Vec<TransferPhase> {
 fn subsequence<T: PartialEq>(seen: &[T], want: &[T]) -> bool {
     let mut it = seen.iter();
     want.iter().all(|w| it.any(|s| s == w))
-}
-
-/// `MAIN` drives `DRIVEN` with `pending` prompts waiting; the resolved name.
-fn seeded(s: &Subject, pending: u32) -> String {
-    let p = project(&s.keitora);
-    (s.seed_drive)(&p.name, MAIN, DRIVEN, pending);
-    p.resolved_name
 }
 
 fn status(b: &Keitora) -> AgentUpdatesSnapshot {

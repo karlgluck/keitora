@@ -18,7 +18,7 @@
 //! - [`ACTIVITY_POLL`]: the rail's activity poll period, which the mock also ticks on.
 //!
 //! The types the seam speaks: [`types`] (re-exported at the root), [`tasks`], [`settings`],
-//! [`agent_updates`], [`updates`], [`transfer`], [`drive`], [`perf`], [`diff`], [`providers`],
+//! [`agent_updates`], [`updates`], [`transfer`], [`perf`], [`diff`], [`providers`],
 //! the keys the namespace is joined by ([`keys`]), the backend's launch error wording
 //! ([`launch_error`]), and the shared helpers [`brand`], [`format`] and [`clock`].
 //! [`rules`] holds the seam's refusals and the dispatch gate both backends call;
@@ -35,7 +35,6 @@ pub mod clock;
 #[cfg(any(test, feature = "contract"))]
 pub mod contract;
 pub mod diff;
-pub mod drive;
 mod error;
 mod event;
 pub mod format;
@@ -61,13 +60,12 @@ pub use event::{Event, EventReceiver, ACTIVITY_POLL};
 pub use keitora::{Events, Keitora};
 pub use pane_source::{BindingFeed, PaneBinding, PaneSource, StaticFeed};
 pub use perf::PerfLease;
-pub use rules::SWAP_NOT_WAITING;
 pub use settings::SettingsSection;
 pub use surface::{AgentUpdates, Diff, Perf, Projects, Sessions, Settings, Tasks};
 pub use timer::{ManualTimer, Timer};
 pub use types::*;
 pub use updates::{Subscribers, UpdateEvent, UpdateEventReceiver, Updates, UpdatesOff};
 pub use world::{
-    World, WorldDrive, WorldProject, WorldSession, WorldTask, WorldWorkflow, WorldWorktree,
-    APP_ACTOR, MAIN_TRANSCRIPT_FILE, MAIN_TRANSCRIPT_FIRST_LINE, SCALE_WORKTREE_COUNTS,
+    World, WorldProject, WorldSession, WorldTask, WorldWorkflow, WorldWorktree, APP_ACTOR,
+    MAIN_TRANSCRIPT_FILE, MAIN_TRANSCRIPT_FIRST_LINE, SCALE_WORKTREE_COUNTS,
 };

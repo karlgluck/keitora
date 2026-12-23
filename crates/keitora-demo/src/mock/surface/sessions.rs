@@ -1,15 +1,14 @@
 //! The Demo's Sessions Surface.
 
 use futures::future::{self, FutureExt};
-use keitora_surfaces::drive::{DriveAction, SwapReport};
-use keitora_surfaces::rules::{self as seam, SWAP_NOT_WAITING};
+use keitora_surfaces::rules as seam;
 use keitora_surfaces::transfer::{TransferMode, TransferOutcome, TransferPreview};
 use keitora_surfaces::{
-    BackendError, BackendFuture, CliKind, DaemonInfo, DaemonRecovery, DaemonStats, DriveView,
-    SessionHint, Sessions, WorktreeActivity, WorktreeSession,
+    BackendError, BackendFuture, CliKind, DaemonInfo, DaemonRecovery, DaemonStats, SessionHint,
+    Sessions, WorktreeActivity, WorktreeSession,
 };
 
-use crate::mock::{undriven, Action, Demo, State};
+use crate::mock::{Action, Demo, State};
 
 impl Sessions for Demo {
     fn sessions_list(&self) -> BackendFuture<Vec<WorktreeSession>> {
@@ -146,65 +145,6 @@ impl Sessions for Demo {
                 worktree: w.clone(),
             },
             move |st| Ok(st.recovery_focus(&p, &w, true)),
-        )
-    }
-
-    fn drives_list(&self, project: &str) -> BackendFuture<Vec<DriveView>> {
-        let project = project.to_string();
-        self.try_read(move |st| {
-            let i = st.idx_by_resolved(&project)?;
-            Ok(st.projects[i].drives.clone())
-        })
-    }
-
-    fn drive(&self, project: &str, driven: &str, action: DriveAction) -> BackendFuture<u32> {
-        let (p, d) = (project.to_string(), driven.to_string());
-        self.act(
-            Action::Drive {
-                project: p.clone(),
-                driven: d.clone(),
-                action,
-            },
-            move |st| match action {
-                DriveAction::TakeOver => st.take_over_drive(&p, &d),
-                DriveAction::Pause { paused } => st
-                    .drive_pause(&p, &d, paused)
-                    .map(|()| 0)
-                    .map_err(|e| undriven(e, &d)),
-                DriveAction::Release => {
-                    st.end_drive(&p, &d).map(|_| 0).map_err(|e| undriven(e, &d))
-                }
-            },
-        )
-    }
-
-    fn drive_swaps_confirmed_here(&self) -> BackendFuture<()> {
-        self.act(Action::DriveSwapsConfirmedHere, |_| Ok(()))
-    }
-
-    fn drive_swap_report(
-        &self,
-        project: &str,
-        request_id: i64,
-        report: SwapReport,
-    ) -> BackendFuture<()> {
-        let p = project.to_string();
-        self.act(
-            Action::DriveSwapReport {
-                project: p.clone(),
-                request_id,
-                report: report.clone(),
-            },
-            move |st| {
-                let key = (p, request_id);
-                if !st.swaps_waiting.contains(&key) {
-                    return Err(BackendError::Unavailable(SWAP_NOT_WAITING.into()));
-                }
-                if report != SwapReport::Accepted {
-                    st.swaps_waiting.remove(&key);
-                }
-                Ok(())
-            },
         )
     }
 

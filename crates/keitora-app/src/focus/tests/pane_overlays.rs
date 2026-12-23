@@ -1,5 +1,5 @@
 //! The pane overlays in the shell: the zero-work proofs (hidden overlays add nothing per pump
-//! batch or per frame; a shown one is never re-rendered by output), the drive banner, the
+//! batch or per frame; a shown one is never re-rendered by output), the
 //! update hint, the transfer overlay and where the keyboard goes.
 
 use std::cell::Cell;
@@ -43,12 +43,6 @@ impl Rig {
         self.term.push_output(lane, &[&format!("line {n}")]);
         self.catch_up(cx);
         self.frame(cx);
-    }
-
-    /// The rail's activity poll (the rig runs none): read the mock's activity rows now.
-    fn poll_activity(&self, cx: &mut TestAppContext) {
-        cx.update(|cx| self.model.update(cx, |v, cx| v.read_activity(cx)));
-        self.settle(cx);
     }
 
     /// Close the attention toast, if one shows: it sits over the top right of the stage.
@@ -110,8 +104,10 @@ fn frames_without_output_touch_nothing(cx: &mut TestAppContext) {
     }
     assert!(r.overlays(cx).is_none());
     assert_eq!(r.store_reads(cx), reads);
-    r.select(cx, "alpha");
-    let o = r.overlays(cx).expect("alpha is driven");
+    r.mock
+        .agent_update_prompt("my-game", "main", CliKind::Claude);
+    r.settle(cx);
+    let o = r.overlays(cx).expect("the update hint shows");
     r.frame(cx);
     let (reads, renders) = (r.store_reads(cx), cx.read(|cx| o.read(cx).renders()));
     for _ in 0..10 {
@@ -126,15 +122,17 @@ fn frames_without_output_touch_nothing(cx: &mut TestAppContext) {
 #[gpui::test]
 fn a_shown_overlay_never_re_renders_per_batch(cx: &mut TestAppContext) {
     let r = open(cx, "normal");
-    r.select(cx, "alpha");
-    let o = r.overlays(cx).expect("the drive banner shows");
+    r.mock
+        .agent_update_prompt("my-game", "main", CliKind::Claude);
+    r.settle(cx);
+    let o = r.overlays(cx).expect("the update hint shows");
     r.frame(cx);
     let reads = r.store_reads(cx);
     let renders = cx.read(|cx| o.read(cx).renders());
     let shell = r.shell_renders(cx);
     let pane = r.read_pane(cx, |p| p.renders());
     for n in 0..50 {
-        r.batch(cx, ALPHA, n);
+        r.batch(cx, MAIN, n);
     }
     assert_eq!(cx.read(|cx| o.read(cx).renders()), renders);
     assert_eq!(r.store_reads(cx), reads);
@@ -180,92 +178,6 @@ fn status_events_fire_only_on_a_change(cx: &mut TestAppContext) {
     r.frame(cx);
     assert_eq!(r.status_events(cx), events + 1);
     assert_eq!(r.status(cx), Some(Status::Ended));
-}
-
-// ── The drive banner ─────────────────────────────────────────────────────────
-
-// alpha is driven by bravo, deciding two prompts: both rows and the waiting colours.
-#[gpui::test]
-fn the_drive_banner_shows_over_a_driven_pane(cx: &mut TestAppContext) {
-    let r = open(cx, "normal");
-    assert!(!r.exists(cx, ids::pane_drive_banner(MAIN)));
-    r.select(cx, "alpha");
-    assert!(r.exists(cx, ids::pane_drive_banner(ALPHA)));
-    let texts = r.texts(cx);
-    assert!(texts
-        .contains(&"Driven by bravo — what you type here mixes with bravo's prompts.".to_string()));
-    assert!(texts.contains(&"bravo is deciding: Bash cargo build -p my-game (+1 more)".to_string()));
-    assert!(r.exists(cx, ids::pane_drive_button(ALPHA, "take-over")));
-    assert!(r.exists(cx, ids::pane_drive_button(ALPHA, "release")));
-    assert!(!r.exists(cx, ids::pane_drive_button(ALPHA, "resume")));
-    // Back to main: the banner goes with its view.
-    r.select(cx, "main");
-    assert!(r.overlays(cx).is_none());
-}
-
-// Take over runs the lane menu's action and toasts its result; the drive stays bound, so
-// the banner stays, with no prompt left to decide.
-#[gpui::test]
-fn take_over_hands_the_pending_prompts_back(cx: &mut TestAppContext) {
-    let r = open(cx, "normal");
-    r.select(cx, "alpha");
-    r.click(cx, ids::pane_drive_button(ALPHA, "take-over"));
-    r.settle(cx);
-    r.poll_activity(cx);
-    assert!(r.actions().iter().any(|a| matches!(
-        a,
-        Action::Drive {
-            action: keitora_surfaces::drive::DriveAction::TakeOver,
-            ..
-        }
-    )));
-    assert_eq!(
-        r.notice(cx).map(|t| t.body),
-        Some("Took over 2 prompts in alpha.".to_string())
-    );
-    let texts = r.texts(cx);
-    assert!(
-        texts.iter().any(|t| t.starts_with("Driven by bravo")),
-        "still driven: {texts:?}"
-    );
-    assert!(
-        !texts.iter().any(|t| t.contains("is deciding")),
-        "{texts:?}"
-    );
-}
-
-// Paused: Resume shows and resumes the driver.
-#[gpui::test]
-fn resume_shows_only_while_paused(cx: &mut TestAppContext) {
-    let r = open(cx, "normal");
-    futures::executor::block_on(r.mock.keitora().sessions.drive(
-        "my-game",
-        "alpha",
-        keitora_surfaces::drive::DriveAction::Pause { paused: true },
-    ))
-    .unwrap();
-    r.poll_activity(cx);
-    r.select(cx, "alpha");
-    assert!(r.texts(cx).contains(
-        &"Driven by bravo (paused) — prompts come to you, and bravo can't send until resumed."
-            .to_string()
-    ));
-    r.click(cx, ids::pane_drive_button(ALPHA, "resume"));
-    r.settle(cx);
-    r.poll_activity(cx);
-    assert!(!r.exists(cx, ids::pane_drive_button(ALPHA, "resume")));
-}
-
-// The banner hides while the pane isn't running (a recorded departure).
-#[gpui::test]
-fn the_drive_banner_hides_while_the_pane_is_down(cx: &mut TestAppContext) {
-    let r = open(cx, "normal");
-    r.select(cx, "alpha");
-    assert!(r.overlays(cx).is_some());
-    r.term.exit(ALPHA);
-    r.catch_up(cx);
-    r.settle(cx);
-    assert!(r.overlays(cx).is_none());
 }
 
 // ── The agent update hint ────────────────────────────────────────────────────
@@ -425,18 +337,6 @@ fn a_hidden_panes_status_leaves_the_shown_lanes_marks_alone(cx: &mut TestAppCont
     assert!(r.exists(cx, ids::pane_update_hint(MAIN)));
 }
 
-// The banner and the hint stack over a driven pane.
-#[gpui::test]
-fn the_banner_and_the_hint_stack(cx: &mut TestAppContext) {
-    let r = open(cx, "normal");
-    r.select(cx, "alpha");
-    r.mock
-        .agent_update_prompt("my-game", "alpha", CliKind::Codex);
-    r.settle(cx);
-    assert!(r.exists(cx, ids::pane_drive_banner(ALPHA)));
-    assert!(r.exists(cx, ids::pane_update_hint(ALPHA)));
-}
-
 // ── The transfer overlay ─────────────────────────────────────────────────────
 
 impl Rig {
@@ -550,21 +450,21 @@ fn a_successful_transfer_gives_the_keyboard_back(cx: &mut TestAppContext) {
     assert!(r.pane_has_keys(cx, MAIN));
 }
 
-// The transfer hides the drive banner; when it ends the banner is back and the keyboard
-// returns to the pane, though the overlay view stayed.
+// The transfer hides the update hint; when it ends the keyboard returns to the pane.
 #[gpui::test]
-fn a_transfer_hides_the_banner_and_returns_the_keyboard_when_the_view_stays(
-    cx: &mut TestAppContext,
-) {
+fn a_transfer_hides_the_hint_and_returns_the_keyboard(cx: &mut TestAppContext) {
     let r = open(cx, "normal");
     r.select(cx, "alpha");
+    r.mock
+        .agent_update_prompt("my-game", "alpha", CliKind::Codex);
+    r.settle(cx);
+    assert!(r.exists(cx, ids::pane_update_hint(ALPHA)));
     r.begin(cx, "alpha", CliKind::Claude, TransferMode::Transfer);
     assert!(r.exists(cx, ids::pane_transfer(ALPHA)));
-    assert!(!r.exists(cx, ids::pane_drive_banner(ALPHA)));
+    assert!(!r.exists(cx, ids::pane_update_hint(ALPHA)));
     assert!(!r.pane_has_keys(cx, ALPHA));
     r.steps(cx, 8);
     assert!(!r.exists(cx, ids::pane_transfer(ALPHA)));
-    assert!(r.exists(cx, ids::pane_drive_banner(ALPHA)));
     assert!(r.pane_has_keys(cx, ALPHA));
 }
 
@@ -676,25 +576,23 @@ impl Rig {
     }
 }
 
-// In the grid every shown pane draws its own overlays, as each React pane does: the
-// driven lane's banner shows though another lane is selected.
+// In the grid every shown pane draws its own overlays, as each React pane does: a lane's
+// update hint shows though another lane is selected.
 #[gpui::test]
 fn every_grid_pane_draws_its_own_overlays(cx: &mut TestAppContext) {
     let r = open(cx, "normal");
     r.grid(cx);
+    r.mock
+        .agent_update_prompt("my-game", "alpha", CliKind::Codex);
+    r.settle(cx);
     assert_eq!(r.visible_lane(cx).as_deref(), Some(MAIN));
     assert!(r.overlays_on(cx, ALPHA));
     assert!(!r.overlays_on(cx, MAIN));
-    assert!(r.exists(cx, ids::pane_drive_banner(ALPHA)));
+    assert!(r.exists(cx, ids::pane_update_hint(ALPHA)));
     // Its buttons act on its own lane.
-    r.poll_activity(cx);
-    r.click(cx, ids::pane_drive_button(ALPHA, "release"));
+    r.click(cx, ids::pane_hint_button(ALPHA, "dismiss"));
     r.settle(cx);
-    assert!(r.actions().contains(&Action::Drive {
-        project: "my-game".into(),
-        driven: "alpha".into(),
-        action: keitora_surfaces::drive::DriveAction::Release
-    }));
+    assert!(!r.overlays_on(cx, ALPHA));
 }
 
 // A transfer on an unselected grid pane covers that pane only, and the keyboard stays
@@ -751,6 +649,9 @@ fn overlay_of(r: &Rig, cx: &gpui_kit::App, lane: &str) -> Entity<PaneOverlays> {
 fn focus_draws_only_the_selected_panes_overlays(cx: &mut TestAppContext) {
     let r = open(cx, "normal");
     r.grid(cx);
+    r.mock
+        .agent_update_prompt("my-game", "alpha", CliKind::Codex);
+    r.settle(cx);
     assert!(r.overlays_on(cx, ALPHA));
     let shell = r.shell.clone();
     r.act(cx, |w, cx| {
@@ -788,23 +689,6 @@ fn the_transfer_overlay_is_named_and_its_cancel_has_the_keyboard(cx: &mut TestAp
     );
     assert_eq!(cancel.disabled(), None, "enabled");
     assert!(r.cancel_focused(cx, MAIN));
-}
-
-/// The drive banner is a named status (a polite live region in the tree), its buttons named.
-#[gpui::test]
-fn the_drive_banner_is_a_named_status(cx: &mut TestAppContext) {
-    use gpui_kit::Role;
-    let r = open(cx, "normal");
-    r.select(cx, "alpha");
-    let banner = r.win(cx, |w, cx| {
-        w.render_frame(cx);
-        w.find(ids::pane_drive_banner(ALPHA))
-    });
-    assert_eq!(banner.role(), Some(Role::Status));
-    assert_eq!(
-        banner.label(),
-        Some("Driven by bravo — what you type here mixes with bravo's prompts.")
-    );
 }
 
 // The banner's Restart after an update restarts the shown running session: the backend's

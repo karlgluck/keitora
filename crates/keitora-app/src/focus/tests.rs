@@ -3721,15 +3721,18 @@ impl Rig {
     }
 }
 
+/// The scenario's own count: alpha waits on a prompt throughout.
+const ALPHA_WAITS: usize = 1;
+
 #[gpui::test]
 fn viewing_a_finished_worktree_clears_the_badge_but_not_its_lane(cx: &mut TestAppContext) {
     let r = open(cx, "normal");
     r.activate(cx);
     r.set_attention(cx, "bravo", Some(Finished));
-    assert_eq!(r.store_badge(cx), 1);
+    assert_eq!(r.store_badge(cx), ALPHA_WAITS + 1);
     // Looking at it in Focus with the window focused: seen, so the badge drops at once.
     r.click(cx, ids::lane("my-game", "bravo"));
-    assert_eq!(r.store_badge(cx), 0);
+    assert_eq!(r.store_badge(cx), ALPHA_WAITS);
     assert_eq!(
         r.lane_attention(cx, "bravo"),
         Some(Finished),
@@ -3737,9 +3740,9 @@ fn viewing_a_finished_worktree_clears_the_badge_but_not_its_lane(cx: &mut TestAp
     );
     // Seen stays seen across views, until its next turn re-arms it.
     r.click(cx, ids::lane("my-game", "main"));
-    assert_eq!(r.store_badge(cx), 0);
+    assert_eq!(r.store_badge(cx), ALPHA_WAITS);
     r.set_attention(cx, "bravo", Some(Finished));
-    assert_eq!(r.store_badge(cx), 1);
+    assert_eq!(r.store_badge(cx), ALPHA_WAITS + 1);
 }
 
 #[gpui::test]
@@ -3747,19 +3750,19 @@ fn the_board_and_an_unfocused_window_never_acknowledge(cx: &mut TestAppContext) 
     // Test windows start inactive: the selected worktree isn't seen.
     let r = open(cx, "normal");
     r.set_attention(cx, "main", Some(Finished));
-    assert_eq!(r.store_badge(cx), 1);
+    assert_eq!(r.store_badge(cx), ALPHA_WAITS + 1);
     // Focused, but on the board: no terminal shows, so still not seen.
     r.win(cx, |w, cx| {
         r.shell
             .update(cx, |s, cx| s.set_view(super::View::Board, w, cx))
     });
     r.activate(cx);
-    assert_eq!(r.store_badge(cx), 1);
+    assert_eq!(r.store_badge(cx), ALPHA_WAITS + 1);
     // Back to Focus with the window focused: seen.
     r.win(cx, |w, cx| {
         r.shell
             .update(cx, |s, cx| s.set_view(super::View::Focus, w, cx))
     });
     cx.run_until_parked();
-    assert_eq!(r.store_badge(cx), 0);
+    assert_eq!(r.store_badge(cx), ALPHA_WAITS);
 }

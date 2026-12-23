@@ -1,14 +1,10 @@
 //! A registry [`World`] as a mock scenario, for the contract runs and the tests that
 //! load the shared world.
 
-use crate::mock::mock_drive;
 use crate::scenario::Scenario;
 use keitora_surfaces::WorktreeStatus;
 use keitora_surfaces::{World, APP_ACTOR};
 use serde_json::json;
-
-/// When a world's drives were bound, as the mock shows it.
-const WORLD_SINCE: &str = "2026-01-01T12:00:00Z";
 
 impl Scenario {
     /// The world as a mock scenario: no cold switch, no delays, a connected daemon.
@@ -31,22 +27,10 @@ impl Scenario {
                         json!({ "name": w.name, "path": path, "status": w.status, "cli": "claude" })
                     })
                     .collect();
-                let drives = world.drives_of(&p.key);
-                let driver_of = |wt: &str| {
-                    drives
-                        .iter()
-                        .find(|d| d.driven == wt)
-                        .map(|d| d.driver.clone())
-                };
                 let sessions: Vec<_> = world
                     .sessions_of(&p.key)
                     .into_iter()
-                    .map(|s| {
-                        json!({
-                            "worktree": s.worktree, "state": s.state,
-                            "driven_by": driver_of(&s.worktree),
-                        })
-                    })
+                    .map(|s| json!({ "worktree": s.worktree, "state": s.state }))
                     .collect();
                 let activity: Vec<_> = p
                     .worktrees
@@ -68,14 +52,9 @@ impl Scenario {
                         })
                     })
                     .collect();
-                let drives: Vec<_> = drives
-                    .iter()
-                    .map(|d| mock_drive(&d.driver, &d.driven, d.pending, WORLD_SINCE))
-                    .collect();
                 let mut project = json!({
                     "key": p.key, "resolved_name": p.resolved_name, "root": root,
                     "worktrees": worktrees, "sessions": sessions, "activity": activity,
-                    "drives": drives,
                 });
                 let tasks = world.tasks_of(&p.key);
                 if !tasks.is_empty() {
@@ -174,23 +153,6 @@ mod tests {
             .iter()
             .flat_map(|p| &p.sessions)
             .all(|s| !s.stale));
-    }
-
-    #[test]
-    fn a_world_s_drives_reach_the_scenario() {
-        let scenario =
-            Scenario::from_world(&World::standard().with_drive("proj", "proj", "alpha", 2));
-        let proj = scenario.projects.iter().find(|p| p.key == "proj").unwrap();
-        assert_eq!(proj.drives.len(), 1);
-        let d = &proj.drives[0];
-        assert_eq!((d.driver.as_str(), d.driven.as_str()), ("proj", "alpha"));
-        assert_eq!(d.pending.len(), 2);
-        let alpha = proj
-            .sessions
-            .iter()
-            .find(|s| s.worktree == "alpha")
-            .unwrap();
-        assert_eq!(alpha.driven_by.as_deref(), Some("proj"));
     }
 
     #[test]

@@ -1,26 +1,19 @@
-//! The drive banner's actions on the real backend, and the CLI's drive requests served
-//! from the home's task stores.
+//! The CLI's drive requests served from the home's task stores.
 //!
-//! - Reads ([`drives`]) open a task store read-only, on any home, resolved as the poll
-//!   resolves it.
-//! - Writes ([`act`]) and request serving ([`serve`]) need real projects: the user's store
-//!   is opened only if it already exists on this build's schema, and serving follows
-//!   [`super::drive_live`].
+//! - Request serving ([`serve`]) needs real projects: the user's store is opened only if it
+//!   already exists on this build's schema, and serving follows [`super::drive_live`].
 //! - The CLI's pane verbs `read`, `send`, `reset` and `wake` are served
-//!   ([`super::drive_serve`] has `send` and the relaunches), and `swap` is confirmed in the
-//!   app and runs its transfer ([`super::drive_swap`]), on real projects only with the live
-//!   flows.
+//!   ([`super::drive_serve`] has `send` and the relaunches) on real projects only with the
+//!   live flows. A `swap` is refused: no window confirms one.
 
 use std::panic::{catch_unwind, AssertUnwindSafe};
-use std::path::{Path, PathBuf};
+use std::path::PathBuf;
 
 use keitora_core::drive::request::{parse_request, resolve_row, tail_cap, Outcome, Parsed};
-use keitora_core::drive::{self as core_drive, drive_views};
 use keitora_surfaces::BackendError;
-use keitora_surfaces::DriveView;
 use keitora_tasks::{DriveRequest, LocalStore, DRIVE_READ_RESULT_MAX};
 
-use crate::real::{map_rows, open_task_db, State};
+use crate::real::{open_task_db, State};
 
 use super::drive_live::{self as live, Live};
 use super::drive_serve::{self as serving, Pre};
@@ -41,68 +34,10 @@ impl PaneReader for NoPaneReader {
     }
 }
 
-/// One drive action.
-#[derive(Clone, Copy, Debug)]
-pub(crate) enum Action {
-    TakeOver,
-    Pause(bool),
-    Release,
-}
-
-/// The one writable opener of a task store, at `canonical`, which exists on this build's
-/// schema (see [`super::drive_live::open_store`]).
-pub(crate) fn open_drive_writable(canonical: &Path) -> Result<LocalStore, BackendError> {
-    // The store the live opener checked.
-    #[allow(clippy::disallowed_methods)]
-    LocalStore::open(&canonical.to_string_lossy()).map_err(|e| BackendError::Failed(e.to_string()))
-}
-
 /// The task store of the registered project resolved as `resolved`
 /// ([`State::project_config_by_name`]).
 pub(crate) fn drive_db_by_name(state: &State, resolved: &str) -> Result<PathBuf, BackendError> {
     Ok(state.project_config_by_name(resolved)?.1.tasks.db_path)
-}
-
-/// The project's drive bindings and their pending prompts, read-only; none before any
-/// hook or CLI created its store. A row the rail can't read is dropped (logged).
-pub(crate) fn drives(state: &State, resolved: &str) -> Result<Vec<DriveView>, BackendError> {
-    let db = drive_db_by_name(state, resolved)?;
-    let Some(local) = open_task_db(&db).map_err(BackendError::Failed)? else {
-        return Ok(Vec::new());
-    };
-    let views = drive_views(&local).map_err(BackendError::Failed)?;
-    Ok(map_rows(views))
-}
-
-/// Run `action` on `driven`'s drive in the project resolved as `resolved`, in the user's
-/// own store (which must already exist), so they can stop a driver from the app; the
-/// pending prompts taken over, for a take over.
-pub(crate) fn act(
-    state: &State,
-    resolved: &str,
-    driven: &str,
-    action: Action,
-) -> Result<u32, BackendError> {
-    if !state.home().real_projects() {
-        return Err(BackendError::Unavailable(
-            "driving a worktree needs the home's real projects".into(),
-        ));
-    }
-    if !state.home().live_requests_open() {
-        return Err(BackendError::Unavailable(live::APP_RUNNING.into()));
-    }
-    let db = drive_db_by_name(state, resolved)?;
-    let local = live::open_store(&db)?;
-    let failed = BackendError::Failed;
-    match action {
-        Action::TakeOver => core_drive::take_over(&local, driven).map_err(failed),
-        Action::Pause(paused) => core_drive::pause(&local, driven, paused)
-            .map(|()| 0)
-            .map_err(failed),
-        Action::Release => core_drive::release(&local, driven)
-            .map(|()| 0)
-            .map_err(failed),
-    }
 }
 
 /// Serve every pending drive request of the projects resolved as `names`, oldest first:
@@ -192,7 +127,7 @@ fn serve_live_project(state: &State, name: &str) -> Result<(), BackendError> {
                         continue;
                     }
                     Pre::Relaunch(r) => LiveClaim::Relaunch(r),
-                    Pre::Swap => LiveClaim::Swap,
+                    Pre::Swap => LiveClaim::Refuse(Outcome::refused(serving::NO_CONFIRMER)),
                     Pre::Serve => LiveClaim::Decide,
                 }
             }
@@ -215,17 +150,12 @@ fn serve_live_project(state: &State, name: &str) -> Result<(), BackendError> {
                 catch_unwind(AssertUnwindSafe(|| decide(state, name, &local, &req)))
                     .unwrap_or_else(|_| Outcome::refused(SERVE_BUG)),
             ),
-            LiveClaim::Swap => catch_unwind(AssertUnwindSafe(|| {
-                super::drive_swap::start(state, name, &local, &req, Some((&claims, &db)))
-            }))
-            .unwrap_or_else(|_| Some(Outcome::refused(SERVE_BUG))),
             LiveClaim::Relaunch(r) => catch_unwind(AssertUnwindSafe(|| {
                 serving::start_relaunch(state, name, &req, r, claims.clone())
             }))
             .unwrap_or_else(|_| Some(Outcome::refused(SERVE_BUG))),
         };
-        // A swap's waiter, or a relaunch's job, records its outcome and forgets its claim
-        // itself.
+        // A relaunch's job records its outcome and forgets its claim itself.
         let Some(outcome) = outcome else {
             continue;
         };
@@ -241,8 +171,6 @@ enum LiveClaim {
     Refuse(Outcome),
     /// Decided now ([`decide`]).
     Decide,
-    /// A swap for the app to confirm ([`super::drive_swap::start`]).
-    Swap,
     /// A reset or wake for the session worker ([`serving::start_relaunch`]).
     Relaunch(serving::Relaunch),
 }

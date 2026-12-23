@@ -4,8 +4,6 @@ use std::sync::Arc;
 
 use futures::executor::block_on;
 use keitora_surfaces::contract::World;
-use keitora_surfaces::drive::DriveSwapAsk;
-use keitora_surfaces::drive::SwapReport;
 use keitora_surfaces::AgentPresence;
 use keitora_surfaces::BackendError;
 use keitora_surfaces::SessionState;
@@ -2207,56 +2205,6 @@ fn file_kind(sb: &impl ProjStore, kind: &str, payload: serde_json::Value) -> i64
         .drive_request_add(kind, W, "proj", &payload, false)
         .unwrap()
         .id
-}
-
-// ── Drive swaps ──────────────────────────────────────────────────────────────
-
-/// File a swap to `to`, serve it, and wait for its ask (bounded).
-fn ask_swap(sb: &impl ProjStore, b: &Live, to: &str) -> (i64, DriveSwapAsk) {
-    let mut rx = b.subscribe();
-    let id = file_kind(sb, "swap", serde_json::json!({ "to": to }));
-    b.poll_sessions_once();
-    let until = std::time::Instant::now() + Duration::from_secs(10);
-    loop {
-        for ev in drain(&mut rx) {
-            if let keitora_surfaces::Event::DriveSwap(ask) = ev {
-                return (id, ask);
-            }
-        }
-        assert!(
-            std::time::Instant::now() < until,
-            "no ask: {:?}",
-            drive_get(sb, id)
-        );
-        std::thread::sleep(Duration::from_millis(20));
-    }
-}
-
-/// Waits (bounded) until row `id` reads as `done` says.
-fn wait_row(
-    sb: &impl ProjStore,
-    id: i64,
-    done: impl Fn(&keitora_tasks::DriveRequest) -> bool,
-) -> keitora_tasks::DriveRequest {
-    let until = std::time::Instant::now() + Duration::from_secs(10);
-    loop {
-        let row = drive_get(sb, id);
-        if done(&row) {
-            return row;
-        }
-        assert!(std::time::Instant::now() < until, "{row:?}");
-        std::thread::sleep(Duration::from_millis(20));
-    }
-}
-
-/// Row `id` once resolved (applied or refused).
-fn swap_row(sb: &impl ProjStore, id: i64) -> keitora_tasks::DriveRequest {
-    wait_row(sb, id, |r| r.status == "applied" || r.status == "refused")
-}
-
-/// Row `id` once it reads `status`.
-fn row_reads(sb: &impl ProjStore, id: i64, status: &str) -> keitora_tasks::DriveRequest {
-    wait_row(sb, id, |r| r.status == status)
 }
 
 // ---- recovery ---------------------------------------------------------------------

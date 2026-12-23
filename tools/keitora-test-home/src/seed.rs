@@ -1,5 +1,5 @@
 //! Seeding a Test home from a [`World`]: its layout, a git repo per project with a
-//! committed `keitora.toml`, the registry, the task stores, hook rows and drives; and the
+//! committed `keitora.toml`, the registry, the task stores and hook rows; and the
 //! seeders a test calls afterwards, as a hook or a `keitora` run in the Test home would.
 
 use std::path::{Path, PathBuf};
@@ -60,10 +60,6 @@ impl TestHome {
             registry.register(&project.key, repo);
             th.write_tasks(&project.key, world)?;
             th.write_sessions(&project.key, world)?;
-        }
-        // The drives go after the registry: a bind only needs the task DB.
-        for d in &world.drives {
-            th.bind_drive(&d.key, &d.driver, &d.driven, d.pending)?;
         }
         registry.set_project_order(world.keys());
         registry.active.clone_from(&world.active);

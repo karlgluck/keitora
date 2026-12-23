@@ -183,7 +183,6 @@ fn real(world: &World) -> Subject {
                 std::thread::sleep(Duration::from_millis(10 * u64::from(n)));
             }
         }),
-        seed_drive: Box::new(|_, _, _, _| {}),
         saved: Box::new(Saved::default),
         herdr_fixture: Box::new(String::new),
     }

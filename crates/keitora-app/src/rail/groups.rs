@@ -11,13 +11,9 @@ use std::collections::{HashMap, HashSet};
 use std::sync::Arc;
 
 use crate::board::lane_state::{block_state_cls, DotState};
-use crate::rail::drive_badge::{
-    build_lane_drive, driven_count, is_quiet_waiting, with_drive_view, DrivenSummary, DrivenVisual,
-    LaneDrive,
-};
 use keitora_surfaces::format::parse_utc;
 use keitora_surfaces::types::{
-    AttentionKind, CliKind, DriveView, ProjectOverview, ProjectSummary, SessionState, TaskRef,
+    AttentionKind, CliKind, ProjectOverview, ProjectSummary, SessionState, TaskRef,
     WorktreeActivity, WorktreeInfo, WorktreeSession, WorktreeStatus,
 };
 
@@ -50,8 +46,6 @@ pub struct LaneModel {
     pub block_state: DotState,
     /// The session's state could not be confirmed against a fresh herdr snapshot.
     pub stale: bool,
-    /// The lane's drive relationship; `None` when it neither drives nor is driven.
-    pub drive: Option<LaneDrive>,
     /// The worktree's emoji; always `None` while emoji are off.
     pub emoji: Option<String>,
 }
@@ -75,8 +69,6 @@ pub struct SummaryStats {
     pub last_activity: Option<String>,
     /// Some lane is working right now: a busy session, background work, or a build.
     pub active: bool,
-    /// Lanes driven by another worktree.
-    pub driven: u32,
 }
 
 /// One project group.
@@ -119,8 +111,6 @@ pub struct BuildGroupsInput {
     pub overview: Option<Vec<ProjectOverview>>,
     /// Keyed by `activity_key(resolved_name, worktree)`.
     pub activity: HashMap<String, WorktreeActivity>,
-    /// The active project's drive bindings (`drives_list`), keyed by driven worktree.
-    pub drives: HashMap<String, DriveView>,
     /// Daemon session count per resolved name.
     pub live_counts: HashMap<String, u32>,
     /// The active project's selected worktree.
@@ -172,78 +162,9 @@ pub fn build_lane(
         building,
         block_state: block_state_cls(attn, session, ok, building, terminated),
         stale: session.is_some_and(|s| s.stale),
-        drive: build_lane_drive(session, activity.as_ref()),
         activity,
         emoji: None,
     }
-}
-
-/// How a driver lane shows a sibling it drives.
-fn driven_visual(l: &LaneModel) -> DrivenVisual {
-    let s = l.session_state;
-    if l.status != WorktreeStatus::Available
-        || s.is_none()
-        || s == Some(SessionState::Offline)
-        || l.terminated
-    {
-        return DrivenVisual::Offline;
-    }
-    if l.drive.as_ref().is_some_and(|d| d.brokered) {
-        return DrivenVisual::Deciding;
-    }
-    if s == Some(SessionState::Waiting) {
-        return DrivenVisual::NeedsYou;
-    }
-    if s == Some(SessionState::Busy) || l.working {
-        return DrivenVisual::Busy;
-    }
-    DrivenVisual::Idle
-}
-
-/// Fill each driver lane's `drive.drives` from the same-named sibling lanes of its group,
-/// and a worktree of another project (`other-proj/bravo`, by registry key) from
-/// `elsewhere`. A name with no lane shows as offline.
-pub fn attach_driven_summaries<'a>(
-    lanes: Vec<LaneModel>,
-    elsewhere: impl Fn(&str) -> Option<&'a LaneModel>,
-) -> Vec<LaneModel> {
-    let filled: Vec<Option<Vec<DrivenSummary>>> = lanes
-        .iter()
-        .map(|l| {
-            let d = l.drive.as_ref().filter(|d| !d.drives.is_empty())?;
-            Some(
-                d.drives
-                    .iter()
-                    .map(|s| {
-                        let sib = lanes.iter().find(|sib| sib.name == s.name);
-                        (s, sib.or_else(|| elsewhere(&s.name)))
-                    })
-                    .map(|(s, sib)| match sib {
-                        Some(sib) => DrivenSummary {
-                            name: s.name.clone(),
-                            visual: driven_visual(sib),
-                            pending: sib.drive.as_ref().map_or(0, |d| d.pending_prompts),
-                        },
-                        None => DrivenSummary {
-                            name: s.name.clone(),
-                            visual: DrivenVisual::Offline,
-                            pending: 0,
-                        },
-                    })
-                    .collect(),
-            )
-        })
-        .collect();
-    lanes
-        .into_iter()
-        .zip(filled)
-        .map(|(mut l, drives)| {
-            if let (Some(drives), Some(d)) = (drives, l.drive.as_mut()) {
-                d.drives = drives;
-            }
-            l
-        })
-        .collect()
 }
 
 /// The collapsed-header summary of a group's lanes. `focused` names the selected lane
@@ -302,7 +223,6 @@ pub fn summarize(
         active: lanes
             .iter()
             .any(|l| l.working || l.building || l.session_state == Some(SessionState::Busy)),
-        driven: driven_count(lanes.iter().map(|l| l.drive.as_ref())),
     }
 }
 
@@ -325,9 +245,7 @@ pub fn active_registry_key(
 /// One `GroupModel` per project, in `projects` order.
 pub fn build_groups(i: &BuildGroupsInput) -> Vec<GroupModel> {
     let view = i.view.effective();
-    // Every project's lanes first: a driver lane can drive a worktree of another project.
-    let built: Vec<(Vec<LaneModel>, bool)> = i
-        .projects
+    i.projects
         .iter()
         .map(|p| {
             let key = &p.name;
@@ -341,18 +259,14 @@ pub fn build_groups(i: &BuildGroupsInput) -> Vec<GroupModel> {
                 i.active_worktrees
                     .iter()
                     .map(|w| {
-                        let mut lane = build_lane(
+                        build_lane(
                             w,
                             resolved_name,
                             i.sessions.get(&w.name),
                             i.attention.get(&w.name).copied(),
                             i.active_task_by_worktree.get(&w.name).cloned(),
                             &i.activity,
-                        );
-                        if lane.status == WorktreeStatus::Available {
-                            lane.drive = with_drive_view(lane.drive, i.drives.get(&w.name));
-                        }
-                        lane
+                        )
                     })
                     .collect()
             } else {
@@ -377,35 +291,14 @@ pub fn build_groups(i: &BuildGroupsInput) -> Vec<GroupModel> {
                                     id: t.id,
                                     title: t.title.clone(),
                                 });
-                            // A brokered lane is quiet: its driver is deciding.
-                            let attn = if is_quiet_waiting(session) {
-                                None
-                            } else if session.is_some_and(|s| s.state == SessionState::Waiting) {
-                                Some(AttentionKind::Waiting)
-                            } else {
-                                None
-                            };
+                            let attn = session
+                                .is_some_and(|s| s.state == SessionState::Waiting)
+                                .then_some(AttentionKind::Waiting);
                             build_lane(w, resolved_name, session, attn, task, &i.activity)
                         })
                         .collect(),
                 }
             };
-            (lanes, rich)
-        })
-        .collect();
-    let in_project = |name: &str| -> Option<&LaneModel> {
-        // `project/worktree`, split at the last `/` (worktree names never contain one).
-        let (key, worktree) = name.rsplit_once('/')?;
-        let at = i.projects.iter().position(|p| p.name == key)?;
-        built[at].0.iter().find(|l| l.name == worktree)
-    };
-    i.projects
-        .iter()
-        .zip(&built)
-        .map(|(p, (own, rich))| {
-            let (key, resolved_name, rich) = (&p.name, &p.resolved_name, *rich);
-            let is_active = i.active_resolved_name.as_deref() == Some(resolved_name.as_str());
-            let lanes = attach_driven_summaries(own.clone(), in_project);
             let emoji_of = |name: &str| {
                 view.emoji
                     .then(|| p.worktree_emoji.get(name).cloned())
@@ -551,13 +444,9 @@ mod tests {
     }
 
     #[derive(Default)]
-    struct Act<'a> {
+    struct Act {
         working: bool,
         building: bool,
-        driven_by: Option<&'a str>,
-        drives: &'a [&'a str],
-        pending_prompts: u32,
-        drive_paused: bool,
     }
 
     fn activity(project: &str, worktree: &str, o: Act) -> (String, WorktreeActivity) {
@@ -566,10 +455,6 @@ mod tests {
             WorktreeActivity {
                 build: o.building.then(running),
                 working: o.working,
-                driven_by: o.driven_by.map(String::from),
-                drives: o.drives.iter().map(|s| s.to_string()).collect(),
-                pending_prompts: o.pending_prompts,
-                drive_paused: o.drive_paused,
                 ..WorktreeActivity::new(project, worktree)
             },
         )
@@ -645,7 +530,6 @@ mod tests {
             active_task_by_worktree: [("a1".to_string(), tref(7, "Fix it"))].into(),
             overview: Some(vec![alpha_overview(), beta_overview()]),
             activity: HashMap::new(),
-            drives: HashMap::new(),
             live_counts: HashMap::new(),
             selected: None,
             max_dots: 8,
@@ -1038,7 +922,6 @@ mod tests {
                     Act {
                         working: true,
                         building: true,
-                        ..Act::default()
                     },
                 ),
             ]),
@@ -1157,7 +1040,6 @@ mod tests {
             Act {
                 building: true,
                 working: true,
-                ..Act::default()
             },
         )])
     }
@@ -1361,404 +1243,6 @@ mod tests {
         assert_eq!(a.lanes[1], p[0].lanes[0]);
     }
 
-    // ── driving ─────────────────────────────────────────────────────────────────
-
-    fn driven(project: &str, worktree: &str, state: SessionState) -> WorktreeSession {
-        WorktreeSession {
-            driven_by: Some("a1".into()),
-            ..session(project, worktree, state)
-        }
-    }
-
-    #[test]
-    fn maps_the_lanes_drive_from_its_session_and_activity() {
-        let a_map = acts([
-            activity(
-                "res",
-                "a",
-                Act {
-                    drives: &["b"],
-                    ..Act::default()
-                },
-            ),
-            activity(
-                "res",
-                "b",
-                Act {
-                    driven_by: Some("a"),
-                    pending_prompts: 1,
-                    drive_paused: true,
-                    ..Act::default()
-                },
-            ),
-        ]);
-        let a = build_lane(&wt("a"), "res", None, None, None, &a_map);
-        assert_eq!(a.drive.as_ref().unwrap().driven_by, None);
-        let drives: Vec<_> = a
-            .drive
-            .as_ref()
-            .unwrap()
-            .drives
-            .iter()
-            .map(|d| d.name.as_str())
-            .collect();
-        assert_eq!(drives, ["b"]);
-        let s = WorktreeSession {
-            driven_by: Some("a".into()),
-            brokered: true,
-            ..session("res", "b", SessionState::Waiting)
-        };
-        let b = build_lane(&wt("b"), "res", Some(&s), None, None, &a_map);
-        assert_eq!(
-            b.drive,
-            Some(LaneDrive {
-                driven_by: Some("a".into()),
-                drives: Vec::new(),
-                pending_prompts: 1,
-                paused: true,
-                brokered: true,
-                escalated_reason: None,
-            })
-        );
-        assert_eq!(b.block_state, DotState::Brokered);
-        // Neither role: no drive.
-        let c = build_lane(&wt("c"), "res", None, None, None, &a_map);
-        assert_eq!(c.drive, None);
-    }
-
-    #[test]
-    fn summarizes_a_driven_worktree_of_another_project_from_that_projects_lane() {
-        let g = build_groups(&BuildGroupsInput {
-            activity: acts([activity(
-                "alpha-res",
-                "a1",
-                Act {
-                    drives: &["beta/b1", "beta/b2", "gone-proj/x"],
-                    ..Act::default()
-                },
-            )]),
-            overview: Some(vec![
-                alpha_overview(),
-                ProjectOverview {
-                    sessions: vec![
-                        WorktreeSession {
-                            driven_by: Some("alpha/a1".into()),
-                            brokered: true,
-                            ..session("beta-res", "b1", SessionState::Waiting)
-                        },
-                        WorktreeSession {
-                            driven_by: Some("alpha/a1".into()),
-                            ..session("beta-res", "b2", SessionState::Busy)
-                        },
-                    ],
-                    ..beta_overview()
-                },
-            ]),
-            ..input()
-        });
-        let s = |name: &str, visual| DrivenSummary {
-            name: name.into(),
-            visual,
-            pending: 0,
-        };
-        // Registry keys, not resolved names, name the other project.
-        assert_eq!(
-            g[0].lanes[0].drive.as_ref().unwrap().drives,
-            [
-                s("beta/b1", DrivenVisual::Deciding),
-                s("beta/b2", DrivenVisual::Busy),
-                s("gone-proj/x", DrivenVisual::Offline),
-            ]
-        );
-        assert_eq!(
-            g[1].lanes[0].drive.as_ref().unwrap().driven_by.as_deref(),
-            Some("alpha/a1")
-        );
-    }
-
-    #[test]
-    fn fills_a_drivers_summaries_from_its_sibling_lanes() {
-        let g = build_groups(&BuildGroupsInput {
-            active_worktrees: ["a1", "d1", "d2", "d3", "d4", "d5", "d6"].map(wt).to_vec(),
-            sessions: [
-                ("a1", session("alpha-res", "a1", SessionState::Busy)),
-                ("d1", driven("alpha-res", "d1", SessionState::Idle)),
-                ("d2", driven("alpha-res", "d2", SessionState::Busy)),
-                (
-                    "d3",
-                    WorktreeSession {
-                        brokered: true,
-                        ..driven("alpha-res", "d3", SessionState::Waiting)
-                    },
-                ),
-                (
-                    "d4",
-                    WorktreeSession {
-                        escalated_reason: Some("why".into()),
-                        ..driven("alpha-res", "d4", SessionState::Waiting)
-                    },
-                ),
-                ("d5", driven("alpha-res", "d5", SessionState::Offline)),
-                ("d6", driven("alpha-res", "d6", SessionState::Idle)),
-            ]
-            .map(|(k, v)| (k.to_string(), v))
-            .into(),
-            activity: acts([
-                activity(
-                    "alpha-res",
-                    "a1",
-                    Act {
-                        drives: &["d1", "d2", "d3", "d4", "d5", "d6", "gone"],
-                        ..Act::default()
-                    },
-                ),
-                activity(
-                    "alpha-res",
-                    "d3",
-                    Act {
-                        driven_by: Some("a1"),
-                        pending_prompts: 2,
-                        ..Act::default()
-                    },
-                ),
-                activity(
-                    "alpha-res",
-                    "d6",
-                    Act {
-                        driven_by: Some("a1"),
-                        working: true,
-                        ..Act::default()
-                    },
-                ),
-            ]),
-            ..input()
-        });
-        let s = |name: &str, visual, pending| DrivenSummary {
-            name: name.into(),
-            visual,
-            pending,
-        };
-        use DrivenVisual::*;
-        assert_eq!(
-            g[0].lanes[0].drive.as_ref().unwrap().drives,
-            [
-                s("d1", Idle, 0),
-                s("d2", Busy, 0),
-                s("d3", Deciding, 2),
-                s("d4", NeedsYou, 0),
-                s("d5", Offline, 0),
-                s("d6", Busy, 0),
-                s("gone", Offline, 0),
-            ]
-        );
-    }
-
-    #[test]
-    fn shows_a_terminated_or_sessionless_sibling_as_offline() {
-        let lanes = vec![
-            build_lane(
-                &wt("a"),
-                "r",
-                None,
-                None,
-                None,
-                &acts([activity(
-                    "r",
-                    "a",
-                    Act {
-                        drives: &["b", "c"],
-                        ..Act::default()
-                    },
-                )]),
-            ),
-            build_lane(
-                &wt_terminated("b", WorktreeStatus::Available),
-                "r",
-                Some(&driven("r", "b", SessionState::Idle)),
-                None,
-                None,
-                &HashMap::new(),
-            ),
-            build_lane(&wt("c"), "r", None, None, None, &HashMap::new()),
-        ];
-        let out = attach_driven_summaries(lanes.clone(), |_| None);
-        let visuals: Vec<_> = out[0]
-            .drive
-            .as_ref()
-            .unwrap()
-            .drives
-            .iter()
-            .map(|d| d.visual)
-            .collect();
-        assert_eq!(visuals, [DrivenVisual::Offline, DrivenVisual::Offline]);
-        // Lanes without drives pass through unchanged.
-        assert_eq!(out[1], lanes[1]);
-    }
-
-    #[test]
-    fn keeps_a_brokered_lane_quiet_in_a_non_active_group() {
-        let g = build_groups(&BuildGroupsInput {
-            overview: Some(vec![
-                alpha_overview(),
-                ProjectOverview {
-                    sessions: vec![
-                        WorktreeSession {
-                            brokered: true,
-                            ..driven("beta-res", "b1", SessionState::Waiting)
-                        },
-                        driven("beta-res", "b2", SessionState::Waiting),
-                    ],
-                    ..beta_overview()
-                },
-            ]),
-            ..input()
-        });
-        let b = &g[1];
-        assert_eq!(b.lanes[0].attn, None);
-        assert_eq!(b.lanes[0].block_state, DotState::Brokered);
-        // An escalated (not brokered) lane still needs the human.
-        assert_eq!(b.lanes[1].attn, Some(AttentionKind::Waiting));
-        assert_eq!(b.lanes[1].block_state, DotState::Waiting);
-        assert_eq!(b.summary_stats.waiting, 1);
-        assert_eq!(b.summary_stats.driven, 2);
-        assert_eq!(
-            b.summary_stats.dots,
-            [DotState::Brokered, DotState::Waiting]
-        );
-    }
-
-    #[test]
-    fn the_active_projects_drive_bindings_feed_its_lanes() {
-        let view = DriveView {
-            driven: "a2".into(),
-            driver: "a1".into(),
-            since: "2026-10-16 11:00:00".into(),
-            forced_from: None,
-            paused: true,
-            escalate_after_s: 60,
-            awaiting_turn: None,
-            pending: vec![
-                keitora_surfaces::types::PendingPromptView {
-                    id: 1,
-                    kind: keitora_surfaces::types::PromptKind::Permission,
-                    tool_name: "Bash".into(),
-                    summary: "cargo build".into(),
-                    created_at: "2026-10-16 11:00:01".into(),
-                };
-                2
-            ],
-        };
-        let g = build_groups(&BuildGroupsInput {
-            drives: [("a2".to_string(), view)].into(),
-            ..input()
-        });
-        let a2 = &g[0].lanes[1];
-        let d = a2.drive.as_ref().expect("driven");
-        assert_eq!(d.driven_by.as_deref(), Some("a1"));
-        assert_eq!((d.pending_prompts, d.paused), (2, true));
-        assert_eq!(g[0].summary_stats.driven, 1);
-        // Without the binding the lane has no drive; other lanes are untouched.
-        let plain = build_groups(&input());
-        assert_eq!(plain[0].lanes[1].drive, None);
-        assert_eq!(g[0].lanes[0].drive, plain[0].lanes[0].drive);
-    }
-
-    #[test]
-    fn counts_driven_lanes_and_a_group_with_none_reports_zero() {
-        let g = build_groups(&BuildGroupsInput {
-            activity: acts([activity(
-                "alpha-res",
-                "a2",
-                Act {
-                    driven_by: Some("a1"),
-                    ..Act::default()
-                },
-            )]),
-            ..input()
-        });
-        assert_eq!(g[0].summary_stats.driven, 1);
-        assert_eq!(g[1].summary_stats.driven, 0);
-    }
-
-    #[test]
-    fn compares_drives_structurally() {
-        let d = LaneDrive {
-            driven_by: Some("a".into()),
-            drives: Vec::new(),
-            pending_prompts: 1,
-            paused: false,
-            brokered: true,
-            escalated_reason: None,
-        };
-        assert_eq!(Some(d.clone()), Some(d.clone()));
-        assert_ne!(
-            d,
-            LaneDrive {
-                pending_prompts: 2,
-                ..d.clone()
-            }
-        );
-        assert_ne!(
-            d,
-            LaneDrive {
-                paused: true,
-                ..d.clone()
-            }
-        );
-        assert_ne!(None, Some(d.clone()));
-        let with_visual = |visual| LaneDrive {
-            driven_by: None,
-            drives: vec![DrivenSummary {
-                name: "b".into(),
-                visual,
-                pending: 0,
-            }],
-            ..d.clone()
-        };
-        assert_ne!(
-            with_visual(DrivenVisual::Idle),
-            with_visual(DrivenVisual::Busy)
-        );
-    }
-
-    #[test]
-    fn keeps_a_group_when_only_another_groups_drive_changed() {
-        let build = |pending| {
-            build_groups(&BuildGroupsInput {
-                activity: acts([
-                    activity(
-                        "alpha-res",
-                        "a1",
-                        Act {
-                            drives: &["a2"],
-                            ..Act::default()
-                        },
-                    ),
-                    activity(
-                        "alpha-res",
-                        "a2",
-                        Act {
-                            driven_by: Some("a1"),
-                            pending_prompts: pending,
-                            ..Act::default()
-                        },
-                    ),
-                    activity("beta-res", "b1", Act::default()),
-                ]),
-                ..input()
-            })
-        };
-        let p = share_groups(None, build(0)).groups;
-        let s = share_groups(Some(&p), build(1));
-        assert!(Arc::ptr_eq(&s.groups[1], &p[1]));
-        assert!(!Arc::ptr_eq(&s.groups[0], &p[0]));
-        assert_ne!(s.groups[0].lanes[1], p[0].lanes[1]);
-        // The driver lane's summary carries the sibling's pending count, so it changes too.
-        assert_eq!(
-            s.groups[0].lanes[0].drive.as_ref().unwrap().drives[0].pending,
-            1
-        );
-    }
     /// Lanes follow the project's custom order (a dropped one first), carry their emoji
     /// only with emoji on, and a hidden emoji's lane leaves the list but keeps its place
     /// in the order and its flag in the header.
