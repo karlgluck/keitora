@@ -112,14 +112,12 @@ worktree, so the command has to keep working.
 At the end of a turn the Stop hook reads the agent's last reply from its transcript and stores it
 in `session_replies`. Only `keitora read` and the drive serve path read it back.
 
-- Decision: remove the capture, the table and the transcript readers in `keitora-tasks` and
-  `keitora-core/src/status`. The hook flags that triggered capture stay, because they also carry
+- Decision (user): remove the capture, the table and the transcript readers in `keitora-tasks` and
+  `keitora-core/src/status`. A later replacement reads replies from the screen. The hook flags that triggered capture stay, because they also carry
   the session id and the failed-turn signal.
-- Why not keep it for a future replacement: the readers are about 3,000 lines that would have no
-  caller and no test of their use. They stay in history. The transfer feature's own transcript
-  reader (`keitora-core/src/transfer/transcript.rs`) is separate and stays.
-- Open: say so if a rex-based replacement should read replies from transcripts, not the screen.
-  Then the readers stay and only the storage goes.
+- The readers are about 3,000 lines that would have no caller. They stay in history. The transfer
+  feature's own transcript reader (`keitora-core/src/transfer/transcript.rs`) is separate and
+  stays.
 
 ### The database
 
@@ -149,8 +147,8 @@ say what it still does.
 - `PaneIo::agent_prompt` has drive as its only caller. It goes from the trait, the host, the fake,
   the server's handler and the server's command allowlist.
 - `SessionHost::launch_agent` and the `require_agent` parameter go.
-- `PaneIo::paste_chunk` and `herdr_paste.rs` have no production caller once drive is gone. They
-  go in this change if the server allowlist edit is already being made; otherwise in the rex work.
+- Decision (user): `PaneIo::paste_chunk` and `herdr_paste.rs`, which have no production caller
+  once drive is gone, go in this change, with their arm of the server's command allowlist.
 
 ## Stages
 
@@ -166,8 +164,8 @@ Each stage leaves the workspace building and the tests green. The order is consu
 4. **Core and the store.** `keitora-core/src/drive`, turns, transcripts, the activity cache, the
    health checks, the `keitora-tasks` drive store, the table drop.
 5. **Documentation and baselines.** README ("Driving other worktrees" and the rows that mention
-   brokering), `docs/architecture.md`, `packaging/README.md`, a note in `docs/build-plan.md`, a
-   release note, the perf suite's `read_drives` phase and baselines.
+   brokering), `docs/architecture.md`, `packaging/README.md`, a note in `docs/build-plan.md`, the
+   perf suite's `read_drives` phase and baselines.
 
 ## Verification
 
@@ -193,9 +191,9 @@ Each stage leaves the workspace building and the tests green. The order is consu
 - **Size.** About 20,000 lines across 280 files. A mistake is most likely in a shared file where
   drive is one arm of several, not in the whole-file deletions.
 
-## Open questions
+## Decisions
 
-1. Reply capture: remove with the rest (proposed), or keep the transcript readers for a later
-   replacement?
-2. `paste_chunk` and `herdr_paste.rs`: remove here, or leave for the rex work?
-3. Release note wording, and whether the removal needs a version bump of its own.
+Decided by the user:
+1. Reply capture and the transcript readers are removed; replies will be read from the screen.
+2. The chunked paste sender is removed in this change.
+3. No version bump or release note of its own. The removal is noted with the next release.
