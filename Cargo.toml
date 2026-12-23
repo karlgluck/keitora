@@ -8,6 +8,7 @@ members = [
     "crates/keitora-core",
     "crates/keitora-terminal",
     "crates/keitora-term",
+    "crates/keitora-rex",
     "crates/keitora-probe-counters",
     "crates/keitora-surfaces",
     "crates/keitora-demo",

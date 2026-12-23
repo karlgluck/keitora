@@ -27,6 +27,8 @@ crates/
                         (no process spawning)
   keitora-term/         the terminal model, the keitora-herdr byte-stream client, keys, paste,
                         selection, links (tagged term-vX.Y.Z)
+  keitora-rex/          the rex terminal server client: a stream port over its local socket
+                        (nothing uses it yet)
   keitora-probe-counters/
                         the perf counters, histograms, stamps and Tracy zones (a std-only leaf)
   keitora-core/         domain logic with no UI: registry, worktrees, sessions, status,
@@ -63,6 +65,7 @@ Dependency direction (only `[dependencies]`; dev-dependencies may reach further)
 - `keitora-surfaces` → `keitora-terminal`, `keitora-term`, `keitora-tasks`. The terminal crate
   never depends on the surfaces.
 - `keitora-terminal` → `keitora-term`. `keitora-term` → `keitora-probe-counters` only.
+- `keitora-rex` → `keitora-term` only.
 - `keitora-core` → `keitora-tasks`. Neither knows anything of the UI.
 - `keitora-cli` → `keitora-tasks` only, so the CLI and the app agree on task rules.
 - The tools sit on top: the harness on the app lib, the test home on core, tasks and surfaces
