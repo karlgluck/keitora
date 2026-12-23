@@ -192,8 +192,10 @@ execution through rex. That is stage 7 and wants its own proposal.
 
 - **A closed, moving dependency.** No licence was found and there is no public client library.
   The seams keep rex behind Keitora's own interfaces, and the API is revisioned.
-- **The seed race.** Output printed between the snapshot and the `format` reply may be drawn
-  twice on attach (stage doc). Full-screen programs are unaffected.
+- **The seed race.** Output printed between the snapshot and the `format` reply is applied twice
+  on attach, which was seen to leave a wrong screen. The link re-seeds once the stream is quiet
+  (stage doc). A stream position in `format`, or a VT snapshot, would remove the race; both are
+  requests for rex's authors.
 - **Trust model.** rex trusts a caller by how it connects; fuller authentication is planned by its
   authors. Never use an anonymous listener.
 - **Two resumers.** Until B1 is decided, running both backends' resume logic against one lane

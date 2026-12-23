@@ -137,10 +137,20 @@ it; a malformed id is `LinkError::NotFound`.
 
 **Decision: the seed race.** `format` carries no stream position, so program output between the
 snapshot and the `format` reply is in both the seed and the byte stream. Bytes received after the
-first `resize` are all delivered, in order, after the Snapshot. This never loses output and never
-splits an escape sequence; the cost is that output printed in that window (a local round trip) may
-be drawn twice. Cursor-addressed redraws are idempotent, so full-screen programs are unaffected.
-Do not try to drop or trim bytes to compensate.
+first `resize` are all delivered, in order, after the Snapshot, and never trimmed: trimming could
+split an escape sequence.
+**Verified:** this can leave a wrong screen, not only a brief double draw. In one live run the
+shell banner arrived during the `format` call, was drawn twice, and later cursor-addressed output
+landed on stale rows and stayed there. So a seed that had output held behind it is followed by one
+more seed once the stream has been quiet, repeated while a re-seed is itself contended, bounded by
+a small number of tries and an overall deadline.
+
+**Decision: leaving the alternate screen.** `format` returns only the alternate screen while a
+full-screen program runs, so a seed taken then has no primary screen. When the output later leaves
+the alternate screen, the link fetches a fresh seed.
+
+**Open:** the cursor shape is not in `format` or `modes`, so a seed starts with the default shape
+until the program sets it again.
 
 **Decision: building the Snapshot.** `SnapshotPayload::VtReplay { ansi, state }`.
 - `ansi`: the `format` content.
