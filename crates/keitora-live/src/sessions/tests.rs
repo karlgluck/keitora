@@ -156,11 +156,6 @@ fn a_shell_that_starts_no_agent_opens_plain_with_a_message() {
         worktree: W.into(),
     };
     assert_eq!(se.resume_store().row(&key), None, "no resume row");
-    host.clear();
-    let must = se.launch_agent(b.state(), P, W, true, false);
-    assert_eq!(must, Err(BackendError::Unavailable(why.into())));
-    assert!(host.attempts().is_empty(), "{:?}", host.attempts());
-    assert!(notices().is_empty());
 }
 
 /// Every action on a herdr server, by name, with its result reduced to `Unavailable` or
@@ -885,8 +880,8 @@ fn a_running_lane_whose_task_db_is_gone_still_shows_in_the_overview() {
     block_on(b.session_launch("other-proj", "other-proj", false)).unwrap();
     let db = sb.task_db("other-proj");
     assert!(db.is_file(), "the launch's reset created the DB");
-    // The backend's own first poll pass and the drive serve it starts read every task DB
-    // while the launch runs; Windows refuses to delete a file one of them still has open.
+    // The backend's own first poll pass reads every task DB while the launch runs; Windows
+    // refuses to delete a file it still has open.
     b.settle_background_reads();
     for ext in ["", "-wal", "-shm"] {
         let _ = std::fs::remove_file(format!("{}{ext}", db.display()));
@@ -2174,37 +2169,6 @@ fn a_live_lane_without_a_launchable_agent_is_never_restarted() {
         "{:?}",
         host.calls()
     );
-}
-
-// ── Drive requests served on a running lane ──────────────────────────────────
-
-/// Where the drive helpers find the `proj` task store: a Test home's or a Test home's.
-trait ProjStore {
-    fn proj_db(&self) -> std::path::PathBuf;
-}
-
-impl ProjStore for keitora_test_home::TestHome {
-    fn proj_db(&self) -> std::path::PathBuf {
-        self.task_db("proj")
-    }
-}
-
-fn drive_get(sb: &impl ProjStore, id: i64) -> keitora_tasks::DriveRequest {
-    let local = keitora_tasks::LocalStore::open_read_only(&sb.proj_db().to_string_lossy()).unwrap();
-    local.drive_request_get(id).unwrap().unwrap()
-}
-
-/// The Test home's `proj` store, writable, as the CLI opens it.
-fn drive_store(sb: &impl ProjStore) -> keitora_tasks::LocalStore {
-    #[allow(clippy::disallowed_methods)] // the sandbox's own DB, as the CLI writes it
-    keitora_tasks::LocalStore::open(&sb.proj_db().to_string_lossy()).unwrap()
-}
-
-fn file_kind(sb: &impl ProjStore, kind: &str, payload: serde_json::Value) -> i64 {
-    drive_store(sb)
-        .drive_request_add(kind, W, "proj", &payload, false)
-        .unwrap()
-        .id
 }
 
 // ---- recovery ---------------------------------------------------------------------
@@ -3932,8 +3896,7 @@ mod live_agents {
     }
 
     /// A running live lane whose relaunch the gate refuses keeps its shell: the new pane is
-    /// made (and vetted) before the old one goes, for a rail Restart and a drive's reset
-    /// (which launches the agent) alike.
+    /// made (and vetted) before the old one goes.
     #[test]
     fn a_refused_relaunch_of_a_running_live_lane_keeps_its_shell() {
         let (tmp, sb) = bare_test_home();
@@ -3945,12 +3908,7 @@ mod live_agents {
         let before = map.get("proj", W).expect("running").pane();
         *keitora_core::locks::lock(&host.refuse_create) = Some(HostError::Refused(GATE.into()));
         let restart = || refusal(block_on(b.session_restart(P, W, true)));
-        let reset = || {
-            let se = b.sessions_for_test().unwrap();
-            refusal(se.launch_agent(b.state(), P, W, true, false))
-        };
-        let relaunches: [(&str, &dyn Fn() -> String); 2] =
-            [("rail restart", &restart), ("drive reset", &reset)];
+        let relaunches: [(&str, &dyn Fn() -> String); 1] = [("rail restart", &restart)];
         for (what, relaunch) in relaunches {
             assert_eq!(relaunch(), GATE, "{what}");
             let now = map
@@ -4509,11 +4467,9 @@ mod live_agents {
             name: W.into(),
             folder: None,
             provider: CliKind::Codex,
-            driven: false,
             view: None,
             key: None,
             hook: None,
-            turns: None,
             facts: Some(facts),
             codex_config: None,
         };

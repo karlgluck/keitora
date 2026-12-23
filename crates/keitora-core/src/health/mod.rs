@@ -1,6 +1,6 @@
-//! Self-diagnostics: an app checks its own drive plumbing as it runs and reports what
-//! disagrees or stalls (hooks that never report, turns finished without a Stop hook, a
-//! stalled request pipeline, a restarted watcher, a lost herdr link, ...).
+//! Self-diagnostics: an app checks its own session plumbing as it runs and reports what
+//! disagrees or stalls (hooks that never report, a restarted watcher, a lost herdr link,
+//! ...).
 //!
 //! The core is pure: [`evaluate`] turns one [`HealthInputs`] snapshot into the findings
 //! that hold now, with no I/O and no clock reads. [`reconcile::Reconciler`] keeps the
@@ -20,9 +20,7 @@ pub use inputs::*;
 
 use std::sync::Arc;
 
-use keitora_tasks::{
-    age_text, clock_text, CliKind, FindingRow, FindingWrite, ProjectTrust, StatusSession,
-};
+use keitora_tasks::{age_text, CliKind, FindingRow, FindingWrite, ProjectTrust, StatusSession};
 use serde::Serialize;
 use serde_json::{json, Value};
 
@@ -67,8 +65,6 @@ pub enum Remedy {
     ReinstallHooks { project: String, worktree: String },
     /// Re-assert the global agy hook entry.
     SyncAgyHooks { project: String, worktree: String },
-    /// Ask for a pass over the project's pending requests.
-    RequestPass { project: String },
     /// Refresh the managed `keitora` copy on PATH from the app's bundled CLI.
     RefreshCli,
 }
@@ -79,7 +75,6 @@ impl Remedy {
         match self {
             Remedy::ReinstallHooks { .. } => "reinstalled hooks",
             Remedy::SyncAgyHooks { .. } => "re-asserted agy hooks",
-            Remedy::RequestPass { .. } => "requested a pass",
             Remedy::RefreshCli => "refreshed the managed CLI",
         }
     }
@@ -129,14 +124,11 @@ impl Finding {
 // ── Check ids ────────────────────────────────────────────────────────────────
 
 pub const HOOKS_VS_HERDR: &str = "hooks_vs_herdr";
-pub const COMPLETION_WITHOUT_STOP: &str = "completion_without_stop";
-pub const TURN_START_NOT_OBSERVED: &str = "turn_start_not_observed";
 pub const HOOKS_MISSING: &str = "hooks_missing";
 pub const CODEX_PROJECT_UNTRUSTED: &str = "codex_project_untrusted";
 pub const AGY_PLUMBING: &str = "agy_plumbing";
 pub const AGENT_START_REFUSED: &str = "agent_start_refused";
 pub const WORKTREE_IDENTITY: &str = "worktree_identity";
-pub const PIPELINE_STALLED: &str = "pipeline_stalled";
 pub const WATCHER_RESTARTED: &str = "watcher_restarted";
 pub const WATCHER_SILENT: &str = "watcher_silent";
 pub const HERDR_LINK: &str = "herdr_link";
@@ -147,14 +139,7 @@ pub const UNCONFIGURED_SESSIONS: &str = "unconfigured_sessions";
 
 /// Checks that clear on the first evaluation that no longer finds them (the rest
 /// need two in a row).
-const INSTANT_CLEAR: [&str; 6] = [
-    COMPLETION_WITHOUT_STOP,
-    TURN_START_NOT_OBSERVED,
-    PIPELINE_STALLED,
-    HERDR_LINK,
-    HERDR_UNKNOWN,
-    STATUS_WRITER,
-];
+const INSTANT_CLEAR: [&str; 3] = [HERDR_LINK, HERDR_UNKNOWN, STATUS_WRITER];
 
 /// Whether `check_id` clears on its first absence.
 pub fn clears_instantly(check_id: &str) -> bool {
@@ -176,13 +161,6 @@ pub const HOOKS_SILENT_AFTER_MS: i64 = 30 * SEC;
 /// as the agent's: `SessionStart` runs before the next `agent list` sees the agent,
 /// which may be one cold interval (up to 30 s) later.
 pub const HOOK_WRITE_SLACK_MS: i64 = 60 * SEC;
-/// How long a `no activity` stall counts for `turn_start_not_observed`.
-pub const STALL_MEMORY_MS: i64 = 24 * HOUR;
-/// How old the oldest pending request is before `pipeline_stalled`, and how old the
-/// last pass may be.
-pub const PIPELINE_STALL_MS: i64 = 30 * SEC;
-/// `pipeline_stalled` turns `error` at this age.
-pub const PIPELINE_ERROR_MS: i64 = 120 * SEC;
 /// `watcher_restarted` turns `error` at this many restarts in the window.
 pub const RESTARTS_ERROR_AT: usize = 3;
 /// How long the link may be down before `herdr_link`, and when it turns `error`.
@@ -251,22 +229,9 @@ pub struct ProjectInputs {
 /// What the request pipeline knows of one project, for the checks.
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct ProjectPipeline {
-    /// The oldest pending drive request, as the last sweep found it.
-    pub oldest_pending: Option<PendingFacts>,
-    /// Unix ms of the last pass over the project's requests.
-    pub last_pass_ms: Option<i64>,
     /// Watcher restarts the supervisor made in the last [`RESTART_WINDOW_MS`] (the
     /// pipeline windows them).
     pub restarts: Vec<RestartNote>,
-}
-
-/// A project's oldest pending request.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub struct PendingFacts {
-    pub id: i64,
-    pub created_at_ms: i64,
-    /// A pass has examined it (`seen_at` set).
-    pub seen: bool,
 }
 
 /// One supervisor restart.
@@ -284,14 +249,11 @@ pub struct WorktreeInputs {
     /// The last component of its folder; `None` when unknown.
     pub folder: Option<String>,
     pub provider: CliKind,
-    /// A driver binds it.
-    pub driven: bool,
     /// The engine's view; `None` without one (never launched in this server).
     pub view: Option<StatusSession>,
     pub key: Option<KeyHealth>,
     /// Its hook row.
     pub hook: Option<HookEvidence>,
-    pub turns: Option<TurnHealth>,
     /// What is installed for it; `None` when not read (e.g. the folder is missing).
     pub facts: Option<HookFacts>,
     /// Codex's `config.toml`, for the trust message.
@@ -305,11 +267,9 @@ impl WorktreeInputs {
             name: name.to_string(),
             folder: Some(name.to_string()),
             provider,
-            driven: false,
             view: None,
             key: None,
             hook: None,
-            turns: None,
             facts: None,
             codex_config: None,
         }
@@ -337,7 +297,6 @@ pub fn evaluate(inputs: &HealthInputs, now_ms: i64) -> Vec<Finding> {
     out.extend(version_skew(inputs));
     let link_up = inputs.link.is_none_or(|l| l.link == HerdrLink::Up);
     for p in &inputs.projects {
-        out.extend(pipeline_stalled(p, now_ms));
         out.extend(watcher_restarted(p));
         out.extend(watcher_silent(p));
         out.extend(unconfigured_sessions(p, now_ms));
@@ -347,8 +306,6 @@ pub fn evaluate(inputs: &HealthInputs, now_ms: i64) -> Vec<Finding> {
                 out.extend(hooks_vs_herdr(p, w, now_ms));
                 out.extend(herdr_unknown(p, w, now_ms));
             }
-            out.extend(completion_without_stop(p, w));
-            out.extend(turn_start_not_observed(p, w, now_ms));
             out.extend(hooks_missing(p, w));
             out.extend(codex_project_untrusted(p, w));
             out.extend(agy_plumbing(p, w));
@@ -411,86 +368,6 @@ pub fn hooks_vs_herdr(p: &ProjectInputs, w: &WorktreeInputs, now_ms: i64) -> Opt
     Some(f)
 }
 
-/// Driven turns keep finishing without the Stop hook.
-pub fn completion_without_stop(p: &ProjectInputs, w: &WorktreeInputs) -> Option<Finding> {
-    // agy's hooks record state only, never a reply: a herdr-only finish is its normal.
-    if w.provider == CliKind::Antigravity {
-        return None;
-    }
-    let recent = &w.turns.as_ref()?.recent;
-    let last = |n: usize| &recent[recent.len().saturating_sub(n)..];
-    let hookless = |c: &&CompletionNote| c.signal == "herdr" && c.reply_source != "hook";
-    let window = last(5);
-    let n = window.iter().filter(hookless).count();
-    if n < 2 {
-        return None;
-    }
-    let latest3 = last(3);
-    if latest3.len() == 3 && latest3.iter().all(|c| c.reply_source == "hook") {
-        return None;
-    }
-    let latest = recent.last()?;
-    let severity = if latest.reply_source == "none" {
-        Severity::Warn
-    } else {
-        Severity::Info
-    };
-    let newest_hookless = window.iter().rev().find(hookless)?;
-    let from = match newest_hookless.reply_source {
-        "transcript" => "the transcript",
-        _ => "nowhere (use keitora read)",
-    };
-    let mut f = Finding::new(
-        &p.name,
-        &w.name,
-        COMPLETION_WITHOUT_STOP,
-        severity,
-        format!(
-            "@{}: {n} of the last {} turns finished with no Stop hook; reply text came from {from}",
-            w.name,
-            window.len()
-        ),
-    );
-    let misses: Vec<&str> = window.iter().filter_map(|c| c.transcript_miss).collect();
-    f.detail = json!({ "transcript_misses": misses });
-    Some(f)
-}
-
-/// A delivery sat with no herdr activity at all.
-pub fn turn_start_not_observed(
-    p: &ProjectInputs,
-    w: &WorktreeInputs,
-    now_ms: i64,
-) -> Option<Finding> {
-    let (delivery, at) = w.turns.as_ref()?.no_activity?;
-    if now_ms - at >= STALL_MEMORY_MS {
-        return None;
-    }
-    let pane = w
-        .key
-        .as_ref()
-        .and_then(|k| k.pane_id.clone())
-        .or_else(|| w.view.as_ref().and_then(|v| v.pane_id.clone()));
-    let stall_s = keitora_tasks::DRIVE_STALL_NO_ACTIVITY_S;
-    let hint = match &pane {
-        Some(id) => format!(" (try: herdr agent explain {id})"),
-        None => String::new(),
-    };
-    let mut f = Finding::new(
-        &p.name,
-        &w.name,
-        TURN_START_NOT_OBSERVED,
-        Severity::Warn,
-        format!(
-            "@{}: a send showed no herdr activity for {stall_s} s; herdr may not recognise \
-             this UI{hint}",
-            w.name
-        ),
-    );
-    f.detail = json!({ "delivery_id": delivery, "at": at });
-    Some(f)
-}
-
 /// The worktree's hooks are not (fully) in place.
 pub fn hooks_missing(p: &ProjectInputs, w: &WorktreeInputs) -> Option<Finding> {
     let facts = w.facts.as_ref()?;
@@ -517,12 +394,11 @@ pub fn hooks_missing(p: &ProjectInputs, w: &WorktreeInputs) -> Option<Finding> {
     if parts.is_empty() {
         return None;
     }
-    let severity = Severity::escalate(w.driven);
     let mut f = Finding::new(
         &p.name,
         &w.name,
         HOOKS_MISSING,
-        severity,
+        Severity::Warn,
         format!(
             "@{}: {}; the permission gate and Stop capture won't run",
             w.name,
@@ -675,41 +551,6 @@ pub fn worktree_identity(p: &ProjectInputs, w: &WorktreeInputs) -> Option<Findin
             w.name, w.name
         ),
     ))
-}
-
-/// A pending request sits with no pass examining it.
-pub fn pipeline_stalled(p: &ProjectInputs, now_ms: i64) -> Option<Finding> {
-    let pp = &p.pipeline;
-    let o = pp.oldest_pending?;
-    let age = now_ms - o.created_at_ms;
-    if age < PIPELINE_STALL_MS {
-        return None;
-    }
-    let pass_old = pp
-        .last_pass_ms
-        .is_none_or(|t| now_ms - t > PIPELINE_STALL_MS);
-    if o.seen && !pass_old {
-        return None;
-    }
-    let severity = Severity::escalate(age >= PIPELINE_ERROR_MS);
-    let since = pp.last_pass_ms.map_or("start".to_string(), clock_text);
-    let mut f = Finding::new(
-        &p.name,
-        "",
-        PIPELINE_STALLED,
-        severity,
-        format!(
-            "{}: request {} pending {} with no pass since {since}",
-            p.name,
-            o.id,
-            age_text(age / 1000)
-        ),
-    );
-    f.detail = json!({ "request": o.id, "seen": o.seen, "last_pass_at": pp.last_pass_ms });
-    f.remedy = Some(Remedy::RequestPass {
-        project: p.name.clone(),
-    });
-    Some(f)
 }
 
 /// The supervisor restarted a watcher that ended or hung.

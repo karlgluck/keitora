@@ -105,20 +105,6 @@ pub trait ServerOps: Send + Sync {
     }
     /// Run a CLI call to its end under `deadline`.
     fn run(&self, cmd: Command, label: &str, deadline: Duration) -> Result<RawOutput, HerdrError>;
-    /// [`ServerOps::run`] with `input` on the call's stdin. Refused by an OS seam that
-    /// can't pass it.
-    fn run_with_input(
-        &self,
-        cmd: Command,
-        label: &str,
-        deadline: Duration,
-        input: &[u8],
-    ) -> Result<RawOutput, HerdrError> {
-        let _ = (cmd, deadline, input);
-        Err(HerdrError::Spawn(format!(
-            "{label}: no input can be passed here"
-        )))
-    }
     fn sleep(&self, d: Duration);
 }
 
@@ -165,7 +151,7 @@ mod tests {
     }
 
     #[test]
-    fn a_seam_without_detached_spawn_kill_wait_or_input_refuses_them() {
+    fn a_seam_without_detached_spawn_kill_or_wait_refuses_them() {
         let cmd = || Command::new("keitora-herdr");
         assert!(matches!(
             Bare.spawn_detached(cmd(), Path::new("logs")),
@@ -178,10 +164,6 @@ mod tests {
         assert!(Bare.kill(id, Path::new("keitora-herdr")).is_err());
         assert!(Bare.exit_waiter(id).is_err());
         assert!(Bare.wait_exit(id, Duration::ZERO).is_err());
-        assert!(matches!(
-            Bare.run_with_input(cmd(), "pane send-text", Duration::ZERO, b"x"),
-            Err(HerdrError::Spawn(m)) if m.contains("pane send-text")
-        ));
     }
 
     #[test]

@@ -1,8 +1,7 @@
-//! The flows that run agent CLIs or change a worktree's agent: transfer, drive and the
-//! agent update pane. They run on the home, through [`FlowGuard`].
+//! The flows that run agent CLIs or change a worktree's agent: transfer and the agent
+//! update pane. They run on the home, through [`FlowGuard`].
 //!
 //! - [`transfer`]: the transfer, switch and handoff, each on a thread of its own.
-//! - [`drive`]: the drive banner's actions and the CLI's drive requests.
 //! - [`agent_update`]: the update pane's run, close, live sessions and stop.
 //! - [`FlowSink`]: the core flows' events, as the rail's.
 //! - [`Holds`]: the worktrees whose transfer body is running.
@@ -24,20 +23,15 @@ use serde::Deserialize;
 use crate::real::State;
 
 pub mod agent_update;
-pub mod drive;
-pub(crate) mod drive_live;
-pub(crate) mod drive_serve;
 #[cfg(test)]
 pub(crate) mod fakes;
 pub mod guard;
+pub(crate) mod lane_views;
 #[cfg(test)]
 mod tests;
 pub mod transfer;
-pub(crate) mod turns;
 
 pub use guard::FlowGuard;
-
-use drive::PaneReader;
 
 /// The `agent-updates://prompt` payload: a launch found the CLI on its own update screen.
 #[derive(Deserialize)]
@@ -154,28 +148,24 @@ impl PaneControl for NoPanes {
     fn write_line(&self, _: &SessionKey, _: &str, _: u32) -> Result<(), PaneError> {
         Err(PaneError::Refused(NO_PANES.into()))
     }
-    fn paste_line(&self, _: &SessionKey, _: &str, _: u32) -> Result<(), PaneError> {
-        Err(PaneError::Refused(NO_PANES.into()))
-    }
     /// GPUI keeps no resume rows: the registry's persisted ids drive the relaunch.
     fn set_resume_record(&self, _: &SessionKey, _: ResumeRecord) -> Result<(), PaneError> {
         Ok(())
     }
 }
 
-/// What the flows run through: the production set, or fakes in tests. `None` panes or
-/// reader are the home's sessions when the backend has a host, else none.
+/// What the flows run through: the production set, or fakes in tests. `None` panes are
+/// the home's sessions when the backend has a host, else none.
 pub(crate) struct FlowParts {
     pub panes: Option<Arc<dyn PaneControl>>,
     pub launcher: Arc<dyn CodexLauncher>,
-    pub reader: Option<Arc<dyn PaneReader>>,
     /// The app's own environment a live flow's Codex takes its variables from (`PATH` and
     /// [`guard::LIVE_CHILD_VARS`]); `None` reads the process's own.
     pub app_env: Option<Vec<(String, std::ffi::OsString)>>,
 }
 
 impl FlowParts {
-    /// The sessions' panes and reads, and the system launcher with `taskkill` as its tree
+    /// The sessions' panes, and the system launcher with `taskkill` as its tree
     /// killer (a full path, never looked up).
     pub(crate) fn production(taskkill: std::path::PathBuf) -> FlowParts {
         FlowParts {
@@ -186,7 +176,6 @@ impl FlowParts {
                 // `<exe> --version` directly.
                 version: Arc::new(|_, _| None),
             }),
-            reader: None,
             app_env: None,
         }
     }

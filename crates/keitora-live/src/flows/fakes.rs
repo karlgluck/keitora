@@ -1,6 +1,5 @@
 //! Test doubles for the flows: a Codex launcher that plays the core's in-process fake
-//! app-server (nothing is ever spawned), worktree panes that record what is typed, and a
-//! pane reader with a fixed answer.
+//! app-server (nothing is ever spawned) and worktree panes that record what is typed.
 
 use std::sync::atomic::AtomicBool;
 use std::sync::{Arc, Condvar, Mutex};
@@ -14,8 +13,6 @@ use keitora_core::transfer::fake_app_server::{FakeServer, Script};
 use keitora_core::transfer::{
     CodexLauncher, HandoffSummary, PaneControl, PaneError, ResumeRecord, TransferHome, VettedExe,
 };
-
-use super::drive::PaneReader;
 
 /// A gate a held call (an import, a read, a launch step) waits at until it is opened (then
 /// it stays open).
@@ -224,53 +221,5 @@ impl PaneControl for FakePaneControl {
     fn set_resume_record(&self, _: &SessionKey, rec: ResumeRecord) -> Result<(), PaneError> {
         self.record(format!("resume {rec:?}"));
         Ok(())
-    }
-    fn paste_line(&self, _: &SessionKey, text: &str, _: u32) -> Result<(), PaneError> {
-        self.typed_as(format!("paste {text}"))
-    }
-}
-
-/// A pane reader that answers `text` (or fails with it) and records what it read.
-pub(crate) struct FakeReader {
-    pub answer: Result<String, String>,
-    pub reads: Mutex<Vec<(String, String, u32)>>,
-    /// A read waits here (once recorded) until it opens.
-    pub hold: Option<Arc<Gate>>,
-}
-
-impl FakeReader {
-    pub(crate) fn answering(answer: Result<String, String>) -> FakeReader {
-        FakeReader {
-            answer,
-            reads: Mutex::default(),
-            hold: None,
-        }
-    }
-
-    /// A reader whose reads wait at `gate` before they answer.
-    pub(crate) fn held(answer: Result<String, String>, gate: Arc<Gate>) -> FakeReader {
-        FakeReader {
-            hold: Some(gate),
-            ..FakeReader::answering(answer)
-        }
-    }
-}
-
-impl PaneReader for FakeReader {
-    fn read(&self, key: &str, worktree: &str, lines: u32) -> Result<String, String> {
-        lock(&self.reads).push((key.into(), worktree.into(), lines));
-        if let Some(gate) = &self.hold {
-            gate.wait();
-        }
-        self.answer.clone()
-    }
-}
-
-/// A pane reader with a bug: every read panics.
-pub(crate) struct PanickingReader;
-
-impl PaneReader for PanickingReader {
-    fn read(&self, _: &str, _: &str, _: u32) -> Result<String, String> {
-        panic!("a pane reader bug");
     }
 }

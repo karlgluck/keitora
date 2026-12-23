@@ -1,4 +1,4 @@
-//! The flow guard: the transfer, switch, drive and agent update run on the home's live
+//! The flow guard: the transfer, switch and agent update run on the home's live
 //! lanes ([`LiveFlows`], [`FlowGuard::require_flows`]), which exist only where the home has a
 //! server host (so not on Linux). Codex is the user's own, vetted as a live lane's agent is
 //! ([`FlowGuard::vet_live_codex`]), run under a filtered exact environment

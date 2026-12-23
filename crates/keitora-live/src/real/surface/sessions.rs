@@ -28,7 +28,7 @@ impl keitora_surfaces::Sessions for Exec {
         })
     }
 
-    /// Each worktree's branch, workflow stage, build and drive state. Nothing counts as
+    /// Each worktree's branch, workflow stage, and build state. Nothing counts as
     /// busy: no herdr server confirms sessions on this backend yet.
     fn worktree_activity(&self) -> BackendFuture<Vec<WorktreeActivity>> {
         self.job(|s| Ok(map_rows(s.activity_now()?)))

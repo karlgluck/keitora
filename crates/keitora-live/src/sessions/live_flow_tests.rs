@@ -19,7 +19,6 @@ use super::launcher::{FakeLauncher as LaneLauncher, LiveAgentLauncher, RealCliLa
 use super::*;
 use crate::flows::fakes::FakeLauncher as CodexFake;
 use crate::flows::FlowParts;
-use crate::test_util::wait_until;
 
 const THREAD: &str = "live-thread-1";
 
@@ -46,8 +45,6 @@ struct Opts<'a> {
     status: bool,
     /// The user's home folder as the app finds it.
     user_home: UserHome<'a>,
-    /// The user's `status.db` at `<tmp>\status.db`, and `DRIVER` bound to drive `W`.
-    drive: bool,
 }
 
 /// The user's home folder as a test's app finds it.
@@ -93,7 +90,6 @@ impl Default for Opts<'_> {
             app_path: &default_path,
             status: false,
             user_home: UserHome::Tmp,
-            drive: false,
         }
     }
 }
@@ -119,9 +115,7 @@ impl Rig {
             app_path,
             status,
             user_home,
-            drive,
         } = opts;
-        let status = status || drive;
         let tmp = tempfile::TempDir::new().unwrap();
         let th = keitora_test_home::TestHome::temp(&World::standard());
         let user = tmp.path().join("user");
@@ -202,15 +196,11 @@ impl Rig {
             FlowParts {
                 panes: None,
                 launcher: codex.clone(),
-                reader: None,
                 app_env: Some(app_env),
             },
             tuning,
         );
         block_on(b.wait_for_sessions()).unwrap();
-        if drive {
-            th.bind_drive("proj", DRIVER, W, 0).unwrap();
-        }
         Rig {
             tmp,
             th,
@@ -1264,254 +1254,4 @@ fn a_live_update_targets_the_install_the_lanes_running_it_share() {
         );
     }
     assert!(typed(&l).is_empty());
-}
-
-// â”€â”€ Drive swaps â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€
-
-/// The worktree that drives `W` in these tests.
-const DRIVER: &str = "proj";
-
-/// A live backend with the permission to drive and the live flows.
-fn drive_live() -> Rig {
-    Rig::build(Opts {
-        drive: true,
-        ..Opts::default()
-    })
-}
-
-impl Rig {
-    /// `W` on `cli`, its agent running in the app's shell.
-    fn agent(&self, cli: TasksCli) {
-        seed(self, cli);
-        block_on(self.b.session_launch(P, W, false)).unwrap();
-        self.host.clear();
-    }
-
-    /// The ids this run recorded as claimed.
-    fn claims(&self) -> String {
-        let file = self.b.state().home().drive_claims_file().unwrap();
-        std::fs::read_to_string(file).unwrap_or_default()
-    }
-
-    /// Whether `id` is recorded as claimed.
-    fn claimed(&self, id: i64) -> bool {
-        self.claims()
-            .lines()
-            .any(|l| l.split('\t').next() == Some(id.to_string().as_str()))
-    }
-
-    /// A Keitora app holding the user's `status.db` (just acquired).
-    fn app_holds(&self) -> keitora_tasks::StatusWriter {
-        let mut w = keitora_tasks::StatusWriter::open(&self.tmp.path().join("status.db")).unwrap();
-        let now = keitora_tasks::now_ms();
-        let me = keitora_tasks::WriterIdentity {
-            instance_id: "app".into(),
-            pid: 42,
-            version: "0.0.0-test".into(),
-            started_at: now,
-        };
-        w.try_acquire(&me, now).unwrap();
-        w
-    }
-
-    /// Serve once and wait (bounded) for the pass to end with row `id` as `done` says.
-    fn served(
-        &self,
-        id: i64,
-        done: impl Fn(&keitora_tasks::DriveRequest) -> bool,
-    ) -> keitora_tasks::DriveRequest {
-        self.b.poll_sessions_once();
-        let until = std::time::Instant::now() + Duration::from_secs(10);
-        loop {
-            let row = drive_get(&*self.th, id);
-            if done(&row) && !self.b.state().serving() {
-                return row;
-            }
-            assert!(std::time::Instant::now() < until, "row {id}: {row:?}");
-            std::thread::sleep(Duration::from_millis(20));
-        }
-    }
-
-    /// Row `id` left alone by a pass: still pending, unnoted, after a pass and a moment.
-    fn untouched(&self, id: i64) {
-        self.b.poll_sessions_once();
-        std::thread::sleep(Duration::from_millis(500));
-        let row = drive_get(&*self.th, id);
-        assert_eq!(row.status, "pending", "{row:?}");
-        assert!(row.wait_reason.is_empty(), "{row:?}");
-    }
-}
-
-/// Resolved, applied or refused.
-fn resolved(r: &keitora_tasks::DriveRequest) -> bool {
-    r.status == "applied" || r.status == "refused"
-}
-
-/// How long a test here waits for a claim to go, and how often it looks.
-const WAIT: Duration = Duration::from_secs(10);
-const POLL: Duration = Duration::from_millis(20);
-
-// ── Drive reset and wake on live lanes ───────────────────────────────────────────────────
-
-/// The pane's foreground: its shell and one program `image` beside it.
-fn pane_runs(l: &Rig, image: &str) {
-    *keitora_core::locks::lock(&l.host.procs) = fake::Procs::Fixed(Ok(pane_io::PaneProcesses {
-        shell_pid: Some(fake::BARE_SHELL),
-        pids: vec![2002],
-    }));
-    keitora_core::locks::lock(&l.host.images).insert(2002, image.to_string());
-}
-
-/// A live reset restarts the lane's agent fresh, records its result, forgets
-/// the saved conversation, and forgets its claim once settled.
-#[test]
-fn a_live_reset_restarts_the_agent_fresh_and_records_its_provider() {
-    let l = drive_live();
-    l.agent(TasksCli::Claude);
-    let before = l.host.runs().len();
-    let id = file_kind(&*l.th, "reset", serde_json::json!({}));
-    let row = l.served(id, resolved);
-    assert_eq!(row.status, "applied", "{row:?}");
-    assert_eq!(row.result, r#"{"provider":"claude"}"#);
-    assert!(l.host.runs().len() > before, "the agent was relaunched");
-    assert_eq!(
-        l.entry().claude_session_id,
-        None,
-        "a fresh reset stays fresh"
-    );
-    wait_until("the claim is forgotten", WAIT, POLL, || !l.claimed(id));
-}
-
-/// A live wake of a running agent changes nothing and says so; with another `--to` it is
-/// refused, naming `reset --to`.
-#[test]
-fn a_live_wake_of_a_running_agent_is_already_awake() {
-    let l = drive_live();
-    l.agent(TasksCli::Claude);
-    let before = l.host.runs().len();
-    let id = file_kind(&*l.th, "wake", serde_json::json!({}));
-    let row = l.served(id, resolved);
-    assert_eq!(row.status, "applied", "{row:?}");
-    assert_eq!(row.result, r#"{"already_awake":true,"provider":"claude"}"#);
-    let other = file_kind(&*l.th, "wake", serde_json::json!({ "to": "codex" }));
-    let row = l.served(other, resolved);
-    assert_eq!(row.status, "refused", "{row:?}");
-    assert!(row.reason.contains("use reset --to codex"), "{row:?}");
-    assert_eq!(l.host.runs().len(), before, "nothing relaunched");
-}
-
-/// A live wake starts the agent over a bare shell, and never closes anything else the pane
-/// runs: a build there is left alone and the wake refused.
-#[test]
-fn a_live_wake_starts_over_a_bare_shell_and_leaves_any_other_program_alone() {
-    let l = drive_live();
-    l.agent(TasksCli::Claude);
-    let cargo = match cfg!(unix) {
-        true => "/t/tools/cargo",
-        false => r"C:\tools\cargo.exe",
-    };
-    pane_runs(&l, cargo);
-    let before = l.host.runs().len();
-    let busy = file_kind(&*l.th, "wake", serde_json::json!({}));
-    let row = l.served(busy, resolved);
-    assert_eq!(row.status, "refused", "{row:?}");
-    assert!(
-        row.reason.contains("is running") && row.reason.contains("retry the wake"),
-        "{row:?}"
-    );
-    assert_eq!(l.host.runs().len(), before, "the build is left alone");
-    // The agent exited: a bare shell, and whatever starts next is seen as it runs.
-    *keitora_core::locks::lock(&l.host.procs) = fake::Procs::Auto;
-    l.host.forget_agents();
-    let id = file_kind(&*l.th, "wake", serde_json::json!({}));
-    let row = l.served(id, resolved);
-    assert_eq!(row.status, "applied", "{row:?}");
-    assert_eq!(row.result, r#"{"already_awake":false,"provider":"claude"}"#);
-    assert!(l.host.runs().len() > before, "started over the bare shell");
-}
-
-/// With the user's Keitora app running a reset is never touched.
-#[test]
-fn a_live_relaunch_beside_an_app_touches_nothing() {
-    let l = drive_live();
-    l.agent(TasksCli::Claude);
-    let before = l.host.runs().len();
-    let app = l.app_holds();
-    let held = file_kind(&*l.th, "reset", serde_json::json!({}));
-    l.untouched(held);
-    assert_eq!(l.host.runs().len(), before);
-    drop(app);
-}
-
-/// A relaunch whose new pane the gate refuses is refused, and the lane keeps its shell: the
-/// old pane goes only once the new one passed the gate.
-#[test]
-fn a_live_reset_the_gate_refuses_keeps_the_lane_s_shell() {
-    let l = drive_live();
-    l.agent(TasksCli::Claude);
-    let map = l.b.session_map().unwrap();
-    let before = map.get("proj", W).expect("running").pane();
-    *keitora_core::locks::lock(&l.host.refuse_create) = Some(crate::sessions::HostError::Failed(
-        "the old desktop app's herdr still has a session there".into(),
-    ));
-    let id = file_kind(&*l.th, "reset", serde_json::json!({}));
-    let row = l.served(id, resolved);
-    assert_eq!(row.status, "refused", "{row:?}");
-    assert!(row.reason.starts_with("reset failed: "), "{row:?}");
-    assert!(!row.reason.contains("has no shell now"), "{row:?}");
-    assert_eq!(
-        map.get("proj", W).map(|b| b.pane()),
-        Some(before),
-        "the same shell"
-    );
-    wait_until("the claim is forgotten", WAIT, POLL, || !l.claimed(id));
-}
-
-/// A live reset `--to codex` switches only the lane's entry (its agent and ids), through the
-/// narrow write, and relaunches it on Codex.
-#[test]
-fn a_live_reset_to_another_agent_switches_only_the_lane_s_entry() {
-    let l = drive_live();
-    l.agent(TasksCli::Claude);
-    let old = l.entry();
-    let id = file_kind(&*l.th, "reset", serde_json::json!({ "to": "codex" }));
-    let row = l.served(id, resolved);
-    assert_eq!(row.status, "applied", "{row:?}");
-    assert_eq!(row.result, r#"{"provider":"codex"}"#);
-    let entry = l.entry();
-    assert_eq!(entry.cli, Some(TasksCli::Codex));
-    let mut back = entry.clone();
-    back.cli = old.cli;
-    back.codex_thread_id = old.codex_thread_id.clone();
-    back.claude_session_id = old.claude_session_id.clone();
-    assert_eq!(back, old, "only the lane's agent and ids changed");
-}
-
-/// A live wake whose pane can't be read starts nothing and asks for a retry.
-#[test]
-fn a_live_wake_over_an_unreadable_pane_starts_nothing() {
-    let l = drive_live();
-    l.agent(TasksCli::Claude);
-    *keitora_core::locks::lock(&l.host.procs) = fake::Procs::Fixed(Err(
-        crate::sessions::HostError::Failed("process-info failed".into()),
-    ));
-    let before = l.host.runs().len();
-    let id = file_kind(&*l.th, "wake", serde_json::json!({}));
-    let row = l.served(id, resolved);
-    assert_eq!(row.status, "refused", "{row:?}");
-    assert!(row.reason.contains("couldn't be read"), "{row:?}");
-    assert_eq!(l.host.runs().len(), before, "nothing started");
-}
-
-/// A wake of a terminated live lane (no shell of the app's there) is left for the user's
-/// own launch, as any lane the app has no shell in.
-#[test]
-fn a_live_wake_of_a_terminated_lane_is_left_alone() {
-    let l = drive_live();
-    l.agent(TasksCli::Claude);
-    block_on(l.b.session_terminate(P, W)).unwrap();
-    let before = l.host.runs().len();
-    let id = file_kind(&*l.th, "wake", serde_json::json!({}));
-    l.untouched(id);
-    assert_eq!(l.host.runs().len(), before, "nothing started");
 }

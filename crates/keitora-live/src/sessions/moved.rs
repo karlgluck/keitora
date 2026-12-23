@@ -91,7 +91,7 @@ impl Sessions {
         how: LaunchHow,
         hold: LaneHold,
     ) -> Result<LaunchResult, LaunchFail> {
-        let launched = self.launch_target(s, t, wt, false, false, false, how, Some(hold));
+        let launched = self.launch_target(s, t, wt, false, false, how, Some(hold));
         match &launched {
             Ok(_) => self.note_moved(t, wt, MovedResult::Reopened),
             Err(LaunchFail::Error(e)) => {
@@ -192,7 +192,7 @@ impl Sessions {
             }
             (MovedChoice::StartNew, _) => {
                 let how = LaunchHow::Usual;
-                let l = self.launch_target(s, &t, wt, false, true, false, how, Some(hold));
+                let l = self.launch_target(s, &t, wt, false, true, how, Some(hold));
                 if l.is_ok() {
                     self.note_moved(&t, wt, MovedResult::Reopened);
                 }

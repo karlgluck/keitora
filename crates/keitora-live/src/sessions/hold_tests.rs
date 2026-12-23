@@ -72,9 +72,9 @@ fn every_user_action_is_refused_while_held() {
     for mode in [TransferMode::Transfer, TransferMode::Switch] {
         moving(block_on(b.transfer(P, W, ModelCli::Codex, mode, None)).map(drop));
     }
-    // A drive's relaunch, and a launch queued before the hold was asked about.
+    // A launch queued before the hold was asked about.
     let se = b.sessions_for_test().unwrap();
-    moving(se.launch_agent(b.state(), P, W, true, false));
+    moving(se.launch(b.state(), P, W, true, false));
     block_on(b.recovery_resume_now()).unwrap();
     block_on(b.recovery_focus(P, W)).unwrap();
     assert!(!block_on(b.recovery_start_fresh(P, W)).unwrap());

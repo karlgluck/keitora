@@ -1,9 +1,9 @@
 //! The app's `status.db`: the home's own status file, whose lease the installed Keitora's
 //! own build holds (the file is recreated when it is unusable and no live writer holds it).
-//! It reports each project's presence, the health findings and, from the turn engine's
+//! It reports each project's presence, the health findings and, from the lane views'
 //! pass, a session row for every lane and configured worktree, so the `keitora` CLI sees a
 //! live app that serves its requests: `keitora status` names the app, a request or dispatch
-//! that times out gets the real reason, and the CLI's gate, `task watch`, `drives` and
+//! that times out gets the real reason, and the CLI's gate, `task watch` and
 //! `wait` read the app's session views while they are fresh (the hook rows otherwise).
 //! Another build only reads the file, to tell whether an app holds it
 //! ([`keitora_tasks::no_live_writer`]).
@@ -17,9 +17,9 @@ use keitora_core::status::publisher::{LeaseState, StatusPublisher};
 use keitora_core::status::HerdrLink;
 use keitora_tasks::{AppProject, StatusSession};
 
-use crate::flows::turns::{Published, TurnEngine};
+use crate::flows::lane_views::{LaneViews, Published};
 
-use keitora_core::status::pending::pending_in;
+use keitora_core::status::pending::dispatch_pending_in;
 
 use crate::real::{State, StatusTarget};
 
@@ -33,7 +33,7 @@ pub(crate) struct StatusLink {
     started_at: i64,
 }
 
-/// How old a turn engine's last answered `agent list`, and so the published snapshot, may be
+/// How old the lane views' last answered `agent list`, and so the published snapshot, may be
 /// before the views read as stale (four poll passes): a pass that returned early, panicked or
 /// is stuck never answers again, and the publisher's heartbeat then writes the link `down`.
 const STALE_READ_MS: i64 = 10_000;
@@ -83,7 +83,7 @@ pub(crate) fn lane_row(
 impl StatusLink {
     /// Take the lease of `target`'s file when free (the heartbeat thread starts with it),
     /// recreating it when it is unusable and no live writer holds it. The herdr link reads
-    /// `unavailable` until the turn engine's first read.
+    /// `unavailable` until the lane views' first read.
     pub(crate) fn start(target: StatusTarget) -> StatusLink {
         let StatusTarget { db, version } = target;
         let publisher = StatusPublisher::start(db.clone(), &version);
@@ -120,9 +120,9 @@ impl StatusLink {
     /// it. A project whose DB can't be read is still published, with nothing pending. On
     /// real projects a project is open only with a lane (its requests are served there).
     ///
-    /// With a turn `engine` (the installed Keitora's real projects), the session views of its
+    /// With lane views (the installed Keitora's real projects), the session views of their
     /// pass go in too ([`StatusLink::publish_views`]).
-    pub(crate) fn pass(&self, state: &State, now_ms: i64, engine: Option<&TurnEngine>) {
+    pub(crate) fn pass(&self, state: &State, now_ms: i64, engine: Option<&LaneViews>) {
         let mut book = lock(&self.book);
         // Standing by (another Keitora holds the file) or closed: nothing to read
         // for rows that couldn't be written; the book forgets what it wrote. The views'
@@ -141,7 +141,6 @@ impl StatusLink {
             .map(|(key, pc)| {
                 // A project's requests are served in its lanes.
                 let open = home.has_lane(key);
-                let (drive, dispatch) = pending_in(&state.stores, &pc.tasks.db_path);
                 AppProject {
                     project: pc.project.name.clone(),
                     registry_key: key.clone(),
@@ -153,8 +152,8 @@ impl StatusLink {
                     watcher_last_event_at: Some(now_ms),
                     last_pass_at: Some(now_ms),
                     last_pass_trigger: Some(TRIGGER.into()),
-                    pending_count: drive.count().saturating_add(dispatch),
-                    oldest_pending_at: drive.oldest_ms(),
+                    pending_count: dispatch_pending_in(&state.stores, &pc.tasks.db_path),
+                    oldest_pending_at: None,
                     restarts: 0,
                     last_error: String::new(),
                     last_error_at: None,
@@ -176,7 +175,7 @@ impl StatusLink {
     fn publish_views(
         &self,
         configs: &[(String, keitora_tasks::ProjectConfig)],
-        engine: &TurnEngine,
+        engine: &LaneViews,
         now_ms: i64,
     ) {
         let published = engine.published();
@@ -218,7 +217,7 @@ impl StatusLink {
 
     /// The herdr link this link last published, while it holds the lease (`None` otherwise:
     /// another writer's file says nothing of this app). It stays `unavailable` before the
-    /// turn engine's first read.
+    /// lane views' first read.
     pub(crate) fn link_facts(&self) -> Option<LinkFacts> {
         if self.publisher.lease() != LeaseState::Owned {
             return None;
@@ -383,29 +382,7 @@ mod tests {
     }
 
     #[test]
-    fn a_filed_request_counts_as_pending_until_served() {
-        let (th, state) = fixture();
-        let (key, pc) = proj(&state);
-        // The standard world's `proj` drives its `alpha`, as the flows' tests file one.
-        th.bind_drive(&key, "proj", "alpha", 0).unwrap();
-        th.file_request(
-            &key,
-            "read",
-            "alpha",
-            "proj",
-            &serde_json::json!({ "lines": 50 }),
-        )
-        .unwrap();
-        let link = link(&th);
-        link.pass(&state, keitora_tasks::now_ms(), None);
-        let reader = StatusReader::open(&db(&th)).unwrap().unwrap();
-        let row = reader.app_project(&pc.project.name).unwrap().unwrap();
-        assert_eq!(row.pending_count, 1);
-        assert!(row.oldest_pending_at.is_some());
-    }
-
-    #[test]
-    fn a_filed_dispatch_counts_as_pending_too() {
+    fn a_filed_dispatch_counts_as_pending() {
         let (th, state) = fixture();
         let (key, pc) = proj(&state);
         th.file_dispatch_request(&key, 1, "alpha", "proj").unwrap();

@@ -40,8 +40,6 @@ use keitora_core::projects::{self, registry, SessionSource};
 use keitora_core::recovery::machine::{Phase, RecoveryParams};
 use keitora_core::run::DataLayout;
 use keitora_core::session::SessionKey;
-use keitora_core::status::transcripts::{AgentTranscripts, TranscriptDirs};
-use keitora_core::status::turns::TranscriptSource;
 use keitora_core::transfer::registry::TransferRegistry;
 use keitora_core::transfer::{CodexLauncher, PaneControl};
 use keitora_core::EmitSink;
@@ -55,7 +53,6 @@ use serde::de::DeserializeOwned;
 use serde::Serialize;
 
 use crate::diff;
-use crate::flows::drive::{self as flow_drive, NoPaneReader, PaneReader};
 use crate::flows::guard::{
     FlowGuard, LiveFlows, LIVE_CHILD_VARS, LIVE_SYSTEM_VARS, NPM_PREFIX_VARS,
 };
@@ -65,7 +62,7 @@ use crate::hooks::HookParts;
 use crate::opener::Opener;
 use crate::registry_view::RegistryView;
 use crate::server::herdr::lookup;
-use crate::sessions::pane_io::{SessionPanes, SessionReader};
+use crate::sessions::pane_io::SessionPanes;
 use crate::sessions::recovery::{GpuiExecutor, Recovery, WorkerLink};
 use crate::sessions::{HostParts, LiveLane, SessionPaths, SessionTuning, Sessions};
 use crate::settings::{Discover, Discovery, SettingsParts, Tools};
@@ -93,9 +90,6 @@ pub struct Home {
     /// This app's own writer instance in `live_status_db`, once its status link holds a
     /// lease there: a lease of its own is no other app ([`Home::live_requests_open`]).
     status_owner: Arc<Mutex<Option<String>>>,
-    /// On the real-projects home, the user's Claude projects folder its turn engine reads
-    /// replies from ([`Home::transcript_dirs`]).
-    transcript_claude_projects: Option<PathBuf>,
     /// What the Run settings say about the machine this home runs on.
     host: HostEnv,
     /// The frozen paths under the run's data folder.
@@ -188,19 +182,6 @@ pub struct ServerLanes {
     pub login_tools: Option<keitora_core::run::ToolEnv>,
 }
 
-/// What a pane runs in its foreground besides its shell ([`State::pane_foreground`]).
-#[derive(Clone, Debug, PartialEq, Eq)]
-pub(crate) enum Foreground {
-    /// Nothing: a bare shell.
-    Bare,
-    /// The worktree's agent CLI.
-    Agent,
-    /// Another program (its image).
-    Other(String),
-    /// The pane's processes couldn't be told apart.
-    Unknown,
-}
-
 /// Where a home's app publishes its status, the home's own `status.db` (recreated when it is
 /// unusable and no live writer holds it): built only by [`Home::status_target`].
 pub(crate) struct StatusTarget {
@@ -286,8 +267,7 @@ impl Home {
     /// tests give their own folders.
     ///
     /// Claude's transcripts are observed in the Claude projects folder `dirs` name
-    /// ([`live_claude_projects`]); the turn engine reads replies from the same folder
-    /// ([`Home::transcript_dirs`]).
+    /// ([`live_claude_projects`]).
     pub(crate) fn on_dirs(
         registry: PathBuf,
         dirs: LiveDirs,
@@ -308,7 +288,6 @@ impl Home {
         let panes = real_pane_vars(&user, &dirs, &roots);
         let herdr_pin = user.pty.herdr_bin.clone();
         let data = DataLayout::new(data_dir);
-        let transcript_claude_projects = live_claude_projects(&dirs);
         let claude_projects = live_claude_projects(&dirs);
         let agy_brain = live_agy_brain(&dirs);
         Ok(Home {
@@ -348,7 +327,6 @@ impl Home {
             }),
             live_status_db: dirs.status_db,
             status_owner: Default::default(),
-            transcript_claude_projects,
             host,
             data,
         })
@@ -422,24 +400,6 @@ impl Home {
         self.tools.codex_home_with(lookup(app_env, "CODEX_HOME"))
     }
 
-    /// Where the turn engine reads agent transcripts on this real-projects home: the user's
-    /// Claude projects folder, Codex's home ([`Home::codex_home_in`], as
-    /// [`Home::live_flows`] resolves it) and Antigravity's conversations. Read-only: the
-    /// user's own agents write them. `None` on every other home.
-    pub(crate) fn transcript_dirs(&self, app_env: &[(String, OsString)]) -> Option<TranscriptDirs> {
-        if !self.real_projects() {
-            return None;
-        }
-        Some(TranscriptDirs {
-            claude_projects: self.transcript_claude_projects.clone(),
-            codex_home: self.codex_home_in(app_env),
-            agy_conversations: self
-                .tools
-                .user_home()
-                .map(|h| keitora_core::run::tools::agy_state_dir(&h).join("conversations")),
-        })
-    }
-
     /// Whether the `keitora` CLI on PATH is this build's own, so a task DB it migrates locks
     /// no other CLI out. On Windows: this build owns the managed CLI copy. Elsewhere: this
     /// build ships a CLI, and the `keitora` the user's PATH finds is that very file (the
@@ -455,15 +415,7 @@ impl Home {
         cli_is_shipped(on_path.as_deref(), &shipped)
     }
 
-    /// Where a real-projects run records the drive requests it claimed (beside its shells'
-    /// server, in its data folder); `None` without sessions.
-    pub(crate) fn drive_claims_file(&self) -> Option<PathBuf> {
-        self.sessions
-            .as_ref()
-            .map(|_| self.data.drive_claims.clone())
-    }
-
-    /// Whether drive and dispatch requests may be served on this real-projects home now: no
+    /// Whether dispatch requests may be served on this real-projects home now: no
     /// other Keitora app holds the `status.db` (that app serves them then). Read again before
     /// each row is claimed or begun.
     pub(crate) fn live_requests_open(&self) -> bool {
@@ -609,25 +561,6 @@ pub(crate) fn live_claude_projects(dirs: &LiveDirs) -> Option<PathBuf> {
 pub(crate) fn live_agy_brain(dirs: &LiveDirs) -> Option<PathBuf> {
     let home = dirs.user_home.as_deref()?;
     Some(keitora_core::run::tools::agy_state_dir(home).join("brain"))
-}
-
-/// Where the turn engine on `home` reads a hook-less turn's reply: the agents' own
-/// transcripts ([`AgentTranscripts`]) on a real-projects home, resolving a lane's worktree
-/// through `state`'s registry (weakly: once the backend is gone, a lookup misses). `None`
-/// on every other home, whose engine keeps its default,
-/// [`NoTranscript`](keitora_core::status::turns::NoTranscript)
-/// (`TurnEngine::new`).
-pub(crate) fn transcript_source(
-    home: &Home,
-    state: &Arc<State>,
-    app_env: &[(String, OsString)],
-) -> Option<Arc<dyn TranscriptSource>> {
-    let dirs = home.transcript_dirs(app_env)?;
-    let weak = Arc::downgrade(state);
-    Some(Arc::new(AgentTranscripts::new(
-        dirs,
-        Box::new(move |key| weak.upgrade()?.worktree_dir(&key.project, &key.worktree)),
-    )))
 }
 
 /// Who launches agents on `home`'s live lanes: the user's own CLI
@@ -823,51 +756,19 @@ pub(crate) struct State {
     pub(crate) panes: Arc<dyn PaneControl>,
     /// How a transfer runs Codex.
     pub(crate) launcher: Arc<dyn CodexLauncher>,
-    /// How a served drive `read` reads a pane.
-    pub(crate) reader: Arc<dyn PaneReader>,
     /// The lanes a dispatch just typed into, held until their agent's turn is seen.
     pub(crate) dispatch_holds: crate::tasks::SendHolds,
     /// The lanes whose front card's last send failed, so the lane pump waits for the
     /// session to report again before it tries that card again.
     pub(crate) send_misses: crate::tasks::SendMisses,
-    /// Held from reading a lane's send gate to marking its hold, by a dispatch and by a
-    /// drive send alike, so the two never type into one turn.
+    /// Held from reading a lane's send gate to marking its hold, so two dispatches never
+    /// type into one turn.
     pub(crate) send_gate: Mutex<()>,
-    /// The drive requests' relaunch slots, wakes and runner.
-    pub(crate) drive_rt: crate::flows::drive_serve::DriveRuntime,
-    /// A drive request serve is in flight (one at a time).
-    serving: AtomicBool,
-    /// The projects whose drive requests wait for the next serve: a tick that finds a
-    /// serve in flight leaves its projects here, and the next serve takes them.
-    serve_pending: Mutex<std::collections::BTreeSet<String>>,
-    /// When each project's drive requests were last served (unix ms), by resolved name:
-    /// the health checks' last pass.
-    passes: Mutex<std::collections::HashMap<String, i64>>,
     /// The backend still runs: cleared when it is dropped, so the threads it started
     /// do no more work.
     live: AtomicBool,
-    /// The worker the drive request serves run on, and its thread (started on the first
-    /// serve); the backend's drop waits for a serve on it, so none outlives the backend
-    /// (nor the home under it).
-    serve_worker: std::sync::OnceLock<(Worker, std::thread::ThreadId)>,
     /// This state, weakly, for the threads it starts.
     me: Weak<State>,
-    /// Run in place of a drive request serve (tests).
-    #[cfg(test)]
-    serve_hook: Mutex<Option<ServeHook>>,
-}
-
-/// What a test runs in place of a drive request serve, with the serve's projects.
-#[cfg(test)]
-type ServeHook = Arc<dyn Fn(&[String]) + Send + Sync>;
-
-/// Clears its flag when dropped.
-struct ClearOnDrop<'a>(&'a AtomicBool);
-
-impl Drop for ClearOnDrop<'_> {
-    fn drop(&mut self) {
-        self.0.store(false, Ordering::SeqCst);
-    }
 }
 
 impl State {
@@ -915,13 +816,6 @@ impl State {
                 }),
                 (None, None) => Arc::new(NoPanes),
             };
-            let reader: Arc<dyn PaneReader> = match (parts.reader, &sessions) {
-                (Some(r), _) => r,
-                (None, Some(se)) => Arc::new(SessionReader {
-                    sessions: Arc::clone(se),
-                }),
-                (None, None) => Arc::new(NoPaneReader),
-            };
             State {
                 activity: ActivityEngine::new(ubt, Arc::clone(&stores)),
                 stores,
@@ -939,19 +833,11 @@ impl State {
                 handoffs: Mutex::default(),
                 panes,
                 launcher: parts.launcher,
-                reader,
                 dispatch_holds: Default::default(),
                 send_misses: Default::default(),
                 send_gate: Mutex::new(()),
-                drive_rt: Default::default(),
-                serving: AtomicBool::new(false),
-                serve_pending: Mutex::default(),
-                passes: Mutex::default(),
                 live: AtomicBool::new(true),
-                serve_worker: std::sync::OnceLock::new(),
                 me: me.clone(),
-                #[cfg(test)]
-                serve_hook: Mutex::default(),
             }
         });
         // The hook holds the state weakly: the engine lives inside the state, so a strong
@@ -1108,18 +994,6 @@ impl State {
         Ok(live)
     }
 
-    /// What a launch of `wt` of the project registered as `key` runs, from one registry
-    /// read: the CLI the registry says it runs (Claude when the project's config doesn't
-    /// read), and the conversation id it persisted for that CLI (Codex's thread, Claude's
-    /// session, Antigravity's conversation).
-    pub(crate) fn agent_target(
-        &self,
-        key: &str,
-        wt: &str,
-    ) -> (keitora_tasks::CliKind, Option<String>) {
-        agent_target_of(self.config_by_key(key).as_ref(), wt)
-    }
-
     /// Where the home finds each provider's CLI when nothing is configured.
     pub(crate) fn discover(&self) -> Discover {
         self.home.tools.discover()
@@ -1145,14 +1019,6 @@ impl State {
     pub(crate) fn project_by_name(&self, resolved: &str) -> Option<(String, Vec<String>)> {
         let (key, config) = self.project_config_by_name(resolved).ok()?;
         Some((key, config.worktrees()))
-    }
-
-    /// The directory of worktree `wt` in the one registered project resolved as `resolved`
-    /// (as [`State::project_by_name`] resolves it); `None` when no project, or more than
-    /// one, carries that name. It reads the registry only.
-    pub(crate) fn worktree_dir(&self, resolved: &str, wt: &str) -> Option<PathBuf> {
-        let (_, config) = self.project_config_by_name(resolved).ok()?;
-        Some(config.worktree_path(wt))
     }
 
     /// The registry key and config of the one registered project resolved as `resolved`:
@@ -1211,60 +1077,6 @@ impl State {
         })
     }
 
-    /// What the app's own pane for `wt` of the project registered as `key` runs in its
-    /// foreground besides its shell, from one read of its processes: nothing, the
-    /// worktree's agent CLI, another program, or (no answer, no shell pid, a program with no
-    /// image) unknown. A lane launched through a shim runs its agent under a script host,
-    /// which counts as the agent (on Unix any program does: a script's host and a versioned
-    /// file can have any name).
-    pub(crate) fn pane_foreground(&self, key: &str, wt: &str) -> Foreground {
-        const SCRIPT_HOSTS: [&str; 4] = ["node", "bun", "deno", "python"];
-        let (Some(se), Some(cli)) = (&self.sessions, self.cli_of(key, wt)) else {
-            return Foreground::Unknown;
-        };
-        let Some(b) = se.map().get(key, wt) else {
-            return Foreground::Unknown;
-        };
-        let io = se.io();
-        let Ok(procs) = io.processes(&b.pane()) else {
-            return Foreground::Unknown;
-        };
-        let Some(shell) = procs.shell_pid else {
-            return Foreground::Unknown;
-        };
-        let unix = se.flavor() == crate::server::agent::Flavor::Unix;
-        let images: Vec<Option<String>> =
-            crate::sessions::pane_io::candidate_pids(se.flavor(), &*io, &procs)
-                .into_iter()
-                .map(|pid| io.image_of(pid).map(|i| i.image))
-                .collect();
-        if images.is_empty() {
-            // On Unix the shell's own pid may be the agent: an image that can't be read
-            // leaves that open.
-            let unread = || io.image_of(shell).is_none_or(|i| i.image.is_empty());
-            return match unix && unread() {
-                true => Foreground::Unknown,
-                false => Foreground::Bare,
-            };
-        }
-        let binary = cli.spec().binary;
-        let agent = |image: &str| {
-            crate::sessions::pane_io::image_is_binary(image, binary)
-                || (b.via_shim && unix)
-                || (b.via_shim
-                    && SCRIPT_HOSTS
-                        .iter()
-                        .any(|h| crate::sessions::pane_io::image_is_binary(image, h)))
-        };
-        if images.iter().flatten().any(|i| agent(i)) {
-            return Foreground::Agent;
-        }
-        match images.into_iter().collect::<Option<Vec<_>>>() {
-            Some(known) => Foreground::Other(known.into_iter().next().unwrap_or_default()),
-            None => Foreground::Unknown,
-        }
-    }
-
     /// Refuses while the sessions are held ([`crate::sessions::hold`]).
     pub(crate) fn refuse_held(&self) -> Result<(), BackendError> {
         self.sessions.as_ref().map_or(Ok(()), |se| se.refuse_held())
@@ -1301,117 +1113,14 @@ impl State {
         })
     }
 
-    /// Serve the pending drive requests of the projects resolved as `names`, and of any
-    /// project an earlier call left waiting, on the serve worker, one serve at a time. A
-    /// call that finds a serve in flight leaves its projects waiting for the next call (a
-    /// tick that moved nothing still serves them). On real projects while no other Keitora
-    /// app holds the user's `status.db`.
-    pub(crate) fn serve_requests(&self, names: Vec<String>) {
-        self.serve_requests_if(names, self.home().live_requests_open());
-    }
-
-    /// [`State::serve_requests`] with whether no other Keitora app holds the `status.db`
-    /// already read (`open`).
-    pub(crate) fn serve_requests_if(&self, names: Vec<String>, open: bool) {
-        if !self.is_live() || !open {
-            return;
-        }
-        let mut pending = lock(&self.serve_pending);
-        pending.extend(names);
-        if pending.is_empty() || self.serving.swap(true, Ordering::SeqCst) {
-            return;
-        }
-        let names: Vec<String> = std::mem::take(&mut *pending).into_iter().collect();
-        drop(pending);
-        let me = self.me.clone();
-        let batch = names.clone();
-        let queued = self.serve_worker().0.queue(Box::new(move || {
-            let Some(state) = me.upgrade() else {
-                return;
-            };
-            // Cleared however the serve ends, a panic included.
-            let _serving = ClearOnDrop(&state.serving);
-            // Queued before the backend stopped, run after: nothing to serve, so the
-            // backend's drop, which waits for this worker, isn't held up by it.
-            if !state.is_live() {
-                return;
-            }
-            // A panic ends this serve, never the worker: the next call serves again.
-            let served = catch_unwind(AssertUnwindSafe(|| state.serve_batch(&batch)));
-            if served.is_err() {
-                eprintln!("keitora-app: serving the drive requests hit a bug");
-                return;
-            }
-            let now = keitora_tasks::now_ms();
-            let mut passes = lock(&state.passes);
-            for name in &batch {
-                passes.insert(name.clone(), now);
-            }
-        }));
-        if !queued {
-            eprintln!("keitora-app: couldn't serve the drive requests: the serve worker stopped");
-            lock(&self.serve_pending).extend(names);
-            self.serving.store(false, Ordering::SeqCst);
-        }
-    }
-
-    /// Serve the drive requests of `batch`, on the serve worker. The serve never waits on
-    /// another worker (a relaunch is handed to the session worker, a swap's waiter runs on
-    /// its own thread), so [`State::stop`] waiting for it can't deadlock.
-    fn serve_batch(&self, batch: &[String]) {
-        #[cfg(test)]
-        if let Some(hook) = lock(&self.serve_hook).clone() {
-            return hook(batch);
-        }
-        flow_drive::serve(self, batch);
-    }
-
-    /// The worker the drive request serves run on, and its thread, started on first use.
-    fn serve_worker(&self) -> &(Worker, std::thread::ThreadId) {
-        self.serve_worker.get_or_init(|| {
-            let (worker, thread) = Worker::spawn("keitora-real-drive-serve");
-            let id = thread.thread().id();
-            (worker, id)
-        })
-    }
-    /// When `project`'s drive requests were last served (unix ms); `None` before the first
-    /// serve.
-    pub(crate) fn last_pass(&self, project: &str) -> Option<i64> {
-        lock(&self.passes).get(project).copied()
-    }
-
-    /// Stop the threads this backend started from doing more work, and wait for a drive
-    /// request serve in flight to end (one still queued then serves nothing).
+    /// Stop the threads this backend started from doing more work.
     fn stop(&self) {
         self.live.store(false, Ordering::SeqCst);
-        self.wait_for_serves();
-    }
-
-    /// Wait for the serves queued on the serve worker so far (none on the worker's own
-    /// thread, where waiting would deadlock).
-    pub(crate) fn wait_for_serves(&self) {
-        let Some((worker, thread)) = self.serve_worker.get() else {
-            return;
-        };
-        if *thread == std::thread::current().id() {
-            return;
-        }
-        let (done, ended) = mpsc::channel::<()>();
-        if worker.queue(Box::new(move || drop(done))) {
-            // Disconnects once the marker ran (or was dropped unrun).
-            let _ = ended.recv();
-        }
     }
 
     /// Whether the backend still runs.
     pub(crate) fn is_live(&self) -> bool {
         self.live.load(Ordering::SeqCst)
-    }
-
-    /// Whether a drive request serve is in flight.
-    #[cfg(test)]
-    pub(crate) fn serving(&self) -> bool {
-        self.serving.load(Ordering::SeqCst)
     }
 
     /// What the session rows are read through: the host's sessions laid over the hook

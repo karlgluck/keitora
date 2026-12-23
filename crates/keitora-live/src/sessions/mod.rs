@@ -299,7 +299,7 @@ impl LaneHold {
         }
     }
 
-    /// Whether a resume holds the lane (not a user, drive or brought-over launch).
+    /// Whether a resume holds the lane (not a user or brought-over launch).
     fn resume(&self) -> bool {
         matches!(self.claim.holder(), Holder::Resume { .. })
     }
@@ -320,7 +320,7 @@ impl From<BackendError> for LaunchFail {
 }
 
 impl LaunchFail {
-    /// What a user or drive launch of `wt` answers.
+    /// What a user launch of `wt` answers.
     fn into_error(self, wt: &str) -> BackendError {
         match self {
             LaunchFail::Error(e) => e,
@@ -335,7 +335,7 @@ impl LaunchFail {
     }
 }
 
-/// The refusal of a user or drive launch of `wt` whose claim was `lost`.
+/// The refusal of a user launch of `wt` whose claim was `lost`.
 fn lost_refusal(wt: &str, lost: Lost) -> BackendError {
     match lost {
         Lost::Pending(Holder::Resume { .. }) => {
@@ -620,12 +620,6 @@ impl Sessions {
     }
 
     /// The generation a resume must carry to run.
-    /// The server this host runs, named by its home: what a delivery's baseline is stamped
-    /// with, and what the turn engine judges against.
-    pub(crate) fn server_id(&self) -> String {
-        self.paths().herdr_home.to_string_lossy().into_owned()
-    }
-
     pub(crate) fn generation(&self) -> Generation {
         Generation(self.generation.load(Ordering::SeqCst))
     }
@@ -1019,7 +1013,7 @@ impl Sessions {
             return report(self.resume_moved(s, t, wt, saved, hold), false);
         }
         let how = LaunchHow::Usual;
-        match self.launch_target(s, t, wt, false, fresh, false, how, Some(hold)) {
+        match self.launch_target(s, t, wt, false, fresh, how, Some(hold)) {
             // A launch that fell back to a weaker decision came up: a missing
             // transcript is not evidence of load, so the cap stays.
             Ok(l) => report(l.outcome.into(), false),
@@ -1363,31 +1357,6 @@ impl Sessions {
         restart: bool,
         fresh: bool,
     ) -> Result<u64, BackendError> {
-        self.launch_as(s, resolved, wt, restart, fresh, false)
-    }
-
-    /// [`Sessions::launch`] that must start the lane's agent (a drive's reset or wake): it
-    /// asks the launcher, whose refusal opens nothing, rather than opening a plain shell.
-    pub(crate) fn launch_agent(
-        &self,
-        s: &State,
-        resolved: &str,
-        wt: &str,
-        restart: bool,
-        fresh: bool,
-    ) -> Result<u64, BackendError> {
-        self.launch_as(s, resolved, wt, restart, fresh, true)
-    }
-
-    fn launch_as(
-        &self,
-        s: &State,
-        resolved: &str,
-        wt: &str,
-        restart: bool,
-        fresh: bool,
-        require_agent: bool,
-    ) -> Result<u64, BackendError> {
         self.refuse_held()?;
         let t = self.target(s, resolved, wt)?;
         if !restart && s.holds.held(&session_key(&t, wt)) {
@@ -1395,7 +1364,7 @@ impl Sessions {
             return Err(BackendError::Unavailable(held_text(wt)));
         }
         let how = LaunchHow::Usual;
-        let launched = self.launch_target(s, &t, wt, restart, fresh, require_agent, how, None);
+        let launched = self.launch_target(s, &t, wt, restart, fresh, how, None);
         if launched.is_err() {
             self.map.settled(&t.key, wt);
         }
@@ -1420,7 +1389,6 @@ impl Sessions {
         wt: &str,
         restart: bool,
         fresh: bool,
-        require_agent: bool,
         how: LaunchHow,
         hold: Option<LaneHold>,
     ) -> Result<LaunchResult, LaunchFail> {
@@ -1443,7 +1411,7 @@ impl Sessions {
                 (hold, read.flag)
             }
         };
-        let plan = (restart, fresh, require_agent, how);
+        let plan = (restart, fresh, how);
         let launched = self
             .launch_held(s, t, wt, plan, flag, &mut hold)
             .map_err(|f| self.stop_or(Some(&hold), f));
@@ -1479,14 +1447,14 @@ impl Sessions {
     }
 
     /// The body of [`Sessions::launch_target`] once it holds the lane and read its `flag`:
-    /// the agent chosen as `(restart, fresh, require_agent, how)` say, then the launch's
+    /// the agent chosen as `(restart, fresh, how)` say, then the launch's
     /// steps. Gives the launch and, for a plain shell no agent starts in, why.
     fn launch_held(
         &self,
         s: &State,
         t: &Target,
         wt: &str,
-        (restart, fresh, require_agent, how): (bool, bool, bool, LaunchHow),
+        (restart, fresh, how): (bool, bool, LaunchHow),
         flag: Flag,
         hold: &mut LaneHold,
     ) -> Result<(LaunchResult, Option<String>), LaunchFail> {
@@ -1501,12 +1469,12 @@ impl Sessions {
         let wants_agent = match how {
             LaunchHow::Shell => false,
             LaunchHow::Exact { .. } => true,
-            LaunchHow::Usual => self.live_agent_launch(restart || require_agent),
+            LaunchHow::Usual => self.live_agent_launch(restart),
         };
         // A shell no agent starts in: the worktree opens plain, its conversation untouched.
         let plain = wants_agent.then(|| self.host.no_agent_shell()).flatten();
         let agent = match &plain {
-            Some(why) if require_agent || exact => {
+            Some(why) if exact => {
                 return Err(BackendError::Unavailable(why.clone()).into());
             }
             None if wants_agent => Some(match how {
@@ -1824,8 +1792,8 @@ impl Sessions {
         }
     }
 
-    /// The launch's steps once it holds the lane (`hold`): its first flag write (a user,
-    /// drive or brought-over launch's, checked against the lane's intent epoch; a resume
+    /// The launch's steps once it holds the lane (`hold`): its first flag write (a user
+    /// or brought-over launch's, checked against the lane's intent epoch; a resume
     /// has none to make), each pane, its agent, the bind and the watch, then the commit
     /// through the checked write, which also settles the claim. Between steps the hold is
     /// checked ([`LaneHold::stale`]): before each create, before the old pane is closed, on
@@ -2123,7 +2091,7 @@ impl Sessions {
     /// neither recovery nor the next start brings it back; a restart still resumes its
     /// conversation. A binding that changed since it was looked at (a new generation) or a
     /// server that changed (a new epoch) is not a quit, and a list that can't be read
-    /// changes nothing. It runs on the session worker, as user and drive launches do, so
+    /// changes nothing. It runs on the session worker, as user launches do, so
     /// only resumes (each on a thread of its own) run beside it: it skips every lane still
     /// pending, and its flag write bumps the lane's intent epoch, so a resume that claims
     /// the lane once it is unbound goes stale or reads it not live.

@@ -11,26 +11,24 @@
 //! list.
 //!
 //! What it checks, by home:
-//! - Everywhere: the status file's lease, a stalled drive request pipeline, session rows of
-//!   unconfigured worktrees, and per worktree its hook files, Codex's project trust,
+//! - Everywhere: the status file's lease, session rows of unconfigured worktrees,
+//!   and per worktree its hook files, Codex's project trust,
 //!   Antigravity's hook entry, its folder name, and the last live launch's refused start
 //!   (live lanes only: a home launch records nothing).
 //! - In a build that owns the managed CLI copy (the installed Keitora's identity,
 //!   [`crate::managed_cli`]): the `keitora` on PATH.
-//! - Where the poll steps a drive turn tracker (the installed Keitora's, on real projects,
-//!   while it holds the user's `status.db`): its last pass, as the [`Feeds`] hand it over.
-//!   Each hosted lane's view of its agent against the hook row (hooks silent while herdr
-//!   sees the agent, herdr's status unknown), each driven lane's recent turns (turns
-//!   finishing with no Stop hook, their replies looked up in the agent's transcript, and a
-//!   send that showed no activity), and the herdr link the status file publishes
+//! - Where the poll derives lane views (the installed Keitora's, on real projects, while
+//!   it holds the user's `status.db`): its last pass, as the [`Feeds`] hand it over. Each
+//!   hosted lane's view of its agent against the hook row (hooks silent while herdr sees
+//!   the agent, herdr's status unknown), and the herdr link the status file publishes
 //!   ([`link_input`]). A standby, a home and the app have none of these, so
 //!   those checks stay silent there.
 //! - Nowhere: the watcher checks. The app polls and has no watcher supervisor, so their
 //!   inputs stay empty.
 //!
 //! Repairs: the hook files of the shown project's worktrees, through the hook writer's own
-//! fill (the same files, the same binaries), a drive request pass, and the managed CLI copy
-//! when this build owns it; every other repair is refused, and the finding says so.
+//! fill (the same files, the same binaries), and the managed CLI copy when this build owns
+//! it; every other repair is refused, and the finding says so.
 
 use std::collections::{HashMap, HashSet};
 use std::path::{Path, PathBuf};
@@ -40,7 +38,7 @@ use std::time::{Duration, Instant};
 use keitora_core::health::reconcile::Reconciler;
 use keitora_core::health::{
     evaluate, Finding, FindingSink, FindingsOutlet, HealthInputs, KeyHealth, LinkFacts,
-    PendingFacts, ProjectInputs, ProjectPipeline, Remedy, TurnHealth, WorktreeInputs,
+    ProjectInputs, ProjectPipeline, Remedy, WorktreeInputs,
 };
 use keitora_core::hooks::cli_install::Refresh;
 use keitora_core::hooks::facts::{
@@ -49,13 +47,12 @@ use keitora_core::hooks::facts::{
 use keitora_core::locks::lock;
 use keitora_core::session::SessionKey;
 use keitora_core::status::model::read_rows;
-use keitora_core::status::pending::{pending_in, DrivePending};
 use keitora_core::status::HerdrLink;
 use keitora_surfaces::Event;
 use keitora_surfaces::HealthFinding;
 use keitora_tasks::{CliKind, Config, ProjectConfig, UserConfig};
 
-use crate::flows::turns::TurnEngine;
+use crate::flows::lane_views::LaneViews;
 use crate::hooks::LivePaths;
 use crate::managed_cli::{CliParts, CliProbe};
 use crate::real::State;
@@ -115,16 +112,16 @@ pub(crate) type Launches<'a> = &'a dyn Fn(&SessionKey) -> Option<LaunchRecord>;
 pub(crate) struct Feeds<'a> {
     /// Each live lane's last agent launch.
     pub launches: Launches<'a>,
-    /// The poll's turn tracker, stepped earlier in the same tick; `None` where the home has
+    /// The poll's lane views, derived earlier in the same tick; `None` where the home has
     /// none (a home, the app).
-    pub turns: Option<&'a TurnEngine>,
+    pub views: Option<&'a LaneViews>,
     /// The herdr link the status file last published (the previous tick's pass), while it
     /// holds the lease.
     pub link: Option<crate::status::LinkFacts>,
 }
 
 /// The herdr link as the checks read it: `up` or `down`, as the status file sets it from
-/// the turn tracker's reads. Its `unavailable` (a home's file, or the installed
+/// the lane views' reads. Its `unavailable` (a home's file, or the installed
 /// Keitora's before the first read) reports no link, so it says nothing.
 pub(crate) fn link_input(l: crate::status::LinkFacts) -> Option<LinkFacts> {
     (l.link != HerdrLink::Unavailable).then_some(LinkFacts {
@@ -151,7 +148,6 @@ pub(crate) fn decide(
                 false => Err(crate::hooks::FILL_NOT_SHOWN),
             }
         }
-        Remedy::RequestPass { .. } => Ok(()),
         Remedy::RefreshCli => match owns_cli {
             true => Ok(()),
             false => Err(NOT_REPAIRED_CLI),
@@ -308,7 +304,6 @@ impl HealthMonitor {
                     c.due = now + self.parts.facts_after_repair;
                 }
             }
-            Remedy::RequestPass { project } => state.serve_requests(vec![project.clone()]),
             // Let through only when this build owns the managed copy.
             Remedy::RefreshCli => {
                 let Some(cli) = self.cli.as_mut() else {
@@ -343,11 +338,10 @@ impl HealthMonitor {
     }
 
     /// Everything the checks read that this backend knows. A worktree's facts are read
-    /// again when due or after a new launch; its last launch is set on them every time. With a turn tracker, a hosted lane's view and key facts come
-    /// from its last pass, its view stale as the status file publishes it
-    /// ([`crate::status::lane_row`]), and a driven lane's turns from its memory; without
-    /// one, none. Hook rows and driven worktrees are read from each project's DB, and the
-    /// herdr link is the status file's ([`link_input`]).
+    /// again when due or after a new launch; its last launch is set on them every time. With lane views, a hosted lane's view and key facts come
+    /// from their last pass, its view stale as the status file publishes it
+    /// ([`crate::status::lane_row`]); without them, none. Hook rows are read from each
+    /// project's DB, and the herdr link is the status file's ([`link_input`]).
     fn gather(
         &mut self,
         state: &State,
@@ -358,21 +352,18 @@ impl HealthMonitor {
     ) -> HealthInputs {
         let Feeds {
             launches,
-            turns,
+            views,
             link,
         } = feeds;
         let paths = self.facts_paths(state, now_ms);
         let live = self.live_paths(now);
-        let published = turns.map(TurnEngine::published);
+        let published = views.map(LaneViews::published);
         let read_fresh = published
             .as_ref()
             .and_then(|p| crate::status::fresh_read(p.last_read.as_ref(), now_ms))
             .is_some();
-        let keys: HashMap<SessionKey, KeyHealth> = turns
+        let keys: HashMap<SessionKey, KeyHealth> = views
             .map(|e| e.key_health().into_iter().collect())
-            .unwrap_or_default();
-        let mut turns: HashMap<SessionKey, TurnHealth> = turns
-            .map(|e| e.turn_health().into_iter().collect())
             .unwrap_or_default();
         let mut known = HashSet::new();
         let mut projects = Vec::with_capacity(configs.len());
@@ -380,11 +371,6 @@ impl HealthMonitor {
             let name = pc.project.name.clone();
             let db = pc.tasks.db_path.clone();
             let evidence = state.stores.with(&db, |rs| read_rows(&rs.store)).ok();
-            let pipeline = ProjectPipeline {
-                oldest_pending: oldest_pending(state, &db),
-                last_pass_ms: state.last_pass(&name),
-                restarts: Vec::new(),
-            };
             let sources = crate::hooks::bin_sources(&live, pc, user, state.view.roots());
             let mut worktrees = Vec::new();
             let resolved = Config::from_project(pc.clone())
@@ -430,9 +416,6 @@ impl HealthMonitor {
                     name: wt.name.clone(),
                     folder: c.folder.clone(),
                     provider: c.provider,
-                    driven: evidence
-                        .as_ref()
-                        .is_some_and(|ev| ev.drive.driven.contains(&wt.name)),
                     view: published
                         .as_ref()
                         .and_then(|p| crate::status::lane_row(p, &key, read_fresh)),
@@ -440,7 +423,6 @@ impl HealthMonitor {
                     hook: evidence
                         .as_ref()
                         .and_then(|ev| ev.rows.get(&wt.name).cloned()),
-                    turns: turns.remove(&key),
                     facts,
                     codex_config: paths
                         .codex_config
@@ -450,7 +432,7 @@ impl HealthMonitor {
             }
             projects.push(ProjectInputs {
                 name,
-                pipeline,
+                pipeline: ProjectPipeline::default(),
                 hook_rows: evidence
                     .map(|ev| {
                         ev.rows
@@ -503,20 +485,6 @@ impl HealthMonitor {
 /// config folder).
 pub(crate) fn agy_hooks_file(home: &Path, config_dir: Option<PathBuf>) -> PathBuf {
     keitora_core::hooks::antigravity::hooks_file_in(home, config_dir.map(PathBuf::into_os_string))
-}
-
-/// A project's oldest pending drive request, as listed.
-fn oldest_pending(state: &State, db: &Path) -> Option<PendingFacts> {
-    let (drive, _) = pending_in(&state.stores, db);
-    let DrivePending::Rows(rows) = drive else {
-        return None;
-    };
-    let r = rows.first()?;
-    Some(PendingFacts {
-        id: r.id,
-        created_at_ms: keitora_tasks::sqlite_utc_to_ms(&r.created_at)?,
-        seen: r.seen_at.is_some(),
-    })
 }
 
 #[cfg(test)]

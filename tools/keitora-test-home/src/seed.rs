@@ -307,52 +307,6 @@ impl TestHome {
             .map_err(|e| e.to_string())
     }
 
-    /// Bind `driver` to drive `driven` in `key`'s task DB, as a CLI `keitora drive` would,
-    /// then file `pending` permission prompts to run a command, as the driven agent's hook
-    /// would.
-    pub fn bind_drive(
-        &self,
-        key: &str,
-        driver: &str,
-        driven: &str,
-        pending: u32,
-    ) -> Result<(), String> {
-        let local = self.local_store(key)?;
-        local
-            .drive_bind(driver, driven, None, false)
-            .map_err(|e| e.to_string())?;
-        for _ in 0..pending {
-            local
-                .drive_prompt_insert(&keitora_tasks::NewDrivePrompt {
-                    driven: driven.into(),
-                    provider: "claude".into(),
-                    kind: "permission".into(),
-                    tool_name: "Bash".into(),
-                    tool_input: "{}".into(),
-                    summary: "run a command".into(),
-                    hook_pid: None,
-                })
-                .map_err(|e| e.to_string())?;
-        }
-        Ok(())
-    }
-
-    /// File a drive request in `key`'s task DB as the driver's CLI would (the drive must be
-    /// bound to `requested_by`); the row's id.
-    pub fn file_request(
-        &self,
-        key: &str,
-        kind: &str,
-        worktree: &str,
-        requested_by: &str,
-        payload: &serde_json::Value,
-    ) -> Result<i64, String> {
-        self.local_store(key)?
-            .drive_request_add(kind, worktree, requested_by, payload, false)
-            .map(|r| r.id)
-            .map_err(|e| e.to_string())
-    }
-
     /// File a `pending` dispatch request into `key`'s task DB, as `keitora task dispatch`
     /// does (`dispatch_request_add`); its id.
     pub fn file_dispatch_request(

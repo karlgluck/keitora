@@ -200,8 +200,6 @@ struct Fake {
     images: Mutex<BTreeMap<u32, String>>,
     /// Every folder created, in order.
     dirs: Mutex<Vec<PathBuf>>,
-    /// The stdin of each call that had one, in order.
-    inputs: Mutex<Vec<Vec<u8>>>,
     /// The server process's creation time, when not its PID.
     started_at: Mutex<Option<u64>>,
 }
@@ -235,7 +233,6 @@ impl Fake {
             ),
             images: Mutex::default(),
             dirs: Mutex::default(),
-            inputs: Mutex::default(),
             started_at: Mutex::default(),
         })
     }
@@ -428,17 +425,6 @@ impl ServerOps for Fake {
     }
     fn exit_waiter(&self, _: ProcessId) -> io::Result<ExitWaiter> {
         Ok(Box::new(|| Some(0)))
-    }
-    fn run_with_input(
-        &self,
-        cmd: Command,
-        label: &str,
-        deadline: Duration,
-        input: &[u8],
-    ) -> Result<RawOutput, HerdrError> {
-        self.inputs.lock().unwrap().push(input.to_vec());
-        self.log.lock().unwrap().push(format!("label {label}"));
-        self.run(cmd, label, deadline)
     }
     fn run(&self, cmd: Command, _: &str, _: Duration) -> Result<RawOutput, HerdrError> {
         let args: Vec<String> = cmd
@@ -883,59 +869,36 @@ fn the_allowlist_reads_the_pane_io_shapes() {
         c(&["pane", "send-text", "p1", &max]),
         Some(SendText { .. })
     ));
-    // Past plain text's rules, a paste chunk: markers at its ends, `\n` between, 12 KiB.
+    // Past plain text's rules nothing is typed: no bracketed paste, in whole or in part, no
+    // line break, nothing over the size.
     let start = keitora_term::paste::BRACKET_START;
     let end = keitora_term::paste::BRACKET_END;
     let over_plain = "x".repeat(SEND_TEXT_MAX + 1);
     let whole = format!("{start}a\nb{end}");
     let opening = format!("{start}-a\n");
     let closing = format!("b\n{end}");
-    for chunk in [
-        whole.as_str(),
-        &opening,
-        "middle\ntext",
-        &closing,
-        end,
-        &over_plain,
-    ] {
-        assert_eq!(
-            c(&["pane", "send-text", "p1", chunk]),
-            Some(PasteChunk { pane: "p1", chunk }),
-            "{chunk:?}"
-        );
-    }
-    assert_eq!(
-        c(&[
+    let inner_marker = format!("a{start}b");
+    let leading_end = format!("{end}a");
+    for bad in [
+        &["pane", "send-text", "p1", whole.as_str()][..],
+        &["pane", "send-text", "p1", opening.as_str()],
+        &["pane", "send-text", "p1", "middle\ntext"],
+        &["pane", "send-text", "p1", closing.as_str()],
+        &["pane", "send-text", "p1", end],
+        &["pane", "send-text", "p1", over_plain.as_str()],
+        &["pane", "send-text", "p1", inner_marker.as_str()],
+        &["pane", "send-text", "p1", leading_end.as_str()],
+        // No agent prompt in any shape.
+        &[
             "agent",
             "prompt",
             "p1",
             "--stdin",
             "--require-idle",
-            "--multiline-needs-bracketed-paste"
-        ]),
-        Some(AgentPrompt { pane: "p1" })
-    );
-    for bad in [
-        &["agent", "prompt", "p1", "--stdin"][..],
-        &["agent", "prompt", "p1", "hello"],
-        &[
-            "agent",
-            "prompt",
-            "-p1",
-            "--stdin",
-            "--require-idle",
             "--multiline-needs-bracketed-paste",
         ],
-    ] {
-        assert!(classify_call(&WindowsRules, bad).is_err(), "{bad:?}");
-    }
-    let over_chunk = "x".repeat(keitora_term::stream::herdr_paste::PASTE_CHUNK_MAX + 1);
-    let inner_marker = format!("a{start}b");
-    let leading_end = format!("{end}a");
-    for bad in [
-        &["pane", "send-text", "p1", over_chunk.as_str()][..],
-        &["pane", "send-text", "p1", inner_marker.as_str()],
-        &["pane", "send-text", "p1", leading_end.as_str()],
+        &["agent", "prompt", "p1", "--stdin"],
+        &["agent", "prompt", "p1", "hello"],
         &["pane", "send-text", "p1", "a\x03"],
         &["pane", "send-text", "p1", "-a\nb"],
         &["pane", "send-text", "p1", ""],
@@ -1371,64 +1334,6 @@ fn create_refuses_a_bad_env_or_a_cwd_outside_the_lanes() {
             cwd.display()
         );
     }
-    assert!(fake.calls().is_empty());
-}
-
-#[test]
-fn an_agent_prompt_goes_on_stdin_to_this_servers_pane_only() {
-    let (_sb, fake, server, pane) = started_with_pane();
-    server.agent_prompt(&pane, "first\nsecond").unwrap();
-    assert_eq!(
-        fake.calls(),
-        vec![[
-            "agent",
-            "prompt",
-            &pane,
-            "--stdin",
-            "--require-idle",
-            "--multiline-needs-bracketed-paste"
-        ]
-        .map(String::from)
-        .to_vec()]
-    );
-    assert_eq!(
-        *fake.inputs.lock().unwrap(),
-        vec![b"first\nsecond".to_vec()]
-    );
-    let log = fake.log.lock().unwrap().join("\n");
-    assert!(log.contains("<12 bytes>"), "{log}");
-    assert!(!log.contains("first"), "the text never in a label: {log}");
-    fake.calls.lock().unwrap().clear();
-    assert!(is_refused(server.agent_prompt("p99", "x")));
-    assert!(is_refused(server.agent_prompt(&pane, "a\x1b[201~")));
-    assert!(is_refused(server.agent_prompt(&pane, "  ")));
-    let over = "x".repeat(keitora_term::stream::herdr_paste::PASTE_TEXT_MAX + 1);
-    assert!(is_refused(server.agent_prompt(&pane, &over)));
-    assert!(fake.calls().is_empty());
-}
-
-#[test]
-fn a_paste_chunk_goes_to_this_servers_pane_only() {
-    let (_sb, fake, server, pane) = started_with_pane();
-    let chunk = format!(
-        "{}a\nb{}",
-        keitora_term::paste::BRACKET_START,
-        keitora_term::paste::BRACKET_END
-    );
-    server.paste_chunk(&pane, &chunk).unwrap();
-    assert_eq!(
-        fake.calls(),
-        vec![vec![
-            "pane".to_string(),
-            "send-text".into(),
-            pane.clone(),
-            chunk.clone()
-        ]]
-    );
-    fake.calls.lock().unwrap().clear();
-    assert!(is_refused(server.paste_chunk("p99", &chunk)));
-    assert!(is_refused(server.paste_chunk(&pane, "a\x1bb")));
-    assert!(is_refused(server.paste_chunk(&pane, "-a")));
     assert!(fake.calls().is_empty());
 }
 

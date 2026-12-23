@@ -17,8 +17,6 @@
 //! in-memory server for tests.
 
 mod byte_stream;
-#[cfg(feature = "herdr")]
-pub mod herdr_paste;
 mod mem;
 #[cfg(feature = "herdr")]
 mod pipe;

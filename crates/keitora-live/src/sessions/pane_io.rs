@@ -10,11 +10,9 @@
 //!   ([`runs_agent_cli`]). A bare shell never takes a line: the text would run there.
 //!
 //!   Anything else (an empty or missing list, a lookup that fails, another program)
-//!   refuses and types nothing. A pasted prompt goes through the server's own agent
-//!   prompt, which checks the agent again before anything is sent.
+//!   refuses and types nothing.
 //! - [`HandoffPanes`] types one more line on every live lane:
 //!   a live Codex -> Claude transfer's own summary, into the Claude it relaunched.
-//! - [`SessionReader`] serves a drive `read` from a session's pane.
 
 use std::collections::BTreeMap;
 use std::path::Path;
@@ -31,7 +29,6 @@ use keitora_tasks::CliKind;
 use super::host::{HostError, HostPane, SessionHost};
 use super::map::Binding;
 use super::Sessions;
-use crate::flows::drive::PaneReader;
 use crate::real::State;
 use crate::server::agent::Flavor;
 
@@ -98,13 +95,6 @@ pub trait PaneIo: Send + Sync {
     /// no Enter.
     fn send_text(&self, pane: &HostPane, text: &str) -> Result<(), HostError>;
     fn send_keys(&self, pane: &HostPane, key: PaneKey) -> Result<(), HostError>;
-    /// Type one chunk of a bracketed paste ([`paste_chunks`]), or a lone end marker that
-    /// closes a paste cut short.
-    fn paste_chunk(&self, pane: &HostPane, chunk: &str) -> Result<(), HostError>;
-    /// Prompt the agent in the pane with `text` through the server's own agent prompt:
-    /// refused unless the agent is idle and the pane's foreground program, bracketed as the
-    /// agent asked for (a multi-line prompt refused while it hasn't), then Enter.
-    fn agent_prompt(&self, pane: &HostPane, text: &str) -> Result<(), HostError>;
     /// The last `lines` (1 to [`READ_MAX`]) lines of the pane, as plain text.
     fn read(&self, pane: &HostPane, lines: u32) -> Result<String, HostError>;
     fn processes(&self, pane: &HostPane) -> Result<PaneProcesses, HostError>;
@@ -726,62 +716,6 @@ fn submit(io: &dyn PaneIo, pane: &HostPane, delay: Duration) -> Result<(), HostE
     })
 }
 
-/// The start of a refusal saying the agent in a worktree (the rest) isn't idle.
-const NOT_IDLE: &str = "the agent isn't idle in @";
-/// The start of an error saying a prompt may have reached the agent in a worktree (the
-/// rest): its call timed out or ended without an answer, so it is never sent again.
-const MAY_HAVE_LANDED: &str = "the prompt may have reached the agent in @";
-
-/// What a failed agent prompt (from [`PaneControl::paste_line`] on real projects) means to
-/// its caller.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub(crate) enum PromptFailure {
-    /// The server found the agent busy: nothing was sent.
-    NotIdle,
-    /// The call timed out or ended unanswered: it may have been sent.
-    MayHaveLanded,
-    /// Refused or failed before anything was sent.
-    Other,
-}
-
-/// What `e` (a prompt's error) means.
-pub(crate) fn prompt_failure(e: &PaneError) -> PromptFailure {
-    let m = e.to_string();
-    if m.starts_with(NOT_IDLE) {
-        PromptFailure::NotIdle
-    } else if m.starts_with(MAY_HAVE_LANDED) {
-        PromptFailure::MayHaveLanded
-    } else {
-        PromptFailure::Other
-    }
-}
-
-/// What a failed agent prompt into `wt` means: the server's refusals (nothing was sent),
-/// busy ([`NOT_IDLE`]), and a call that timed out or ended with no answer
-/// ([`MAY_HAVE_LANDED`]).
-fn prompt_error(wt: &str, e: &HostError) -> PaneError {
-    let m = e.to_string();
-    if matches!(e, HostError::Refused(_) | HostError::Down(_)) {
-        return PaneError::Refused(format!("could not prompt the agent in @{wt}: {m}"));
-    }
-    if m.contains("agent_not_idle") {
-        return PaneError::Refused(format!("{NOT_IDLE}{wt}"));
-    }
-    if m.contains("bracketed_paste_off") {
-        return PaneError::Refused(format!(
-            "the agent in @{wt} hasn't turned bracketed paste on, so a prompt of more than one \
-             line would be submitted line by line"
-        ));
-    }
-    if m.contains("herdr error ") {
-        return PaneError::Refused(format!("the server refused the prompt for @{wt}: {m}"));
-    }
-    if m.contains("timed out") || m.contains("exited with") {
-        return PaneError::Failed(format!("{MAY_HAVE_LANDED}{wt} ({m})"));
-    }
-    PaneError::Failed(format!("could not prompt the agent in @{wt}: {m}"))
-}
-
 /// Why a line wasn't typed into `wt`'s session.
 fn not_running(wt: &str) -> PaneError {
     PaneError::Refused(format!("the agent in @{wt} isn't running"))
@@ -856,18 +790,6 @@ impl SessionPanes {
         }
         Ok(b)
     }
-
-    /// Prompt the agent in `key`'s lane: into a ready binding, through the server's agent
-    /// prompt (which checks again that the agent is idle and the pane's foreground program,
-    /// all before anything is sent). An agent that is busy after all is [`NOT_IDLE`].
-    fn prompt_live_agent(&self, key: &SessionKey, text: &str) -> Result<(), PaneError> {
-        let wt = &key.worktree;
-        let b = self.ready_binding(key)?;
-        self.sessions
-            .io()
-            .agent_prompt(&b.pane(), text)
-            .map_err(|e| prompt_error(wt, &e))
-    }
 }
 
 impl SessionPanes {
@@ -935,19 +857,6 @@ impl PaneControl for HandoffPanes {
 }
 
 impl PaneControl for SessionPanes {
-    /// The ready binding's pane in one `agent list` read.
-    fn lane_agent(
-        &self,
-        key: &SessionKey,
-    ) -> Result<Option<keitora_core::herdr_agents::AgentInfo>, PaneError> {
-        let b = self.ready_binding(key)?;
-        let pane = b.pane();
-        let agents = self.sessions.host().agents().map_err(|e| {
-            PaneError::Refused(format!("could not read @{}'s agent: {e}", key.worktree))
-        })?;
-        Ok(agents.into_iter().find(|a| a.pane_id == pane.pane_id))
-    }
-
     fn is_terminated(&self, key: &SessionKey) -> bool {
         self.resolve(key)
             .is_some_and(|(_, reg)| self.sessions.is_terminated(&reg, &key.worktree))
@@ -1000,32 +909,6 @@ impl PaneControl for SessionPanes {
                 Ok(())
             }
         }
-    }
-
-    /// Prompt the agent with `text` through the server's own agent prompt (one call,
-    /// checked server-side: idle, the pane's foreground program, bracketed as the agent asked
-    /// for, then Enter), only into a ready binding. `delay_ms` is the server's.
-    fn paste_line(&self, key: &SessionKey, text: &str, _delay_ms: u32) -> Result<(), PaneError> {
-        self.prompt_live_agent(key, text)
-    }
-}
-
-/// A drive `read` served from the session's pane.
-pub(crate) struct SessionReader {
-    pub(crate) sessions: Arc<Sessions>,
-}
-
-impl PaneReader for SessionReader {
-    fn read(&self, key: &str, worktree: &str, lines: u32) -> Result<String, String> {
-        let b = self
-            .sessions
-            .map()
-            .get(key, worktree)
-            .ok_or("no pane is running")?;
-        self.sessions
-            .io()
-            .read(&b.pane(), lines.clamp(1, READ_MAX))
-            .map_err(|e| e.to_string())
     }
 }
 

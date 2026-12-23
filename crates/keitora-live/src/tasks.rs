@@ -584,11 +584,6 @@ impl SendHolds {
         lock(&self.0).insert((project.to_string(), worktree.to_string()), sent);
     }
 
-    /// Forget `worktree`'s hold: its agent was restarted, so what it was typed into is gone.
-    pub(crate) fn clear(&self, project: &str, worktree: &str) {
-        lock(&self.0).remove(&(project.to_string(), worktree.to_string()));
-    }
-
     /// Whether a dispatch still holds the lane at `now`; a hold that ended is forgotten.
     pub(crate) fn settling(
         &self,
@@ -663,16 +658,6 @@ impl State {
             terminated,
             row,
         }
-    }
-
-    /// A drive send's view of `worktree`'s lane: the dispatch gate and its session row.
-    pub(crate) fn drive_lane(
-        &self,
-        config: &ProjectConfig,
-        worktree: &str,
-    ) -> (Gate, Option<WorktreeSession>) {
-        let lane = self.dispatch_lane(config, worktree);
-        (lane.gate, lane.row)
     }
 
     /// Whether this home's sessions may ever be typed into: its own shell lanes.
@@ -1011,7 +996,7 @@ fn apply(
     id: i64,
     mode: Mode,
 ) -> Result<DispatchOutcome, BackendError> {
-    // Held from the lane reads to the hold mark, as a drive send holds it.
+    // Held from the lane reads to the hold mark.
     let _gate = lock(&s.send_gate);
     let mut lanes = Lanes::load(store, config)?;
     let project = config.project.name.clone();
@@ -1165,7 +1150,7 @@ fn apply_upstream(
     if s.transfers.is_transferring(&project, worktree) {
         return Err(BackendError::Invalid(transfer_refusal(worktree)));
     }
-    // Held from the gate read to the hold mark, as a drive send holds it.
+    // Held from the gate read to the hold mark.
     let _gate = lock(&s.send_gate);
     // Read before the reserve, so nothing is reserved on a refusal.
     let lane = s.dispatch_lane(config, worktree);

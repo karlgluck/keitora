@@ -202,119 +202,6 @@ fn hooks_vs_herdr_clears_on_a_fresh_write_or_no_agent() {
     assert!(only(&i, now, HOOKS_VS_HERDR).is_none(), "stale view");
 }
 
-// ── completion_without_stop ─────────────────────────────────────────────────
-
-fn note(signal: &'static str, source: &'static str) -> CompletionNote {
-    CompletionNote {
-        kind: TurnKind::Driver,
-        signal,
-        reply_source: source,
-        transcript_miss: (source == "none").then_some("not_found"),
-        at_ms: T0,
-    }
-}
-
-fn with_turns(cli: CliKind, recent: Vec<CompletionNote>) -> HealthInputs {
-    let mut w = wt(cli);
-    w.turns = Some(TurnHealth {
-        recent,
-        no_activity: None,
-    });
-    inputs(vec![project(w)])
-}
-
-#[test]
-fn completion_without_stop_info_then_warn_then_clears() {
-    let hook = note("hook", "hook");
-    let transcript = note("herdr", "transcript");
-    let none = note("herdr", "none");
-    let i = with_turns(CliKind::Codex, vec![hook.clone(), transcript.clone()]);
-    assert!(
-        only(&i, T0, COMPLETION_WITHOUT_STOP).is_none(),
-        "one is not a pattern"
-    );
-
-    let i = with_turns(
-        CliKind::Codex,
-        vec![transcript.clone(), hook.clone(), transcript.clone()],
-    );
-    let f = only(&i, T0, COMPLETION_WITHOUT_STOP).expect("2 of 3");
-    assert_eq!(f.severity, Severity::Info);
-    assert_eq!(
-        f.message,
-        "@bravo: 2 of the last 3 turns finished with no Stop hook; reply text came from the \
-         transcript"
-    );
-
-    let i = with_turns(CliKind::Codex, vec![transcript.clone(), none.clone()]);
-    let f = only(&i, T0, COMPLETION_WITHOUT_STOP).unwrap();
-    assert_eq!(f.severity, Severity::Warn, "the latest has no reply");
-    assert!(f.message.ends_with("came from nowhere (use keitora read)"));
-    assert_eq!(f.detail["transcript_misses"], json!(["not_found"]));
-
-    // Three hook replies in a row clear it, even with older herdr-only turns.
-    let i = with_turns(
-        CliKind::Codex,
-        vec![none.clone(), none, hook.clone(), hook.clone(), hook],
-    );
-    assert!(only(&i, T0, COMPLETION_WITHOUT_STOP).is_none());
-    // agy's hooks never carry a reply: not a finding.
-    let i = with_turns(CliKind::Antigravity, vec![transcript.clone(), transcript]);
-    assert!(only(&i, T0, COMPLETION_WITHOUT_STOP).is_none());
-}
-
-#[test]
-fn completion_without_stop_looks_at_the_last_five_only() {
-    let t = note("herdr", "transcript");
-    let h = note("hook", "hook");
-    let i = with_turns(
-        CliKind::Claude,
-        vec![
-            t.clone(),
-            t.clone(),
-            t,
-            h.clone(),
-            h.clone(),
-            h.clone(),
-            h.clone(),
-            h,
-        ],
-    );
-    assert!(only(&i, T0, COMPLETION_WITHOUT_STOP).is_none());
-}
-
-// ── turn_start_not_observed ─────────────────────────────────────────────────
-
-#[test]
-fn turn_start_not_observed_fires_on_a_stall_and_clears_with_it() {
-    let mut w = wt(CliKind::Claude);
-    w.key = Some(key_health(Some(T0), None));
-    w.turns = Some(TurnHealth {
-        recent: Vec::new(),
-        no_activity: Some((7, T0)),
-    });
-    let i = inputs(vec![project(w)]);
-    let f = only(&i, T0 + S, TURN_START_NOT_OBSERVED).expect("fires");
-    assert_eq!(
-        f.message,
-        "@bravo: a send showed no herdr activity for 30 s; herdr may not recognise this UI \
-         (try: herdr agent explain p1)"
-    );
-    assert_eq!(f.detail["delivery_id"], json!(7));
-    assert!(
-        only(&i, T0 + 25 * 3600 * S, TURN_START_NOT_OBSERVED).is_none(),
-        "a day later"
-    );
-    // A later delivery that showed `working` resets the engine's record.
-    let mut i = i;
-    i.projects[0].worktrees[0]
-        .turns
-        .as_mut()
-        .unwrap()
-        .no_activity = None;
-    assert!(only(&i, T0 + S, TURN_START_NOT_OBSERVED).is_none());
-}
-
 // ── hooks_missing ───────────────────────────────────────────────────────────
 
 fn missing_with(cli: CliKind, f: impl FnOnce(&mut HookFacts)) -> Option<Finding> {
@@ -385,7 +272,7 @@ fn hooks_missing_names_each_fact() {
 }
 
 #[test]
-fn hooks_missing_respects_per_launch_settings_and_drive() {
+fn hooks_missing_respects_per_launch_settings() {
     // Claude's hooks passed with --settings count as installed.
     assert!(missing_with(CliKind::Claude, |f| {
         f.claude.as_mut().unwrap().hooks_installed = false;
@@ -399,14 +286,6 @@ fn hooks_missing_respects_per_launch_settings_and_drive() {
         f.claude.as_mut().unwrap().hooks_installed = false
     })
     .is_none());
-    // Driven: an error.
-    let mut w = wt(CliKind::Claude);
-    w.driven = true;
-    w.facts.as_mut().unwrap().claude = Some(ClaudeFacts {
-        hooks_installed: false,
-    });
-    let f = only(&inputs(vec![project(w)]), T0, HOOKS_MISSING).unwrap();
-    assert_eq!(f.severity, Severity::Error);
     // Facts clean: nothing. No facts (folder missing): nothing.
     assert!(missing_with(CliKind::Claude, |_| {}).is_none());
     let mut w = wt(CliKind::Claude);
@@ -602,50 +481,6 @@ fn worktree_identity_compares_folder_names_without_case() {
         "@bravo: its folder is named bravo2, not bravo; CLI verbs run there name themselves \
          after the folder"
     );
-}
-
-// ── pipeline_stalled ────────────────────────────────────────────────────────
-
-fn pending(seen: bool, last_pass: Option<i64>) -> HealthInputs {
-    let mut p = project(wt(CliKind::Claude));
-    p.pipeline.oldest_pending = Some(PendingFacts {
-        id: 12,
-        created_at_ms: T0,
-        seen,
-    });
-    p.pipeline.last_pass_ms = last_pass;
-    inputs(vec![p])
-}
-
-#[test]
-fn pipeline_stalled_fires_on_an_unseen_or_unpassed_request() {
-    let i = pending(false, None);
-    assert!(only(&i, T0 + 29 * S, PIPELINE_STALLED).is_none());
-    let f = only(&i, T0 + 30 * S, PIPELINE_STALLED).expect("unseen at 30 s");
-    assert_eq!(f.severity, Severity::Warn);
-    assert_eq!(f.project, "proj");
-    assert_eq!(f.worktree, "");
-    assert_eq!(
-        f.message,
-        "proj: request 12 pending 30s with no pass since start"
-    );
-    assert_eq!(
-        f.remedy,
-        Some(Remedy::RequestPass {
-            project: "proj".into()
-        })
-    );
-    // Seen, but the last pass was 31 s ago.
-    let i = pending(true, Some(T0 - S));
-    let f = only(&i, T0 + 30 * S, PIPELINE_STALLED).expect("no pass for 31 s");
-    assert!(f
-        .message
-        .contains(&format!("no pass since {}", clock_text(T0 - S))));
-    let f = only(&i, T0 + 120 * S, PIPELINE_STALLED).unwrap();
-    assert_eq!(f.severity, Severity::Error);
-    // Seen and passed recently: a request that legitimately waits.
-    let i = pending(true, Some(T0 + 20 * S));
-    assert!(only(&i, T0 + 40 * S, PIPELINE_STALLED).is_none());
 }
 
 // ── watchers ────────────────────────────────────────────────────────────────

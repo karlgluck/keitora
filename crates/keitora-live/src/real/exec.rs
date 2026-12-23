@@ -10,8 +10,8 @@ use keitora_surfaces::transfer::TransferOutcome;
 use keitora_surfaces::{BackendError, BackendFuture, CliKind, EventReceiver, Events};
 
 use super::{
-    failed, live_app_env, no_sessions, on_thread, quit_hook, recovery_settled, start_recovery,
-    transcript_source, Home, State, Worker, SETTLE_CAP, SETTLE_POLL,
+    failed, no_sessions, on_thread, quit_hook, recovery_settled, start_recovery, Home, State,
+    Worker, SETTLE_CAP, SETTLE_POLL,
 };
 use crate::flows::transfer::{self as flow_transfer, Mode};
 use crate::flows::FlowParts;
@@ -62,10 +62,10 @@ impl Exec {
         }));
     }
 
-    /// Whether the poll steps a drive turn tracker (and hands it to the health monitor).
+    /// Whether the poll derives lane views (and hands them to the health monitor).
     #[cfg(test)]
-    pub(crate) fn tracks_turns(&self) -> bool {
-        self.poller.tracks_turns()
+    pub(crate) fn tracks_views(&self) -> bool {
+        self.poller.tracks_views()
     }
 
     /// The executor over its parts, with the session-hook writer when `hooks` is given and
@@ -76,7 +76,7 @@ impl Exec {
         opener: Arc<dyn Opener>,
         parts: SettingsParts,
         host: Option<HostParts>,
-        mut flows: FlowParts,
+        flows: FlowParts,
         hooks: Option<HookParts>,
         health: Option<HealthParts>,
         tuning: SessionTuning,
@@ -103,12 +103,6 @@ impl Exec {
             )),
             _ => None,
         };
-        // One app env for the flows and the turn engine, resolved before the flows move, so
-        // both honour the same `CODEX_HOME`.
-        let app_env = flows
-            .app_env
-            .get_or_insert_with(|| live_app_env(&home.host.spawn))
-            .clone();
         let state = State::with_sessions(home, opener, sessions.clone(), flows);
         // The update pane runs on the home's server too (a test's own pane stays).
         if let Some(se) = &sessions {
@@ -123,22 +117,6 @@ impl Exec {
         let sessions = sessions.map(|se| {
             let (session_worker, _thread) = Worker::spawn(rec::SESSION_WORKER);
             start_recovery(&se, &state, &session_worker, tuning);
-            // A drive request's reset or wake relaunches on the session worker, like the
-            // rail's launches, never on the serving thread.
-            let (run_se, tx, weak) = (
-                Arc::clone(&se),
-                session_worker.tx.clone(),
-                Arc::downgrade(&state),
-            );
-            state.drive_rt.set_runner(Box::new(move |job| {
-                let (se, weak) = (Arc::clone(&run_se), weak.clone());
-                tx.send(Box::new(move || {
-                    if let Some(s) = weak.upgrade() {
-                        crate::flows::drive_serve::run_job(&se, &s, job);
-                    }
-                }))
-                .is_ok()
-            }));
             let (boot, st) = (Arc::clone(&se), Arc::clone(&state));
             session_worker.queue(Box::new(move || {
                 if let Err(e) = boot.boot(&st) {
@@ -157,8 +135,8 @@ impl Exec {
         );
         let poller = Poller::new();
         // The home's status file, published from the poll's ticks (the baseline's first),
-        // with the turns its engine records.
-        let tracks_turns = status_target.is_some();
+        // with the lane views derived on them.
+        let tracks_views = status_target.is_some();
         let status = status_target.map(|t| Arc::new(StatusLink::start(t)));
         if status.is_some() {
             keitora_probe_counters::stamps::stamp("status_link_started");
@@ -167,12 +145,8 @@ impl Exec {
             // Its own lease is no other app: serving goes on under it.
             state.home().set_status_owner(link.instance_id());
             poller.publish_status(Arc::downgrade(link));
-            if tracks_turns {
-                let engine = transcript_source(state.home(), &state, &app_env).map_or_else(
-                    crate::flows::turns::TurnEngine::new,
-                    crate::flows::turns::TurnEngine::with_transcripts,
-                );
-                poller.track_turns(Arc::new(engine));
+            if tracks_views {
+                poller.track_views(Arc::new(crate::flows::lane_views::LaneViews::new()));
             }
         }
         // The health monitor, on every home. Its findings go to the status file with the
@@ -364,20 +338,11 @@ impl Exec {
     }
 
     /// Wait until the backend's own background reads of the task DBs are done: a poll pass,
-    /// queued behind any pass already on the worker, then the drive serve those passes
-    /// start. Windows refuses to delete a file one of them still has open (only Windows'
-    /// tests delete one).
+    /// queued behind any pass already on the worker. Windows refuses to delete a file one
+    /// of them still has open (only Windows' tests delete one).
     #[cfg(test)]
     pub(crate) fn settle_background_reads(&self) {
         self.poll_sessions_once();
-        let until = std::time::Instant::now() + std::time::Duration::from_secs(10);
-        while self.state().serving() {
-            assert!(
-                std::time::Instant::now() < until,
-                "the drive serve never ended"
-            );
-            std::thread::sleep(std::time::Duration::from_millis(5));
-        }
     }
 
     /// The home's sessions, for tests that set their launch policy.
@@ -408,7 +373,7 @@ impl Exec {
         }
     }
 
-    /// Stop the session poll and wait for the workers (the backend's, the drive serve's, the
+    /// Stop the session poll and wait for the workers (the backend's, the
     /// settings' and the sessions') to finish what is queued: no tick reads anything after this (one the timer queues late, its handle taken by a test,
     /// finds the poller quiet). A test's home is deleted only once its backend is quiet (and
     /// the backend's drop quiets it too), or a late tick could read a project whose files
@@ -427,8 +392,6 @@ impl Exec {
         let _ = futures::executor::block_on(self.job(|_| Ok(())));
         // No compute is still enqueuing now; wait out the discovery walks they queued.
         self.state.drain_activity_discovery();
-        // A drive request serve a tick queued reads project configs too.
-        self.state.wait_for_serves();
         let _ = futures::executor::block_on(self.wait_for_sessions());
         self.settings.quiesce();
     }
@@ -524,8 +487,7 @@ impl Drop for Exec {
     /// The perf sampler stops with the executor instead of running out its lease: now, and
     /// again after any subscription still queued on the worker.
     fn drop(&mut self) {
-        // A transfer in flight stops at its next cancel check and persists nothing, and a
-        // drive request serve stops before its next project or row.
+        // A transfer in flight stops at its next cancel check and persists nothing.
         self.state.transfers.request_cancel_all();
         self.state.stop();
         self.state.perf.unsubscribe();
