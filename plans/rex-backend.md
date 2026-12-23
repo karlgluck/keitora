@@ -45,10 +45,11 @@ A throwaway client and the rex command line established the following.
 | A terminal is created with `command`, `cwd`, `env`, `path_prepend`, `size`, `initial_input` and an exit policy. | Agents are started directly, not by typing a shell line into a pane. |
 | `terminal.program_status` holds what programs report with OSC 7501: `idle`, `working`, `done`, `blocked` (kind `permission`, `question` or `auth`), `error`, plus `progress` 0-100, `title`, `msg`, and nested records. Changes arrive as events. | Maps onto Keitora's idle / busy / waiting and its build progress. |
 | `terminal.program_resume_records` lists how rex would restart each program after a server restart, from OSC 7577 reports or from rex's own trust rules (one is named `claude`). | rex resumes agents itself. |
+| A child process whose output is captured can report status by writing the OSC 7501 sequence to the console (`CONOUT$` on Windows). rex attributes the record to the terminal's foreground program and drops it when that program exits. | Keitora's hooks can report lane state through rex without the agents adopting the protocol. |
 | `rex skill status` on this machine: skill and hook not installed for Claude Code; Codex has no hook support. `rex skill show` teaches an agent the command line; it does not report status. | Agent status still needs a reporter. |
 
 Not verified: whether Claude Code, Codex or Antigravity emit OSC 7501 or OSC 7577 themselves;
-whether a hook process can write an escape sequence to its pane; the data stream's RESUME path;
+the same console write from a hook on macOS or Linux (`/dev/tty`); the data stream's RESUME path;
 scrollback paging; anything over SSH or Tailscale; rex's licence, which was not found.
 
 ## Architecture
@@ -125,8 +126,9 @@ list for the command line and drive.
 - With rex, one source is enough: `program_status`, delivered as events.
 - **Open (user): who reports.** Either the agents emit OSC 7501 themselves (**not verified** for
   any of them), or Keitora's existing hooks emit it. The second is in Keitora's control and keeps
-  working if an agent never adopts the protocol; it needs a hook process to reach its pane, which
-  is **not verified**.
+  working if an agent never adopts the protocol. **Verified** on Windows: a captured child of the
+  foreground program reports by writing to the console. Pairs are joined with `:`; `title` and
+  `msg` are base64.
 - What stays either way: the hooks that capture session ids and last replies, and the board rules
   that consume state.
 - A side benefit: build progress (`keitora-core/src/activity/progress/`, tailing the Unreal build
