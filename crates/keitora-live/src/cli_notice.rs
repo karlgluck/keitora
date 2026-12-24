@@ -192,6 +192,9 @@ mod tests {
             })
         );
         exe(&bin, "keitora.exe");
+        // The PATH search looks for the name this OS runs, which has no `.exe` off Windows.
+        #[cfg(not(windows))]
+        exe(&bin, "keitora");
         let notice = decide(true, Some(&cli), Some(&managed), Some(&path), None).unwrap();
         assert_eq!(
             notice,
