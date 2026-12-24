@@ -38,6 +38,12 @@ pub mod form;
 pub mod health;
 pub mod health_rows;
 pub mod hosts;
+
+/// The Project section's title and line while a host's group is the active one.
+pub const HOST_PROJECT_TITLE: &str = "Project";
+pub const HOST_PROJECT_NOTE: &str =
+    "The active group is another machine, not a project: it has no project settings. A \
+     project on that machine keeps its settings there.";
 pub mod intents;
 pub mod project;
 pub mod provider;
@@ -182,6 +188,8 @@ pub struct SettingsDrawer {
     section: SettingsSection,
     /// The section held at the body's top until the user scrolls.
     anchor: Option<SettingsScroll>,
+    /// The App model: whether the active group is a project or a host.
+    model: Entity<AppModel>,
     form: Entity<SettingsForm>,
     project: Entity<ProjectSection>,
     appearance: Entity<AppearanceSection>,
@@ -285,6 +293,7 @@ impl SettingsDrawer {
             form,
             project,
             appearance,
+            model: model.clone(),
             user,
             providers,
             restart,
@@ -343,6 +352,12 @@ impl SettingsDrawer {
     #[cfg(test)]
     pub fn section(&self) -> SettingsSection {
         self.section
+    }
+
+    /// Whether the active group is a host's: it has no project settings.
+    fn host_active(&self, cx: &App) -> bool {
+        (self.model.read(cx).store().active_key())
+            .is_some_and(|k| keitora_surfaces::hosts::is_host_key(&k))
     }
 
     /// The settings read, and the active project the Project section was seeded from.
@@ -659,6 +674,22 @@ impl Render for SettingsDrawer {
         let mut sections: Vec<gpui_kit::AnyElement> = Vec::new();
         match load {
             Some(line) => sections.push(line),
+            // A host's group is no project: there is nothing of its own to set here.
+            None if self.host_active(cx) => sections.push(
+                divided(
+                    true,
+                    section(ids::SETTINGS_HOST_PROJECT)
+                        .child(section_title(
+                            ids::SETTINGS_HOST_PROJECT,
+                            HOST_PROJECT_TITLE,
+                            &t,
+                        ))
+                        .child(note(HOST_PROJECT_NOTE, &t))
+                        .test_support(),
+                    &t,
+                )
+                .into_any_element(),
+            ),
             None => sections.push(divided(true, self.project.clone(), &t).into_any_element()),
         }
         // Something always precedes Appearance: Project, or the load line in its place.

@@ -526,6 +526,8 @@ pub const SETTINGS_RESTART_LATER: &str = "settings-restart-later";
 /// The Dependencies section and its controls.
 /// The Hosts section: the other machines the home opens lanes on.
 pub const SETTINGS_HOSTS: &str = "settings-hosts";
+pub const SETTINGS_HOST_PROJECT: &str = "settings-host-project";
+pub const BOARD_REMOTE: &str = "board-remote";
 pub const SETTINGS_HOSTS_REFRESH: &str = "settings-hosts-refresh";
 pub const SETTINGS_HOSTS_ERROR: &str = "settings-hosts-error";
 /// The new-lane-on-a-host dialog.

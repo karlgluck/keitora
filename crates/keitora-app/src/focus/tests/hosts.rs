@@ -9,6 +9,7 @@ use keitora_surfaces::hosts::{ADD_HOST_WARNING, REMOTE_LANE_NOTE};
 use keitora_surfaces::{HostLink, HostRow, SettingsSection};
 
 use super::*;
+use crate::model::View;
 use crate::rail::titles::host_subtitle;
 use crate::settings::hosts::{ACCEPT, ADD, INTRO, NEW_LANE, REMOVE, TITLE};
 
@@ -207,6 +208,90 @@ fn a_remote_lane_says_what_it_is_and_opens_no_diff(cx: &mut TestAppContext) {
     let notice = r.notice(cx).expect("the line saying why");
     assert!(notice.body.contains("remote lane"), "{}", notice.body);
     assert!(notice.body.contains("host's disk"), "{}", notice.body);
+}
+
+#[gpui::test]
+fn a_remote_lane_draws_no_folder_shell_or_diff_button(cx: &mut TestAppContext) {
+    let r = open_hosts(cx);
+    r.activate(cx);
+    // A project's lane has all three.
+    assert!(r.exists(cx, ids::lane_diff("my-game", "main")));
+    for id in [
+        ids::lane_folder(GROUP, LANE),
+        ids::lane_shell(GROUP, LANE),
+        ids::lane_diff(GROUP, LANE),
+        ids::lane_diff("@host-b", LANE),
+    ] {
+        assert!(!r.exists(cx, id.clone()), "{id} is drawn");
+    }
+}
+
+#[gpui::test]
+fn a_lane_is_greyed_only_while_its_host_does_not_answer(cx: &mut TestAppContext) {
+    use crate::group::last_seen_only;
+    let r = open_hosts(cx);
+    let lane = |cx: &mut TestAppContext, key: &str| {
+        cx.read(|cx| r.model.read(cx).store().group(key).cloned())
+            .expect("the group")
+            .lanes[0]
+            .clone()
+    };
+    let down = lane(cx, "@host-b");
+    assert!(last_seen_only("@host-b", &down));
+    assert!(!last_seen_only(GROUP, &lane(cx, GROUP)));
+    // A project's stale lane keeps the look it always had.
+    assert!(!last_seen_only("proj", &down));
+}
+
+#[gpui::test]
+fn the_drawer_says_a_host_has_no_project_settings(cx: &mut TestAppContext) {
+    use crate::settings::{HOST_PROJECT_NOTE, HOST_PROJECT_TITLE};
+    let r = open_hosts(cx);
+    r.activate(cx);
+    r.open_settings(cx, SettingsSection::General);
+    r.settle(cx);
+    assert!(
+        !r.exists(cx, ids::SETTINGS_HOST_PROJECT),
+        "a project is active"
+    );
+    assert!(r.exists(cx, ids::SETTINGS_SAVE_PROJECT));
+    let model = r.model.clone();
+    r.act(cx, |_, cx| {
+        model.update(cx, |m, cx| m.select_lane(GROUP, LANE, cx))
+    });
+    r.settle(cx);
+    assert!(r.exists(cx, ids::SETTINGS_HOST_PROJECT));
+    assert!(r.says(cx, HOST_PROJECT_NOTE), "{:?}", r.texts(cx));
+    assert!(r.says(cx, HOST_PROJECT_TITLE));
+    assert!(
+        !r.exists(cx, ids::SETTINGS_SAVE_PROJECT),
+        "no project's settings are offered for a host"
+    );
+}
+
+#[gpui::test]
+fn the_board_says_a_hosts_group_has_no_task_store_here(cx: &mut TestAppContext) {
+    let r = open_hosts(cx);
+    r.activate(cx);
+    let shell = r.shell.clone();
+    r.act(cx, |w, cx| {
+        shell.update(cx, |s, cx| s.set_view(View::Board, w, cx))
+    });
+    r.settle(cx);
+    assert!(r.exists(cx, ids::BOARD_REGION), "a project's board");
+    assert!(!r.exists(cx, ids::BOARD_REMOTE));
+    let model = r.model.clone();
+    r.act(cx, |_, cx| {
+        model.update(cx, |m, cx| m.select_lane(GROUP, LANE, cx))
+    });
+    r.act(cx, |w, cx| {
+        shell.update(cx, |s, cx| s.set_view(View::Board, w, cx))
+    });
+    r.settle(cx);
+    assert!(r.exists(cx, ids::BOARD_REMOTE), "{:?}", r.texts(cx));
+    assert!(!r.exists(cx, ids::BOARD_REGION));
+    let why = crate::focus::pane::remote_refusal(keitora_live::remote::Feature::TaskStore);
+    assert!(r.says(cx, &why), "{why} in {:?}", r.texts(cx));
 }
 
 #[gpui::test]

@@ -832,6 +832,12 @@ impl FocusShell {
         board
     }
 
+    /// Whether the active group is a host's (its lanes are on another machine).
+    fn host_active(&self, cx: &App) -> bool {
+        (self.model.read(cx).store().active_key())
+            .is_some_and(|k| keitora_surfaces::hosts::is_host_key(&k))
+    }
+
     /// The view shown: what the App model holds (the shell is its one writer, in
     /// [`Self::show_view`]).
     pub fn view(&self, cx: &App) -> View {
@@ -2691,6 +2697,28 @@ impl Render for FocusShell {
                         ),
                 )
                 .child(match (self.view(cx), &self.board) {
+                    // A host's group has no task store here: the board says so, and shows
+                    // no card that could be dragged or dispatched.
+                    (View::Board, Some(_)) if self.host_active(cx) => {
+                        let why = pane::remote_refusal(keitora_live::remote::Feature::TaskStore);
+                        div()
+                            .id(ids::BOARD_REMOTE)
+                            .role(Role::Region)
+                            .aria_label("Board")
+                            .flex()
+                            .flex_1()
+                            .min_w_0()
+                            .h_full()
+                            .items_center()
+                            .justify_center()
+                            .px(px(32.))
+                            .text_size(px(12.5))
+                            .text_color(hsla(t.tx3))
+                            .child(why.clone())
+                            .test_support()
+                            .test_text(why)
+                            .into_any_element()
+                    }
                     (View::Board, Some(board)) => div()
                         .id(ids::BOARD_REGION)
                         .role(Role::Region)

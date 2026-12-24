@@ -55,6 +55,7 @@ use gpui_kit::{
     FocusHandle, Focusable, FontWeight, Hsla, IntoElement, MouseButton, Render, Role, SharedString,
     Stateful, Subscription, Svg, TestSupportExt, TimedTransformation, WeakEntity, Window,
 };
+use keitora_surfaces::hosts::is_host_key;
 use keitora_surfaces::providers::cli_title;
 use keitora_surfaces::{BuildProgress, BuildState, CliKind, WorkflowState, WorktreeStatus};
 use keitora_terminal::themes::ThemeKey;
@@ -1508,7 +1509,14 @@ fn head_subtitle(c: &Ctx<'_>) -> Div {
                 .flex_shrink(1.)
                 .overflow_hidden()
                 .whitespace_nowrap()
-                .text_ellipsis_start()
+                // A path keeps its end (the folder); a host's state reads from its start.
+                .map(|d| {
+                    if is_host_key(&c.c.key) {
+                        d.text_ellipsis()
+                    } else {
+                        d.text_ellipsis_start()
+                    }
+                })
                 .font_family(MONO_FONT)
                 .text_size(px(10.))
                 .child(c.c.path.clone()),
@@ -2050,6 +2058,14 @@ fn status_block(
     d.test_support().into_any_element()
 }
 
+/// Whether `lane` of group `key` is drawn greyed, as it was last seen: a lane on a host
+/// that does not answer. Its agent may still be running there, so it is never shown ended;
+/// its status block keeps its last colour, dimmed twice over (the block's own stale dim
+/// under the row's), which no live lane is.
+pub(crate) fn last_seen_only(key: &str, lane: &LaneModel) -> bool {
+    lane.stale && is_host_key(key)
+}
+
 /// One lane as its group shows it.
 struct LaneRow<'a> {
     lane: &'a LaneModel,
@@ -2117,7 +2133,7 @@ fn lane_row(row: &LaneRow<'_>, c: &Ctx<'_>) -> AnyElement {
         .flex()
         .gap(px(9.))
         .group(LANE_GROUP)
-        .when(!ok, |d| d.opacity(0.6))
+        .when(!ok || last_seen_only(&c.c.key, lane), |d| d.opacity(0.6))
         .child({
             let block = status_block(lane, l, block_clock, c);
             if lane.terminated {
@@ -2403,7 +2419,10 @@ fn lane_head(row: &LaneRow<'_>, c: &Ctx<'_>) -> Div {
                 work_title(lane.building),
             ))
         })
-        .when(ok, |d| d.child(lane_actions(row, c)))
+        // A remote lane's folder, shell and changes are on its host: no button offers them.
+        .when(ok && !is_host_key(&c.c.key), |d| {
+            d.child(lane_actions(row, c))
+        })
 }
 
 /// A lane's agent mark: its provider's glyph.
