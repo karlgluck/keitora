@@ -501,7 +501,7 @@ mod tests {
     #[test]
     fn an_update_whose_app_cannot_run_is_refused() {
         let tmp = tempfile::tempdir().unwrap();
-        let app = installed(tmp.path(), true);
+        let app = installed(tmp.path(), false);
         assert_non_runnable_is_refused(&app, None, "Contents/MacOS/keitora-app");
     }
 
@@ -509,7 +509,7 @@ mod tests {
     #[test]
     fn a_non_runnable_extra_file_in_macos_is_refused() {
         let tmp = tempfile::tempdir().unwrap();
-        let app = installed(tmp.path(), true);
+        let app = installed(tmp.path(), false);
         let cli = "Contents/MacOS/keitora";
         fs::write(app.join(cli), b"cli v1").unwrap();
         assert_non_runnable_is_refused(&app, Some(cli), cli);
@@ -519,7 +519,7 @@ mod tests {
     #[test]
     fn a_folder_where_a_program_belongs_is_refused() {
         let tmp = tempfile::tempdir().unwrap();
-        let app = installed(tmp.path(), true);
+        let app = installed(tmp.path(), false);
         let folder = ("Keitora.app/Contents/MacOS/keitora-app/", None);
         let ar = archive(tmp.path(), &[GOOD[0], GOOD[1], folder, GOOD[3]]);
         let e = stage(&ar, &staging_path(&app), &app).unwrap_err();
