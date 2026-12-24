@@ -132,6 +132,9 @@ fn a_new_lane_asks_for_a_folder_and_an_agent_and_shows_in_the_hosts_group(cx: &m
     r.settle(cx);
     assert!(r.says(cx, "New lane on host-a"), "{:?}", r.texts(cx));
     assert!(r.says(cx, crate::dialog::remote_lane::LIMITS_NOTE));
+    // What the folder and the agent have to be on the host is said before anything opens.
+    assert!(r.says(cx, crate::dialog::remote_lane::FOLDER_HINT));
+    assert!(r.says(cx, crate::dialog::remote_lane::AGENT_HINT));
     assert!(r.exists(cx, ids::remote_lane_agent("claude")));
     assert!(r.exists(cx, ids::remote_lane_agent("codex")));
     // No folder: nothing opens.
@@ -204,4 +207,20 @@ fn a_remote_lane_says_what_it_is_and_opens_no_diff(cx: &mut TestAppContext) {
     let notice = r.notice(cx).expect("the line saying why");
     assert!(notice.body.contains("remote lane"), "{}", notice.body);
     assert!(notice.body.contains("host's disk"), "{}", notice.body);
+}
+
+#[gpui::test]
+fn a_folder_the_host_does_not_have_is_said_in_the_dialog_and_opens_nothing(
+    cx: &mut TestAppContext,
+) {
+    let r = open_section(cx);
+    r.click(cx, ids::settings_host_lane("host-a"));
+    r.settle(cx);
+    r.type_text(cx, "/home/me/gone");
+    r.click(cx, ids::REMOTE_LANE_OK);
+    r.settle(cx);
+    assert!(r.exists(cx, ids::REMOTE_LANE_ERROR), "{:?}", r.texts(cx));
+    assert!(r.says(cx, "/home/me/gone does not exist on the host"));
+    assert!(r.exists(cx, ids::REMOTE_LANE_OK), "the dialog stays open");
+    assert_eq!(r.host("host-a").lanes, 1, "no lane was added");
 }

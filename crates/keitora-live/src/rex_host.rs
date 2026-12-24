@@ -192,6 +192,20 @@ fn host_error(what: &str, e: ControlError) -> HostError {
     }
 }
 
+/// What a create says when the host answered `status` for the lane's folder: a line for a
+/// folder that is not there or is a file, nothing for any other answer.
+pub(crate) fn folder_refusal(folder: &str, status: &str) -> Option<String> {
+    match status {
+        "missing" => Some(format!(
+            "{folder} does not exist on the host: nothing was started"
+        )),
+        "not_dir" => Some(format!(
+            "{folder} is a file on the host, not a folder: nothing was started"
+        )),
+        _ => None,
+    }
+}
+
 fn refused(text: impl Into<String>) -> HostError {
     HostError::Refused(text.into())
 }
@@ -1513,8 +1527,10 @@ impl RexHost {
     }
 
     /// A pane in `folder` on the host's machine, a path in that machine's own form, for the
-    /// agent `agent` to run in. The folder is not looked at from here: the server opens the
-    /// terminal there, or in its own default when the folder does not exist.
+    /// agent `agent` to run in. The server opens a terminal in its own default folder when
+    /// `folder` does not exist, and says nothing: so the host is asked whether the folder is
+    /// there, and a terminal that started somewhere else is closed and the create refused.
+    /// A host that cannot say (an earlier server) keeps the terminal.
     pub fn create_remote(&self, folder: &str, agent: CliKind) -> Result<HostPane, HostError> {
         if !self.is_remote() {
             return Err(refused("this host is this machine's own"));
@@ -1555,6 +1571,10 @@ impl RexHost {
             }
             return Err(HostError::Failed("session.create named no terminal".into()));
         };
+        if let Some(why) = self.folder_absent(&pane, folder) {
+            let _ = self.destroy(session);
+            return Err(refused(why));
+        }
         let command = agent.spec().binary.to_owned();
         let mut st = lock(&self.state);
         st.made += 1;
@@ -1570,6 +1590,16 @@ impl RexHost {
             },
         );
         Ok(pane)
+    }
+
+    /// Why `folder` is no folder on the host, as the host's own terminal sees it; `None`
+    /// when it is one, and when the host does not say.
+    fn folder_absent(&self, pane: &HostPane, folder: &str) -> Option<String> {
+        let rex = RexPane::parse(&pane.pane_id)?;
+        let reply = self
+            .terminal(&rex, "list_dir", json!({"path": folder, "limit": 1}))
+            .ok()?;
+        folder_refusal(folder, reply["status"].as_str()?)
     }
 
     /// Type the agent's command and Enter into the pane [`RexHost::create_remote`] made for

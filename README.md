@@ -218,7 +218,10 @@ Then, in **Settings → Hosts**:
 
 - **Add…** a host rex lists. Adding it lets Keitora run programs on that machine, with
   everything your account can do there, so Keitora asks first and adds nothing by itself.
-- **New lane…** on a connected host: type the folder on that machine and pick the agent.
+- **New lane…** on a connected host: type the folder on that machine and pick the agent. The
+  folder is a full path that is already there (the host is asked, and a folder it does not
+  have opens nothing); the agent is started by its name, so it has to be on that machine's
+  `PATH`.
 
 The host shows in the rail as a group of its own (`@<label>`) with its lanes. A remote lane is
 a terminal with an agent in it: you see it, type into it, see whether the agent is working or

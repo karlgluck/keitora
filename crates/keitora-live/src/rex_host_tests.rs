@@ -464,6 +464,19 @@ fn a_remote_folder_is_an_absolute_path_in_either_form() {
     assert_eq!(remote_folder_name("/"), "");
 }
 
+// Only a folder the host says is absent, or a file, refuses a create.
+#[test]
+fn only_an_absent_folder_or_a_file_refuses_a_remote_create() {
+    let missing = folder_refusal("/home/me/proj", "missing").unwrap();
+    assert!(missing.contains("/home/me/proj") && missing.contains("does not exist"));
+    assert!(folder_refusal("/home/me/proj", "not_dir")
+        .unwrap()
+        .contains("a file"));
+    for other in ["ok", "denied", "partial", ""] {
+        assert_eq!(folder_refusal("/home/me/proj", other), None, "{other}");
+    }
+}
+
 // A host of this machine's own makes no remote pane.
 #[test]
 fn a_local_host_makes_no_remote_pane() {

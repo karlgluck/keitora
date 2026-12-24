@@ -33,6 +33,16 @@ pub const LIMITS_NOTE: &str =
      resuming and pasting files need the host's disk and are not available.";
 
 /// The dialog's title for the host rex lists as `label`.
+/// What the folder has to be: the host is asked, and a folder that is not there opens
+/// nothing.
+pub const FOLDER_HINT: &str =
+    "The full path of a folder already on the host, as the host writes it: /home/me/proj or \
+     C:/repos/proj. A folder the host does not have is refused and nothing is started.";
+/// How the agent is started there.
+pub const AGENT_HINT: &str =
+    "The agent is started by typing its name in the host's shell, so it has to be installed \
+     there and on the shell's PATH. If it is not, the shell says so in the lane.";
+
 pub fn title(label: &str) -> String {
     format!("New lane on {label}")
 }
@@ -105,7 +115,7 @@ impl Form {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) -> Self {
-        let input = cx.new(|cx| InputState::new(window, cx).placeholder("~/proj"));
+        let input = cx.new(|cx| InputState::new(window, cx).placeholder("/home/me/proj"));
         // The Open button follows the text.
         let sub = cx.subscribe(&input, |_, _, ev: &InputEvent, cx| {
             if matches!(ev, InputEvent::Change) {
@@ -196,6 +206,14 @@ impl Render for Form {
                     .on_click(on(&this, move |f, cx| f.pick(cli, cx)))
             })
             .collect();
+        let hint = |text: &'static str| {
+            div()
+                .text_size(px(11.))
+                .line_height(px(15.))
+                .text_color(hsla(t.tx3))
+                .child(text)
+                .test_text(text)
+        };
         div()
             .flex()
             .flex_col()
@@ -210,8 +228,10 @@ impl Render for Form {
                     .child(Input::new(&self.input).disabled(busy))
                     .test_support(),
             )
+            .child(hint(FOLDER_HINT))
             .child(section_label("Agent", None, 0., cx))
             .child(div().flex().flex_wrap().gap(px(8.)).children(agents))
+            .child(hint(AGENT_HINT))
             .when(busy, |d| {
                 d.child(
                     div()

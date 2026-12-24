@@ -502,6 +502,10 @@ struct State {
     /// The programs a bare word typed at the shell runs, as ones on a machine's `PATH` are:
     /// the word, then the program's path and arguments.
     commands: HashMap<String, WordCommand>,
+    /// Folders this "machine" does not have (`list_dir` says `missing`), and whether it
+    /// answers `list_dir` at all.
+    missing_folders: Vec<String>,
+    no_list_dir: bool,
 }
 
 /// A program a bare word runs: its path, its arguments, and variables it is given on top of
@@ -1053,6 +1057,20 @@ fn terminal_call(
             // there, as the real server's does.
             let data = String::from_utf8_lossy(&bytes[from..to]);
             Ok(json!({"id": id, "data": data, "total": bytes.len(), "eof": to == bytes.len()}))
+        }
+        // Whether a folder is there, as the real server says it: `ok`, or `missing` for
+        // one the test took away. No entries are listed.
+        "list_dir" => {
+            if st.no_list_dir {
+                return Err(NO_METHOD);
+            }
+            let path = args["path"].as_str().ok_or(BAD_REQUEST)?;
+            let status = if st.missing_folders.iter().any(|f| f == path) {
+                "missing"
+            } else {
+                "ok"
+            };
+            Ok(json!({"path": path, "status": status, "entries": [], "truncated": false}))
         }
         "process" => {
             let t = st.terminal(session).ok_or(NO_BLOCK)?;
@@ -1724,6 +1742,17 @@ impl FakeRex {
                 .collect(),
         };
         lock(&self.state).commands.insert(name.to_owned(), command);
+    }
+
+    /// From now on this "machine" has no folder `path`: a terminal asked for there starts
+    /// in the server's own default folder, and `list_dir` says the folder is missing.
+    pub fn set_missing_folder(&self, path: &str) {
+        lock(&self.state).missing_folders.push(path.to_owned());
+    }
+
+    /// Makes the server one that cannot say whether a folder is there (an earlier version).
+    pub fn without_list_dir(&self) {
+        lock(&self.state).no_list_dir = true;
     }
 
     /// The label of every session, in the order they were made.

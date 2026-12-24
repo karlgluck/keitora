@@ -247,7 +247,9 @@ and the `host_id` each named when the user added it, with its lanes there, in
 `remote-hosts.json` (`keitora_live::remote`). Every connection asks the server who it is
 before anything else, and one that names another id is asked nothing more until the user
 accepts the change. A remote lane is a terminal only: a folder on the host, in the host's own
-form, and an agent started there by name. Whatever needs the host's disk (worktrees, git, the
+form, and an agent started there by name. The host's terminal is asked whether the folder is
+there (`list_dir`), since the server opens a terminal in its own default folder without a word
+when it is not: a missing folder closes that terminal and refuses the lane. Whatever needs the host's disk (worktrees, git, the
 diff, hooks, the task store, a resume, a pasted image) is refused on it by name. A host that
 stops answering is reconnecting, then unreachable, and its lanes keep the status they last
 had: only a host that answers can say a lane ended. `RemoteHosts` is what an interface calls

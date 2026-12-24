@@ -401,3 +401,42 @@ fn adding_is_checked_and_two_homes_share_a_host_without_meeting() {
     hosts.close_lane(&mine.id).unwrap();
     assert!(host.labels().is_empty());
 }
+
+// A folder the host does not have starts nothing there: the terminal the server opened in
+// its own default folder is closed again, and the refusal names the folder. A host that
+// cannot say whether the folder is there is given the benefit of the doubt.
+#[test]
+fn a_folder_the_host_does_not_have_starts_no_lane() {
+    if in_a_pane() {
+        return;
+    }
+    let (local, host, home) = (FakeRex::start(), machine(0), tempfile::tempdir().unwrap());
+    list(&local, "host-a", &host);
+    let hosts = open(home.path(), &local);
+    hosts.add_host("host-a").unwrap();
+    host.set_missing_folder("/home/me/gone");
+
+    let refused = hosts.create_lane(&host.host_id(), "/home/me/gone", CliKind::Claude);
+    let Err(HostError::Refused(why)) = &refused else {
+        panic!("{refused:?}");
+    };
+    assert!(
+        why.contains("/home/me/gone") && why.contains("does not exist"),
+        "{why}"
+    );
+    assert!(host.labels().is_empty(), "no terminal is left on the host");
+    assert!(hosts.lanes().is_empty(), "and no lane is kept");
+
+    // Another folder on the same host still opens.
+    hosts
+        .create_lane(&host.host_id(), FOLDER, CliKind::Claude)
+        .unwrap();
+    assert_eq!(host.labels().len(), 1);
+
+    // A server that cannot answer keeps the terminal, wherever it started.
+    host.without_list_dir();
+    hosts
+        .create_lane(&host.host_id(), "/home/me/gone", CliKind::Claude)
+        .unwrap();
+    assert_eq!(host.labels().len(), 2);
+}

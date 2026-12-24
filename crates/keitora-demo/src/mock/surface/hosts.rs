@@ -168,8 +168,15 @@ impl Hosts for Demo {
                     row.label
                 )));
             }
-            row.lanes += 1;
             let leaf = (folder.rsplit(['/', '\\']).find(|p| !p.is_empty())).unwrap_or("lane");
+            // The demo's hosts have every folder but one named `gone`, which they refuse
+            // the way a real host refuses a folder it does not have.
+            if leaf == "gone" {
+                return Err(BackendError::Invalid(format!(
+                    "{folder} does not exist on the host: nothing was started"
+                )));
+            }
+            row.lanes += 1;
             let lane = RemoteLane {
                 key: host_key(&row.label),
                 name: format!("{leaf}-{:04x}", row.lanes),
