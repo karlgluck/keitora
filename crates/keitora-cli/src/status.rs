@@ -1,7 +1,7 @@
 //! `keitora status [<wt>]`: what the running app knows about this project, read from
-//! `status.db` (the app's heartbeat, herdr link, presence, engine views and health
+//! `status.db` (the app's heartbeat, rex link, presence, engine views and health
 //! findings) and the project's `tasks.db` (hook rows). Read-only: it never talks to
-//! herdr and never writes. Without a fresh app it falls back to the hook rows
+//! rex and never writes. Without a fresh app it falls back to the hook rows
 //! (`source: "legacy"`).
 
 use std::collections::HashMap;
@@ -27,9 +27,10 @@ pub struct StatusInput<'a> {
     /// The app's `status.db`; `None` reads as "no app".
     pub status_db: Option<&'a Path>,
     pub now_ms: i64,
-    /// The terminal server's name in the human text (the JSON keys never change).
-    pub terminal: &'a str,
 }
+
+/// The terminal server's name in the human text (the JSON keys keep their stored names).
+const SERVER: &str = "rex";
 
 // ---- helpers ----
 
@@ -87,7 +88,7 @@ fn finding_json(f: &FindingRow) -> Value {
 struct Report {
     /// The live app's writer row; `None`: no live app (the legacy view).
     writer: Option<WriterRow>,
-    /// The live app has a usable herdr snapshot.
+    /// The live app has a usable rex snapshot.
     engine_ready: bool,
     /// The writer's last heartbeat, live or not.
     heartbeat_at: Option<i64>,
@@ -104,7 +105,7 @@ struct Row {
     provider: Option<&'static str>,
     state: String,
     view: Option<StatusSession>,
-    /// The engine can't vouch for `state` (herdr not ready, or a stale view).
+    /// The engine can't vouch for `state` (rex not ready, or a stale view).
     stale: bool,
     hook: Option<WorktreeSession>,
     findings: Vec<String>,
@@ -112,7 +113,7 @@ struct Row {
 
 /// One worktree's `(state, view, stale)` from what the store says of it and its hook
 /// row. A fresh view is the answer (none: `offline`); while the engine can't vouch
-/// for it (herdr not ready, a stale view) the hook row stands in, else the old view,
+/// for it (rex not ready, a stale view) the hook row stands in, else the old view,
 /// marked stale; with no live app, the hook row as written.
 fn row_state(
     read: EngineRead,
@@ -301,9 +302,9 @@ fn status_json(input: &StatusInput, r: &Report) -> Value {
     })
 }
 
-/// The `herdr: ...` part of a worktree line; `stale` when the engine can't vouch
+/// The `rex: ...` part of a worktree line; `stale` when the engine can't vouch
 /// for it.
-fn herdr_text(v: Option<&StatusSession>, stale: bool, server: &str) -> String {
+fn server_text(v: Option<&StatusSession>, stale: bool, server: &str) -> String {
     match v {
         Some(v) if v.agent != "absent" => {
             let status = v.herdr_status.as_deref().unwrap_or("unknown");
@@ -324,7 +325,7 @@ fn herdr_text(v: Option<&StatusSession>, stale: bool, server: &str) -> String {
 }
 
 fn status_human(input: &StatusInput, report: &Report) -> String {
-    let server = input.terminal;
+    let server = SERVER;
     let now = input.now_ms;
     let heartbeat_at = report.heartbeat_at;
     let Report {
@@ -407,7 +408,7 @@ fn status_human(input: &StatusInput, report: &Report) -> String {
         if writer.is_some() {
             line.push_str(&format!(
                 "  {}",
-                herdr_text(r.view.as_ref(), r.stale, server)
+                server_text(r.view.as_ref(), r.stale, server)
             ));
         }
         if let Some(h) = &r.hook {

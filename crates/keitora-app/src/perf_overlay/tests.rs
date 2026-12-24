@@ -374,7 +374,7 @@ fn worktree_and_other_rows_expand_to_processes(cx: &mut TestAppContext) {
         assert!(texts.contains(&p.pid.to_string()), "{texts:?}");
     }
     assert!(!r.exists(cx, ids::perf_chevron("keitora")));
-    assert!(!r.exists(cx, ids::perf_chevron("herdr")));
+    assert!(!r.exists(cx, ids::perf_chevron("server")));
     assert_eq!(
         r.text_of(cx, ids::perf_chevron("other")),
         "Show top processes"

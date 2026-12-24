@@ -805,7 +805,7 @@ fn agents_count_each_panes_changes_and_stamp_finished_work() {
 
 /// What the agent in a terminal reports to rex is what its lane shows: the report is read
 /// into the host's agent list, and the lane views are derived from that list as from
-/// herdr's. The derivation also reads the worktree's hook row, which can only hold an idle
+/// rex's. The derivation also reads the worktree's hook row, which can only hold an idle
 /// lane busy or waiting, and the lane's own memory, which settles a finished turn.
 #[test]
 fn a_lane_shows_what_its_agent_reports_to_rex() {

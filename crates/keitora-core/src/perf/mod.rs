@@ -1,22 +1,22 @@
 //! `perf` — the performance overlay's backend: which sessions, worktrees and
 //! projects are using the machine's CPU, memory and disk right now.
 //!
-//! OS processes are attributed to Keitora sessions through their herdr panes'
+//! OS processes are attributed to Keitora sessions through their rex panes'
 //! process trees, rolled up to worktree and project, and kept in short in-memory
 //! histories for sparklines. Processes outside every pane fall into three
-//! non-session buckets: **Keitora** (the app and what it spawned), **herdr**
+//! non-session buckets: **Keitora** (the app and what it spawned), **rex**
 //! (the server and its non-pane children) and **Other**.
 //!
 //! - [`attribute`] — pure attribution: process trees, path inference, rollup.
 //! - [`gauge`] — one process read on demand (the rail dock's server read-out), outside
 //!   the overlay's lease.
 //! - [`history`] — the per-row sample rings behind the sparklines.
-//! - [`roots`] — each session pane's root processes, fetched from herdr in the
+//! - [`roots`] — each session pane's root processes, fetched from rex in the
 //!   background.
 //! - [`sampler`] — the sampler thread and the pure snapshot builder it drives.
 //!
 //! Sampling is demand-driven: it runs only while the overlay holds a [`Lease`].
-//! herdr is reached only through [`PerfSource`], so everything here is testable
+//! rex is reached only through [`PerfSource`], so everything here is testable
 //! without it. A host starts the sampler with [`PerfShared::subscribe`] and reports
 //! snapshots through its [`EmitSink`].
 
@@ -85,14 +85,14 @@ pub enum PerfRowKind {
     Project,
     Worktree,
     Keitora,
-    Herdr,
+    Server,
     Other,
 }
 
 /// One row of the overlay table.
 #[derive(Debug, Clone, PartialEq, Serialize)]
 pub struct PerfRow {
-    /// `"project:{p}"`, `"worktree:{p}/{w}"`, `"keitora"`, `"herdr"` or `"other"`.
+    /// `"project:{p}"`, `"worktree:{p}/{w}"`, `"keitora"`, `"server"` or `"other"`.
     pub key: String,
     pub kind: PerfRowKind,
     /// The resolved project name; set for project and worktree rows.
@@ -134,7 +134,7 @@ pub struct PerfProc {
     pub inferred: bool,
 }
 
-/// One herdr pane of a workspace that a session owns.
+/// One rex pane of a workspace that a session owns.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct PerfPane {
     pub pane_id: String,
@@ -142,13 +142,13 @@ pub struct PerfPane {
     pub session: SessionKey,
 }
 
-/// One pane's process roots, as herdr reports them: the shell, and the foreground
+/// One pane's process roots, as rex reports them: the shell, and the foreground
 /// processes, which may sit outside the shell's process tree (e.g. an agent launched
 /// through Git Bash on Windows), which is why both are kept.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct PaneProcessInfo {
     pub shell_pid: u32,
-    /// Distinct foreground pids, in herdr's order, never including `shell_pid`.
+    /// Distinct foreground pids, in rex's order, never including `shell_pid`.
     pub foreground_pids: Vec<u32>,
 }
 
@@ -159,7 +159,7 @@ pub struct PaneInfoError {
     pub not_found: bool,
 }
 
-/// What the sampler needs from herdr; the seam that keeps this module testable
+/// What the sampler needs from rex; the seam that keeps this module testable
 /// without it.
 pub trait PerfSource: Send + Sync {
     /// Every pane of every workspace that a current-generation keymap entry owns,
@@ -173,7 +173,7 @@ pub trait PerfSource: Send + Sync {
     fn low_headroom(&self) -> bool;
 }
 
-/// The source for a backend without herdr: no panes, no server.
+/// The source for a backend without a terminal server: no panes, no server.
 pub struct NoSource;
 
 impl PerfSource for NoSource {
@@ -400,7 +400,7 @@ mod tests {
             (PerfRowKind::Project, "project"),
             (PerfRowKind::Worktree, "worktree"),
             (PerfRowKind::Keitora, "keitora"),
-            (PerfRowKind::Herdr, "herdr"),
+            (PerfRowKind::Server, "server"),
             (PerfRowKind::Other, "other"),
         ];
         for (kind, name) in kinds {

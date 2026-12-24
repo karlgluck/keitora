@@ -22,7 +22,7 @@ impl LiveHomes {
 
     /// The real homes of this user and process: Keitora's (`keitora_tasks::live_homes`:
     /// `~/.keitora`, the OS config and local data dirs' `keitora`), the ones the Run
-    /// settings refuse in a test build (`keitora_core::run::real_homes`: herdr's, the agent
+    /// settings refuse in a test build (`keitora_core::run::real_homes`: rex's, the agent
     /// CLIs', the app's data folders), `~/.herdr`, `~/.claude`, `~/.codex`, the legacy
     /// `keitora-gpui-poc` data folder, and any `KEITORA_HOME` / `KEITORA_CONFIG_HOME` /
     /// `HERDR_HOME` / `CODEX_HOME` / `CLAUDE_CONFIG_DIR` the process was started with. A
@@ -74,7 +74,7 @@ impl LiveHomes {
     }
 }
 
-/// The variables naming a live home of Keitora, herdr or an agent CLI.
+/// The variables naming a live home of Keitora, rex or an agent CLI.
 const HOME_VARS: [&str; 5] = [
     keitora_tasks::KEITORA_HOME_ENV,
     keitora_tasks::CONFIG_HOME_ENV,
@@ -83,7 +83,7 @@ const HOME_VARS: [&str; 5] = [
     "CLAUDE_CONFIG_DIR",
 ];
 
-/// The live homes under the user's home folder `home` (herdr's and the agent CLIs'), then
+/// The live homes under the user's home folder `home` (rex's and the agent CLIs'), then
 /// each [`HOME_VARS`] value `var` reads that doesn't point into a Test home.
 fn user_homes(home: Option<&Path>, var: impl Fn(&str) -> Option<OsString>) -> Vec<PathBuf> {
     let mut paths: Vec<PathBuf> = home
@@ -456,7 +456,7 @@ mod tests {
         TestHome::open_in(ok.root(), &live).unwrap();
     }
 
-    /// The process's rails cover the user's real Keitora, herdr and agent homes and the
+    /// The process's rails cover the user's real Keitora, rex and agent homes and the
     /// app's data folders, as the OS names them (nothing is created there).
     #[test]
     #[allow(clippy::disallowed_methods)] // compares against the OS folders, read-only

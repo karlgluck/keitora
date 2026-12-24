@@ -369,7 +369,7 @@ pub(crate) async fn run<N: AsRef<str>>(
 pub struct SmokePlace {
     pub home: TestHome,
     /// The sessions' records folder (the Run settings' server home, by its stored name).
-    pub herdr_home: PathBuf,
+    pub sessions_dir: PathBuf,
 }
 
 impl SmokePlace {
@@ -378,7 +378,7 @@ impl SmokePlace {
     pub fn on(root: &Path, lanes: &ServerLanes) -> Result<SmokePlace, String> {
         Ok(SmokePlace {
             home: TestHome::open(root)?,
-            herdr_home: lanes.herdr_home.clone(),
+            sessions_dir: lanes.sessions_dir.clone(),
         })
     }
 
@@ -900,7 +900,7 @@ impl Driver for AppDriver<'_> {
     }
 
     fn terminated_on_disk(&self) -> Result<bool, String> {
-        let flags = FlagStore::read_at(&self.run.place.herdr_home)?;
+        let flags = FlagStore::read_at(&self.run.place.sessions_dir)?;
         Ok(flags.get(&self.lane.key, &self.lane.worktree).terminated)
     }
 
@@ -921,7 +921,7 @@ impl Driver for AppDriver<'_> {
             .daemon_list_sessions()
             .await
             .map_err(backend_error)?;
-        let flags = FlagStore::read_at(&self.run.place.herdr_home)?;
+        let flags = FlagStore::read_at(&self.run.place.sessions_dir)?;
         Ok(hints.is_empty() && flags.to_resume().is_empty())
     }
 
@@ -1598,12 +1598,12 @@ mod tests {
         let lanes = ServerLanes {
             lanes: Vec::new(),
             pane_vars: Vec::new(),
-            herdr_home: th.herdr_home(),
+            sessions_dir: th.sessions_dir(),
             login_tools: None,
         };
         let place = SmokePlace::on(th.root(), &lanes).unwrap();
         assert_eq!(place.root(), th.root());
-        assert_eq!(place.herdr_home, th.herdr_home());
+        assert_eq!(place.sessions_dir, th.sessions_dir());
         let elsewhere = tempfile::TempDir::new().unwrap();
         assert!(SmokePlace::on(elsewhere.path(), &lanes).is_err());
         let outside = elsewhere.path().join("tasks.db");

@@ -554,13 +554,6 @@ impl LocalStore {
         Ok(names)
     }
 
-    /// Copy the whole DB, as it is now, to a new file at `to` (none may be there).
-    pub fn copy_into(&self, to: &std::path::Path) -> Result<()> {
-        self.conn
-            .execute("VACUUM INTO ?1", [to.to_string_lossy().as_ref()])?;
-        Ok(())
-    }
-
     /// Every `(project, worktree)` flagged terminated, ordered by both.
     pub fn terminated_list(&self) -> Result<Vec<(String, String)>> {
         let mut stmt = self.conn.prepare(
@@ -789,19 +782,6 @@ mod tests {
     use super::*;
     use std::path::PathBuf;
     use std::sync::atomic::{AtomicU32, Ordering};
-
-    #[test]
-    fn a_copy_of_an_open_store_has_its_rows_and_never_replaces_a_file() {
-        let dir = tempfile::tempdir().unwrap();
-        let db = LocalStore::open(&dir.path().join("resume.db").to_string_lossy()).unwrap();
-        db.resume_observe("proj", "alpha", CliKind::Claude, Some("c-1"), "t", true, 1)
-            .unwrap();
-        let to = dir.path().join("it's a copy.db");
-        db.copy_into(&to).unwrap();
-        let copy = LocalStore::open(&to.to_string_lossy()).unwrap();
-        assert_eq!(copy.resume_list().unwrap(), db.resume_list().unwrap());
-        assert!(db.copy_into(&to).is_err());
-    }
 
     static COUNTER: AtomicU32 = AtomicU32::new(0);
 

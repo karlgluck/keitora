@@ -180,7 +180,7 @@ impl TestHome {
 
     /// The folder the sessions' records are kept in (the Run settings' server home, by its
     /// stored name).
-    pub fn herdr_home(&self) -> PathBuf {
+    pub fn sessions_dir(&self) -> PathBuf {
         self.root.join("herdr")
     }
 
@@ -343,7 +343,7 @@ mod tests {
             th.user().join("AppData").join("Roaming"),
             th.user().join("AppData").join("Local"),
             th.bin(),
-            th.herdr_home(),
+            th.sessions_dir(),
             th.tmp(),
             th.ubt_log().parent().unwrap().to_path_buf(),
             th.root().join("repos"),
@@ -361,7 +361,7 @@ mod tests {
     fn bare_makes_the_layout_and_an_empty_registry() {
         let tmp = tempfile::TempDir::new().unwrap();
         let th = TestHome::bare(&tmp.path().join("th")).unwrap();
-        assert!(th.bin().is_dir() && th.herdr_home().is_dir() && th.data().is_dir());
+        assert!(th.bin().is_dir() && th.sessions_dir().is_dir() && th.data().is_dir());
         assert_eq!(
             std::fs::read_dir(th.root().join("repos")).unwrap().count(),
             0

@@ -596,7 +596,7 @@ fn the_attach_waits_for_a_stable_size_then_paints_the_snapshot(cx: &mut TestAppC
         )
     );
     assert_eq!(r.status(cx), Some(Status::Running));
-    // What herdr shows is what was painted, row for row.
+    // What rex shows is what was painted, row for row.
     let shown: Vec<String> = r
         .term
         .visible_text(MAIN)
@@ -1993,7 +1993,7 @@ fn shift_page_keys_page_the_views_history_and_the_alternate_screen_gets_page_key
     assert_eq!(r.view_offset(cx), page);
     assert!(
         r.calls_since(MAIN, from).is_empty(),
-        "the view is the pane's: nothing reaches the shell or herdr"
+        "the view is the pane's: nothing reaches the shell or the server"
     );
     // A bare PageUp is the app's key.
     r.press(cx, "end");

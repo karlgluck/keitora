@@ -216,12 +216,11 @@ impl CliParts {
         let bundled = crate::hooks::shipped_cli()?;
         let on_path_env = host.spawn.clone();
         let login = host.login_tools().cloned();
-        let version_env = host.spawn.clone();
         Some(CliParts {
             dir,
             bundled,
             on_path: Arc::new(move || crate::real::keitora_on_path(&on_path_env, login.as_ref())),
-            version: Arc::new(move |bin| real_version(bin, &version_env)),
+            version: Arc::new(real_version),
             spawn: |job| {
                 std::thread::spawn(job);
             },
@@ -230,10 +229,9 @@ impl CliParts {
     }
 }
 
-/// `bin --version`, without the herdr variables a child would inherit from `env`.
-fn real_version(bin: &Path, env: &keitora_core::run::SpawnEnv) -> Option<String> {
-    let proc_ = crate::settings::StrippedProc::over(keitora_core::deps::RealProc, env);
-    keitora_core::deps::binary_version_with(&proc_, bin, env.names().map(Into::into))
+/// `bin --version`.
+fn real_version(bin: &Path) -> Option<String> {
+    keitora_core::deps::binary_version(&keitora_core::deps::RealProc, bin)
         .ok()
         .map(|(v, _)| v.to_string())
 }

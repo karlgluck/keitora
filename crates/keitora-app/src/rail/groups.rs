@@ -44,7 +44,7 @@ pub struct LaneModel {
     pub building: bool,
     pub working: bool,
     pub block_state: DotState,
-    /// The session's state could not be confirmed against a fresh herdr snapshot.
+    /// The session's state could not be confirmed against a fresh rex snapshot.
     pub stale: bool,
     /// The worktree's emoji; always `None` while emoji are off.
     pub emoji: Option<String>,

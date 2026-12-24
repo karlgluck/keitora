@@ -77,8 +77,8 @@ fn each_surface_of_the_handle_acts_on_the_demo() {
     );
 
     // Settings.
-    block_on(k.settings.deps_recheck()).unwrap();
-    assert_eq!(last(&m), Action::DepsRecheck);
+    block_on(k.settings.deps_doctor()).unwrap();
+    assert_eq!(m.doctor_reads(), 1);
 
     // AgentUpdates.
     block_on(k.agent_updates.agent_update_close()).unwrap();

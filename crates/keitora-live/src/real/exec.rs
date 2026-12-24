@@ -84,7 +84,6 @@ impl Exec {
             .then(|| home.status_target())
             .flatten();
         let tools = home.tools.clone();
-        let tools_env = home.host.spawn.string_pairs();
         // The home's shell lanes; a registry-only home has no session paths, so never a
         // host.
         let launcher = tuning.live_launcher.clone();
@@ -117,8 +116,7 @@ impl Exec {
             let (boot, st) = (Arc::clone(&se), Arc::clone(&state));
             session_worker.queue(Box::new(move || {
                 if let Err(e) = boot.boot(&st) {
-                    let server = boot.host().backend().name();
-                    eprintln!("keitora-app: the home's {server} server didn't start: {e:?}");
+                    eprintln!("keitora-app: the rex server isn't reachable: {e:?}");
                 }
             }));
             (se, session_worker)
@@ -126,7 +124,6 @@ impl Exec {
         let settings = Settings::new(
             state.view.clone(),
             tools,
-            tools_env,
             Arc::downgrade(&state),
             Arc::clone(&state.guard),
             parts,

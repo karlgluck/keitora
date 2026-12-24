@@ -4,7 +4,7 @@ use std::sync::Arc;
 
 use keitora_surfaces::providers::ByCli;
 use keitora_surfaces::settings::{ProjectSettingsSave, SettingsSnapshot, UserSettingsSave};
-use keitora_surfaces::{BackendFuture, CliKind, DepsStatus, DoctorRow, HealthFinding};
+use keitora_surfaces::{BackendFuture, CliKind, DoctorRow, HealthFinding};
 
 use crate::drawer;
 use crate::real::Exec;
@@ -47,14 +47,6 @@ impl keitora_surfaces::Settings for Exec {
     }
 
     /// The dependency snapshot; on the home only.
-    fn deps_status(&self) -> BackendFuture<DepsStatus> {
-        self.settings.deps_status()
-    }
-
-    fn deps_recheck(&self) -> BackendFuture<DepsStatus> {
-        self.settings.deps_recheck()
-    }
-
     fn deps_doctor(&self) -> BackendFuture<Vec<DoctorRow>> {
         self.settings.deps_doctor()
     }

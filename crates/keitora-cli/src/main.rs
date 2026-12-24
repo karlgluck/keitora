@@ -82,7 +82,7 @@ enum Cmd {
     /// Manage project configuration
     #[command(subcommand)]
     Config(ConfigCmd),
-    /// Show what the running Keitora app knows: herdr link, request pipeline,
+    /// Show what the running Keitora app knows: rex link, request pipeline,
     /// each worktree's session, and health findings
     #[command(long_about = STATUS_ABOUT)]
     Status {
@@ -93,10 +93,10 @@ enum Cmd {
 
 const STATUS_ABOUT: &str = "\
 Show what the running Keitora app knows about this project, read from its status \
-file and the project's task database: whether the app runs and sees herdr, whether \
+file and the project's task database: whether the app runs and sees rex, whether \
 the request pipeline is alive, each worktree's session as the app sees it (and its \
 hook row), and the app's health findings. With a worktree, also that worktree's \
-findings in full. Read-only: it never talks to herdr and never \
+findings in full. Read-only: it never talks to rex and never \
 writes. Without a running app it shows the hook rows only.
 
 Exit codes: 0 with output; 1 when the project can't be resolved; 4 for an unknown \
@@ -488,25 +488,6 @@ fn enter_payload_dir(if_fully_idle: bool) -> Result<(), hook_payload::PayloadSki
 
 /// `$KEITORA_PROJECT`: a `keitora.toml`, or a folder with one, that resolution takes over
 /// the registry and the working directory.
-/// The name of the terminal server this shell's Keitora runs on: what `$KEITORA_TERMINAL`
-/// says (a lane on rex has it), else herdr in a pane of a herdr server (which sets
-/// `$HERDR_PANE_ID`), else rex, the default.
-fn terminal_env() -> &'static str {
-    terminal_name(
-        std::env::var("KEITORA_TERMINAL").ok().as_deref(),
-        std::env::var_os("HERDR_PANE_ID").is_some(),
-    )
-}
-
-fn terminal_name(value: Option<&str>, herdr_pane: bool) -> &'static str {
-    match value.map(str::trim) {
-        Some("rex") => "rex",
-        Some("herdr") => "herdr",
-        _ if herdr_pane => "herdr",
-        _ => "rex",
-    }
-}
-
 pub(crate) fn project_env() -> Option<String> {
     std::env::var("KEITORA_PROJECT").ok()
 }
@@ -665,7 +646,7 @@ fn record_session(
 ) -> Result<bool, Box<dyn Error>> {
     // The writing agent's session, from the payload of a Stop or `--payload-session`
     // hook. Antigravity's `--stdin-payload` records none: its payload's ids are not
-    // known to match the session herdr reports.
+    // known to match the session rex reports.
     let session_id = cap
         .reads_stdin()
         .then(read_stdin)
@@ -695,7 +676,6 @@ fn run_status(
         worktree_cli: &worktree_cli,
         status_db: Some(&status_db),
         now_ms: keitora_tasks::now_ms(),
-        terminal: terminal_env(),
     };
     let out = status::status(&input, worktree)?;
     println!("{}", out.render(json));
@@ -1837,18 +1817,6 @@ fn emit_task_msg(json: bool, task: &Task, msg: &str) -> Result<(), Box<dyn Error
 #[cfg(test)]
 mod tests {
     use super::*;
-
-    #[test]
-    fn the_server_is_rex_unless_the_setting_or_the_pane_says_herdr() {
-        for herdr_pane in [false, true] {
-            assert_eq!(terminal_name(Some(" rex "), herdr_pane), "rex");
-            assert_eq!(terminal_name(Some("herdr"), herdr_pane), "herdr");
-        }
-        for unsaid in [None, Some(""), Some("tmux")] {
-            assert_eq!(terminal_name(unsaid, false), "rex");
-            assert_eq!(terminal_name(unsaid, true), "herdr");
-        }
-    }
 
     #[test]
     fn done_is_refused_only_to_agents_while_the_fork_workflow_is_on() {

@@ -136,7 +136,7 @@ fn find(events: &[Event], from: usize, want: impl Fn(&Event) -> bool) -> Option<
         .map(|(i, _)| i)
 }
 
-/// Whether the backend's own herdr server is connected now.
+/// Whether the backend's own rex server is connected now.
 fn connected(b: &Keitora) -> bool {
     block_on(b.sessions.daemon_status()).unwrap().state == DaemonState::Connected
 }

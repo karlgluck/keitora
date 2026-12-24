@@ -1,6 +1,6 @@
 //! Whether a folder can be registered under a name without taking over another project.
 //!
-//! Sessions, activity and the herdr namespace key on a project's resolved name, and a
+//! Sessions, activity and the rex namespace key on a project's resolved name, and a
 //! file-less project's task DB and worktrees live under `~/.keitora/<name>`: two
 //! registered projects with the same name would share all of them. So registering a
 //! folder under a name some *other* folder already has is refused, except when that

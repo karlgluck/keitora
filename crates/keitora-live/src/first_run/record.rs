@@ -76,8 +76,8 @@ pub fn import_resume_rows(
         return Ok("skipped: no desktop Keitora home".into());
     };
     let source = home.join("herdr").join("resume.db");
-    let herdr_home = DataLayout::new(data).herdr_home;
-    match super::resume::import_resume(&source, &herdr_home, &scratch.join("resume"))? {
+    let sessions_dir = DataLayout::new(data).sessions_dir;
+    match super::resume::import_resume(&source, &sessions_dir, &scratch.join("resume"))? {
         None => Ok("skipped: no desktop resume rows".into()),
         Some(r) => {
             let mut s = format!("{} rows: {} imported, {} kept", r.rows, r.imported, r.kept);

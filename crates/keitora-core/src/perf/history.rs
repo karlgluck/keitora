@@ -109,7 +109,7 @@ mod tests {
                 mem: vec![10, 20],
             }
         );
-        assert_eq!(h.history("herdr"), PerfHistory::default());
+        assert_eq!(h.history("server"), PerfHistory::default());
         assert_eq!(h.len(), 1);
     }
 

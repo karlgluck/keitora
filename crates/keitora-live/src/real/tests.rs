@@ -19,10 +19,7 @@ pub(crate) use crate::sessions::fake::agent_tuning;
 /// one the Test home's Run settings name.
 pub(crate) fn test_state(world: &World) -> (keitora_test_home::TempHome, Arc<State>) {
     let th = keitora_test_home::TestHome::temp(world);
-    let settings = th
-        .run_settings()
-        .unwrap()
-        .on(keitora_core::run::TerminalBackend::Herdr);
+    let settings = th.run_settings().unwrap();
     let home = Home::new(&settings).unwrap();
     let state = State::new(home, Arc::new(RecordingOpener::default()));
     (th, state)
@@ -33,16 +30,11 @@ pub(crate) fn test_state(world: &World) -> (keitora_test_home::TempHome, Arc<Sta
 #[test]
 fn a_home_hands_the_app_its_server_lanes() {
     let th = keitora_test_home::TestHome::temp(&World::standard());
-    let home = Home::new(
-        &th.run_settings()
-            .unwrap()
-            .on(keitora_core::run::TerminalBackend::Herdr),
-    )
-    .unwrap();
+    let home = Home::new(&th.run_settings().unwrap()).unwrap();
     let server = home.server_lanes().unwrap();
     assert!(!server.lanes.is_empty());
     assert!(server.lanes.iter().all(|l| l.dir.is_dir()));
-    assert_eq!(server.herdr_home, th.herdr_home());
+    assert_eq!(server.sessions_dir, th.sessions_dir());
     let get = |k: &str| {
         server
             .pane_vars
@@ -71,7 +63,7 @@ fn a_home_from_settings_reads_the_registry_the_settings_name() {
     // The server home is the settings' (under the Test home's root), and the frozen layout
     // sits under its data folder.
     let paths = home.session_paths().unwrap();
-    assert_eq!(paths.herdr_home, th.herdr_home());
+    assert_eq!(paths.sessions_dir, th.sessions_dir());
     assert!(home.has_lane("proj"));
     assert_eq!(home.tools().user_home(), Some(th.user()));
 }
@@ -282,10 +274,7 @@ fn a_pane_carries_the_cli_it_resolved() {
 fn a_test_home_run_never_reads_the_login_shell() {
     use keitora_core::run::{resolve_with, Guard, OsDirs, RunArgs};
     let th = TestHome::temp(&World::standard());
-    let given = th
-        .run_settings()
-        .unwrap()
-        .on(keitora_core::run::TerminalBackend::Herdr);
+    let given = th.run_settings().unwrap();
     assert!(!HostEnv::from_settings(&given).login_shell_path);
     // An installed run on the user's own home (a stand-in here) reads the machine.
     let tmp = tempfile::tempdir().unwrap();
@@ -345,7 +334,6 @@ fn the_live_launcher_takes_a_claude_in_its_own_home_and_never_one_in_the_data_fo
         crate::sessions::rules::agent::live_agent_forbidden(
             crate::sessions::fake::build_rules().flavor(),
             &data,
-            keitora_core::herdr_bundle::bundled_or_pinned(None, Some(&app)).as_deref(),
             app.parent(),
             Some(&user),
         )
@@ -381,7 +369,7 @@ fn the_live_launcher_takes_a_claude_in_its_own_home_and_never_one_in_the_data_fo
 /// The live backend on a fresh Test home built from `world`, opening nothing, with every
 /// fake the contract drives: the Test home's fake agent CLIs, a Claude transcript for the
 /// main worktree, a fake installer and probe, an update pane that records what it is
-/// typed, and imports held at a gate. When the world has a herdr server, the backend gets a
+/// typed, and imports held at a gate. When the world has a rex server, the backend gets a
 /// fake home server as its session host (playing Claude over the Test home's own Claude
 /// home), which the subject can crash.
 fn real(world: &World) -> Subject {
@@ -404,12 +392,7 @@ fn real(world: &World) -> Subject {
         let projects = sb.claude_config().join("projects");
         Arc::new(FakeHost::with_claude_projects(projects))
     });
-    let home = Home::new(
-        &sb.run_settings()
-            .unwrap()
-            .on(keitora_core::run::TerminalBackend::Herdr),
-    )
-    .unwrap();
+    let home = Home::new(&sb.run_settings().unwrap()).unwrap();
     let tuning = agent_tuning(
         sb.root(),
         &home,
@@ -497,12 +480,7 @@ fn on_host(world: &World, before: impl FnOnce(&TestHome)) -> OnHost {
         projects,
     ));
     let switch = Arc::new(crate::sessions::fake::SwitchHeadroom::default());
-    let home = Home::new(
-        &sb.run_settings()
-            .unwrap()
-            .on(keitora_core::run::TerminalBackend::Herdr),
-    )
-    .unwrap();
+    let home = Home::new(&sb.run_settings().unwrap()).unwrap();
     let tuning = agent_tuning(
         sb.root(),
         &home,
@@ -697,12 +675,7 @@ fn real_backend(world: &World) -> (Arc<Live>, Arc<RecordingOpener>, HomeDir) {
     let sb = TestHome::create(&tmp.path().join("sb"), world).unwrap();
     let opener = Arc::new(RecordingOpener::default());
     let backend = Arc::new(quiet(
-        Home::new(
-            &sb.run_settings()
-                .unwrap()
-                .on(keitora_core::run::TerminalBackend::Herdr),
-        )
-        .unwrap(),
+        Home::new(&sb.run_settings().unwrap()).unwrap(),
         opener.clone(),
     ));
     let tmp = HomeDir::new(tmp, &backend);
@@ -761,7 +734,7 @@ fn the_real_subject_on_a_server_crashes_it_and_recovers() {
 fn a_launch_right_after_boot_is_admitted() {
     use crate::sessions::{Flag, FlagStore};
     let on = on_host(&World::standard(), |sb| {
-        FlagStore::open(&sb.herdr_home())
+        FlagStore::open(&sb.sessions_dir())
             .0
             .update(|f| {
                 f.set(
@@ -960,7 +933,7 @@ fn the_worker_ends_when_its_backend_is_dropped() {
     thread.join().unwrap();
 }
 
-/// Without a session host (the backend `new` builds), nothing runs on a herdr server.
+/// Without a session host (the backend `new` builds), nothing runs on a rex server.
 #[test]
 fn skeleton_surfaces_answer_empty_or_unavailable() {
     let (backend, _, tmp) = real_backend(&World::standard());
@@ -981,7 +954,7 @@ fn skeleton_surfaces_answer_empty_or_unavailable() {
 /// and no perf sample is ever read before a subscription.
 #[test]
 fn the_update_pane_flows_without_a_pane() {
-    // No herdr server: no session host, so no update pane.
+    // No rex server: no session host, so no update pane.
     let (backend, _, _tmp) = real_backend(&World::standard());
     let b = &*backend;
     let r = block_on(b.agent_update_run(CliKind::Codex)).map(drop);
@@ -1000,7 +973,7 @@ fn the_update_pane_flows_without_a_pane() {
 }
 
 #[test]
-fn no_herdr_server_runs_so_its_status_says_it_never_started() {
+fn no_server_server_runs_so_its_status_says_it_never_started() {
     let (backend, _, tmp) = real_backend(&World::standard());
     let s = subject(backend, tmp);
     let b = &s.keitora;
@@ -1525,12 +1498,7 @@ fn a_registry_that_cannot_be_read_never_announces_no_project() {
     let sb = th_of(&tmp);
     let mut rx = b.subscribe();
     let state = State::new(
-        Home::new(
-            &sb.run_settings()
-                .unwrap()
-                .on(keitora_core::run::TerminalBackend::Herdr),
-        )
-        .unwrap(),
+        Home::new(&sb.run_settings().unwrap()).unwrap(),
         Arc::new(RecordingOpener::default()),
     );
     std::fs::write(sb.registry(), "not = [valid toml").unwrap();
@@ -1545,7 +1513,7 @@ fn a_registry_that_cannot_be_read_never_announces_no_project() {
     assert!(rx.try_recv().is_err());
 }
 
-// ── Activity, perf and the herdr server's surfaces ───────────────────────────
+// ── Activity, perf and the rex server's surfaces ───────────────────────────
 
 /// The events `rx` has received so far.
 fn received(rx: &mut keitora_surfaces::EventReceiver) -> Vec<Event> {
@@ -1565,7 +1533,7 @@ fn refuses_server_actions(b: &Live) {
     ] {
         let err = r.unwrap_err();
         assert!(
-            matches!(&err, BackendError::Unavailable(m) if m.contains("no private herdr server")),
+            matches!(&err, BackendError::Unavailable(m) if m.contains("no private rex server")),
             "{err:?}"
         );
     }
@@ -1598,12 +1566,7 @@ fn recovery_is_healthy_and_resuming_is_a_no_op_without_a_server() {
 #[test]
 fn a_home_on_a_root_tails_no_ubt_log_and_scans_no_process() {
     let th = TestHome::temp(&World::standard());
-    let home = Home::new(
-        &th.run_settings()
-            .unwrap()
-            .on(keitora_core::run::TerminalBackend::Herdr),
-    )
-    .unwrap();
+    let home = Home::new(&th.run_settings().unwrap()).unwrap();
     // Under one root the Run settings name no OS local data, so no UBT log: never the user's.
     assert_eq!(home.ubt_log, None);
     assert!(!home.scan_processes);
@@ -2053,8 +2016,6 @@ pub(crate) mod settings {
     use std::sync::atomic::{AtomicUsize, Ordering};
 
     use keitora_core::deps::fakes::FakeProc;
-    use keitora_core::deps::host_fakes::release_installer;
-    use keitora_core::deps::manifest::Platform;
     use keitora_surfaces::agent_updates::AgentUpdateState;
     use keitora_surfaces::contract::Saved;
     use keitora_surfaces::providers::ByCli;
@@ -2080,18 +2041,15 @@ pub(crate) mod settings {
         fn invalidate(&self, _: keitora_tasks::CliKind, _: &str) {}
     }
 
-    /// Fakes for everything that would leave the process: a fake installer and probe,
-    /// a fetch that answers a newer release for any URL and counts the calls, no schedule.
+    /// Fakes for everything that would leave the process: a fake probe, a fetch that answers a newer release for any URL and counts the calls, no schedule.
     pub(crate) fn parts(fetches: Arc<AtomicUsize>) -> SettingsParts {
         SettingsParts {
-            probe_proc: Box::new(FakeProc::version("herdr 0.9.6\n")),
-            installer: Some(release_installer()),
+            probe_proc: Box::new(FakeProc::version("git version 2.43.0\n")),
             fetch: Arc::new(move |_| {
                 fetches.fetch_add(1, Ordering::SeqCst);
                 Some(r#"{"version": "1.1.0"}"#.to_string())
             }),
             versions: Arc::new(FixedVersions("1.0.0")),
-            platform: Some(Platform::MacosAarch64),
             schedule: false,
             pane: Default::default(),
         }
@@ -2101,12 +2059,7 @@ pub(crate) mod settings {
         let tmp = tempfile::TempDir::new().unwrap();
         let sb = TestHome::create(&tmp.path().join("sb"), &World::standard()).unwrap();
         let backend = Live::with_settings(
-            Home::new(
-                &sb.run_settings()
-                    .unwrap()
-                    .on(keitora_core::run::TerminalBackend::Herdr),
-            )
-            .unwrap(),
+            Home::new(&sb.run_settings().unwrap()).unwrap(),
             Arc::new(RecordingOpener::default()),
             parts,
         );
@@ -2152,12 +2105,7 @@ pub(crate) mod settings {
         th: keitora_test_home::TempHome,
         parts: SettingsParts,
     ) -> (keitora_test_home::TempHome, Arc<Live>) {
-        let home = Home::new(
-            &th.run_settings()
-                .unwrap()
-                .on(keitora_core::run::TerminalBackend::Herdr),
-        )
-        .unwrap();
+        let home = Home::new(&th.run_settings().unwrap()).unwrap();
         let b = Live::with_settings(home, Arc::new(RecordingOpener::default()), parts);
         (th, Arc::new(b))
     }
@@ -2180,14 +2128,6 @@ pub(crate) mod settings {
         b.quiesce();
     }
 
-    /// Whether the doctor's herdr row says one was found.
-    fn herdr_found(b: &Live) -> bool {
-        block_on(b.deps_doctor())
-            .unwrap()
-            .iter()
-            .any(|r| r.tool == "herdr" && r.status != keitora_surfaces::DoctorStatus::Missing)
-    }
-
     /// The Test home finds only what is in its own `bin`: nothing at first (and nothing is
     /// fetched for a CLI that isn't there), then a CLI put there, assessed against the
     /// latest release.
@@ -2203,7 +2143,6 @@ pub(crate) mod settings {
         assert_eq!(fetches.load(Ordering::SeqCst), 0);
         let found = block_on(backend.available_providers()).unwrap();
         assert!(!*found.get(CliKind::Codex));
-        assert!(!herdr_found(&backend));
 
         tool(&sb, "codex");
         let found = block_on(backend.available_providers()).unwrap();
@@ -2217,50 +2156,16 @@ pub(crate) mod settings {
             "{:?}",
             codex.state
         );
-        // herdr is the registry's pin or the Run settings' own, never discovered in `bin`.
-        tool(&sb, "herdr");
-        block_on(backend.deps_recheck()).unwrap();
-        assert!(!herdr_found(&backend));
     }
 
-    /// A pin saved before the backend started shows in its first status: the service reads
-    /// the pin and the herdr in use as it starts.
+    /// The dependency rows open with rex (missing with how to start it when no server
+    /// answers), then git and the agent CLIs; no row is about a server Keitora manages.
     #[test]
-    fn a_saved_pin_shows_in_the_first_status() {
+    fn the_dependency_rows_open_with_rex() {
         let tmp = tempfile::TempDir::new().unwrap();
         let sb = TestHome::create(&tmp.path().join("sb"), &World::standard()).unwrap();
-        let herdr = tool(&sb, "herdr");
-        #[allow(clippy::disallowed_methods)] // a test sandbox's own registry
-        UserConfig::set_herdr_bin_at(&sb.registry(), Some(herdr.clone())).unwrap();
-        let backend = Live::with_settings(
-            Home::new(
-                &sb.run_settings()
-                    .unwrap()
-                    .on(keitora_core::run::TerminalBackend::Herdr),
-            )
-            .unwrap(),
-            Arc::new(RecordingOpener::default()),
-            parts(Arc::default()),
-        );
-        let snap = block_on(backend.deps_status()).unwrap();
-        assert_eq!(snap.pinned_bin, Some(herdr.display().to_string()));
-        assert!(herdr_found(&backend));
-    }
-
-    /// On rex the dependency section is about rex: its row comes first and offers nothing,
-    /// herdr has no row, and the status asks for nothing.
-    #[test]
-    fn a_home_on_rex_shows_rex_and_manages_no_server() {
-        let tmp = tempfile::TempDir::new().unwrap();
-        let sb = TestHome::create(&tmp.path().join("sb"), &World::standard()).unwrap();
-        let home = Home::new(
-            &sb.run_settings()
-                .unwrap()
-                .on(keitora_core::run::TerminalBackend::Herdr),
-        )
-        .unwrap();
+        let home = Home::new(&sb.run_settings().unwrap()).unwrap();
         let host = crate::real::HostEnv {
-            terminal: keitora_core::run::TerminalBackend::Rex,
             // No local address: nothing is asked of any server.
             rex_endpoint: Some("tcp://example.com:1".into()),
             ..home.host().clone()
@@ -2270,16 +2175,14 @@ pub(crate) mod settings {
             Arc::new(RecordingOpener::default()),
             parts(Arc::default()),
         );
-        // No herdr is found on this home, yet nothing reads as missing.
-        let status = block_on(backend.deps_status()).unwrap();
-        assert_eq!(status, crate::rex_deps::deps_status());
-        assert_eq!(block_on(backend.deps_recheck()).unwrap(), status);
         let rows = block_on(backend.deps_doctor()).unwrap();
         assert_eq!(rows[0].tool, "rex");
         assert_eq!(rows[0].status, keitora_surfaces::DoctorStatus::Missing);
         assert_eq!(rows[0].hint.as_deref(), Some(crate::rex_deps::START_HINT));
-        assert!(rows.iter().all(|r| r.tool != "herdr"), "{rows:?}");
-        assert!(rows.iter().any(|r| r.tool == "git"), "{rows:?}");
+        let tools: Vec<&str> = rows.iter().map(|r| r.tool.as_str()).collect();
+        assert_eq!(tools, ["rex", "git", "claude", "codex", "antigravity"]);
+        let details = block_on(backend.deps_details()).unwrap();
+        assert!(details.contains("\nrex: missing"), "{details}");
         backend.quiesce();
     }
 
@@ -2302,12 +2205,7 @@ pub(crate) fn test_backend(
     host: Option<&Arc<crate::sessions::fake::FakeHost>>,
 ) -> (keitora_test_home::TempHome, Arc<Live>) {
     let th = keitora_test_home::TestHome::temp(world);
-    let home = Home::new(
-        &th.run_settings()
-            .unwrap()
-            .on(keitora_core::run::TerminalBackend::Herdr),
-    )
-    .unwrap();
+    let home = Home::new(&th.run_settings().unwrap()).unwrap();
     let opener = Arc::new(RecordingOpener::default());
     let b = Arc::new(match host {
         Some(host) => quiet_sessions(
@@ -2714,13 +2612,7 @@ pub(crate) mod flows {
 
     /// The home `f`'s Run settings name.
     pub(crate) fn home_of(f: &Fixture) -> Home {
-        Home::new(
-            &f.sb
-                .run_settings()
-                .unwrap()
-                .on(keitora_core::run::TerminalBackend::Herdr),
-        )
-        .unwrap()
+        Home::new(&f.sb.run_settings().unwrap()).unwrap()
     }
 
     /// What a test backend's flows run through.
@@ -2828,10 +2720,7 @@ pub(crate) mod flows {
 #[test]
 fn a_home_s_pane_vars_carry_the_settings_homes() {
     let th = keitora_test_home::TestHome::temp(&World::standard());
-    let settings = th
-        .run_settings()
-        .unwrap()
-        .on(keitora_core::run::TerminalBackend::Herdr);
+    let settings = th.run_settings().unwrap();
     let homes = settings.homes.as_ref().unwrap();
     let dirs = LiveDirs::from_settings(homes, &HostEnv::from_settings(&settings));
     let vars = real_pane_vars(&UserConfig::default(), &dirs, &th.path_roots());
@@ -2890,12 +2779,7 @@ fn a_home_with_no_worktree_on_disk_has_its_lanes_pending() {
         assert!(home.server_lanes().unwrap().lanes.is_empty(), "{what}");
     }
     let th = keitora_test_home::TestHome::temp(&World::standard());
-    let home = Home::new(
-        &th.run_settings()
-            .unwrap()
-            .on(keitora_core::run::TerminalBackend::Herdr),
-    )
-    .unwrap();
+    let home = Home::new(&th.run_settings().unwrap()).unwrap();
     assert!(!home.lanes_pending(), "lanes on disk are not pending");
 }
 

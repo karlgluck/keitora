@@ -35,7 +35,7 @@ impl TestHome {
             th.user().join("AppData").join("Roaming"),
             th.user().join("AppData").join("Local"),
             th.bin(),
-            th.herdr_home(),
+            th.sessions_dir(),
             th.tmp(),
         ] {
             std::fs::create_dir_all(dir).map_err(io)?;

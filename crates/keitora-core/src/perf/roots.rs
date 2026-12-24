@@ -1,5 +1,5 @@
 //! `roots` — each session pane's root processes (its shell pid plus the
-//! foreground pids herdr reports), fetched from herdr in the background and
+//! foreground pids rex reports), fetched from rex in the background and
 //! cached per server generation.
 //!
 //! A `pane process-info` call costs a CLI spawn (~350 ms), so the fetches run
@@ -63,7 +63,7 @@ pub fn retry_after(count: u32) -> Duration {
 
 /// The fetched roots by pane id, the recent failures, and the panes the fetch
 /// thread last listed. Shared between the fetch thread and the sampler; no lock
-/// is ever held across a herdr call.
+/// is ever held across a rex call.
 #[derive(Debug, Default)]
 pub struct RootCache {
     entries: Mutex<HashMap<String, RootEntry>>,
@@ -152,7 +152,7 @@ impl RootCache {
         );
     }
 
-    /// Forget a pane's entry (herdr no longer knows the pane).
+    /// Forget a pane's entry (rex no longer knows the pane).
     pub fn remove(&self, pane_id: &str) {
         lock(&self.entries).remove(pane_id);
     }
@@ -265,8 +265,8 @@ fn bind_pid(pid: u32, bound: &mut Option<u64>, start_of: &HashMap<u32, u64>) -> 
 }
 
 /// One step of the fetch thread: list the panes (publishing them to the
-/// cache), then fetch at most one pane's roots. Returns whether it asked herdr
-/// for a pane's roots. A pane herdr no longer knows loses its entry; any failure
+/// cache), then fetch at most one pane's roots. Returns whether it asked rex
+/// for a pane's roots. A pane rex no longer knows loses its entry; any failure
 /// backs the pane off ([`retry_after`]), so a gone pane that is still listed
 /// (the listing is cached) is not asked about on every step.
 pub fn fetch_step(source: &dyn PerfSource, cache: &RootCache, now: Instant) -> bool {
@@ -309,7 +309,7 @@ mod tests {
     use crate::session::SessionKey;
 
     /// Pane process info by pane id, a scripted next failure, and the ids asked about:
-    /// what the herdr server would answer.
+    /// what the rex server would answer.
     #[derive(Default)]
     struct FakePanes {
         info: HashMap<String, PaneProcessInfo>,

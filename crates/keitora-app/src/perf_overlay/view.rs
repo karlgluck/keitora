@@ -114,12 +114,11 @@ pub struct PerfView {
     pub attributed_share: Option<f32>,
 }
 
-/// The pinned rows in display order, with their labels. The terminal server's row keeps
-/// the kind the sampler has always reported it under.
+/// The pinned rows in display order, with their labels.
 const PINNED_ROWS: [(PerfRowKind, &str); 3] = [
     (PerfRowKind::Keitora, "Keitora"),
     (
-        PerfRowKind::Herdr,
+        PerfRowKind::Server,
         crate::settings::deps_copy::TERMINAL_SERVER,
     ),
     (PerfRowKind::Other, "Other"),
@@ -241,7 +240,7 @@ mod tests {
             Project => format!("project:{}", project.unwrap()),
             Worktree => format!("worktree:{}/{}", project.unwrap(), worktree.unwrap()),
             Keitora => "keitora".into(),
-            Herdr => "herdr".into(),
+            Server => "server".into(),
             Other => "other".into(),
         };
         PerfRow {
@@ -435,14 +434,14 @@ mod tests {
     fn pins_keitora_the_server_and_other_in_order_and_never_sorts_them() {
         let rows = [
             sys(Other, 90.0),
-            sys(Herdr, 50.0),
+            sys(Server, 50.0),
             sys(Keitora, 1.0),
             proj("p"),
         ];
         for dir in [Asc, Desc] {
             let pinned = build_perf_view(&rows, sort(Cpu, dir)).pinned;
             let kinds: Vec<_> = pinned.iter().map(|p| p.row.kind).collect();
-            assert_eq!(kinds, [Keitora, Herdr, Other]);
+            assert_eq!(kinds, [Keitora, Server, Other]);
             let labels: Vec<_> = pinned.iter().map(|p| p.label).collect();
             assert_eq!(labels, ["Keitora", "rex", "Other"]);
         }
@@ -456,7 +455,7 @@ mod tests {
             cpu(proj("p"), 6.0),
             cpu(wt("p", "a"), 6.0),
             sys(Keitora, 2.0),
-            sys(Herdr, 0.0),
+            sys(Server, 0.0),
             sys(Other, 2.0),
         ];
         let share = build_perf_view(&rows, DEFAULT_PERF_SORT)

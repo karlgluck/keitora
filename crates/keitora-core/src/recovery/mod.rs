@@ -1,4 +1,4 @@
-//! Bringing a herdr server and its sessions back after it dies.
+//! Bringing a rex server and its sessions back after it dies.
 //!
 //! [`machine`] decides when to restart (backoff, crash-loop breaker, memory gate) and how
 //! to resume sessions (bounded, staggered); [`payload`] is the `daemon://recovery` wire

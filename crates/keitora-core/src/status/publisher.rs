@@ -1,8 +1,8 @@
 //! `StatusPublisher`: the app's one writer connection to `status.db`.
 //!
 //! It owns the [`StatusWriter`], the lease, and the `keitora-status-heartbeat` thread
-//! (every [`HEARTBEAT_EVERY`], independent of herdr and of the status loop, so the CLI
-//! sees a live app even with herdr missing). Session rows are written on change only;
+//! (every [`HEARTBEAT_EVERY`], independent of rex and of the status loop, so the CLI
+//! sees a live app even with rex missing). Session rows are written on change only;
 //! throttled `app_projects` columns and `findings.last_seen` moves are queued and
 //! flushed inside the next heartbeat's transaction. Without the lease (standby) or a
 //! usable file, nothing is written and every call is a no-op; the heartbeat retries.
@@ -19,7 +19,7 @@ use keitora_tasks::{
     StatusWriter, WriterIdentity, WriterOpen,
 };
 
-use super::HerdrLink;
+use super::ServerLink;
 
 /// How often the heartbeat thread beats.
 pub const HEARTBEAT_EVERY: Duration = Duration::from_secs(5);
@@ -93,7 +93,7 @@ impl StatusPublisher {
             inner: Mutex::new(Inner {
                 writer: None,
                 lease: LeaseState::Closed,
-                link: (HerdrLink::Starting.as_str(), now_ms),
+                link: (ServerLink::Starting.as_str(), now_ms),
                 last_snapshot_at: None,
                 rows: Vec::new(),
                 touches: BTreeMap::new(),
@@ -247,8 +247,8 @@ impl StatusPublisher {
         }
     }
 
-    /// Record the herdr link (written at once when it changed).
-    pub fn set_link(&self, link: HerdrLink, since_ms: i64) {
+    /// Record the rex link (written at once when it changed).
+    pub fn set_link(&self, link: ServerLink, since_ms: i64) {
         let mut st = lock(&self.inner);
         let link = (link.as_str(), since_ms);
         // Only a change of link is news: its `since` is when it changed.
@@ -275,7 +275,7 @@ impl StatusPublisher {
         lock(&self.inner).snapshot_ttl = Some(ttl_ms);
     }
 
-    /// The herdr link as this writer last set it (its spelling and since when), and the
+    /// The rex link as this writer last set it (its spelling and since when), and the
     /// snapshot time it holds.
     pub fn link_state(&self) -> (&'static str, i64, Option<i64>) {
         let st = lock(&self.inner);
@@ -419,8 +419,8 @@ impl Inner {
         match (self.snapshot_ttl, self.link) {
             (Some(ttl), ("up", since)) => match self.last_snapshot_at {
                 Some(at) if now_ms - at <= ttl => self.link,
-                Some(at) => (HerdrLink::Down.as_str(), at + ttl),
-                None => (HerdrLink::Down.as_str(), since),
+                Some(at) => (ServerLink::Down.as_str(), at + ttl),
+                None => (ServerLink::Down.as_str(), since),
             },
             _ => self.link,
         }
@@ -555,7 +555,7 @@ mod tests {
         let dir = tempfile::tempdir().unwrap();
         let path = dir.path().join("status.db");
         let p = StatusPublisher::open(path.clone(), me("a"), T0);
-        p.set_link(HerdrLink::Up, T0 + 1);
+        p.set_link(ServerLink::Up, T0 + 1);
         let w = reader(&path).writer().unwrap().unwrap();
         assert_eq!((w.herdr_link.as_str(), w.herdr_link_since), ("up", T0 + 1));
         p.set_last_snapshot(T0 + 2);
@@ -576,7 +576,7 @@ mod tests {
         assert!(matches!(b.lease(), LeaseState::Standby { pid: 7, .. }));
         assert!(!data_version_changes(&path, || {
             b.publish(vec![row("alpha", "busy")], T0 + 1_000);
-            b.set_link(HerdrLink::Down, T0 + 1_000);
+            b.set_link(ServerLink::Down, T0 + 1_000);
             b.findings_apply(&[FindingWrite::Upsert(finding(T0))]);
             b.beat(T0 + 5_000);
         }));
@@ -733,7 +733,7 @@ mod tests {
         let path = dir.path().join("status.db");
         let p = StatusPublisher::open(path.clone(), me("a"), T0);
         p.set_snapshot_ttl(10_000);
-        p.set_link(HerdrLink::Up, T0);
+        p.set_link(ServerLink::Up, T0);
         p.set_last_snapshot(T0);
         p.beat(T0 + 5_000);
         assert_eq!(reader(&path).writer().unwrap().unwrap().herdr_link, "up");

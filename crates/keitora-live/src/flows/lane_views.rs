@@ -93,7 +93,7 @@ impl LaneViews {
     }
 
     /// Each hosted lane's health facts from its memory (when its agent came up, how long
-    /// herdr has reported it unknown, its pane).
+    /// rex has reported it unknown, its pane).
     pub(crate) fn key_health(&self) -> Vec<(SessionKey, keitora_core::health::KeyHealth)> {
         key_health_of(&lock(&self.inner).memory)
     }
@@ -209,7 +209,7 @@ impl LaneViews {
 }
 
 /// The host's agent list as the derivation reads it, by pane.
-fn observed(list: &[keitora_core::herdr_agents::AgentInfo]) -> HashMap<String, AgentObs> {
+fn observed(list: &[keitora_core::agent_list::AgentInfo]) -> HashMap<String, AgentObs> {
     list.iter()
         .map(|a| (a.pane_id.clone(), AgentObs::from_info(a)))
         .collect()
@@ -222,7 +222,7 @@ impl LaneViews {
     pub(crate) fn derive_from(
         &self,
         lanes: &[(SessionKey, String)],
-        list: &[keitora_core::herdr_agents::AgentInfo],
+        list: &[keitora_core::agent_list::AgentInfo],
         evidence: &HashMap<String, ProjectEvidence>,
         now: Instant,
         now_ms: i64,

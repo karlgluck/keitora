@@ -52,10 +52,10 @@ pub struct WorktreeSession {
     /// `None` when no engine view was overlaid (a bare hook row).
     #[serde(default)]
     pub agent: Option<String>,
-    /// herdr's own agent status for the pane, when an engine view was overlaid.
+    /// rex's own agent status for the pane, when an engine view was overlaid.
     #[serde(default)]
     pub herdr_status: Option<String>,
-    /// The state could not be confirmed against a fresh herdr snapshot.
+    /// The state could not be confirmed against a fresh rex snapshot.
     #[serde(default)]
     pub stale: bool,
 }

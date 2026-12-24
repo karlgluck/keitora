@@ -6,7 +6,7 @@
 use futures::future::BoxFuture;
 use futures::{FutureExt, TryFutureExt};
 use keitora_surfaces::transfer::{TransferMode, TransferPreview};
-use keitora_surfaces::{BackendError, BackendFuture, CliKind, DepsStatus, EventReceiver, Keitora};
+use keitora_surfaces::{BackendError, BackendFuture, CliKind, EventReceiver, Keitora};
 
 use crate::dialog::copy::SessionKill;
 use crate::rail::OpenTarget;
@@ -82,8 +82,6 @@ pub enum Done {
     Launched(Result<u64, BackendError>),
     /// Start fresh: whether recovery took it.
     Fresh(Result<bool, BackendError>),
-    /// Restart to finish: the deps status it left.
-    Deps(Result<Box<DepsStatus>, BackendError>),
     /// A transfer preview: the transcript the import would read.
     Preview(Result<TransferPreview, BackendError>),
 }
@@ -95,7 +93,6 @@ impl Done {
             Done::Unit(r) => r.as_ref().err(),
             Done::Launched(r) => r.as_ref().err(),
             Done::Fresh(r) => r.as_ref().err(),
-            Done::Deps(r) => r.as_ref().err(),
             Done::Preview(r) => r.as_ref().err(),
         }
     }

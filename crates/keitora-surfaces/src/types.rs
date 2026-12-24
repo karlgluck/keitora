@@ -117,7 +117,7 @@ pub struct WorktreeSession {
     pub agent: Option<AgentPresence>,
     #[serde(default)]
     pub herdr_status: Option<String>,
-    /// The state could not be confirmed against a fresh herdr snapshot.
+    /// The state could not be confirmed against a fresh rex snapshot.
     #[serde(default)]
     pub stale: bool,
 }
@@ -338,7 +338,7 @@ impl WorktreeActivity {
 
 // ── Daemon ───────────────────────────────────────────────────────────────────
 
-/// The herdr server's connection state. `NeverStarted` is synthesised before the first
+/// The rex server's connection state. `NeverStarted` is synthesised before the first
 /// status arrives.
 #[derive(Serialize, Deserialize, Clone, Copy, Debug, PartialEq, Eq, Hash)]
 pub enum DaemonState {
@@ -363,7 +363,7 @@ pub struct DaemonInfo {
     pub log_path: Option<String>,
     #[serde(default)]
     pub daemon_version: Option<u32>,
-    /// Why herdr is unavailable, when the backend says.
+    /// Why rex is unavailable, when the backend says.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub reason: Option<String>,
     /// Whether pressing Restart can help.
@@ -422,7 +422,7 @@ pub struct DaemonStats {
     pub version: Option<String>,
 }
 
-/// Where herdr server recovery stands.
+/// Where rex server recovery stands.
 #[derive(Serialize, Deserialize, Clone, Copy, Debug, PartialEq, Eq, Hash)]
 pub enum RecoveryPhase {
     Healthy,
@@ -556,248 +556,25 @@ pub struct HealthFinding {
 
 // ── Dependencies ─────────────────────────────────────────────────────────────
 
-/// How the herdr in use compares with what Keitora needs.
-#[derive(Serialize, Deserialize, Clone, Debug, PartialEq)]
-#[serde(tag = "type", rename_all = "snake_case")]
-pub enum FloorState {
-    Ok,
-    TooOld {
-        found: String,
-    },
-    ProtocolMismatch {
-        found: u32,
-        want: u32,
-        newer: bool,
-    },
-    RestartToFinish {
-        binary: String,
-        server: String,
-    },
-    /// The app's bundled keitora-herdr is another build than this app ships with: only
-    /// reinstalling the app fixes it.
-    BundledMismatch {
-        found: String,
-        want: String,
-    },
-    Unknown,
-}
-
-/// Install run stages.
-#[derive(Serialize, Deserialize, Clone, Copy, Debug, PartialEq, Eq, Hash)]
-#[serde(rename_all = "snake_case")]
-pub enum DepsStage {
-    Checking,
-    Downloading,
-    Installing,
-    Verifying,
-    Restarting,
-    Done,
-    Failed,
-}
-
-/// Why an install run failed.
-#[derive(Serialize, Deserialize, Clone, Copy, Debug, PartialEq, Eq, Hash)]
-#[serde(rename_all = "snake_case")]
-pub enum DepsFailureKind {
-    Offline,
-    Network,
-    PolicyBlocked,
-    Checksum,
-    BlockedByAv,
-    Timeout,
-    Incomplete,
-    TooOldAfterInstall,
-    NoCompatibleRelease,
-    Other,
-}
-
-/// What to offer after a failed run.
-#[derive(Serialize, Deserialize, Clone, Copy, Debug, PartialEq, Eq, Hash)]
-#[serde(rename_all = "snake_case")]
-pub enum DepsNextStep {
-    TryDirect,
-    Manual,
-}
-
-/// Where the current (or last) install run stands. `tier` is kept as its wire string.
-#[derive(Serialize, Deserialize, Clone, Debug, PartialEq)]
-#[serde(tag = "type", rename_all = "snake_case")]
-pub enum DepsRunState {
-    Idle,
-    Running {
-        run_id: u64,
-        tier: String,
-        stage: DepsStage,
-        upgrade: bool,
-    },
-    Done {
-        run_id: u64,
-        path: String,
-        restart_pending: bool,
-    },
-    Failed {
-        run_id: u64,
-        kind: DepsFailureKind,
-        message: String,
-        next: DepsNextStep,
-    },
-}
-
-/// An install tier.
-#[derive(Serialize, Deserialize, Clone, Copy, Debug, PartialEq, Eq, Hash)]
-#[serde(rename_all = "snake_case")]
-pub enum DepsTier {
-    /// herdr's own install script.
-    Script,
-    /// A sha256-verified download into Keitora's managed dir.
-    Direct,
-    /// Instructions plus a "Browse for herdr" picker.
-    Manual,
-}
-
-/// Which upgrade dialog to show.
-#[derive(Serialize, Deserialize, Clone, Copy, Debug, PartialEq, Eq, Hash)]
-#[serde(rename_all = "snake_case")]
-pub enum UpgradePromptKind {
-    TooOld,
-    ProtocolMismatch,
-}
-
-/// The upgrade dialog the app should show. A `hard` prompt has no "Later".
-#[derive(Serialize, Deserialize, Clone, Debug, PartialEq, Eq)]
-pub struct UpgradePrompt {
-    pub kind: UpgradePromptKind,
-    pub found: String,
-    pub hard: bool,
-}
-
-/// How an upgrade of the herdr in use would go.
-#[derive(Serialize, Deserialize, Clone, Debug, PartialEq, Eq)]
-#[serde(tag = "type", rename_all = "snake_case")]
-pub enum UpgradeRoute {
-    /// Download a new managed version side by side and repin.
-    Direct,
-    /// Re-run the vendor script, falling back to a direct download.
-    ScriptThenDirect,
-    /// Leave the user's copy alone: show `instruction`, and offer a managed copy instead.
-    External { instruction: String },
-}
-
-/// Why no automatic install tier applies.
-#[derive(Serialize, Deserialize, Clone, Copy, Debug, PartialEq, Eq, Hash)]
-#[serde(rename_all = "snake_case")]
-pub enum ManualReason {
-    UnsupportedPlatform,
-    Offline,
-    ManifestUnavailable,
-    NoCompatibleRelease,
-}
-
-/// One copyable install command.
-#[derive(Serialize, Deserialize, Clone, Debug, PartialEq, Eq)]
-pub struct ManualCommand {
-    /// Where to paste it ("PowerShell", "Terminal").
-    pub shell: String,
-    pub command: String,
-}
-
-/// What the manual install route shows.
-#[derive(Serialize, Deserialize, Clone, Debug, Default, PartialEq, Eq)]
-pub struct ManualRoute {
-    pub reason: Option<ManualReason>,
-    pub commands: Vec<ManualCommand>,
-    pub link: String,
-}
-
-/// The `deps_status` reply and the whole `deps://status` payload (it replaces, never
-/// merges). Every field past `run` defaults, so the rail's part alone still loads.
-#[derive(Serialize, Deserialize, Clone, Debug, PartialEq)]
-pub struct DepsStatus {
-    pub floor: FloorState,
-    /// `[pty] herdr_bin`.
-    #[serde(default)]
-    pub pinned_bin: Option<String>,
-    /// `None` on a platform Keitora can't install herdr on.
-    #[serde(default)]
-    pub platform: Option<String>,
-    pub run: DepsRunState,
-    #[serde(default)]
-    pub prompt: Option<UpgradePrompt>,
-    /// Live sessions an upgrade would restart (for the confirm dialog).
-    #[serde(default)]
-    pub live_sessions: usize,
-    /// How an upgrade of the herdr in use would go; `None` when none is found.
-    #[serde(default)]
-    pub route: Option<UpgradeRoute>,
-    /// A herdr the vendor script would overwrite that Keitora did not install. Ask before
-    /// passing `confirm_overwrite`.
-    #[serde(default)]
-    pub overwrite_target: Option<String>,
-    /// The manual route's commands and guide link, with why the last run fell back to it.
-    #[serde(default)]
-    pub manual: ManualRoute,
-}
-
-impl Default for DepsStatus {
-    /// Nothing known yet: the floor unknown, no run.
-    fn default() -> Self {
-        DepsStatus {
-            floor: FloorState::Unknown,
-            pinned_bin: None,
-            platform: None,
-            run: DepsRunState::Idle,
-            prompt: None,
-            live_sessions: 0,
-            route: None,
-            overwrite_target: None,
-            manual: ManualRoute::default(),
-        }
-    }
-}
-
-/// The `deps://progress` payload: on every stage change and throttled same-stage updates.
-#[derive(Serialize, Deserialize, Clone, Debug, PartialEq, Eq)]
-pub struct DepsProgressEvent {
-    pub run_id: u64,
-    pub stage: DepsStage,
-    pub downloaded: u64,
-    pub total: Option<u64>,
-    /// The latest install log line, when there is one.
-    pub line: Option<String>,
-}
-
 /// A doctor row's verdict.
 #[derive(Serialize, Deserialize, Clone, Copy, Debug, PartialEq, Eq, Hash)]
 #[serde(rename_all = "snake_case")]
 pub enum DoctorStatus {
     Ok,
     Missing,
-    TooOld,
     Unknown,
-}
-
-/// A doctor row's button.
-#[derive(Serialize, Deserialize, Clone, Copy, Debug, PartialEq, Eq, Hash)]
-#[serde(rename_all = "snake_case")]
-pub enum DoctorAction {
-    Install,
-    Upgrade,
-    Browse,
 }
 
 /// One `deps_doctor` row.
 #[derive(Serialize, Deserialize, Clone, Debug, PartialEq, Eq)]
 pub struct DoctorRow {
-    /// `"herdr"`, `"git"` or a provider (`"claude"`, `"codex"`, `"antigravity"`); kept as a
+    /// `"rex"`, `"git"` or a provider (`"claude"`, `"codex"`, `"antigravity"`); kept as a
     /// string so a new tool never drops the row.
     pub tool: String,
     pub path: Option<String>,
     pub version: Option<String>,
-    /// The minimum version (herdr only).
-    pub floor: Option<String>,
     pub status: DoctorStatus,
-    pub action: Option<DoctorAction>,
-    /// The install command for a missing CLI Keitora doesn't install itself.
+    /// What gets or starts a missing tool Keitora doesn't install or start itself.
     pub hint: Option<String>,
 }
 
@@ -820,78 +597,23 @@ mod tests {
     use serde_json::json;
 
     #[test]
-    fn deps_status_reads_the_full_wire_snapshot() {
-        let s: DepsStatus = serde_json::from_value(json!({
-            "floor": {"type": "too_old", "found": "0.9.1"},
-            "pinned_bin": "C:/Users/x/herdr.exe",
-            "platform": "windows-x86_64",
-            "run": {"type": "running", "run_id": 3, "tier": "direct", "stage": "downloading",
-                    "upgrade": true},
-            "prompt": {"kind": "too_old", "found": "0.9.1", "hard": true},
-            "live_sessions": 2,
-            "route": {"type": "external", "instruction": "brew upgrade herdr"},
-            "overwrite_target": null,
-            "manual": {"reason": "offline",
-                       "commands": [{"shell": "PowerShell", "command": "irm x"}],
-                       "link": "https://example.com"}
-        }))
-        .unwrap();
-        assert_eq!(s.pinned_bin.as_deref(), Some("C:/Users/x/herdr.exe"));
-        assert_eq!(
-            s.prompt,
-            Some(UpgradePrompt {
-                kind: UpgradePromptKind::TooOld,
-                found: "0.9.1".into(),
-                hard: true
-            })
-        );
-        assert_eq!(s.live_sessions, 2);
-        assert_eq!(
-            s.route,
-            Some(UpgradeRoute::External {
-                instruction: "brew upgrade herdr".into()
-            })
-        );
-        assert_eq!(s.manual.reason, Some(ManualReason::Offline));
-        assert_eq!(s.manual.commands[0].shell, "PowerShell");
-        let back = serde_json::to_value(&s).unwrap();
-        assert_eq!(back["route"]["type"], "external");
-        assert_eq!(back["prompt"]["kind"], "too_old");
-    }
-
-    #[test]
-    fn deps_status_still_reads_the_rails_part_alone() {
-        let s: DepsStatus = serde_json::from_value(json!({
-            "floor": {"type": "unknown"}, "run": {"type": "idle"}
-        }))
-        .unwrap();
-        assert_eq!(s.manual, ManualRoute::default());
-        assert_eq!((s.live_sessions, s.route, s.prompt), (0, None, None));
-    }
-
-    #[test]
-    fn deps_progress_tier_and_doctor_rows_read_the_wire_shapes() {
-        let p: DepsProgressEvent = serde_json::from_value(json!({
-            "run_id": 4, "stage": "verifying", "downloaded": 10, "total": null, "line": "ok"
-        }))
-        .unwrap();
-        assert_eq!(p.stage, DepsStage::Verifying);
-        assert_eq!(p.total, None);
-        let t: DepsTier = serde_json::from_value(json!("script")).unwrap();
-        assert_eq!(t, DepsTier::Script);
+    fn doctor_rows_read_the_wire_shapes() {
         let r: DoctorRow = serde_json::from_value(json!({
-            "tool": "antigravity", "path": null, "version": null, "floor": null,
-            "status": "missing", "action": null, "hint": "install agy"
+            "tool": "antigravity", "path": null, "version": null,
+            "status": "missing", "hint": "install agy"
         }))
         .unwrap();
-        assert_eq!((r.status, r.action), (DoctorStatus::Missing, None));
+        assert_eq!(
+            (r.status, r.hint.as_deref()),
+            (DoctorStatus::Missing, Some("install agy"))
+        );
         let h: DoctorRow = serde_json::from_value(json!({
-            "tool": "herdr", "path": "C:/x/herdr.exe", "version": "0.9.1", "floor": "0.9.5",
-            "status": "too_old", "action": "upgrade", "hint": null
+            "tool": "rex", "path": "npipe:////./pipe/rex-x", "version": "API revision 31",
+            "status": "ok", "hint": null
         }))
         .unwrap();
-        assert_eq!(h.action, Some(DoctorAction::Upgrade));
-        assert_eq!(serde_json::to_value(&h).unwrap()["status"], "too_old");
+        assert_eq!(h.status, DoctorStatus::Ok);
+        assert_eq!(serde_json::to_value(&h).unwrap()["status"], "ok");
     }
 
     #[test]
@@ -1005,34 +727,6 @@ mod tests {
         assert_eq!(f.severity, Severity::Error);
         assert!(Severity::Error > Severity::Warn && Severity::Warn > Severity::Info);
         assert_eq!(serde_json::to_value(&f).unwrap()["checkId"], "herdr_link");
-    }
-
-    #[test]
-    fn deps_status_reads_the_wire() {
-        let d: DepsStatus = serde_json::from_value(json!({
-            "floor": { "type": "protocol_mismatch", "found": 21, "want": 22, "newer": false },
-            "pinned_bin": null, "platform": "windows-x86_64",
-            "run": { "type": "running", "run_id": 1, "tier": "direct", "stage": "downloading",
-                     "upgrade": false },
-            "prompt": null, "live_sessions": 0, "route": null, "overwrite_target": null,
-            "manual": { "reason": null, "commands": [], "link": "" }
-        }))
-        .unwrap();
-        assert_eq!(
-            d.floor,
-            FloorState::ProtocolMismatch {
-                found: 21,
-                want: 22,
-                newer: false
-            }
-        );
-        assert!(matches!(
-            d.run,
-            DepsRunState::Running {
-                stage: DepsStage::Downloading,
-                ..
-            }
-        ));
     }
 
     #[test]

@@ -8,8 +8,8 @@ use keitora_surfaces::tasks::{LogEntry, Priority, Reservation, Task, TaskStatus,
 use keitora_surfaces::SessionState;
 use keitora_surfaces::{
     ActiveTask, AgentPresence, BuildProgress, BuildState, CliKind, DaemonInfo, DaemonRecovery,
-    DaemonState, DaemonStats, DepsRunState, DepsStatus, FloorState, HealthFinding, WorkflowState,
-    WorktreeActivity, WorktreeInfo, WorktreeSession, WorktreeStatus,
+    DaemonState, DaemonStats, HealthFinding, WorkflowState, WorktreeActivity, WorktreeInfo,
+    WorktreeSession, WorktreeStatus,
 };
 use serde::Deserialize;
 
@@ -303,7 +303,6 @@ pub struct Scenario {
     pub stats: DaemonStats,
     #[serde(default)]
     pub recovery: DaemonRecovery,
-    pub deps: DepsStatus,
     /// Every registered project, in display order.
     pub projects: Vec<ProjectFixture>,
     #[serde(default)]
@@ -489,7 +488,7 @@ fn generated(counts: &[usize], board: bool) -> Scenario {
             pid: Some(4_242),
             started_at: Some((NOW / 1_000) as u64 - 3_600),
             session_count: 0,
-            log_path: Some("C:/Users/x/AppData/Local/keitora/herdr.log".to_string()),
+            log_path: Some("C:/Users/x/AppData/Local/keitora/server.log".to_string()),
             daemon_version: Some(22),
             reason: None,
             restartable: false,
@@ -504,12 +503,6 @@ fn generated(counts: &[usize], board: bool) -> Scenario {
             version: Some("0.9.5".to_string()),
         },
         recovery: DaemonRecovery::healthy(),
-        deps: DepsStatus {
-            floor: FloorState::Ok,
-            platform: Some("windows-x86_64".to_string()),
-            run: DepsRunState::Idle,
-            ..Default::default()
-        },
         projects,
         health: Vec::new(),
     }
@@ -801,7 +794,7 @@ mod tests {
         let rendered = format!("{:#?}", Scenario::large());
         assert_eq!(
             fnv1a(rendered.as_bytes()),
-            0xa372_a7ea_4cef_b8ad,
+            0x9018_a55a_71c1_3ffe,
             "len {}",
             rendered.len()
         );

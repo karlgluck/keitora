@@ -61,7 +61,6 @@ fn tone_color(tone: RowTone, t: &RailTheme) -> Rgba {
     level_color(
         match tone {
             RowTone::Ok | RowTone::Muted => Level::Muted,
-            RowTone::Warn => Level::Warn,
             RowTone::Error => Level::Error,
         },
         t,

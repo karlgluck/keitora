@@ -6,16 +6,12 @@
   "providers": { "claude": true, "codex": true, "antigravity": false },
   "daemon": {
     "state": "Connected", "pid": 4242, "started_at": 1792144800, "session_count": 8,
-    "log_path": "C:/Users/x/AppData/Local/keitora/herdr.log", "daemon_version": 22,
+    "log_path": "C:/Users/x/AppData/Local/keitora/server.log", "daemon_version": 22,
     "restartable": false
   },
   "stats": {
     "running": true, "pid": 4242, "uptime_secs": 7200, "cpu_percent": 3.5,
     "mem_bytes": 402653184, "version": "0.9.5"
-  },
-  "deps": {
-    "floor": { "type": "ok" }, "platform": "windows-x86_64",
-    "run": { "type": "idle" }
   },
   "projects": [
     {

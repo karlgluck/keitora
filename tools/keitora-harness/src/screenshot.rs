@@ -784,7 +784,7 @@ fn raise_toast_demo(demo: ToastDemo, cx: &mut App) -> Result<(), String> {
         ToastDemo::Action => {
             _ = toast::show_with(
                 cx,
-                Toast::error("Resume failed: herdr is restarting").action("Retry"),
+                Toast::error("Resume failed: rex is restarting").action("Retry"),
                 Handlers::on_action(|_, _| {}),
             )
         }

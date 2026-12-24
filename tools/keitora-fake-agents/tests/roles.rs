@@ -710,9 +710,9 @@ fn flow_record_problems(record: &serde_json::Value, root: &Path) -> Vec<String> 
         .collect();
     for k in &keys {
         let up = k.to_ascii_uppercase();
-        let herdr = up.starts_with("HERDR_");
+        let rex = up.starts_with("HERDR_");
         let known = allowed.iter().any(|n| n.eq_ignore_ascii_case(k));
-        if herdr || (up.starts_with("KEITORA_") && !known) {
+        if rex || (up.starts_with("KEITORA_") && !known) {
             out.push(format!("{k} reached a flow spawn"));
         } else if !known {
             out.push(format!("unexpected {k}"));

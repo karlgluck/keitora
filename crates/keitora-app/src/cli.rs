@@ -179,7 +179,6 @@ mod tests {
         assert_eq!(h.config_home, Some(PathBuf::from("D:/c")));
         assert_eq!(h.data_dir, Some(PathBuf::from("D:/d")));
         assert_eq!(h.user_home, Some(PathBuf::from("D:/u")));
-        assert_eq!((h.herdr_home.as_ref(), h.herdr_bin.as_ref()), (None, None));
         assert_eq!(h.agents, Some(AgentDiscovery::Machine));
         assert_eq!(h.pane_env, Some(PaneEnv::Stock));
         let o = parse(&["--agents", "D:/bin"]).unwrap();

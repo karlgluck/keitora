@@ -1,5 +1,5 @@
 //! The built fake's pane launch run under a Windows pseudo console, the way a terminal
-//! pane runs it: its stdin and stdout are a console, not pipes. No herdr is involved: the
+//! pane runs it: its stdin and stdout are a console, not pipes. No rex is involved: the
 //! test owns the console and a bare env built from scratch.
 #![allow(clippy::disallowed_methods)] // tests of a crate that is its own process: they read their environment
 #![cfg(windows)]
@@ -27,9 +27,8 @@ use windows::Win32::System::Threading::{
 
 const FAKE: &str = env!("CARGO_BIN_EXE_keitora-fake-agents");
 
-/// The flags herdr's pseudo console is created with (its vendored `portable-pty`):
-/// inherit the cursor, the resize quirk, and Win32 input mode.
-const HERDR_FLAGS: u32 = 0x1 | 0x2 | 0x4;
+/// The flags a terminal server's pseudo console is created with: inherit the cursor, the resize quirk, and Win32 input mode.
+const CONSOLE_FLAGS: u32 = 0x1 | 0x2 | 0x4;
 
 const COLS: usize = 100;
 const ROWS: usize = 30;
@@ -44,7 +43,7 @@ fn test_home(tmp: &Path) -> PathBuf {
 
 /// A bare pane's env, built from scratch: the system keys a console process needs (the
 /// host's values), the Test home's own temp, user home and app data folders, its Keitora
-/// homes and its `bin` as `PATH`. Nothing else of the host's, so no `HERDR_*` and no herdr.
+/// homes and its `bin` as `PATH`. Nothing else of the host's, so no `HERDR_*` and no rex.
 fn pane_env(root: &Path) -> Vec<(String, OsString)> {
     let mut env: Vec<(String, OsString)> = keitora_core::run::env_names::SYSTEM_VARS
         .iter()
@@ -386,7 +385,7 @@ fn typed_line_shows(flags: u32) {
     assert!(
         !env.iter()
             .any(|(k, _)| k.to_ascii_uppercase().starts_with("HERDR_")),
-        "a bare console run carries no herdr variable: {env:?}"
+        "a bare console run carries no rex variable: {env:?}"
     );
     let mut run = ConsoleRun::start(&root.join("bin/claude.exe"), &env, flags);
     let wait = Duration::from_secs(10);
@@ -437,8 +436,8 @@ fn a_typed_line_shows_on_its_own_row_under_a_bare_pseudo_console() {
 }
 
 #[test]
-fn a_typed_line_shows_on_its_own_row_under_herdr_s_console() {
-    typed_line_shows(HERDR_FLAGS);
+fn a_typed_line_shows_on_its_own_row_under_a_pane_s_console() {
+    typed_line_shows(CONSOLE_FLAGS);
 }
 
 /// A bracketed paste reaches the pane launch as sent (the console would strip its markers
@@ -487,6 +486,6 @@ fn a_paste_is_one_prompt_under_a_bare_pseudo_console() {
 }
 
 #[test]
-fn a_paste_is_one_prompt_under_herdr_s_console() {
-    a_paste_is_one_prompt(HERDR_FLAGS);
+fn a_paste_is_one_prompt_under_a_pane_s_console() {
+    a_paste_is_one_prompt(CONSOLE_FLAGS);
 }

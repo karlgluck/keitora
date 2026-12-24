@@ -1,11 +1,11 @@
 //! `RecoveryMachine` — the pure recovery policy.
 //!
-//! After the herdr server dies the machine decides when to restart it (backoff,
+//! After the rex server dies the machine decides when to restart it (backoff,
 //! crash-loop breaker, a sustained memory-headroom check), then reconciles and
 //! resumes sessions a few at a time (a bounded in-flight set) with a memory check
 //! sized for every session in flight, falling back to one at a time with a
 //! stagger once resumes start failing.
-//! It never sleeps, samples memory, reads the clock or touches herdr: time and
+//! It never sleeps, samples memory, reads the clock or touches the server: time and
 //! headroom readings enter only as arguments and events, and every effect leaves
 //! as a [`Command`] for the driver to execute.
 
@@ -396,7 +396,7 @@ pub fn render(kind: &NotifyKind) -> (String, String) {
             } else {
                 "Restarting automatically.".to_string()
             };
-            ("herdr stopped".to_string(), body)
+            ("rex stopped".to_string(), body)
         }
         NotifyKind::AwaitingMemory => (
             "Waiting for memory".to_string(),
@@ -416,7 +416,7 @@ pub fn render(kind: &NotifyKind) -> (String, String) {
             if *resumed == 0 && *mid_turn == 0 && *failed == 0 && *suspended == 0 {
                 return (
                     title.to_string(),
-                    "herdr restarted. No sessions needed resuming.".to_string(),
+                    "rex is back. No sessions needed resuming.".to_string(),
                 );
             }
             let mut body = format!("Resumed {}", sessions(u64::from(*resumed)));
@@ -473,7 +473,7 @@ struct Episode {
     /// not announced.
     quiet: bool,
     live_at_death: u32,
-    /// Sessions a boot owed a resume while herdr was down (0: not such a boot).
+    /// Sessions a boot owed a resume while rex was down (0: not such a boot).
     boot_owed: u32,
     /// The first memory sample of the boot wait was already offered the
     /// whole-queue check (only that one sample may skip the sustain).
@@ -826,7 +826,7 @@ impl RecoveryMachine {
         let idx = (self.deaths.len() - 1).min(self.p.backoff.len() - 1);
         let d = self.p.backoff[idx];
         self.backoff_len = d;
-        self.set_phase(Phase::Down, "herdr died");
+        self.set_phase(Phase::Down, "rex died");
         if d.is_zero() {
             self.enter_await_headroom(now);
         } else {
@@ -919,7 +919,7 @@ impl RecoveryMachine {
 
     fn enter_restarting(&mut self, now: Instant) {
         self.clear_timers();
-        self.set_phase(Phase::Restarting, "restarting herdr");
+        self.set_phase(Phase::Restarting, "reconnecting to rex");
         self.step_deadline = Some(now + START_TIMEOUT);
         let how = self.start_how();
         // Only a server still running (e.g. after an internal fault) needs stopping.
@@ -943,7 +943,7 @@ impl RecoveryMachine {
         self.start_failures = 0;
         self.ledger.clear();
         self.last_started = Some(i);
-        self.enter_reconciling(i, "herdr started", now);
+        self.enter_reconciling(i, "rex started", now);
     }
 
     /// A failed start is not a breaker death; too many in a row pause.
@@ -1487,7 +1487,7 @@ impl RecoveryMachine {
     }
 
     /// Settings → Restart: bypasses the breaker, the memory check and the re-trip
-    /// rule; no "herdr stopped" notification (the user asked for it).
+    /// rule; no "rex stopped" notification (the user asked for it).
     fn process_user_restart(&mut self, generation: Generation, now: Instant) {
         let was_up = self.server_up;
         // Restarting a live server interrupts its sessions like a death does.
@@ -1522,7 +1522,7 @@ impl RecoveryMachine {
         self.server_up = false;
     }
 
-    /// App launch found herdr down (`live = None`) or replaced (`Some`). Never
+    /// App launch found rex down (`live = None`) or replaced (`Some`). Never
     /// counts toward the breaker and never announces a death.
     fn process_boot(
         &mut self,
@@ -1538,7 +1538,7 @@ impl RecoveryMachine {
         self.episode.notified_died = true;
         self.episode.boot = true;
         self.episode.user_initiated = true;
-        // Only a launch that waits for memory before starting herdr can skip
+        // Only a launch that waits for memory before starting rex can skip
         // that wait.
         self.episode.boot_owed = if live.is_none() && !bypass_gate {
             owed
@@ -1551,7 +1551,7 @@ impl RecoveryMachine {
                 self.server_up = false;
                 self.gate_bypass = bypass_gate;
                 self.backoff_len = Duration::ZERO;
-                self.set_phase(Phase::Down, "herdr was not running at launch");
+                self.set_phase(Phase::Down, "rex was not running at launch");
                 self.enter_await_headroom(now);
             }
             Some(i) => {
@@ -1560,7 +1560,7 @@ impl RecoveryMachine {
                 self.server_up = true;
                 self.last_dead = None;
                 self.last_started = Some(i);
-                self.enter_reconciling(i, "herdr was replaced while Keitora was closed", now);
+                self.enter_reconciling(i, "rex was replaced while Keitora was closed", now);
             }
         }
     }
@@ -1840,7 +1840,7 @@ mod tests {
         assert_eq!(
             died(1),
             (
-                "herdr stopped".into(),
+                "rex stopped".into(),
                 "1 session will restart automatically.".into()
             )
         );
@@ -1879,7 +1879,7 @@ mod tests {
             done(0, 0, 0, 0),
             (
                 "Sessions resumed".into(),
-                "herdr restarted. No sessions needed resuming.".into()
+                "rex is back. No sessions needed resuming.".into()
             )
         );
         assert_eq!(
@@ -1901,11 +1901,11 @@ mod tests {
 
         assert_eq!(
             render(&NotifyKind::Paused {
-                reason: "herdr could not be started.".into()
+                reason: "rex could not be reached.".into()
             }),
             (
                 "Recovery paused".into(),
-                "herdr could not be started. Open Keitora to resume.".into()
+                "rex could not be reached. Open Keitora to resume.".into()
             )
         );
     }
@@ -2019,7 +2019,7 @@ mod tests {
         m.pause = Some(PauseReason::StartFailed);
         let s = m.snapshot();
         assert_eq!(s.reason_code, Some("start_failed"));
-        assert_eq!(s.reason.as_deref(), Some("herdr could not be started."));
+        assert_eq!(s.reason.as_deref(), Some("rex could not be reached."));
     }
 
     #[test]
@@ -2471,7 +2471,7 @@ mod tests {
             })
         }
 
-        /// Launch with herdr down, owing `owed` sessions.
+        /// Launch with rex down, owing `owed` sessions.
         fn boot_down(&mut self, owed: u32) -> Vec<Command> {
             self.gen += 1;
             self.feed(Event::BootRecovery {
@@ -2740,7 +2740,7 @@ mod tests {
         assert_eq!(s.m.next_deadline(), Some(at(s.base, 180)));
         assert_eq!(
             s.m.snapshot().reason.as_deref(),
-            Some("herdr stopped. Restarting in about 1 minute.")
+            Some("rex stopped. Reconnecting in about 1 minute.")
         );
         s.at(179);
         s.feed(Event::TimerFired);
@@ -2768,7 +2768,7 @@ mod tests {
         assert_eq!(
             notifies(&c),
             vec![NotifyKind::Paused {
-                reason: "herdr stopped unexpectedly 3 times in 30 minutes.".into()
+                reason: "rex stopped unexpectedly 3 times in 30 minutes.".into()
             }]
         );
         assert_eq!(s.m.snapshot().reason_code, Some("crash_loop_unknown"));
@@ -2840,7 +2840,7 @@ mod tests {
         // Each retry waits for memory again (a fresh 60 s sustain).
         assert_eq!(s.starts_at(), vec![60, 120, 180]);
         assert!(notifies(&c).contains(&NotifyKind::Paused {
-            reason: "herdr could not be started.".into()
+            reason: "rex could not be reached.".into()
         }));
     }
 

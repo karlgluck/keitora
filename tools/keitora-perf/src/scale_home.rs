@@ -77,9 +77,19 @@ pub struct FakeRex {
 impl FakeRex {
     /// Start `program` in exactly `env` and read where it listens from its first line.
     pub fn start(program: &Path, env: &[(OsString, OsString)]) -> Result<FakeRex, String> {
+        FakeRex::start_with(program, env, Stdio::inherit())
+    }
+
+    /// [`FakeRex::start`], with what the program writes to its error stream going to `errors`.
+    fn start_with(
+        program: &Path,
+        env: &[(OsString, OsString)],
+        errors: Stdio,
+    ) -> Result<FakeRex, String> {
         let mut child = command(program, &["--stay".into()], env)
             .stdin(Stdio::null())
             .stdout(Stdio::piped())
+            .stderr(errors)
             .spawn()
             .map_err(|e| format!("can't start {}: {e}", program.display()))?;
         let mut line = String::new();
@@ -308,8 +318,11 @@ mod tests {
     #[test]
     fn a_test_rex_server_that_names_no_endpoint_is_refused() {
         let me = std::env::current_exe().unwrap();
-        // This test binary, given `--stay`, prints its own usage or test lines: no endpoint.
-        let e = FakeRex::start(&me, &[]).err().expect("no endpoint line");
+        // This test binary, given `--stay`, names no endpoint: it only complains about the
+        // option, which is kept out of the test run's output.
+        let e = FakeRex::start_with(&me, &[], Stdio::null())
+            .err()
+            .expect("no endpoint line");
         assert!(e.contains("named no endpoint"), "{e}");
         let gone = Path::new("D:/scratch/none/fake-rex.exe");
         assert!(FakeRex::start(gone, &[]).is_err());

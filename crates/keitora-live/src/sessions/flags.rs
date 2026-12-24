@@ -333,12 +333,12 @@ impl FlagStore {
     /// can't be read or parsed is moved aside (to `sessions.json.broken-<secs>` in the same
     /// folder) and the store starts empty: a bad file never fails an action. The second
     /// value says what happened to a bad file.
-    pub fn open(herdr_home: &Path) -> (FlagStore, Option<String>) {
-        let path = herdr_home.join(FILE);
+    pub fn open(sessions_dir: &Path) -> (FlagStore, Option<String>) {
+        let path = sessions_dir.join(FILE);
         let (flags, note) = match read(&path) {
             Ok(flags) => (flags, None),
             Err(e) => {
-                let aside = herdr_home.join(format!("{FILE}.{BROKEN}-{}", now_secs()));
+                let aside = sessions_dir.join(format!("{FILE}.{BROKEN}-{}", now_secs()));
                 let moved = match std::fs::rename(&path, &aside) {
                     Ok(()) => format!("moved it to {}", aside.display()),
                     Err(m) => format!("could not move it aside ({m})"),
@@ -368,10 +368,10 @@ impl FlagStore {
         read(&self.path)
     }
 
-    /// The flags in the file under `herdr_home`, read only: nothing is moved or written
+    /// The flags in the file under `sessions_dir`, read only: nothing is moved or written
     /// (a check from outside the backend, such as a scripted run's).
-    pub fn read_at(herdr_home: &Path) -> Result<SessionFlags, String> {
-        read(&herdr_home.join(FILE))
+    pub fn read_at(sessions_dir: &Path) -> Result<SessionFlags, String> {
+        read(&sessions_dir.join(FILE))
     }
 
     /// The flags in memory.

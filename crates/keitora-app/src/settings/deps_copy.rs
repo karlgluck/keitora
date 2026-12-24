@@ -9,7 +9,6 @@ use keitora_surfaces::types::{DoctorRow, DoctorStatus};
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 pub enum RowTone {
     Ok,
-    Warn,
     Error,
     Muted,
 }
@@ -52,13 +51,6 @@ fn row_detail(row: &DoctorRow) -> (String, RowTone) {
         // The user starts rex themselves, so its row says what is wrong, not "not found".
         DoctorStatus::Missing if row.tool == REX_TOOL => (NOT_RUNNING.to_string(), RowTone::Error),
         DoctorStatus::Missing => (NOT_FOUND.to_string(), RowTone::Muted),
-        DoctorStatus::TooOld => (
-            match (row.version.as_deref(), row.floor.as_deref()) {
-                (v, Some(floor)) => format!("{}, needs {floor}+", v.unwrap_or("?")),
-                (v, None) => format!("{}, too old", v.unwrap_or("?")),
-            },
-            RowTone::Warn,
-        ),
         DoctorStatus::Unknown => ("version unknown".to_string(), RowTone::Muted),
     }
 }
@@ -84,7 +76,6 @@ pub fn settings_model(rows: &[DoctorRow]) -> SettingsModel {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use keitora_surfaces::types::DoctorAction;
 
     fn row(
         tool: &str,
@@ -96,9 +87,7 @@ mod tests {
             tool: tool.into(),
             path: path.map(Into::into),
             version: version.map(Into::into),
-            floor: None,
             status,
-            action: None,
             hint: None,
         }
     }
@@ -177,21 +166,5 @@ mod tests {
         let m = settings_model(&rows);
         assert_eq!(m.rows[0].detail, NOT_FOUND);
         assert_eq!(m.rows[0].hint.as_deref(), Some(hint));
-    }
-
-    /// A tool below a floor says both versions; an action the doctor names is not offered
-    /// (Keitora installs nothing).
-    #[test]
-    fn a_tool_below_its_floor_says_so_and_offers_nothing() {
-        let old = DoctorRow {
-            floor: Some("2.40.0".into()),
-            action: Some(DoctorAction::Upgrade),
-            ..row("git", None, Some("2.30.0"), DoctorStatus::TooOld)
-        };
-        let no_floor = row("git", None, None, DoctorStatus::TooOld);
-        let m = settings_model(&[old, no_floor]);
-        assert_eq!(m.rows[0].detail, "2.30.0, needs 2.40.0+");
-        assert_eq!(m.rows[0].tone, RowTone::Warn);
-        assert_eq!(m.rows[1].detail, "?, too old");
     }
 }

@@ -5,8 +5,7 @@
 use crate::agent_updates::{AgentRunEvent, AgentSessionsEvent, AgentUpdatesSnapshot};
 use crate::transfer::TransferProgress;
 use crate::{
-    CliKind, DaemonInfo, DaemonRecovery, DaemonStats, DepsProgressEvent, DepsStatus, HealthFinding,
-    ProjectSummary, ResumeOutcome,
+    CliKind, DaemonInfo, DaemonRecovery, DaemonStats, HealthFinding, ProjectSummary, ResumeOutcome,
 };
 use futures::channel::mpsc::UnboundedReceiver;
 
@@ -55,10 +54,6 @@ pub enum Event {
     AgentUpdateStop(AgentSessionsEvent),
     /// `agent-updates://restart`: restart these sessions now that `cli` updated.
     AgentUpdateRestart(AgentSessionsEvent),
-    /// `deps://status`: the whole dependency snapshot (replaces, never merges).
-    DepsStatus(DepsStatus),
-    /// `deps://progress`: an install run's stage and bytes.
-    DepsProgress(DepsProgressEvent),
     /// `perf://snapshot`: a new sample is ready; re-read `perf_snapshot`.
     PerfSnapshot,
     /// A background discovery changed a worktree's workflow selection: re-read

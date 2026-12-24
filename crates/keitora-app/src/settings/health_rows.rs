@@ -286,8 +286,7 @@ mod tests {
             worktree: "bravo".into(),
             check_id: "hooks_vs_herdr".into(),
             severity: Severity::Warn,
-            message: "@bravo: herdr sees a codex agent (idle) but its hooks have not reported"
-                .into(),
+            message: "@bravo: rex sees a codex agent (idle) but its hooks have not reported".into(),
             detail: serde_json::json!({}),
             first_seen: T0,
             last_seen: T0 + 60_000,
@@ -572,7 +571,7 @@ mod tests {
                     "worktree": "bravo",
                     "check_id": "hooks_vs_herdr",
                     "severity": "warn",
-                    "message": "@bravo: herdr sees a codex agent (idle) but its hooks have not reported",
+                    "message": "@bravo: rex sees a codex agent (idle) but its hooks have not reported",
                     "first_seen": "2026-01-01T10:00:00Z",
                     "last_seen": "2026-01-01T10:01:00Z",
                     "occurrences": 1,

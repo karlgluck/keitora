@@ -20,7 +20,7 @@ use std::path::{Path, PathBuf};
 use std::process::Command;
 use std::time::{Duration, Instant};
 
-use keitora_core::herdr_agents::AgentInfo;
+use keitora_core::agent_list::AgentInfo;
 use keitora_core::resume::ResumeDecision;
 use keitora_live::rex_host::{RexHost, RexSpec};
 use keitora_live::sessions::{AgentArgs, HostPane, PaneIo, PaneKey, SessionHost};

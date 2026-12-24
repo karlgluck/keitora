@@ -13,7 +13,7 @@
 //      until either a human grants trust interactively or the launch passes
 //      `--dangerously-bypass-hook-trust`. Every Keitora-spawned session is
 //      headless/PTY-driven with no human present, so that flag is added to the
-//      Codex launch argv (see `backend::herdr::agent`). Verified empirically: without
+//      Codex launch argv (the live backend's agent rules). Verified empirically: without
 //      the flag the hooks are silently skipped; with it they fire.
 //   2. **Shell.** Codex runs a hook `command` through **PowerShell** on Windows
 //      (verified: `>`-redirected output came back UTF-16LE-with-BOM, PowerShell's

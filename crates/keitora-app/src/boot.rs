@@ -35,7 +35,7 @@ use crate::{
     a11y, assets, console, focus, logging, marquee, motion, pane_overlay_store, rail, relaunch,
     shell, start_failure, theme, toast, updates,
 };
-use keitora_core::run::{self, ProcessEnv, RunArgs, RunError, RunSettings, TerminalBackend};
+use keitora_core::run::{self, ProcessEnv, RunArgs, RunError, RunSettings};
 
 pub use crate::focus::{FocusShell, Terminals};
 
@@ -211,21 +211,6 @@ pub fn app_settings(
     }
 }
 
-/// Why a run on these settings is refused: the bundled herdr terminal server is gone, so a
-/// run that still asks for it (`KEITORA_TERMINAL=herdr`) fails instead of quietly running on
-/// rex. `None` for every other run.
-pub fn removed_terminal(settings: &RunSettings) -> Option<String> {
-    let asked = settings
-        .homes
-        .as_ref()
-        .is_some_and(|h| h.terminal == TerminalBackend::Herdr);
-    asked.then(|| REMOVED_TERMINAL.to_string())
-}
-
-/// What a run that still asks for herdr is told.
-pub const REMOVED_TERMINAL: &str = "the herdr terminal server was removed: Keitora runs its \
-     sessions on rex (unset KEITORA_TERMINAL, or set it to rex)";
-
 /// The installer's and the uninstaller's `--stop-managed-server`: Keitora manages no
 /// terminal server (its sessions are on the user's rex server), so there is nothing to
 /// stop. The exit code says so.
@@ -332,23 +317,6 @@ pub fn run_app(
     let measured = scenario.as_ref().is_some_and(|s| s.unthrottled());
     let after_pid = settings.knobs.after_pid;
     let data_dir = shell::identity::DataDir::of(&settings);
-    // A run that still asks for the removed herdr server fails loudly: the installed app's
-    // own launch in the start-failure window, any other on the console.
-    if let Some(e) = removed_terminal(&settings) {
-        eprintln!("keitora-app: {e}");
-        if shell::home::applies(plain, installed) {
-            run_start_failure(
-                &config,
-                e,
-                FailedChoice {
-                    data_dir,
-                    installed,
-                },
-                Arc::clone(&settings),
-            );
-        }
-        std::process::exit(2);
-    }
     // The first start carries over the desktop app's data before anything is chosen, when
     // the settings say so (by default, only on the user's own home).
     let mut first_run = settings
@@ -1074,28 +1042,6 @@ mod home_choice_tests {
         assert_eq!(store.snap.home.as_deref(), Some(want.as_str()));
         let demo = app(None, &env);
         assert_eq!(rail_user_home(&demo, &mock).as_deref(), Some("C:/Users/x"));
-    }
-
-    /// A run that still asks for the removed herdr server is refused, in words that say
-    /// what to do; a run on rex, and one with no home, is not.
-    #[test]
-    fn a_run_that_asks_for_herdr_is_refused() {
-        let tmp = tempfile::TempDir::new().unwrap();
-        let root = tmp.path().join("home");
-        let env = ProcessEnv::of(Vec::new());
-        assert_eq!(removed_terminal(&app(None, &env)), None);
-        let rex = app(Some(&root), &env);
-        assert_eq!(removed_terminal(&rex), None);
-        let herdr = rex.on(TerminalBackend::Herdr);
-        let why = removed_terminal(&herdr).expect("refused");
-        assert!(
-            why.contains("herdr") && why.contains("was removed"),
-            "{why}"
-        );
-        assert!(
-            why.contains("rex") && why.contains("KEITORA_TERMINAL"),
-            "{why}"
-        );
     }
 
     /// The installer's stop finds nothing to stop and says it went well.

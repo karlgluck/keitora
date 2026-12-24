@@ -296,18 +296,13 @@ fn the_forbidden_folders_are_the_run_s_the_build_s_the_app_s_and_the_live_homes(
     let want = [
         data.join(keitora_core::run::SERVER_DIR),
         data.to_path_buf(),
-        PathBuf::from(r"C:\Program Files\Keitora\herdr"),
         PathBuf::from(r"D:\scratch\app"),
         PathBuf::from(r"C:\Users\x\.keitora"),
-        PathBuf::from(r"C:\Users\x\.herdr"),
     ];
     assert_eq!(
         live_agent_forbidden(
             Flavor::Windows,
             data,
-            Some(Path::new(
-                r"C:\Program Files\Keitora\herdr\keitora-herdr.exe"
-            )),
             Some(Path::new(r"D:\scratch\app")),
             Some(Path::new(r"C:\Users\x")),
         ),
@@ -315,7 +310,7 @@ fn the_forbidden_folders_are_the_run_s_the_build_s_the_app_s_and_the_live_homes(
     );
     // With nothing but the data folder known, only it and its server folder.
     assert_eq!(
-        live_agent_forbidden(Flavor::Windows, data, None, None, None),
+        live_agent_forbidden(Flavor::Windows, data, None, None),
         want[..2]
     );
 }
@@ -351,7 +346,6 @@ impl Disk {
         let forbidden = live_agent_forbidden(
             Flavor::Windows,
             &root.join("data"),
-            Some(&root.join("build").join("keitora-herdr.exe")),
             Some(&root.join("app")),
             Some(&root.join("user")),
         );
@@ -411,7 +405,6 @@ fn a_live_agent_path_is_an_existing_cli_outside_every_forbidden_folder() {
         d.root.join("data"),
         d.root.join("data").join(keitora_core::run::SERVER_DIR),
         d.root.join("app"),
-        d.root.join("build"),
         d.root.join("user").join(".keitora"),
     ] {
         std::fs::create_dir_all(&dir).unwrap();

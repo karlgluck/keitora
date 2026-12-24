@@ -1,4 +1,4 @@
-//! Sessions on the home's own herdr server: a shell lane in every registered worktree on
+//! Sessions on the home's own rex server: a shell lane in every registered worktree on
 //! disk, each running the worktree's agent when the launcher can launch it.
 //!
 //! The server comes in through [`SessionHost`]; a backend without one answers every session
@@ -15,7 +15,7 @@
 //!   as it was. A Codex launch then watches for Codex's own update screen. A launcher that
 //!   can't launch opens a plain shell on a rail launch, and refuses a restart;
 //! - **which conversation** a launch or restart comes back in: the worktree's, from the
-//!   resume store ([`resume::ResumeStore`], `resume.db` in the home's herdr home) and the
+//!   resume store ([`resume::ResumeStore`], `resume.db` in the home's rex home) and the
 //!   registry's id, unless the user asked for a fresh one. Right before a Claude session is
 //!   resolved, its newest transcript in the home's Claude projects folder is observed into the store
 //!   (so a `/clear` or a new conversation is what a restart resumes); a fresh start then
@@ -164,7 +164,7 @@ const GAVE_UP_LINES: u32 = 40;
 #[derive(Clone, Debug)]
 pub struct SessionPaths {
     /// The server's home, and the flag store's folder.
-    pub herdr_home: PathBuf,
+    pub sessions_dir: PathBuf,
     /// What every pane carries besides the server's `PATH`: the Keitora pane marker and CLI,
     /// and the Run settings' Keitora homes.
     pub shell_env: Vec<(&'static str, OsString)>,
@@ -458,17 +458,10 @@ pub(crate) struct TestHooks {
     pub(crate) watch_start: Mutex<Option<LaneHook>>,
 }
 
-/// Why a session action is refused while the server is away. Keitora starts its own herdr;
-/// the user starts rex.
-pub(crate) fn not_running(server: keitora_core::run::TerminalBackend) -> String {
-    use keitora_core::run::TerminalBackend;
-    match server {
-        TerminalBackend::Herdr => "the home's herdr server is not running".into(),
-        TerminalBackend::Rex => {
-            "the rex server is not running; start it with `rex server start`".into()
-        }
-    }
-}
+/// Why a session action is refused while the server is away: the rex server is the user's
+/// to start.
+pub(crate) const NOT_RUNNING: &str =
+    "the rex server is not running; start it with `rex server start`";
 
 fn now_secs() -> u64 {
     std::time::SystemTime::now()
@@ -478,11 +471,11 @@ fn now_secs() -> u64 {
 
 impl Sessions {
     pub(crate) fn new(parts: HostParts, paths: SessionPaths) -> Sessions {
-        let (store, note) = FlagStore::open(&paths.herdr_home);
+        let (store, note) = FlagStore::open(&paths.sessions_dir);
         if let Some(note) = note {
             eprintln!("keitora-app: the session flags: {note}");
         }
-        let (resume, note) = ResumeStore::open(&paths.herdr_home);
+        let (resume, note) = ResumeStore::open(&paths.sessions_dir);
         if let Some(note) = note {
             eprintln!("keitora-app: the resume store: {note}");
         }
@@ -689,7 +682,7 @@ impl Sessions {
         if self.connected() {
             return Ok(());
         }
-        Err(BackendError::Unavailable(not_running(self.host.backend())))
+        Err(BackendError::Unavailable(NOT_RUNNING.into()))
     }
 
     /// Start the server (the session worker's first job) and listen for it exiting by
@@ -1060,7 +1053,7 @@ impl Sessions {
                 }
             });
         if let Err(e) = spawned {
-            eprintln!("keitora-app: no watch on the home's herdr server: {e}");
+            eprintln!("keitora-app: no watch on the home's rex server: {e}");
         }
     }
 

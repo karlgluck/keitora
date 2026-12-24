@@ -88,16 +88,14 @@ pub const LIVE_AGENT_STEMS: [&str; 3] = ["claude", "codex", "agy"];
 
 /// The folders no live agent may lie in: the one set both vets of a live agent, the
 /// backend's launcher and the terminal server ([`vet_live_agent`]), compare it against. They
-/// are the run's data folder `data_dir` with its server's folder, the bundled herdr's folder
-/// (`herdr_bin`'s), the app's own folder (`app_dir`), and the user's Keitora and herdr homes
-/// under `user_home`. The agent CLIs' own homes (`~/.claude`, `~/.codex`, `CODEX_HOME`,
+/// are the run's data folder `data_dir` with its sessions' folder, the app's own folder
+/// (`app_dir`), and the user's Keitora home under `user_home`. The agent CLIs' own homes (`~/.claude`, `~/.codex`, `CODEX_HOME`,
 /// `CLAUDE_CONFIG_DIR`) are not on it: that is where a real CLI may be installed
 /// (`~/.claude/local/claude.exe`). By `flavor`: on Unix the whole `.app` bundle around
 /// `app_dir` is on it too.
 pub fn live_agent_forbidden(
     flavor: Flavor,
     data_dir: &Path,
-    herdr_bin: Option<&Path>,
     app_dir: Option<&Path>,
     user_home: Option<&Path>,
 ) -> Vec<PathBuf> {
@@ -109,11 +107,9 @@ pub fn live_agent_forbidden(
         });
         forbidden.extend(bundle.map(Path::to_path_buf));
     }
-    forbidden.extend(herdr_bin.and_then(Path::parent).map(Path::to_path_buf));
     forbidden.extend(app_dir.map(Path::to_path_buf));
     if let Some(home) = user_home {
         forbidden.push(home.join(".keitora"));
-        forbidden.push(home.join(".herdr"));
     }
     forbidden
 }
@@ -843,12 +839,12 @@ mod tests {
         let data = Path::new("/Users/me/data");
         let app = Path::new("/Applications/Keitora.app/Contents/MacOS");
         let bundle = PathBuf::from("/Applications/Keitora.app");
-        assert!(live_agent_forbidden(Unix, data, None, Some(app), None).contains(&bundle));
-        assert!(!live_agent_forbidden(Windows, data, None, Some(app), None).contains(&bundle));
-        let plain = live_agent_forbidden(Unix, data, None, Some(Path::new("/opt/k")), None);
+        assert!(live_agent_forbidden(Unix, data, Some(app), None).contains(&bundle));
+        assert!(!live_agent_forbidden(Windows, data, Some(app), None).contains(&bundle));
+        let plain = live_agent_forbidden(Unix, data, Some(Path::new("/opt/k")), None);
         assert_eq!(
             plain,
-            live_agent_forbidden(Windows, data, None, Some(Path::new("/opt/k")), None)
+            live_agent_forbidden(Windows, data, Some(Path::new("/opt/k")), None)
         );
     }
 

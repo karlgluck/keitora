@@ -1,5 +1,5 @@
 //! Paths as comparable keys: one normalisation for every place that matches a path
-//! from one source (herdr, a tool's log, Codex's config, the hook log) against a
+//! from one source (rex, a tool's log, Codex's config, the hook log) against a
 //! path Keitora holds.
 
 use std::ffi::OsString;

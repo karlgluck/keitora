@@ -19,7 +19,7 @@ mod imp {
         kill(Pid::from_raw(pid as i32), None).is_ok()
     }
 
-    /// Signal the process **group** of `pid` (`kill(-pgid, signal)`). The herdr
+    /// Signal the process **group** of `pid` (`kill(-pgid, signal)`). The rex
     /// server is launched as a group leader (see `launch`), so `pid == pgid` and
     /// the whole group is targeted.
     fn kill_group(pid: u32, signal: nix::sys::signal::Signal) {

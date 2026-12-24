@@ -19,8 +19,8 @@
 //!   [`crate::managed_cli`]): the `keitora` on PATH.
 //! - Where the poll derives lane views (the installed Keitora's, on real projects, while
 //!   it holds the user's `status.db`): its last pass, as the [`Feeds`] hand it over. Each
-//!   hosted lane's view of its agent against the hook row (hooks silent while herdr sees
-//!   the agent, herdr's status unknown), and the herdr link the status file publishes
+//!   hosted lane's view of its agent against the hook row (hooks silent while rex sees
+//!   the agent, rex's status unknown), and the rex link the status file publishes
 //!   ([`link_input`]). A standby, a home and the app have none of these, so
 //!   those checks stay silent there.
 //! - Nowhere: the watcher checks. The app polls and has no watcher supervisor, so their
@@ -47,7 +47,7 @@ use keitora_core::hooks::facts::{
 use keitora_core::locks::lock;
 use keitora_core::session::SessionKey;
 use keitora_core::status::model::read_rows;
-use keitora_core::status::HerdrLink;
+use keitora_core::status::ServerLink;
 use keitora_surfaces::Event;
 use keitora_surfaces::HealthFinding;
 use keitora_tasks::{CliKind, Config, ProjectConfig, UserConfig};
@@ -115,16 +115,16 @@ pub(crate) struct Feeds<'a> {
     /// The poll's lane views, derived earlier in the same tick; `None` where the home has
     /// none (a home, the app).
     pub views: Option<&'a LaneViews>,
-    /// The herdr link the status file last published (the previous tick's pass), while it
+    /// The rex link the status file last published (the previous tick's pass), while it
     /// holds the lease.
     pub link: Option<crate::status::LinkFacts>,
 }
 
-/// The herdr link as the checks read it: `up` or `down`, as the status file sets it from
+/// The rex link as the checks read it: `up` or `down`, as the status file sets it from
 /// the lane views' reads. Its `unavailable` (a home's file, or the installed
 /// Keitora's before the first read) reports no link, so it says nothing.
 pub(crate) fn link_input(l: crate::status::LinkFacts) -> Option<LinkFacts> {
-    (l.link != HerdrLink::Unavailable).then_some(LinkFacts {
+    (l.link != ServerLink::Unavailable).then_some(LinkFacts {
         link: l.link,
         since_ms: l.since_ms,
         last_snapshot_ms: l.last_snapshot_at,
@@ -341,7 +341,7 @@ impl HealthMonitor {
     /// again when due or after a new launch; its last launch is set on them every time. With lane views, a hosted lane's view and key facts come
     /// from their last pass, its view stale as the status file publishes it
     /// ([`crate::status::lane_row`]); without them, none. Hook rows are read from each
-    /// project's DB, and the herdr link is the status file's ([`link_input`]).
+    /// project's DB, and the rex link is the status file's ([`link_input`]).
     fn gather(
         &mut self,
         state: &State,
@@ -451,7 +451,6 @@ impl HealthMonitor {
             c.current()
         });
         HealthInputs {
-            terminal: state.home().host().terminal,
             link: link.and_then(link_input),
             lease: self.outlet.lease(),
             path_cli,

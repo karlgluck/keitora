@@ -2,8 +2,9 @@
 //! it. What lives here:
 //!
 //! - [`activity`]: per-worktree activity (workflow stage, branch, build progress).
+//! - [`agent_list`]: the agents a session host reports.
 //! - [`agent_updates`]: agent CLI update tracking (versions, checks, skips, run bookkeeping).
-//! - [`deps`]: herdr's version floor, install preflight and installers.
+//! - [`deps`]: the external tools Keitora shells out to: the process probe and the tool report.
 //! - [`emit`]: the [`EmitSink`] seam every module reports changes through.
 //! - [`projects`]: the project registry and worktrees.
 //! - [`providers`]: which provider CLIs are available.
@@ -18,11 +19,11 @@
 //! - [`headroom`]: how much memory the machine can still give.
 //! - [`herdr_bundle`]: the keitora-herdr build an app bundles, its exact build gate and discovery.
 //! - [`launch_error`]: the reason text a failed agent launch carries to the pane's screen.
-//! - [`recovery`]: the policy that brings a herdr server and its sessions back.
+//! - [`recovery`]: the policy that brings a terminal server's sessions back.
 //! - [`run`]: the Run settings: every path, home and knob a run uses, resolved once in
 //!   `main` from its flags, the environment and the OS folders.
 //! - [`resume`]: which conversation an agent comes back in, and its resume command line.
-//! - [`server`]: a herdr server process's identity, start and death.
+//! - [`server`]: a terminal server's identity, start and death.
 //! - [`transfer`]: Claude <-> Codex transfers: the in-flight registry, the Codex environment,
 //!   the app-server import, the transcript lookup, the summary handoff and the switch rules.
 //!
@@ -34,10 +35,10 @@ pub mod auto_title;
 pub mod deps;
 pub mod diff;
 pub use keitora_tasks::digest;
+pub mod agent_list;
 pub mod emit;
 pub mod headroom;
 pub mod health;
-pub mod herdr_agents;
 pub mod herdr_build;
 pub mod herdr_bundle;
 pub mod hooks;

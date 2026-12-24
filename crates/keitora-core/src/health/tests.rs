@@ -1,6 +1,6 @@
 //! The health checks fire and clear on their boundaries; the reconciler inserts,
 //! updates, clears, re-opens and prunes as documented; remedies are rate-limited and
-//! never run with global writes off. No herdr, no clock, no real home.
+//! never run with global writes off. No rex, no clock, no real home.
 
 use std::sync::Arc;
 
@@ -102,10 +102,8 @@ fn project(w: WorktreeInputs) -> ProjectInputs {
 
 fn inputs(projects: Vec<ProjectInputs>) -> HealthInputs {
     HealthInputs {
-        // The findings' wording is herdr's unless a test names rex.
-        terminal: crate::run::TerminalBackend::Herdr,
         link: Some(LinkFacts {
-            link: HerdrLink::Up,
+            link: ServerLink::Up,
             since_ms: T0,
             last_snapshot_ms: Some(T0),
         }),
@@ -159,8 +157,8 @@ fn hooks_vs_herdr_fires_after_30s_without_a_hook_row() {
     assert_eq!(f.severity, Severity::Warn);
     assert_eq!(
         f.message,
-        "@bravo: herdr sees a codex agent (idle) but its hooks have not reported since the \
-         agent appeared (no hook rows). Keitora is using herdr's view."
+        "@bravo: rex sees a codex agent (idle) but its hooks have not reported since the \
+         agent appeared (no hook rows). Keitora is using rex's view."
     );
     assert!(f.remedy.is_none());
 }
@@ -186,7 +184,7 @@ fn hooks_vs_herdr_fires_on_offline_old_or_foreign_rows() {
 fn hooks_vs_herdr_clears_on_a_fresh_write_or_no_agent() {
     let now = T0 + 120 * S;
     // A write at or after the agent appeared (or just before: SessionStart runs
-    // before herdr's next listing) is the agent's.
+    // before rex's next listing) is the agent's.
     for at in [T0, T0 + 50 * S, T0 - HOOK_WRITE_SLACK_MS] {
         let i = present_with(Some(hook("idle", Some(at), Some("s-live"))));
         assert!(only(&i, now, HOOKS_VS_HERDR).is_none(), "write at {at}");
@@ -314,9 +312,8 @@ fn codex_project_untrusted_severity_follows_the_bypass() {
     assert_eq!(
         f.message,
         "@bravo: Codex does not list this project as trusted in config.toml (not listed). \
-         Keitora's own launches bypass the hook trust prompt, but a hand-launched codex or \
-         herdr's own session-id hook may not run its hooks here; trust it in Codex \
-         (C:/Users/x/.codex/config.toml)"
+         Keitora's own launches bypass the hook trust prompt, but a hand-launched codex may \
+         not run its hooks here; trust it in Codex (C:/Users/x/.codex/config.toml)"
     );
     assert!(f.remedy.is_none(), "report only");
     let f = untrusted(
@@ -421,7 +418,7 @@ fn agy_plumbing_names_each_fact_and_translocation_suppresses_the_remedy() {
     assert_eq!(
         f.message,
         "@bravo: agy hooks are not wired (hooks.json has no keitora key); agy sessions show \
-         only herdr's view"
+         only rex's view"
     );
     assert!(matches!(f.remedy, Some(Remedy::SyncAgyHooks { .. })));
     let f = agy_with(|f| f.agy.as_mut().unwrap().path_ok = false).unwrap();
@@ -454,7 +451,7 @@ fn a_refused_start_is_reported_until_the_agent_comes_up() {
     let f = only(&i, T0 + S, AGENT_START_REFUSED).unwrap();
     assert_eq!(f.severity, Severity::Warn);
     assert!(f.message.starts_with(
-        "@bravo: herdr could not start its claude agent (agent_not_ready); Claude may be waiting \
+        "@bravo: rex could not start its claude agent (agent_not_ready); Claude may be waiting \
          on its folder-trust prompt"
     ));
     let mut i = i;
@@ -546,7 +543,7 @@ fn watcher_silent_names_the_missed_request() {
 
 // ── herdr_link / herdr_unknown / status_writer / version_skew ──────────────
 
-fn link(l: HerdrLink, last: Option<i64>) -> HealthInputs {
+fn link(l: ServerLink, last: Option<i64>) -> HealthInputs {
     let mut i = inputs(Vec::new());
     i.link = Some(LinkFacts {
         link: l,
@@ -558,36 +555,29 @@ fn link(l: HerdrLink, last: Option<i64>) -> HealthInputs {
 
 #[test]
 fn herdr_link_warns_at_15s_and_errors_at_120s() {
-    let i = link(HerdrLink::Recovering, Some(T0 - 5 * S));
+    let i = link(ServerLink::Recovering, Some(T0 - 5 * S));
     assert!(only(&i, T0 + 14 * S, HERDR_LINK).is_none());
     let f = only(&i, T0 + 15 * S, HERDR_LINK).unwrap();
     assert_eq!(f.severity, Severity::Warn);
     assert_eq!(
         f.message,
-        "herdr unavailable for 15s (recovering); status is stale (last snapshot 20s ago)"
+        "rex unavailable for 15s (recovering); status is stale (last snapshot 20s ago); start \
+         it with `rex server start`"
     );
-    let f = only(&link(HerdrLink::Down, None), T0 + 120 * S, HERDR_LINK).unwrap();
+    let f = only(&link(ServerLink::Down, None), T0 + 120 * S, HERDR_LINK).unwrap();
     assert_eq!(f.severity, Severity::Error);
     assert_eq!(
         f.message,
-        "herdr unavailable for 2m (down); status is stale (no snapshot yet)"
-    );
-    assert!(only(&link(HerdrLink::Up, Some(T0)), T0 + 600 * S, HERDR_LINK).is_none());
-}
-
-/// On rex every message names rex, and the lost link says how to bring it back.
-#[test]
-fn the_findings_name_the_terminal_server_in_use() {
-    use crate::run::TerminalBackend::Rex;
-    let mut i = link(HerdrLink::Down, None);
-    i.terminal = Rex;
-    assert_eq!(
-        only(&i, T0 + 120 * S, HERDR_LINK).unwrap().message,
         "rex unavailable for 2m (down); status is stale (no snapshot yet); start it with \
          `rex server start`"
     );
-    let mut i = present_with(None);
-    i.terminal = Rex;
+    assert!(only(&link(ServerLink::Up, Some(T0)), T0 + 600 * S, HERDR_LINK).is_none());
+}
+
+/// Every message names rex, the server the sessions run on.
+#[test]
+fn the_findings_name_the_terminal_server_in_use() {
+    let i = present_with(None);
     for f in evaluate(&i, T0 + 600 * S) {
         assert!(
             !f.message.contains("herdr"),
@@ -605,7 +595,7 @@ fn the_findings_name_the_terminal_server_in_use() {
 fn herdr_link_down_silences_view_checks() {
     let mut i = present_with(None);
     i.link = Some(LinkFacts {
-        link: HerdrLink::Recovering,
+        link: ServerLink::Recovering,
         since_ms: T0,
         last_snapshot_ms: Some(T0),
     });
@@ -623,7 +613,7 @@ fn herdr_unknown_fires_after_30s_and_clears_on_a_change() {
     let f = only(&i, T0 + 31 * S, HERDR_UNKNOWN).unwrap();
     assert_eq!(
         f.message,
-        "@bravo: herdr reports the agent status as unknown for 31s; Keitora keeps the last \
+        "@bravo: rex reports the agent status as unknown for 31s; Keitora keeps the last \
          known state"
     );
     let mut i = i;

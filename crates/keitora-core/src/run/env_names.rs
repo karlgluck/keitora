@@ -31,17 +31,15 @@ pub const CLAUDE_CONFIG_DIR: &str = "CLAUDE_CONFIG_DIR";
 pub const CODEX_HOME: &str = "CODEX_HOME";
 /// Antigravity's config folder.
 pub const ANTIGRAVITY_CONFIG_DIR: &str = "ANTIGRAVITY_CLI_CONFIG_DIR";
-/// The user's own stock herdr.
-pub const HERDR_BIN: &str = "KEITORA_HERDR_BIN";
 /// Where the panes' environment comes from: `stock` or `process`.
 pub const PANE_ENV: &str = "KEITORA_PANE_ENV";
 /// How long the terminal server lives: `detached` (the default) or `kill-on-close`.
 pub const SERVER_LIFE: &str = "KEITORA_SERVER_LIFE";
-/// The terminal server the sessions run on: `rex` (the default) or `herdr`. Unset, a launch
-/// that names a keitora-herdr build (`--herdr-bin`) runs on herdr.
+/// The terminal server the sessions run on: `rex`, the only one, or unset. `herdr`, which
+/// an earlier version ran on, is refused at start-up.
 pub const TERMINAL: &str = "KEITORA_TERMINAL";
 /// Where the rex server listens, as `rex server status` prints it (a local pipe or socket);
-/// unset, `rex` on the `PATH` is asked. Read only when the sessions run on rex.
+/// unset, `rex` on the `PATH` is asked.
 pub const REX_ENDPOINT: &str = "KEITORA_REX_ENDPOINT";
 
 /// The profile folder on Windows.

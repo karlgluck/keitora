@@ -65,7 +65,7 @@ fn ctrl_f_opens_the_bar_and_typing_counts_the_hits(cx: &mut TestAppContext) {
     assert_eq!(r.counter(cx).as_deref(), Some("1 / 2"));
     assert!(r.texts(cx).contains(&"search: 1 / 2".to_string()));
     // The newest hit is far up: the pane scrolled its own view there (nothing
-    // went to herdr), and the hit is selected on the view.
+    // went to rex), and the hit is selected on the view.
     assert!(r.calls_since(MAIN, from).is_empty());
     assert!(r.view_offset(cx) > 0);
     assert!(r.live_pill(cx));

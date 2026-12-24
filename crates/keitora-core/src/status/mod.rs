@@ -1,5 +1,5 @@
 //! Keitora's machine-wide status file (`status.db`) from the app side: the one writer
-//! that holds its lease and heartbeats ([`publisher`]), the link to herdr it reports,
+//! that holds its lease and heartbeats ([`publisher`]), the link to rex it reports,
 //! and which project columns go out at once ([`presence`]). The file and its readers
 //! are `keitora_tasks::status_store`.
 
@@ -9,9 +9,9 @@ pub mod pending;
 pub mod presence;
 pub mod publisher;
 
-/// How the engine's link to herdr stands.
+/// How the engine's link to rex stands.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub enum HerdrLink {
+pub enum ServerLink {
     /// The server is not up yet, or the launch decision is still pending.
     Starting,
     /// Snapshots arrive.
@@ -20,19 +20,19 @@ pub enum HerdrLink {
     Recovering,
     /// The server is stopped or not running.
     Down,
-    /// No herdr backend at all.
+    /// No rex backend at all.
     Unavailable,
 }
 
-impl HerdrLink {
+impl ServerLink {
     /// The `status.db` spelling (one of `keitora_tasks::HERDR_LINKS`).
     pub fn as_str(self) -> &'static str {
         match self {
-            HerdrLink::Starting => "starting",
-            HerdrLink::Up => "up",
-            HerdrLink::Recovering => "recovering",
-            HerdrLink::Down => "down",
-            HerdrLink::Unavailable => "unavailable",
+            ServerLink::Starting => "starting",
+            ServerLink::Up => "up",
+            ServerLink::Recovering => "recovering",
+            ServerLink::Down => "down",
+            ServerLink::Unavailable => "unavailable",
         }
     }
 }

@@ -123,7 +123,7 @@ mod tests {
         assert!(!server.lanes.is_empty());
         assert!(server.lanes.iter().all(|l| l.dir.starts_with(th.root())));
         // The flags live in the home's own server home, never the machine's.
-        assert_eq!(server.herdr_home, th.herdr_home());
+        assert_eq!(server.sessions_dir, th.sessions_dir());
         assert!(open(&DataDir::None(None), false, &settings).is_err());
     }
 

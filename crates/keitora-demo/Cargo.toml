@@ -7,7 +7,6 @@ description = "The Demo world: a deterministic world driven by JSON scenarios, i
 
 [dependencies]
 futures = "0.3"
-# The real herdr floor the Demo's dependency rows report.
 keitora-core = { path = "../keitora-core" }
 serde = { version = "1", features = ["derive"] }
 serde_json = "1"

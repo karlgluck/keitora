@@ -65,7 +65,7 @@ pub enum PaneKey {
 }
 
 impl PaneKey {
-    /// The key as herdr names it.
+    /// The key as rex names it.
     pub fn wire(self) -> &'static str {
         match self {
             PaneKey::Enter => "Enter",

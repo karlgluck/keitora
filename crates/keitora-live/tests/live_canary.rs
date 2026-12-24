@@ -94,7 +94,7 @@ fn walk(dir: &Path) -> Vec<PathBuf> {
 }
 
 /// A real backend on a fresh Test home of `world`, with the canary armed. When the world
-/// has a herdr server, the backend's sessions run on a fake server (playing Claude over the
+/// has a rex server, the backend's sessions run on a fake server (playing Claude over the
 /// Test home's own Claude home) that the subject can crash, the Test home gets its
 /// placeholder agents, and recovery runs quick over a memory headroom the subject switches.
 /// Drops the Test home before checking the canary.
@@ -108,12 +108,7 @@ fn real(world: &World) -> Subject {
         let projects = sb.user().join(".claude").join("projects");
         let host = Arc::new(FakeHost::with_claude_projects(projects));
         let switch = Arc::new(SwitchHeadroom::default());
-        let home = Home::new(
-            &sb.run_settings()
-                .unwrap()
-                .on(keitora_core::run::TerminalBackend::Herdr),
-        )
-        .unwrap();
+        let home = Home::new(&sb.run_settings().unwrap()).unwrap();
         let tuning = agent_tuning(sb.root(), &home, quick_tuning(Arc::clone(&switch)));
         let backend = Arc::new(Live::with_tuned_sessions(
             home,
@@ -146,12 +141,7 @@ fn real(world: &World) -> Subject {
     } else {
         crash = None;
         Arc::new(Live::open(
-            Home::new(
-                &sb.run_settings()
-                    .unwrap()
-                    .on(keitora_core::run::TerminalBackend::Herdr),
-            )
-            .unwrap(),
+            Home::new(&sb.run_settings().unwrap()).unwrap(),
             Arc::new(RecordingOpener::default()),
             None,
         ))
@@ -259,12 +249,7 @@ fn a_test_home_touches_nothing_outside_its_root() {
     let root = around.path().join("home");
     let th = TestHome::create(&root, &World::standard()).unwrap();
     let b = Live::open(
-        Home::new(
-            &th.run_settings()
-                .unwrap()
-                .on(keitora_core::run::TerminalBackend::Herdr),
-        )
-        .unwrap(),
+        Home::new(&th.run_settings().unwrap()).unwrap(),
         Arc::new(RecordingOpener::default()),
         None,
     );

@@ -38,12 +38,7 @@ pub(super) fn test_home() -> (tempfile::TempDir, TempHome) {
 
 /// The home the Test home's Run settings name.
 fn home_of(sb: &TestHome) -> Home {
-    Home::new(
-        &sb.run_settings()
-            .unwrap()
-            .on(keitora_core::run::TerminalBackend::Herdr),
-    )
-    .unwrap()
+    Home::new(&sb.run_settings().unwrap()).unwrap()
 }
 
 /// `tuning` launching agents as the production launcher does on `home` (from the Test
@@ -163,7 +158,7 @@ fn a_shell_that_starts_no_agent_opens_plain_with_a_message() {
     assert_eq!(se.resume_store().row(&key), None, "no resume row");
 }
 
-/// Every action on a herdr server, by name, with its result reduced to `Unavailable` or
+/// Every action on a rex server, by name, with its result reduced to `Unavailable` or
 /// not.
 fn every_action(b: &Live) -> Vec<(&'static str, bool)> {
     vec![
@@ -186,7 +181,7 @@ fn every_action(b: &Live) -> Vec<(&'static str, bool)> {
 }
 
 pub(super) fn flags(sb: &TestHome) -> SessionFlags {
-    FlagStore::open(&sb.herdr_home()).0.load().unwrap()
+    FlagStore::open(&sb.sessions_dir()).0.load().unwrap()
 }
 
 // ---- refusals -------------------------------------------------------------------
@@ -203,7 +198,7 @@ fn without_a_host_every_session_action_is_refused() {
         block_on(b.daemon_status()).unwrap().state,
         DaemonState::NeverStarted
     );
-    assert!(!sb.herdr_home().join(flags::FILE).exists());
+    assert!(!sb.sessions_dir().join(flags::FILE).exists());
 }
 
 #[test]
@@ -325,7 +320,7 @@ fn a_launch_runs_the_cli_in_the_worktree_with_the_home_s_pane_env() {
         get("KEITORA_CONFIG_HOME"),
         sb.config_home().into_os_string()
     );
-    // The pane keeps the server's own PATH and gets no herdr variable.
+    // The pane keeps the server's own PATH and gets no rex variable.
     assert!(env
         .iter()
         .all(|(k, _)| k != "PATH" && !k.starts_with("HERDR_")));
@@ -553,7 +548,7 @@ fn daemon_shutdown_stops_the_server_and_keeps_the_flags_for_its_next_start() {
 
 /// Flags as a previous run left them.
 pub(super) fn seed_flags(sb: &TestHome, entries: &[(&str, &str, Flag)]) {
-    FlagStore::open(&sb.herdr_home())
+    FlagStore::open(&sb.sessions_dir())
         .0
         .update(|f| {
             for (key, wt, flag) in entries {
@@ -649,7 +644,7 @@ fn a_refused_start_resumes_nothing() {
 fn without_a_host_nothing_resumes() {
     let (_tmp, sb) = test_home();
     seed_flags(&sb, &[("proj", W, LIVE)]);
-    let before = std::fs::read(sb.herdr_home().join(flags::FILE)).unwrap();
+    let before = std::fs::read(sb.sessions_dir().join(flags::FILE)).unwrap();
     let b = crate::real::tests::quiet(home_of(&sb), Arc::new(RecordingOpener::default()));
     assert_eq!(
         block_on(b.daemon_status()).unwrap().state,
@@ -657,7 +652,7 @@ fn without_a_host_nothing_resumes() {
     );
     assert!(b.session_map().is_none());
     assert_eq!(
-        std::fs::read(sb.herdr_home().join(flags::FILE)).unwrap(),
+        std::fs::read(sb.sessions_dir().join(flags::FILE)).unwrap(),
         before,
         "the flags are left alone"
     );
@@ -1212,7 +1207,7 @@ fn a_live_lane_launch_touches_no_resume_row() {
             .any(|e| matches!(e, keitora_surfaces::Event::ResumeNotice { .. })),
         "{events:?}"
     );
-    let db = sb.herdr_home().join(resume::FILE);
+    let db = sb.sessions_dir().join(resume::FILE);
     let (store, _) = resume::ResumeStore::open(db.parent().unwrap());
     assert_eq!(
         store.row(&SessionKey {
@@ -1390,14 +1385,14 @@ fn a_refused_restart_tells_the_pane_source_at_once() {
 #[test]
 fn a_broken_flag_file_never_fails_an_action() {
     let (_tmp, sb) = test_home();
-    std::fs::create_dir_all(sb.herdr_home()).unwrap();
-    std::fs::write(sb.herdr_home().join(flags::FILE), "{not json").unwrap();
+    std::fs::create_dir_all(sb.sessions_dir()).unwrap();
+    std::fs::write(sb.sessions_dir().join(flags::FILE), "{not json").unwrap();
     let host = Arc::new(FakeHost::default());
     let b = backend(&sb, &host);
     assert_eq!(block_on(b.session_launch(P, W, false)).unwrap(), 1);
     block_on(b.session_terminate(P, W)).unwrap();
     assert!(flags(&sb).get("proj", W).terminated);
-    let aside = std::fs::read_dir(sb.herdr_home())
+    let aside = std::fs::read_dir(sb.sessions_dir())
         .unwrap()
         .filter_map(|e| e.ok())
         .filter(|e| e.file_name().to_string_lossy().contains(".broken-"))
@@ -1769,7 +1764,7 @@ fn a_resumed_agent_is_bound_before_the_window_ends() {
     let (se, st) = parts(&b);
     let map = b.session_map().unwrap();
     let checked = Arc::new(Mutex::new(None::<(Option<u64>, bool)>));
-    let (c, m, home) = (checked.clone(), map.clone(), sb.herdr_home());
+    let (c, m, home) = (checked.clone(), map.clone(), sb.sessions_dir());
     let seen = probe_lists_with(&b, &host, move |n| {
         if n == 2 {
             se.check_quit(&st);
@@ -2147,7 +2142,7 @@ fn a_live_lane_launches_a_shell_and_nothing_else() {
     let calls = host.calls();
     assert_eq!(calls.len(), 1, "{calls:?}");
     assert!(calls[0].starts_with("create "), "{calls:?}");
-    let flags = FlagStore::open(&sb.herdr_home()).0.load().unwrap();
+    let flags = FlagStore::open(&sb.sessions_dir()).0.load().unwrap();
     assert!(
         flags.get("proj", W).live,
         "the flag lives in the home's server home"
@@ -4482,11 +4477,11 @@ mod live_agents {
             name: P.into(),
             ..ProjectInputs::default()
         };
-        let core = agent_start_refused(&p, &w, keitora_core::run::TerminalBackend::Herdr).unwrap();
+        let core = agent_start_refused(&p, &w).unwrap();
         assert_eq!(f.message, core.message);
         assert_eq!(
             f.message,
-            "@alpha: herdr could not start its codex agent (exited_at_once); open its pane to \
+            "@alpha: rex could not start its codex agent (exited_at_once); open its pane to \
              see why"
         );
         assert_eq!(f.severity, keitora_surfaces::Severity::Warn);

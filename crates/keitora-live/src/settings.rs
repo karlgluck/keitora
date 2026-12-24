@@ -5,16 +5,13 @@
 //! What runs here:
 //! - Probes read `PATH` and run `--version` on tools; update checks fetch the latest
 //!   release over the app's own HTTP client.
-//! - The dependency service runs on every home with a Keitora home: herdr is the registry's
-//!   pin (any path) or the Run settings' herdr, nothing is ever installed, and its file
-//!   reads never write ([`ReadOnlyFs`]).
-//! - Settings writes (a skip, the check interval, the herdr pin) go to the home's own
-//!   registry, through the registry funnel.
+//! - The doctor looks at git, the agent CLIs and the rex server; nothing is ever installed.
+//! - Settings writes (a skip, the check interval) go to the home's own registry, through
+//!   the registry funnel.
 //! - An agent update runs on real projects (the user's own CLI, by an absolute vetted
 //!   program), in the update pane the sessions provide, after the flow guard passed its
 //!   program (see [`crate::flows::agent_update`]).
 
-use std::io;
 use std::path::{Path, PathBuf};
 use std::sync::{mpsc, Arc, Mutex, OnceLock, Weak};
 use std::time::{Duration, Instant};
@@ -26,20 +23,15 @@ use keitora_core::agent_updates::version::{
     path_for_exe, probe_cli_version, VersionCache,
 };
 use keitora_core::agent_updates::{model as update_model, run_schedule, AgentUpdates};
-use keitora_core::deps::floor::FloorSlot;
-use keitora_core::deps::manifest::Platform;
-use keitora_core::deps::{
-    DepsContext, DepsHost, DepsParts, DepsService, Fs, HerdrConfig, Installer, Proc, ProcError,
-    ProcOutput, ProcSpec, RealFs, RealProc, UnpackError,
-};
+use keitora_core::deps::doctor::{details_report, Doctor, DoctorRow as CoreRow};
+use keitora_core::deps::{Proc, RealProc};
 use keitora_core::locks::lock;
 use keitora_core::providers::cli_availability_with;
-use keitora_core::run::TerminalBackend;
 use keitora_core::EmitSink;
 use keitora_surfaces::agent_updates::{AgentUpdatesSnapshot, RunPlan, UpdateSession};
 use keitora_surfaces::providers::ByCli;
 use keitora_surfaces::{BackendError, BackendFuture, Event};
-use keitora_surfaces::{CliKind, DepsStatus, DoctorRow};
+use keitora_surfaces::{CliKind, DoctorRow};
 use keitora_tasks::UserConfig;
 use serde::de::DeserializeOwned;
 
@@ -70,7 +62,7 @@ pub(crate) enum Discovery {
     Only(PathBuf),
 }
 
-/// Where the settings calls find the agent CLIs, herdr and the user's homes, as the Run
+/// Where the settings calls find the agent CLIs and the user's homes, as the Run
 /// settings name them.
 #[derive(Clone, Debug, Default)]
 pub(crate) struct Tools {
@@ -78,14 +70,8 @@ pub(crate) struct Tools {
     pub(crate) user_home: Option<PathBuf>,
     /// Codex's home; `None`: under the user's home.
     pub(crate) codex_home: Option<PathBuf>,
-    /// The Keitora home a dependency install downloads into; `None`: no dependency service.
+    /// The Keitora home (the hook log lives in it); `None`: the user's `.keitora`.
     pub(crate) keitora_home: Option<PathBuf>,
-    /// The user's stock herdr (named by `KEITORA_HERDR_BIN`, else found: [`stock_herdr`]),
-    /// used when the registry pins none.
-    pub(crate) herdr_bin: Option<PathBuf>,
-    /// The keitora-herdr build the app's own terminal server runs (the one bundled beside
-    /// the app, or `--herdr-bin`'s): with it there, herdr is never missing.
-    pub(crate) server_bin: Option<PathBuf>,
     /// Where the agent CLIs are found.
     pub(crate) discover: Discovery,
     /// The run's tool discovery ([`keitora_core::run::ToolEnv`]), which machine discovery
@@ -401,106 +387,6 @@ fn http_fetch(url: &str) -> Option<String> {
 
 // ── Dependencies ─────────────────────────────────────────────────────────────
 
-/// The pin in the home's registry, and herdr found as the pin (any path) or as the herdr
-/// the Run settings name.
-struct HomeHerdrConfig {
-    registry: Registry,
-    herdr_bin: Option<PathBuf>,
-}
-
-impl HerdrConfig for HomeHerdrConfig {
-    fn pinned(&self) -> Option<PathBuf> {
-        self.registry.load().ok()?.pty.herdr_bin
-    }
-
-    #[allow(clippy::disallowed_methods)] // the path from Registry::writable, checked
-    fn set_pinned(&self, path: Option<PathBuf>) -> Result<(), String> {
-        let registry = self.registry.writable()?;
-        UserConfig::set_herdr_bin_at(registry, path).map_err(|e| e.to_string())
-    }
-
-    fn current_exe(&self) -> Option<PathBuf> {
-        self.pinned()
-            .or_else(|| self.herdr_bin.clone())
-            .filter(|p| p.is_file())
-    }
-}
-
-/// The herdr server's owner, while there is no server: herdr is missing when none is found
-/// and the app's own build isn't there either, a restart is ready and answers at once (the pin is what a server reads when it starts),
-/// nothing runs and no session lives.
-struct HomeDepsHost {
-    config: Arc<HomeHerdrConfig>,
-    /// [`Tools::server_bin`].
-    server_bin: Option<PathBuf>,
-}
-
-impl DepsHost for HomeDepsHost {
-    fn herdr_missing(&self) -> bool {
-        let bundled = self.server_bin.as_deref().is_some_and(Path::is_file);
-        !bundled && self.config.current_exe().is_none()
-    }
-    fn restart_ready(&self) -> bool {
-        true
-    }
-    fn server_running(&self) -> bool {
-        false
-    }
-    fn restart(&self) -> Result<(), String> {
-        Ok(())
-    }
-    fn refresh_integration(&self) {}
-    fn live_sessions(&self) -> usize {
-        0
-    }
-}
-
-/// Reads through to the disk; every write is refused.
-pub(crate) struct ReadOnlyFs;
-
-fn refused() -> io::Error {
-    io::Error::new(io::ErrorKind::PermissionDenied, "read-only")
-}
-
-impl Fs for ReadOnlyFs {
-    fn create_dir_all(&self, _: &Path) -> io::Result<()> {
-        Err(refused())
-    }
-    fn rename(&self, _: &Path, _: &Path) -> io::Result<()> {
-        Err(refused())
-    }
-    fn remove_dir_all(&self, _: &Path) -> io::Result<()> {
-        Err(refused())
-    }
-    fn remove_file(&self, _: &Path) -> io::Result<()> {
-        Err(refused())
-    }
-    fn list(&self, p: &Path) -> io::Result<Vec<PathBuf>> {
-        RealFs.list(p)
-    }
-    fn write(&self, _: &Path, _: &[u8]) -> io::Result<()> {
-        Err(refused())
-    }
-    fn read_to_string(&self, p: &Path) -> io::Result<String> {
-        RealFs.read_to_string(p)
-    }
-    fn exists(&self, p: &Path) -> bool {
-        RealFs.exists(p)
-    }
-    fn is_dir(&self, p: &Path) -> bool {
-        RealFs.is_dir(p)
-    }
-    fn sha256(&self, p: &Path) -> io::Result<String> {
-        RealFs.sha256(p)
-    }
-    fn set_executable(&self, _: &Path) -> io::Result<()> {
-        Err(refused())
-    }
-    fn unpack_zip(&self, _: &Path, _: &Path, _: u64) -> Result<(), UnpackError> {
-        Err(UnpackError::Io("read-only".into()))
-    }
-}
-
 // ── Events ───────────────────────────────────────────────────────────────────
 
 /// The services' events, decoded into the rail's and told to its subscribers, for as long
@@ -511,17 +397,7 @@ pub(crate) struct SettingsSink(pub(crate) Weak<State>);
 impl EmitSink for SettingsSink {
     fn emit(&self, event: &str, payload: serde_json::Value) {
         use keitora_core::agent_updates as au;
-        use keitora_core::deps as d;
-        // On rex the dependency service still looks at this machine's herdr; what it says
-        // of it is not what the sessions run on.
-        let on_rex = self
-            .0
-            .upgrade()
-            .is_some_and(|s| s.home().host().terminal == TerminalBackend::Rex);
         let event = match event {
-            d::STATUS_EVENT if on_rex => Some(Event::DepsStatus(crate::rex_deps::deps_status())),
-            d::STATUS_EVENT => decode(event, payload).map(Event::DepsStatus),
-            d::PROGRESS_EVENT => decode(event, payload).map(Event::DepsProgress),
             au::STATUS_EVENT => decode(event, payload).map(Event::AgentUpdatesStatus),
             au::RUN_EVENT => decode(event, payload).map(Event::AgentUpdateRun),
             au::STOP_EVENT => decode(event, payload).map(Event::AgentUpdateStop),
@@ -537,68 +413,12 @@ impl EmitSink for SettingsSink {
 
 // ── The settings calls ───────────────────────────────────────────────────────
 
-/// `spec` without any of `inherited` (the names of the app's own variables) that a herdr
-/// call never sees: `HERDR_*` and `KEITORA_PERF_*`, case ignored. A probe of the home's
-/// herdr or the live one (or of git) then never reaches a server through a socket path
-/// the app was started with.
-fn without_herdr_vars(spec: &ProcSpec, inherited: impl IntoIterator<Item = String>) -> ProcSpec {
-    let mut spec = spec.clone();
-    for name in inherited {
-        if crate::sessions::rules::path::is_stripped_var(&name) && !spec.env_remove.contains(&name)
-        {
-            spec.env_remove.push(name);
-        }
-    }
-    spec
-}
-
-/// The names of the variables in `env`.
-fn var_names(env: &keitora_core::run::SpawnEnv) -> Vec<String> {
-    env.names()
-        .map(|k| k.to_string_lossy().into_owned())
-        .collect()
-}
-
-/// A [`Proc`] whose every run drops the inherited herdr variables (see
-/// [`without_herdr_vars`]) before `inner` spawns it.
-pub(crate) struct StrippedProc<P> {
-    inner: P,
-    /// The names of the variables a child would inherit.
-    inherited: Vec<String>,
-}
-
-impl<P: Proc> StrippedProc<P> {
-    /// Over `inner`, whose children inherit `env`.
-    pub(crate) fn over(inner: P, env: &keitora_core::run::SpawnEnv) -> Self {
-        Self {
-            inner,
-            inherited: var_names(env),
-        }
-    }
-}
-
-impl<P: Proc> Proc for StrippedProc<P> {
-    fn run(
-        &self,
-        spec: &ProcSpec,
-        timeout: Duration,
-        on_line: &mut dyn FnMut(&str),
-    ) -> Result<ProcOutput, ProcError> {
-        let spec = without_herdr_vars(spec, self.inherited.iter().cloned());
-        self.inner.run(&spec, timeout, on_line)
-    }
-}
-
 /// What the settings services run through; the production set, or fakes in tests.
 pub(crate) struct SettingsParts {
-    /// Runs `--version` on herdr and git.
+    /// Runs `git --version`.
     pub probe_proc: Box<dyn Proc>,
-    /// The network, process runner and files an install runs through; `None`: nothing is
-    /// ever installed.
-    pub installer: Option<Installer>,
     pub fetch: Fetch,
     pub versions: Arc<dyn Versions>,
-    pub platform: Option<Platform>,
     /// Run the agent update check schedule.
     pub schedule: bool,
     /// The update pane, once the home's sessions can host one (empty in production
@@ -607,29 +427,23 @@ pub(crate) struct SettingsParts {
 }
 
 impl SettingsParts {
-    /// The real probes and network, the check schedule on. Nothing is installed: Keitora
-    /// ships and downloads no terminal server.
+    /// The real probes and network, the check schedule on.
     pub(crate) fn production(host: &crate::real::HostEnv) -> SettingsParts {
         SettingsParts {
-            probe_proc: Box::new(StrippedProc::over(RealProc, &host.spawn)),
-            installer: None,
+            probe_proc: Box::new(RealProc),
             fetch: Arc::new(http_fetch),
             versions: Arc::new(MachineVersions::new(host.tools.clone())),
-            platform: Platform::current(),
             schedule: true,
             pane: PaneCell::default(),
         }
     }
 }
 
-/// Why a dependency call has no service: the home names no Keitora home to install into.
-const NO_KEITORA_HOME: &str = "the dependency setup needs a Keitora home, and this one names none";
-
 /// The settings drawer's services over one home.
 pub(crate) struct Settings {
     worker: Worker,
     updates: Arc<AgentUpdates>,
-    deps: Option<DepsService>,
+    doctor: Arc<Doctor>,
     registry: Registry,
     discover: Discover,
     /// Where the home finds tools (its discovery's misses are forgotten through it).
@@ -643,21 +457,11 @@ pub(crate) struct Settings {
 }
 
 impl Settings {
-    /// Wait for the settings worker to finish what is queued (the first dependency
-    /// refresh, which reads the registry, among it): for tests, before the home goes.
+    /// Wait for the settings worker to finish what is queued: for tests, before the home
+    /// goes.
     #[cfg(test)]
     pub(crate) fn quiesce(&self) {
         let _ = futures::executor::block_on(self.worker.run(|| Ok(())));
-        // Then an install or deferred restart a job started: they write the pin and read
-        // the registry. Bounded, so a run stuck on a fake can't hang the test's teardown.
-        const LIMIT: Duration = Duration::from_secs(30);
-        if let Some(deps) = &self.deps {
-            // Waited for even while the test unwinds; failed on only when it doesn't, as a
-            // second panic would abort the whole test binary.
-            if !deps.wait_idle(LIMIT) && !std::thread::panicking() {
-                panic!("a dependency run was still going (or had panicked) {LIMIT:?} into the test's teardown");
-            }
-        }
     }
 
     /// The services over `view` and `tools`, the dependency service's children inheriting
@@ -665,7 +469,6 @@ impl Settings {
     pub(crate) fn new(
         view: RegistryView,
         tools: Tools,
-        env: Vec<(String, String)>,
         state: Weak<State>,
         guard: Arc<FlowGuard>,
         parts: SettingsParts,
@@ -689,52 +492,18 @@ impl Settings {
             Arc::clone(&sink),
             home,
         ));
-        let deps = match &tools.keitora_home {
-            Some(keitora_home) => {
-                let config = Arc::new(HomeHerdrConfig {
-                    registry: registry.clone(),
-                    herdr_bin: tools.herdr_bin.clone(),
-                });
-                Some(DepsService::new(DepsParts {
-                    host: Arc::new(HomeDepsHost {
-                        config: Arc::clone(&config),
-                        server_bin: tools.server_bin.clone(),
-                    }),
-                    floor: Arc::new(FloorSlot::new()),
-                    probe_proc: parts.probe_proc,
-                    read_fs: Box::new(ReadOnlyFs),
-                    installer: parts.installer,
-                    sink,
-                    platform: parts.platform,
-                    ctx: DepsContext {
-                        keitora_home: keitora_home.clone(),
-                        home: tools.user_home.clone(),
-                        env,
-                        release_build: !cfg!(debug_assertions),
-                        app_version: env!("CARGO_PKG_VERSION").to_string(),
-                        config: Box::new(config),
-                        prober: Box::new(prober),
-                    },
-                }))
-            }
-            None => None,
-        };
+        let doctor = Arc::new(Doctor {
+            proc_: parts.probe_proc,
+            prober: Box::new(prober),
+        });
         let stop = parts
             .schedule
             .then(|| spawn_schedule(Arc::downgrade(&updates)));
         let (worker, _thread) = Worker::spawn("keitora-settings");
-        // Read the pin and the herdr in use once at startup, so
-        // the first status already shows them (quietly: nobody has read one yet).
-        if let Some(d) = deps.clone() {
-            drop(worker.run(move || {
-                d.refresh();
-                Ok(())
-            }));
-        }
         Settings {
             worker,
             updates,
-            deps,
+            doctor,
             registry,
             discover,
             tools,
@@ -747,12 +516,6 @@ impl Settings {
     /// The update tracker.
     pub(crate) fn updates(&self) -> Arc<AgentUpdates> {
         Arc::clone(&self.updates)
-    }
-
-    fn deps(&self) -> Result<DepsService, BackendError> {
-        self.deps
-            .clone()
-            .ok_or_else(|| BackendError::Unavailable(NO_KEITORA_HOME.into()))
     }
 
     /// The registry a settings write changes, once it round-trips.
@@ -770,62 +533,37 @@ impl Settings {
         self.worker.run(f)
     }
 
-    /// Run `f` with the dependency service on the worker; `Unavailable` without one.
-    fn with_deps<T: Send + 'static>(
-        &self,
-        f: impl FnOnce(DepsService) -> Result<T, BackendError> + Send + 'static,
-    ) -> BackendFuture<T> {
-        match self.deps() {
-            Ok(d) => self.on_worker(move || f(d)),
-            Err(e) => ready(Err(e)),
-        }
-    }
-
     // ── Dependencies ──
 
-    /// On the worker: a snapshot reads the registry for the pin.
-    pub(crate) fn deps_status(&self) -> BackendFuture<DepsStatus> {
-        if self.rex().is_some() {
-            return ready(Ok(crate::rex_deps::deps_status()));
-        }
-        self.with_deps(|d| map(&d.snapshot()))
-    }
-
-    pub(crate) fn deps_recheck(&self) -> BackendFuture<DepsStatus> {
-        if self.rex().is_some() {
-            return ready(Ok(crate::rex_deps::deps_status()));
-        }
-        self.with_deps(|d| map(&d.recheck()))
-    }
-
-    /// The tools' rows. On rex the terminal server's row is rex's own (looked at afresh on
-    /// every call), and herdr has none.
+    /// The tools' rows: the rex server's first (looked at afresh on every call), then git
+    /// and the agent CLIs.
     pub(crate) fn deps_doctor(&self) -> BackendFuture<Vec<DoctorRow>> {
-        if let Some((endpoint, lookup)) = self.rex() {
-            let deps = self.deps.clone();
-            return self.on_worker(move || {
-                let rows: Vec<DoctorRow> = match deps {
-                    Some(d) => map(&d.doctor())?,
-                    None => Vec::new(),
-                };
-                let probe = crate::rex_deps::probe(endpoint.as_deref(), lookup);
-                Ok(crate::rex_deps::doctor_rows(rows, &probe))
-            });
+        let rows = self.rows();
+        self.on_worker(move || map(&rows()))
+    }
+
+    /// Reads the rows when called: the rex server at the address the run names (else the
+    /// one the machine's `rex` names, when this home may ask), then the doctor's.
+    fn rows(&self) -> impl FnOnce() -> Vec<CoreRow> + Send + 'static {
+        // A home that is gone names no server and asks nobody.
+        let (endpoint, lookup) = match self.state.upgrade() {
+            Some(state) => {
+                let host = state.home().host();
+                (host.rex_endpoint.clone(), host.rex_lookup)
+            }
+            None => (None, false),
+        };
+        let doctor = Arc::clone(&self.doctor);
+        move || {
+            let probe = crate::rex_deps::probe(endpoint.as_deref(), lookup);
+            crate::rex_deps::doctor_rows(doctor.rows(), &probe)
         }
-        self.with_deps(|d| map(&d.doctor()))
     }
 
-    /// `Some` when this home's sessions run on rex: the server's address, when the run names
-    /// it, and whether the machine's `rex` may be asked for one.
-    fn rex(&self) -> Option<(Option<String>, bool)> {
-        let state = self.state.upgrade()?;
-        let host = state.home().host();
-        (host.terminal == TerminalBackend::Rex)
-            .then(|| (host.rex_endpoint.clone(), host.rex_lookup))
-    }
-
+    /// The plain-text report of the same rows, for the clipboard.
     pub(crate) fn deps_details(&self) -> BackendFuture<String> {
-        ready(self.deps().map(|d| d.details_report()))
+        let rows = self.rows();
+        self.on_worker(move || Ok(details_report(env!("CARGO_PKG_VERSION"), &rows())))
     }
 
     // ── Providers and agent updates ──
@@ -1035,142 +773,5 @@ mod tests {
             !asked.load(std::sync::atomic::Ordering::SeqCst),
             "the run's machine discovery is untouched"
         );
-    }
-
-    use super::*;
-
-    /// The app's own server build beside it is herdr enough: no "not installed" card while
-    /// no stock herdr is pinned or found.
-    #[test]
-    fn the_app_s_own_server_build_counts_as_installed() {
-        let tmp = tempfile::tempdir().unwrap();
-        let registry = tmp.path().join("keitora.toml");
-        let roots = crate::registry_view::roots_beside(&registry);
-        let config = Arc::new(HomeHerdrConfig {
-            registry: Registry(RegistryView::new(registry, roots)),
-            herdr_bin: None,
-        });
-        let host = |server_bin: Option<PathBuf>| HomeDepsHost {
-            config: Arc::clone(&config),
-            server_bin,
-        };
-        assert!(host(None).herdr_missing());
-        let bin = tmp
-            .path()
-            .join("herdr")
-            .join(keitora_core::herdr_bundle::BUNDLED_EXE_NAME);
-        assert!(
-            host(Some(bin.clone())).herdr_missing(),
-            "named but not there"
-        );
-        std::fs::create_dir_all(bin.parent().unwrap()).unwrap();
-        std::fs::write(&bin, "").unwrap();
-        assert!(!host(Some(bin)).herdr_missing());
-    }
-
-    fn bogus_parent() -> Vec<String> {
-        [
-            "HERDR_SOCKET_PATH",
-            "HERDR_CONFIG_PATH",
-            "herdr_socket_path",
-            "KEITORA_PERF_LOG",
-            "PATH",
-            "KEITORA_HOME",
-        ]
-        .map(String::from)
-        .to_vec()
-    }
-
-    /// The variables `spec`'s built command removes, as the parent spelled them.
-    fn removed(spec: &ProcSpec) -> Vec<String> {
-        spec.command()
-            .get_envs()
-            .filter(|(_, v)| v.is_none())
-            .map(|(k, _)| k.to_string_lossy().into_owned())
-            .collect()
-    }
-
-    #[test]
-    fn a_probe_s_command_removes_every_inherited_herdr_variable() {
-        let spec = without_herdr_vars(&ProcSpec::new("herdr", &["--version"]), bogus_parent());
-        let gone = removed(&spec);
-        for name in [
-            "HERDR_SOCKET_PATH",
-            "HERDR_CONFIG_PATH",
-            "herdr_socket_path",
-            "KEITORA_PERF_LOG",
-        ] {
-            assert!(
-                gone.iter().any(|k| k.eq_ignore_ascii_case(name)),
-                "{name}: {gone:?}"
-            );
-        }
-        // Nothing else: the probe still finds herdr and git on the PATH.
-        for kept in ["PATH", "KEITORA_HOME"] {
-            assert!(
-                spec.command()
-                    .get_envs()
-                    .all(|(k, _)| !k.eq_ignore_ascii_case(kept)),
-                "{kept}"
-            );
-        }
-    }
-
-    #[test]
-    fn a_probe_keeps_what_it_already_removes_and_sets() {
-        let mut spec = ProcSpec::new("git", &["--version"]);
-        spec.env_remove.push("HERDR_SOCKET_PATH".into());
-        spec.env_set.push(("LANG".into(), "C".into()));
-        let spec = without_herdr_vars(&spec, bogus_parent());
-        assert_eq!(
-            spec.env_remove
-                .iter()
-                .filter(|k| *k == "HERDR_SOCKET_PATH")
-                .count(),
-            1,
-            "{:?}",
-            spec.env_remove
-        );
-        assert_eq!(spec.env_set, [("LANG".to_string(), "C".to_string())]);
-    }
-
-    /// Records each spec it is asked to run; never spawns.
-    #[derive(Default)]
-    struct Recorder(Mutex<Vec<ProcSpec>>);
-
-    impl Proc for Recorder {
-        fn run(
-            &self,
-            spec: &ProcSpec,
-            _: Duration,
-            _: &mut dyn FnMut(&str),
-        ) -> Result<ProcOutput, ProcError> {
-            self.0.lock().unwrap().push(spec.clone());
-            Ok(ProcOutput::default())
-        }
-    }
-
-    #[test]
-    fn the_probe_proc_strips_before_every_run() {
-        let proc = StrippedProc {
-            inner: Recorder::default(),
-            inherited: bogus_parent(),
-        };
-        for exe in ["herdr", "git"] {
-            proc.run(
-                &ProcSpec::new(exe, &["--version"]),
-                Duration::from_secs(1),
-                &mut |_| {},
-            )
-            .unwrap();
-        }
-        let runs = proc.inner.0.lock().unwrap();
-        assert_eq!(runs.len(), 2);
-        for spec in runs.iter() {
-            let gone = removed(spec);
-            for name in ["HERDR_SOCKET_PATH", "HERDR_CONFIG_PATH", "KEITORA_PERF_LOG"] {
-                assert!(gone.iter().any(|k| k == name), "{name}: {gone:?}");
-            }
-        }
     }
 }

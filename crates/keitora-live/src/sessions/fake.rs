@@ -93,7 +93,7 @@ pub struct FakeHost {
     pub(crate) read_answer: Mutex<Option<Result<String, HostError>>>,
     /// What `agent list` answers (`None`: an idle entry for each pane whose foreground
     /// process is a program, named by its file).
-    pub(crate) agent_list: Mutex<Option<Vec<keitora_core::herdr_agents::AgentInfo>>>,
+    pub(crate) agent_list: Mutex<Option<Vec<keitora_core::agent_list::AgentInfo>>>,
     /// `agent list` fails with this (the server down or not answering).
     pub(crate) fail_agents: Mutex<Option<HostError>>,
     /// What `processes` answers.
@@ -537,7 +537,7 @@ impl SessionHost for FakeHost {
         Ok(())
     }
 
-    fn agents(&self) -> Result<Vec<keitora_core::herdr_agents::AgentInfo>, HostError> {
+    fn agents(&self) -> Result<Vec<keitora_core::agent_list::AgentInfo>, HostError> {
         if let Some(e) = lock(&self.fail_agents).clone() {
             return Err(e);
         }
@@ -803,8 +803,8 @@ pub(crate) fn fake_agent(
     status: &str,
     state_change_seq: u64,
     completion_seq: Option<u64>,
-) -> keitora_core::herdr_agents::AgentInfo {
-    keitora_core::herdr_agents::AgentInfo {
+) -> keitora_core::agent_list::AgentInfo {
+    keitora_core::agent_list::AgentInfo {
         pane_id: pane.to_string(),
         terminal_id: terminal.to_string(),
         agent: Some(agent.to_string()),

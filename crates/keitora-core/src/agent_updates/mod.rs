@@ -28,7 +28,7 @@ use crate::emit::EmitSink;
 use crate::locks::lock;
 use crate::session::SessionKey;
 use model::{AgentUpdateState, InstallKind, RunOutcome, UpdateCommand};
-use probe::Prober;
+pub use probe::Prober;
 
 pub const STATUS_EVENT: &str = "agent-updates://status";
 pub const RUN_EVENT: &str = "agent-updates://run";

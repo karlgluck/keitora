@@ -1,6 +1,6 @@
 //! The resume store: the conversation each worktree's session comes back in, per home.
 //!
-//! One `resume.db` in the home's `herdr_home` (the app's own file, never the user's
+//! One `resume.db` in the home's `sessions_dir` (the app's own file, never the user's
 //! Keitora home), keyed by the resolved project name and the worktree. Claude's ids are
 //! observed from its transcripts right before each Claude resolve
 //! ([`ResumeStore::observe_claude`]); Codex's come from transfers
@@ -17,7 +17,7 @@ use keitora_core::session::SessionKey;
 use keitora_core::transfer::transcript::{encoded_cwd_dir_name, pick_jsonl, session_id_from_jsonl};
 use keitora_tasks::{CliKind, LocalStore, ResumeRow};
 
-/// The store's file in the home's `herdr_home`.
+/// The store's file in the home's `sessions_dir`.
 pub(crate) const FILE: &str = "resume.db";
 /// Who wrote a transfer's id.
 const TRANSFER_SOURCE: &str = "keitora:transfer";
@@ -49,12 +49,12 @@ fn epoch_ms(t: std::time::SystemTime) -> i64 {
 }
 
 impl ResumeStore {
-    /// The store in `<herdr_home>\resume.db` (created on demand). One that can't be opened
+    /// The store in `<sessions_dir>\resume.db` (created on demand). One that can't be opened
     /// falls back to an in-memory DB, and failing that to none; the second value says
     /// what happened then.
-    pub(crate) fn open(herdr_home: &Path) -> (ResumeStore, Option<String>) {
-        let path = herdr_home.join(FILE);
-        #[allow(clippy::disallowed_methods)] // the app's own resume DB under its herdr home
+    pub(crate) fn open(sessions_dir: &Path) -> (ResumeStore, Option<String>) {
+        let path = sessions_dir.join(FILE);
+        #[allow(clippy::disallowed_methods)] // the app's own resume DB under its rex home
         let opened = LocalStore::open(&path.to_string_lossy());
         let (db, note) = match opened {
             Ok(db) => (Some(db), None),
@@ -224,7 +224,7 @@ mod tests {
 
     struct Rig {
         _tmp: tempfile::TempDir,
-        herdr_home: PathBuf,
+        sessions_dir: PathBuf,
         cwd: PathBuf,
         projects: PathBuf,
         now: Arc<AtomicI64>,
@@ -245,18 +245,18 @@ mod tests {
 
     fn rig() -> Rig {
         let tmp = tempfile::TempDir::new().unwrap();
-        let herdr_home = tmp.path().join("herdr");
+        let sessions_dir = tmp.path().join("herdr");
         let cwd = tmp.path().join("repos").join("alpha");
         std::fs::create_dir_all(&cwd).unwrap();
         let projects = tmp.path().join("user").join(".claude").join("projects");
         let now = Arc::new(AtomicI64::new(epoch_ms(at(100))));
         let clock = Arc::clone(&now);
-        let (store, note) = ResumeStore::open(&herdr_home);
+        let (store, note) = ResumeStore::open(&sessions_dir);
         assert_eq!(note, None);
         let store = store.with_clock(move || clock.load(Ordering::SeqCst));
         Rig {
             _tmp: tmp,
-            herdr_home,
+            sessions_dir,
             cwd,
             projects,
             now,
@@ -286,9 +286,9 @@ mod tests {
     }
 
     #[test]
-    fn open_creates_resume_db_in_the_herdr_home() {
+    fn open_creates_resume_db_in_the_sessions_folder() {
         let r = rig();
-        assert!(r.herdr_home.join(FILE).is_file());
+        assert!(r.sessions_dir.join(FILE).is_file());
         assert_eq!(r.store.row(&key()), None);
     }
 

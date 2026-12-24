@@ -123,28 +123,28 @@ pub fn paused_text(reason: &PauseReason, p: &RecoveryParams) -> String {
     let m = count(p.breaker_window.as_secs() / 60, "minute", "minutes");
     match reason {
         PauseReason::CrashLoop(DeathClass::MemoryPressure) => format!(
-            "herdr stopped {} in {m} while the system was low on memory.",
+            "rex stopped {} in {m} while the system was low on memory.",
             count(n, "time", "times")
         ),
         PauseReason::CrashLoop(DeathClass::EarlyDeath) => format!(
-            "herdr crashed {} in {m} right after starting.",
+            "rex crashed {} in {m} right after starting.",
             count(n, "time", "times")
         ),
         PauseReason::CrashLoop(DeathClass::Unknown) => format!(
-            "herdr stopped unexpectedly {} in {m}.",
+            "rex stopped unexpectedly {} in {m}.",
             count(n, "time", "times")
         ),
         PauseReason::ResumeRetrip(_) => format!(
-            "herdr stopped again within {} of resuming.",
+            "rex stopped again within {} of resuming.",
             count(p.resume_retrip.as_secs() / 60, "minute", "minutes")
         ),
         PauseReason::HeadroomCap => format!(
             "Not enough free memory after {}. Resume now ignores the memory check.",
             count(p.headroom_cap.as_secs() / 60, "minute", "minutes")
         ),
-        PauseReason::StartFailed => "herdr could not be started.".to_string(),
+        PauseReason::StartFailed => "rex could not be reached.".to_string(),
         PauseReason::ReconcileFailed => {
-            "Could not restore sessions after herdr restarted.".to_string()
+            "Could not restore sessions after rex came back.".to_string()
         }
         PauseReason::Internal => "Recovery stopped unexpectedly. See keitora.log.".to_string(),
     }
@@ -158,17 +158,17 @@ pub fn reason_text(situation: Situation<'_>, p: &RecoveryParams) -> Option<Strin
             "{} suspended. Click one to resume it, or resume them all.",
             sessions(suspended as u64)
         ),
-        Situation::Down { backoff } if backoff.is_zero() => "herdr stopped.".to_string(),
+        Situation::Down { backoff } if backoff.is_zero() => "rex stopped.".to_string(),
         Situation::Down { backoff } => {
-            format!("herdr stopped. Restarting in about {}.", about(backoff))
+            format!("rex stopped. Reconnecting in about {}.", about(backoff))
         }
         Situation::AwaitHeadroom { server_up: false } => {
-            "Waiting for free memory before restarting herdr.".to_string()
+            "Waiting for free memory before reconnecting to rex.".to_string()
         }
         Situation::AwaitHeadroom { server_up: true } => {
             "Waiting for free memory before resuming the remaining sessions.".to_string()
         }
-        Situation::Restarting => "Restarting herdr\u{2026}".to_string(),
+        Situation::Restarting => "Reconnecting to rex\u{2026}".to_string(),
         Situation::Reconciling => "Restoring sessions\u{2026}".to_string(),
         Situation::Resuming { done, total } => {
             format!("Resuming sessions ({done} of {total})\u{2026}")
@@ -205,27 +205,27 @@ mod tests {
         let rows: [(PauseReason, &str, &str); 9] = [
             (
                 PauseReason::CrashLoop(DeathClass::MemoryPressure),
-                "herdr stopped 3 times in 30 minutes while the system was low on memory.",
+                "rex stopped 3 times in 30 minutes while the system was low on memory.",
                 "crash_loop_memory",
             ),
             (
                 PauseReason::CrashLoop(DeathClass::EarlyDeath),
-                "herdr crashed 3 times in 30 minutes right after starting.",
+                "rex crashed 3 times in 30 minutes right after starting.",
                 "crash_loop_early",
             ),
             (
                 PauseReason::CrashLoop(DeathClass::Unknown),
-                "herdr stopped unexpectedly 3 times in 30 minutes.",
+                "rex stopped unexpectedly 3 times in 30 minutes.",
                 "crash_loop_unknown",
             ),
             (
                 PauseReason::ResumeRetrip(DeathClass::Unknown),
-                "herdr stopped again within 10 minutes of resuming.",
+                "rex stopped again within 10 minutes of resuming.",
                 "resume_retrip",
             ),
             (
                 PauseReason::ResumeRetrip(DeathClass::MemoryPressure),
-                "herdr stopped again within 10 minutes of resuming.",
+                "rex stopped again within 10 minutes of resuming.",
                 "resume_retrip",
             ),
             (
@@ -235,12 +235,12 @@ mod tests {
             ),
             (
                 PauseReason::StartFailed,
-                "herdr could not be started.",
+                "rex could not be reached.",
                 "start_failed",
             ),
             (
                 PauseReason::ReconcileFailed,
-                "Could not restore sessions after herdr restarted.",
+                "Could not restore sessions after rex came back.",
                 "reconcile_failed",
             ),
             (
@@ -267,11 +267,11 @@ mod tests {
         };
         assert_eq!(
             paused_text(&PauseReason::CrashLoop(DeathClass::Unknown), &p),
-            "herdr stopped unexpectedly 1 time in 1 minute."
+            "rex stopped unexpectedly 1 time in 1 minute."
         );
         assert_eq!(
             paused_text(&PauseReason::ResumeRetrip(DeathClass::Unknown), &p),
-            "herdr stopped again within 1 minute of resuming."
+            "rex stopped again within 1 minute of resuming."
         );
         assert_eq!(
             paused_text(&PauseReason::HeadroomCap, &p),
@@ -298,26 +298,26 @@ mod tests {
                 Situation::Down {
                     backoff: Duration::from_secs(60),
                 },
-                Some("herdr stopped. Restarting in about 1 minute."),
+                Some("rex stopped. Reconnecting in about 1 minute."),
                 None,
             ),
             (
                 Situation::Down {
                     backoff: Duration::from_secs(300),
                 },
-                Some("herdr stopped. Restarting in about 5 minutes."),
+                Some("rex stopped. Reconnecting in about 5 minutes."),
                 None,
             ),
             (
                 Situation::Down {
                     backoff: Duration::ZERO,
                 },
-                Some("herdr stopped."),
+                Some("rex stopped."),
                 None,
             ),
             (
                 Situation::AwaitHeadroom { server_up: false },
-                Some("Waiting for free memory before restarting herdr."),
+                Some("Waiting for free memory before reconnecting to rex."),
                 None,
             ),
             (
@@ -327,7 +327,7 @@ mod tests {
             ),
             (
                 Situation::Restarting,
-                Some("Restarting herdr\u{2026}"),
+                Some("Reconnecting to rex\u{2026}"),
                 None,
             ),
             (

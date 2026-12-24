@@ -28,11 +28,11 @@ use super::{
     MAX_INFER_PER_TICK, SNAPSHOT_EVENT, TICK, TICK_LOW_HEADROOM,
 };
 
-/// How long to wait before looking for the herdr server again after a lookup
+/// How long to wait before looking for the rex server again after a lookup
 /// found none (each miss costs a full process refresh with command lines).
 const SERVER_PID_RETRY: Duration = Duration::from_secs(30);
 
-/// Whether this tick should look up the herdr server's pid: always while the
+/// Whether this tick should look up the rex server's pid: always while the
 /// last lookup found one (the warm path is cheap), otherwise when none has run
 /// yet or the last miss is [`SERVER_PID_RETRY`] old. `since_last` is the time
 /// since the last lookup.
@@ -149,7 +149,7 @@ pub fn infer_candidates(
         .filter(|p| match owners.get(&p.pid) {
             None => true,
             Some(Owner::Session(ws)) => !listed.contains(ws.as_str()),
-            Some(Owner::Herdr | Owner::Keitora) => false,
+            Some(Owner::Server | Owner::Keitora) => false,
         })
         .map(|p| (p.pid, p.start))
         .filter(|key| !cached.contains_key(key))
@@ -412,7 +412,7 @@ pub fn run(job: Sampler) {
         .values()
         .map(|p| (p.pid().as_u32(), p.start_time()))
         .collect();
-    let mut herdr_pid: Option<u32> = None;
+    let mut server_pid: Option<u32> = None;
     let mut server_checked: Option<Instant> = None;
     let mut wait = FIRST_TICK_DELAY;
 
@@ -440,8 +440,8 @@ pub fn run(job: Sampler) {
         let raw: Vec<RawProc> = sys.processes().values().map(RawProc::of).collect();
         let procs = sample_procs(raw, elapsed, cores, &mut seen);
 
-        if server_pid_due(herdr_pid, server_checked.map(|at| at.elapsed())) {
-            herdr_pid = source.server_pid(&mut ident_sys);
+        if server_pid_due(server_pid, server_checked.map(|at| at.elapsed())) {
+            server_pid = source.server_pid(&mut ident_sys);
             server_checked = Some(Instant::now());
         }
         cache.invalidate_generation(source.generation());
@@ -449,7 +449,7 @@ pub fn run(job: Sampler) {
         let panes = cache.panes();
         let roots = cache.roots(&panes);
         let resolving = cache.resolving(&panes);
-        let owners = claim_owners(&procs, &roots, herdr_pid, keitora_pid);
+        let owners = claim_owners(&procs, &roots, server_pid, keitora_pid);
 
         prune_inferred(&mut inferred, &procs);
         let todo = infer_candidates(&procs, &owners, &panes, &inferred, MAX_INFER_PER_TICK);
@@ -739,7 +739,7 @@ mod tests {
         let owners = HashMap::from([
             (10, Owner::Session("w1".into())),
             (20, Owner::Session("w9".into())), // no listed pane: unclaimed
-            (30, Owner::Herdr),
+            (30, Owner::Server),
             (40, Owner::Keitora),
         ]);
         let panes = vec![pane("w1:p1", "w1", "alpha")];
@@ -805,7 +805,7 @@ mod tests {
         let owners = HashMap::from([
             (10, Owner::Session("w1".into())),
             (11, Owner::Session("w1".into())),
-            (30, Owner::Herdr),
+            (30, Owner::Server),
             (1, Owner::Keitora),
         ]);
         let inferred = HashMap::from([(
@@ -914,7 +914,7 @@ mod tests {
                     proc_count: 1,
                     history: one(0.5, 70),
                     top_procs: vec![proc_entry(&server, false)],
-                    ..row("herdr", PerfRowKind::Herdr)
+                    ..row("server", PerfRowKind::Server)
                 },
                 PerfRow {
                     cpu_percent: 3.0,
@@ -969,6 +969,6 @@ mod tests {
         assert_eq!(other.history.cpu, vec![1.0; HISTORY_LEN]);
         assert_eq!(other.history.mem, vec![10; HISTORY_LEN]);
         let keys: Vec<&str> = snap.rows.iter().map(|r| r.key.as_str()).collect();
-        assert_eq!(keys, vec!["keitora", "herdr", "other"]);
+        assert_eq!(keys, vec!["keitora", "server", "other"]);
     }
 }

@@ -107,10 +107,6 @@ fn normal_reads_serve_the_active_project() {
     assert_eq!(m.user_home().as_deref(), Some("C:/Users/x"));
     let av = block_on(m.available_providers()).unwrap();
     assert!(av.claude && av.codex && !av.antigravity);
-    assert_eq!(
-        block_on(m.deps_status()).unwrap().floor,
-        keitora_surfaces::FloorState::Ok
-    );
 }
 
 // ── Ticks ────────────────────────────────────────────────────────────────────
@@ -637,15 +633,10 @@ fn the_log_records_calls_in_order_even_when_they_fail() {
     let (m, _) = mock("normal");
     let _ = block_on(m.set_active_project("nope"));
     let _ = block_on(m.daemon_shutdown());
-    let _ = block_on(m.deps_recheck());
     let kinds: Vec<ActionKind> = m.action_log().iter().map(|l| l.action.kind()).collect();
     assert_eq!(
         kinds,
-        [
-            ActionKind::SetActiveProject,
-            ActionKind::DaemonShutdown,
-            ActionKind::DepsRecheck
-        ]
+        [ActionKind::SetActiveProject, ActionKind::DaemonShutdown]
     );
     assert!(m.action_log().iter().all(|l| !l.failed));
 }
@@ -1301,28 +1292,9 @@ mod deps_and_agent_flows {
         m.action_log().into_iter().map(|l| l.action).collect()
     }
 
-    fn deps_events(events: &[Event]) -> Vec<DepsStatus> {
-        events
-            .iter()
-            .filter_map(|e| match e {
-                Event::DepsStatus(s) => Some(s.clone()),
-                _ => None,
-            })
-            .collect()
-    }
-
-    #[test]
-    fn a_recheck_tells_the_snapshot() {
-        let (m, _) = mock("offline");
-        let mut rx = m.subscribe();
-        let d = block_on(m.deps_recheck()).unwrap();
-        assert_eq!(deps_events(&drain(&mut rx)), [d]);
-        assert_eq!(logged(&m), [Action::DepsRecheck]);
-    }
-
-    /// The rex row says whether the server answers (with how to start it when it doesn't)
-    /// and never offers an action, git is found, and each provider follows the
-    /// availability (a missing Antigravity carries its install hint).
+    /// The rex row says whether the server answers (with how to start it when it doesn't),
+    /// git is found, and each provider follows the availability (a missing Antigravity
+    /// carries its install hint).
     #[test]
     fn the_doctor_rows_follow_the_world() {
         let (m, _) = mock("normal");
@@ -1331,12 +1303,12 @@ mod deps_and_agent_flows {
         assert_eq!(tools, ["rex", "git", "claude", "codex", "antigravity"]);
         assert_eq!(rows[0].status, DoctorStatus::Ok);
         assert_eq!(rows[0].version.as_deref(), Some("API revision 31"));
-        assert_eq!((rows[0].action, rows[0].hint.as_deref()), (None, None));
+        assert_eq!(rows[0].hint, None);
         block_on(m.daemon_shutdown()).unwrap();
         let rows = block_on(m.deps_doctor()).unwrap();
         assert_eq!(
-            (rows[0].status, rows[0].action, rows[0].version.as_deref()),
-            (DoctorStatus::Missing, None, None)
+            (rows[0].status, rows[0].version.as_deref()),
+            (DoctorStatus::Missing, None)
         );
         assert_eq!(
             rows[0].hint.as_deref(),
@@ -2134,7 +2106,7 @@ mod banners_and_overlays {
                 "worktree:proj-core/alpha",
                 "worktree:proj-core/bravo",
                 "keitora",
-                "herdr",
+                "server",
                 "other",
             ]
         );

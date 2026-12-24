@@ -153,8 +153,7 @@ mod tests {
         assert_eq!(homes.user.home, th.user());
         assert_eq!(homes.user.claude_config, th.claude_config());
         assert_eq!(homes.user.codex_home, th.codex_home());
-        assert_eq!(homes.herdr.home, th.herdr_home());
-        assert_eq!(homes.herdr.bin, None);
+        assert_eq!(homes.sessions_dir, th.sessions_dir());
         assert_eq!(homes.agents, AgentDiscovery::Only(th.bin()));
         assert_eq!(homes.pane_env, PaneEnv::Process);
         assert!(!homes.scan_processes);

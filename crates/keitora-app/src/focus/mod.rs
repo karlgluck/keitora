@@ -625,10 +625,7 @@ impl FocusShell {
             })
         });
         let keitora = opts.keitora.clone();
-        let deps = {
-            let (model, settings) = (model.clone(), Arc::clone(&keitora.settings));
-            cx.new(|cx| DepsController::new(model, settings, cx))
-        };
+        let deps = cx.new(|_| DepsController::new(Arc::clone(&keitora.settings)));
         let overlay_store_sub = crate::pane_overlay_store::store_opt(cx).map(|store| {
             cx.observe_in(&store, window, |this, _, window, cx| {
                 this.sync_pane_overlay(window, cx)

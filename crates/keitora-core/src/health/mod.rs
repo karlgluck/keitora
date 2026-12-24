@@ -1,5 +1,5 @@
 //! Self-diagnostics: an app checks its own session plumbing as it runs and reports what
-//! disagrees or stalls (hooks that never report, a restarted watcher, a lost herdr link,
+//! disagrees or stalls (hooks that never report, a restarted watcher, a lost rex link,
 //! ...).
 //!
 //! The core is pure: [`evaluate`] turns one [`HealthInputs`] snapshot into the findings
@@ -25,9 +25,8 @@ use serde::Serialize;
 use serde_json::{json, Value};
 
 use crate::hooks::facts::{ClaudeSettings, HookFacts};
-use crate::run::TerminalBackend;
 use crate::status::publisher::{LeaseState, StatusPublisher};
-use crate::status::HerdrLink;
+use crate::status::ServerLink;
 
 /// How bad a finding is. `Info` shows only in Settings and `keitora status`; `Warn`
 /// and `Error` also badge the rail.
@@ -156,9 +155,12 @@ const SEC: i64 = 1000;
 const MIN: i64 = 60 * SEC;
 const HOUR: i64 = 60 * MIN;
 
+/// The terminal server's name in the findings' messages.
+const SERVER: &str = "rex";
+
 /// How long an agent must be present with silent hooks before `hooks_vs_herdr`.
 pub const HOOKS_SILENT_AFTER_MS: i64 = 30 * SEC;
-/// How far a hook write may precede herdr's first sight of the agent and still count
+/// How far a hook write may precede rex's first sight of the agent and still count
 /// as the agent's: `SessionStart` runs before the next `agent list` sees the agent,
 /// which may be one cold interval (up to 30 s) later.
 pub const HOOK_WRITE_SLACK_MS: i64 = 60 * SEC;
@@ -167,7 +169,7 @@ pub const RESTARTS_ERROR_AT: usize = 3;
 /// How long the link may be down before `herdr_link`, and when it turns `error`.
 pub const LINK_WARN_MS: i64 = 15 * SEC;
 pub const LINK_ERROR_MS: i64 = 120 * SEC;
-/// How long herdr may report `unknown` before `herdr_unknown`.
+/// How long rex may report `unknown` before `herdr_unknown`.
 pub const UNKNOWN_AFTER_MS: i64 = UNKNOWN_FINDING_AFTER.as_millis() as i64;
 /// How recent a session row of an unconfigured worktree must be to count.
 pub const UNCONFIGURED_WINDOW_MS: i64 = 24 * HOUR;
@@ -179,9 +181,7 @@ const UNCONFIGURED_LISTED: usize = 5;
 /// One snapshot of everything the checks read. Gathered by the driver; plain data.
 #[derive(Clone, Debug, Default)]
 pub struct HealthInputs {
-    /// The terminal server the sessions run on: the messages name it.
-    pub terminal: crate::run::TerminalBackend,
-    /// The engine's link to herdr; `None` without an engine.
+    /// The engine's link to rex; `None` without an engine.
     pub link: Option<LinkFacts>,
     /// This instance's `status.db` lease; `None` without a publisher.
     pub lease: Option<LeaseState>,
@@ -193,7 +193,7 @@ pub struct HealthInputs {
 /// The engine's link state.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct LinkFacts {
-    pub link: HerdrLink,
+    pub link: ServerLink,
     pub since_ms: i64,
     pub last_snapshot_ms: Option<i64>,
 }
@@ -298,8 +298,7 @@ pub fn evaluate(inputs: &HealthInputs, now_ms: i64) -> Vec<Finding> {
     out.extend(herdr_link(inputs, now_ms));
     out.extend(status_writer(inputs));
     out.extend(version_skew(inputs));
-    let link_up = inputs.link.is_none_or(|l| l.link == HerdrLink::Up);
-    let server = inputs.terminal;
+    let link_up = inputs.link.is_none_or(|l| l.link == ServerLink::Up);
     for p in &inputs.projects {
         out.extend(watcher_restarted(p));
         out.extend(watcher_silent(p));
@@ -307,13 +306,13 @@ pub fn evaluate(inputs: &HealthInputs, now_ms: i64) -> Vec<Finding> {
         for w in &p.worktrees {
             // The view-based checks need a live, fresh view.
             if link_up && w.view.as_ref().is_some_and(|v| !v.stale) {
-                out.extend(hooks_vs_herdr(p, w, now_ms, server));
-                out.extend(herdr_unknown(p, w, now_ms, server));
+                out.extend(hooks_vs_herdr(p, w, now_ms));
+                out.extend(herdr_unknown(p, w, now_ms));
             }
             out.extend(hooks_missing(p, w));
-            out.extend(codex_project_untrusted(p, w, server));
-            out.extend(agy_plumbing(p, w, server));
-            out.extend(agent_start_refused(p, w, server));
+            out.extend(codex_project_untrusted(p, w));
+            out.extend(agy_plumbing(p, w));
+            out.extend(agent_start_refused(p, w));
             out.extend(worktree_identity(p, w));
         }
     }
@@ -323,13 +322,8 @@ pub fn evaluate(inputs: &HealthInputs, now_ms: i64) -> Vec<Finding> {
     out
 }
 
-/// The terminal server (`server`) sees an agent, but its hook row says nothing about it.
-pub fn hooks_vs_herdr(
-    p: &ProjectInputs,
-    w: &WorktreeInputs,
-    now_ms: i64,
-    server: TerminalBackend,
-) -> Option<Finding> {
+/// The terminal server sees an agent, but its hook row says nothing about it.
+pub fn hooks_vs_herdr(p: &ProjectInputs, w: &WorktreeInputs, now_ms: i64) -> Option<Finding> {
     let v = w.view.as_ref()?;
     if v.agent != "present" {
         return None;
@@ -367,7 +361,7 @@ pub fn hooks_vs_herdr(
              agent appeared ({why}). Keitora is using {server}'s view.",
             w.name,
             provider_label(w.provider),
-            server = server.name()
+            server = SERVER
         ),
     );
     f.detail = json!({
@@ -435,11 +429,7 @@ pub fn hooks_missing(p: &ProjectInputs, w: &WorktreeInputs) -> Option<Finding> {
 
 /// Codex's own config does not trust the project (report only: Keitora never writes
 /// the user's global Codex config).
-pub fn codex_project_untrusted(
-    p: &ProjectInputs,
-    w: &WorktreeInputs,
-    server: TerminalBackend,
-) -> Option<Finding> {
+pub fn codex_project_untrusted(p: &ProjectInputs, w: &WorktreeInputs) -> Option<Finding> {
     if w.provider != CliKind::Codex {
         return None;
     }
@@ -468,21 +458,13 @@ pub fn codex_project_untrusted(
              Keitora's own launches bypass the hook trust prompt, but {others} may not run its \
              hooks here; trust it in Codex ({config})",
             w.name,
-            // Only herdr installs a hook of its own.
-            others = match server {
-                TerminalBackend::Herdr => "a hand-launched codex or herdr's own session-id hook",
-                TerminalBackend::Rex => "a hand-launched codex",
-            }
+            others = "a hand-launched codex"
         ),
     ))
 }
 
 /// agy's global hook entry is not wired for this worktree.
-pub fn agy_plumbing(
-    p: &ProjectInputs,
-    w: &WorktreeInputs,
-    server: TerminalBackend,
-) -> Option<Finding> {
+pub fn agy_plumbing(p: &ProjectInputs, w: &WorktreeInputs) -> Option<Finding> {
     if w.provider != CliKind::Antigravity {
         return None;
     }
@@ -512,7 +494,7 @@ pub fn agy_plumbing(
             "@{}: agy hooks are not wired ({}); agy sessions show only {}'s view",
             w.name,
             parts.join("; "),
-            server.name()
+            SERVER
         ),
     );
     if !agy.translocated {
@@ -525,12 +507,8 @@ pub fn agy_plumbing(
 }
 
 /// The terminal server refused to start the worktree's agent on its last launch (Claude's
-/// folder-trust prompt in a new worktree does this on herdr: `agent_not_ready`).
-pub fn agent_start_refused(
-    p: &ProjectInputs,
-    w: &WorktreeInputs,
-    server: TerminalBackend,
-) -> Option<Finding> {
+/// folder-trust prompt in a new worktree does this: `agent_not_ready`).
+pub fn agent_start_refused(p: &ProjectInputs, w: &WorktreeInputs) -> Option<Finding> {
     let launch = w.facts.as_ref()?.last_launch.as_ref()?;
     let code = launch.start_refused.as_deref()?;
     // The agent came up after all (the human answered the prompt).
@@ -555,7 +533,7 @@ pub fn agent_start_refused(
         format!(
             "@{}: {} could not start its {} agent ({code}); {hint}",
             w.name,
-            server.name(),
+            SERVER,
             provider_label(launch.cli)
         ),
     );
@@ -644,7 +622,7 @@ pub fn watcher_silent(p: &ProjectInputs) -> Option<Finding> {
 /// The engine has no live link to the terminal server.
 pub fn herdr_link(inputs: &HealthInputs, now_ms: i64) -> Option<Finding> {
     let l = inputs.link?;
-    if l.link == HerdrLink::Up {
+    if l.link == ServerLink::Up {
         return None;
     }
     let down = now_ms - l.since_ms;
@@ -663,25 +641,17 @@ pub fn herdr_link(inputs: &HealthInputs, now_ms: i64) -> Option<Finding> {
         severity,
         format!(
             "{} unavailable for {} ({}); status is stale ({snapshot}){hint}",
-            inputs.terminal.name(),
+            SERVER,
             age_text(down / 1000),
             l.link.as_str(),
-            // Keitora starts its herdr itself; rex is the user's to start.
-            hint = match inputs.terminal {
-                TerminalBackend::Herdr => "",
-                TerminalBackend::Rex => "; start it with `rex server start`",
-            }
+            // The server is the user's to start.
+            hint = "; start it with `rex server start`"
         ),
     ))
 }
 
 /// The terminal server has reported the agent's status as `unknown` for a while.
-pub fn herdr_unknown(
-    p: &ProjectInputs,
-    w: &WorktreeInputs,
-    now_ms: i64,
-    server: TerminalBackend,
-) -> Option<Finding> {
+pub fn herdr_unknown(p: &ProjectInputs, w: &WorktreeInputs, now_ms: i64) -> Option<Finding> {
     let v = w.view.as_ref()?;
     if v.agent != "present" || v.herdr_status.as_deref() != Some("unknown") {
         return None;
@@ -699,7 +669,7 @@ pub fn herdr_unknown(
             "@{}: {} reports the agent status as unknown for {}; Keitora keeps the last \
              known state",
             w.name,
-            server.name(),
+            SERVER,
             age_text((now_ms - since) / 1000)
         ),
     ))
@@ -745,7 +715,7 @@ pub fn version_skew(inputs: &HealthInputs) -> Option<Finding> {
         f.remedy = cli.refreshable.then_some(Remedy::RefreshCli);
         return Some(f);
     }
-    use crate::deps::floor::parse_version;
+    use crate::deps::parse_version;
     let (on_path, app) = (
         parse_version(&cli.version)?,
         parse_version(cli.bundled_version.as_deref()?)?,

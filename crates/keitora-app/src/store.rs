@@ -50,9 +50,9 @@ use keitora_surfaces::format::{
 use keitora_surfaces::keys::activity_key;
 use keitora_surfaces::providers::{initial_availability, with_claude_available, ByCli};
 use keitora_surfaces::{
-    ActiveTask, AttentionKind, DaemonInfo, DaemonRecovery, DaemonState, DaemonStats,
-    DepsProgressEvent, DepsStatus, HealthFinding, ProjectOverview, ProjectSummary, SessionHint,
-    TaskRef, WorktreeActivity, WorktreeSession, WorktreeStatus,
+    ActiveTask, AttentionKind, DaemonInfo, DaemonRecovery, DaemonState, DaemonStats, HealthFinding,
+    ProjectOverview, ProjectSummary, SessionHint, TaskRef, WorktreeActivity, WorktreeSession,
+    WorktreeStatus,
 };
 use keitora_surfaces::{BackendError, Event, Keitora, ProjectWorktrees};
 
@@ -125,7 +125,6 @@ reads! {
     Recovery => sessions.daemon_recovery as "read_recovery",
     Hints => sessions.daemon_list_sessions as "read_hints",
     Health => settings.health_list as "read_health",
-    Deps => settings.deps_status as "read_deps",
     Providers => settings.available_providers as "read_providers",
     ActiveTasks => tasks.active_tasks as "read_active_tasks",
 }
@@ -153,10 +152,6 @@ pub enum Update {
     Recovery(DaemonRecovery),
     Hints(Vec<SessionHint>),
     Health(Vec<HealthFinding>),
-    Deps(DepsStatus),
-    /// `deps://progress`: the running install's latest step (the settings drawer and the
-    /// upgrade dialog show its download progress; the rail's line does not).
-    DepsProgress(DepsProgressEvent),
     Providers(ByCli<bool>),
     ActiveTasks(Vec<ActiveTask>),
 }
@@ -177,15 +172,13 @@ pub enum Slot {
     Recovery,
     Hints,
     Health,
-    Deps,
-    DepsProgress,
     Providers,
     ActiveTasks,
 }
 
 impl Slot {
     #[cfg(test)]
-    pub const ALL: [Slot; 15] = [
+    pub const ALL: [Slot; 13] = [
         Slot::Projects,
         Slot::Current,
         Slot::Overview,
@@ -197,8 +190,6 @@ impl Slot {
         Slot::Recovery,
         Slot::Hints,
         Slot::Health,
-        Slot::Deps,
-        Slot::DepsProgress,
         Slot::Providers,
         Slot::ActiveTasks,
     ];
@@ -210,12 +201,7 @@ impl Slot {
     pub fn feeds_groups(self) -> bool {
         !matches!(
             self,
-            Slot::Daemon
-                | Slot::Stats
-                | Slot::Recovery
-                | Slot::Deps
-                | Slot::DepsProgress
-                | Slot::Providers
+            Slot::Daemon | Slot::Stats | Slot::Recovery | Slot::Providers
         )
     }
 
@@ -254,8 +240,6 @@ impl Update {
             Update::Recovery(_) => Slot::Recovery,
             Update::Hints(_) => Slot::Hints,
             Update::Health(_) => Slot::Health,
-            Update::Deps(_) => Slot::Deps,
-            Update::DepsProgress(_) => Slot::DepsProgress,
             Update::Providers(_) => Slot::Providers,
             Update::ActiveTasks(_) => Slot::ActiveTasks,
         }
@@ -295,8 +279,6 @@ pub fn route_event(event: Event) -> (Vec<Update>, Vec<Read>) {
         Event::DaemonStatus(info) => (vec![Update::Daemon(info)], vec![]),
         Event::DaemonStats(stats) => (vec![Update::Stats(stats)], vec![]),
         Event::DaemonRecovery(r) => (vec![Update::Recovery(r)], vec![]),
-        Event::DepsStatus(s) => (vec![Update::Deps(s)], vec![]),
-        Event::DepsProgress(p) => (vec![Update::DepsProgress(p)], vec![]),
         // A background workflow discovery changed a selection: the stage rows read again.
         // The rail takes this event before routing, to run the read off its event loop and
         // coalesce a burst of them into one.
@@ -355,8 +337,6 @@ pub struct Snapshot {
     pub recovery: Option<DaemonRecovery>,
     pub hints: Vec<SessionHint>,
     pub health: Vec<HealthFinding>,
-    pub deps: Option<DepsStatus>,
-    pub deps_progress: Option<DepsProgressEvent>,
     pub home: Option<String>,
     pub providers: ByCli<bool>,
     pub active_tasks: Vec<ActiveTask>,
@@ -639,8 +619,6 @@ pub struct Slices {
     pub board: bool,
     /// The health findings.
     pub health: bool,
-    /// The deps snapshot or its install progress.
-    pub deps: bool,
     /// The daemon's status, or whether a watched restart is under way.
     pub daemon: bool,
     /// The recovery snapshot.
@@ -651,13 +629,7 @@ pub struct Slices {
 
 impl Slices {
     pub fn any(&self) -> bool {
-        self.focus
-            || self.board
-            || self.health
-            || self.deps
-            || self.daemon
-            || self.recovery
-            || self.badge
+        self.focus || self.board || self.health || self.daemon || self.recovery || self.badge
     }
 }
 
@@ -694,8 +666,6 @@ pub struct RailStore {
     board_dirty: bool,
     /// The health findings changed since the view last asked.
     health_dirty: bool,
-    /// The deps snapshot or its progress changed since the view last asked.
-    deps_dirty: bool,
     /// The open groups changed since the last recompute reported it.
     expanded_dirty: bool,
     /// Pending actions whose project became ready, for the view to run.
@@ -833,7 +803,6 @@ impl RailStore {
             focus_dirty: true,
             board_dirty: true,
             health_dirty: false,
-            deps_dirty: false,
             expanded_dirty: false,
             ready: Vec::new(),
             geom: DropGeometry::default(),
@@ -1418,7 +1387,6 @@ impl RailStore {
             }
         }
         s.health = self.take_health_dirty();
-        s.deps = self.take_deps_dirty();
         if self.daemon() != self.emitted.daemon.as_ref() {
             self.emitted.daemon = self.daemon().cloned();
             s.daemon = true;
@@ -1439,22 +1407,6 @@ impl RailStore {
     /// Whether the health findings changed since the last call.
     pub fn take_health_dirty(&mut self) -> bool {
         std::mem::take(&mut self.health_dirty)
-    }
-
-    /// Whether the deps snapshot or its progress changed since the last call.
-    pub fn take_deps_dirty(&mut self) -> bool {
-        std::mem::take(&mut self.deps_dirty)
-    }
-
-    /// The deps snapshot, once read (the rail's line, the drawer and the upgrade dialog
-    /// all read this one).
-    pub fn deps(&self) -> Option<&DepsStatus> {
-        self.snap.deps.as_ref()
-    }
-
-    /// The running install's latest progress event.
-    pub fn deps_progress(&self) -> Option<&DepsProgressEvent> {
-        self.snap.deps_progress.as_ref()
     }
 
     /// Every health finding, active and recently cleared (the settings drawer's Health).
@@ -1501,7 +1453,6 @@ impl RailStore {
                 self.focus_dirty |= slot.feeds_focus();
                 self.board_dirty |= slot.feeds_board();
                 self.health_dirty |= slot == Slot::Health;
-                self.deps_dirty |= matches!(slot, Slot::Deps | Slot::DepsProgress);
             }
         }
         if groups || self.clock.now_ms() >= self.labels_until {
@@ -1557,8 +1508,6 @@ impl RailStore {
             Update::Recovery(v) => put(&mut s.recovery, Some(v)),
             Update::Hints(v) => put(&mut s.hints, v),
             Update::Health(v) => put(&mut s.health, v),
-            Update::Deps(v) => put(&mut s.deps, Some(v)),
-            Update::DepsProgress(v) => put(&mut s.deps_progress, Some(v)),
             Update::Providers(v) => put(&mut s.providers, with_claude_available(v)),
             Update::ActiveTasks(v) => put(&mut s.active_tasks, v),
         }
@@ -2549,10 +2498,10 @@ mod tests {
         m.fail_next_activity_read();
         let ups = block_on(load_all(
             &m.keitora(),
-            vec![Read::Deps, Read::Activity, Read::Daemon],
+            vec![Read::Stats, Read::Activity, Read::Daemon],
         ));
         assert!(
-            matches!(ups[..], [Update::Deps(_), Update::Daemon(_)]),
+            matches!(ups[..], [Update::Stats(_), Update::Daemon(_)]),
             "{ups:?}"
         );
     }
@@ -2701,46 +2650,6 @@ mod tests {
             why: "no agent".into(),
         });
         assert_eq!((ups, reads), (vec![], vec![]));
-    }
-
-    /// `deps://status` replaces the rail's deps snapshot with no re-read.
-    #[test]
-    fn a_deps_status_event_replaces_the_deps_line() {
-        let s = keitora_surfaces::DepsStatus::default();
-        let (ups, reads) = route_event(Event::DepsStatus(s.clone()));
-        assert!(reads.is_empty());
-        assert!(matches!(ups.as_slice(), [Update::Deps(d)] if *d == s));
-    }
-
-    /// `deps://progress` folds into its own slot, which marks the deps dirty (the drawer
-    /// and the upgrade dialog follow it) but rebuilds no group and leaves the dock alone.
-    #[test]
-    fn deps_progress_folds_into_the_store() {
-        let p = keitora_surfaces::DepsProgressEvent {
-            run_id: 1,
-            stage: keitora_surfaces::DepsStage::Downloading,
-            downloaded: 10,
-            total: Some(100),
-            line: None,
-        };
-        let (ups, reads) = route_event(Event::DepsProgress(p.clone()));
-        assert!(reads.is_empty());
-        assert!(matches!(ups.as_slice(), [Update::DepsProgress(e)] if *e == p));
-        assert!(!Slot::DepsProgress.feeds_groups());
-        assert!(!Slot::DepsProgress.feeds_focus());
-        assert!(!Slot::DepsProgress.feeds_board());
-        let mut store = RailStore::new(Arc::new(FixedClock::new(0)), None);
-        store.take_deps_dirty();
-        let ch = store.apply(Update::DepsProgress(p.clone()));
-        assert!(!ch.dock_changed);
-        assert_eq!(store.deps_progress(), Some(&p));
-        assert!(store.take_deps_dirty());
-        assert!(!store.take_deps_dirty());
-        // The same event again changes nothing.
-        store.apply(Update::DepsProgress(p));
-        assert!(!store.take_deps_dirty());
-        store.apply(Update::Deps(keitora_surfaces::DepsStatus::default()));
-        assert!(store.take_deps_dirty());
     }
 
     /// The banner and overlay events are someone else's: the rail neither updates nor
@@ -3563,8 +3472,6 @@ mod tests {
             (Recovery, false, false, false),
             (Hints, true, false, false),
             (Health, true, false, false),
-            (Deps, false, false, false),
-            (DepsProgress, false, false, false),
             (Providers, false, false, false),
             (ActiveTasks, true, false, false),
         ];
@@ -3575,15 +3482,7 @@ mod tests {
         }
         // Every update writes the slot of its own name.
         let m = mock("normal");
-        let mut ups = block_on(load_all(&m.keitora(), initial_reads()));
-        // The install progress has no read: it only arrives as `deps://progress`.
-        ups.push(Update::DepsProgress(keitora_surfaces::DepsProgressEvent {
-            run_id: 1,
-            stage: keitora_surfaces::DepsStage::Checking,
-            downloaded: 0,
-            total: None,
-            line: None,
-        }));
+        let ups = block_on(load_all(&m.keitora(), initial_reads()));
         // One update of each variant, and each writes its own slot: every variant
         // maps to a slot, and no two share one.
         assert_eq!(ups.len(), Slot::ALL.len());
@@ -3599,7 +3498,7 @@ mod tests {
     }
 
     /// The classification against a full rebuild: what the groups don't read (the
-    /// offline scenario's daemon, stats, recovery, deps and providers) moves no group.
+    /// offline scenario's daemon, stats, recovery and providers) moves no group.
     #[test]
     fn what_the_groups_dont_read_never_moves_a_group() {
         let m = mock("normal");
@@ -3609,7 +3508,7 @@ mod tests {
             .into_iter()
             .filter(|u| !u.slot().feeds_groups())
             .collect();
-        assert_eq!(other.len(), 5);
+        assert_eq!(other.len(), 4);
         let ch = store.apply_all(other);
         assert_eq!(
             ch,

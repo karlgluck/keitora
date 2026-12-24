@@ -3,7 +3,7 @@
 use crate::providers::ByCli;
 use crate::settings::{ProjectSettingsSave, SettingsSnapshot, UserSettingsSave};
 use crate::BackendFuture;
-use crate::{CliKind, DepsStatus, DoctorRow, HealthFinding};
+use crate::{CliKind, DoctorRow, HealthFinding};
 
 pub trait Settings: Send + Sync {
     /// The active project's and the user's settings in one read.
@@ -28,10 +28,7 @@ pub trait Settings: Send + Sync {
     /// Which provider CLIs are installed.
     fn available_providers(&self) -> BackendFuture<ByCli<bool>>;
     fn health_list(&self) -> BackendFuture<Vec<HealthFinding>>;
-    fn deps_status(&self) -> BackendFuture<DepsStatus>;
-    /// Read the dependencies again; also emits `Event::DepsStatus`.
-    fn deps_recheck(&self) -> BackendFuture<DepsStatus>;
-    /// The terminal server, git and one row per provider CLI.
+    /// The terminal server, git and one row per provider CLI, read afresh.
     fn deps_doctor(&self) -> BackendFuture<Vec<DoctorRow>>;
     /// The plain-text "Copy details" report.
     fn deps_details(&self) -> BackendFuture<String>;

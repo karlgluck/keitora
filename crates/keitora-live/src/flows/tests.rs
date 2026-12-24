@@ -1337,7 +1337,7 @@ mod on_the_home {
             host.calls()
         );
         assert!(b.session_map().unwrap().get("proj", MAIN).is_none());
-        let flags = crate::sessions::FlagStore::open(&f.sb.herdr_home())
+        let flags = crate::sessions::FlagStore::open(&f.sb.sessions_dir())
             .0
             .load()
             .unwrap();

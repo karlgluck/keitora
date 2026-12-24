@@ -68,14 +68,14 @@ pub enum PerfRowKind {
     Project,
     Worktree,
     Keitora,
-    Herdr,
+    Server,
     Other,
 }
 
 /// One row of the overlay's table.
 #[derive(Serialize, Deserialize, Clone, Debug, PartialEq)]
 pub struct PerfRow {
-    /// `project:{p}`, `worktree:{p}/{w}`, `keitora`, `herdr` or `other`.
+    /// `project:{p}`, `worktree:{p}/{w}`, `keitora`, `server` or `other`.
     pub key: String,
     pub kind: PerfRowKind,
     /// The resolved project name; set for project and worktree rows.
@@ -207,7 +207,7 @@ mod tests {
             (Project, "project"),
             (Worktree, "worktree"),
             (Keitora, "keitora"),
-            (Herdr, "herdr"),
+            (Server, "server"),
             (Other, "other"),
         ] {
             assert_eq!(serde_json::to_value(kind).unwrap(), json!(s));

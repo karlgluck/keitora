@@ -43,19 +43,19 @@ fn source_rows(
         .map_err(|e| format!("{}: {e}", source.display()))
 }
 
-/// Import the desktop app's resume DB `source` into the store in `herdr_home`, reading the
+/// Import the desktop app's resume DB `source` into the store in `sessions_dir`, reading the
 /// source from a copy in `scratch`. `Ok(None)`: there is no source. A source that can't be
 /// read, or a store that can't be opened on disk, is an error and nothing is imported.
 pub fn import_resume(
     source: &Path,
-    herdr_home: &Path,
+    sessions_dir: &Path,
     scratch: &Path,
 ) -> Result<Option<ResumeImport>, String> {
     if !source.is_file() {
         return Ok(None);
     }
     let rows = source_rows(source, scratch)?;
-    let (store, note) = ResumeStore::open(herdr_home);
+    let (store, note) = ResumeStore::open(sessions_dir);
     if let Some(note) = note {
         return Err(note);
     }
@@ -113,16 +113,16 @@ mod tests {
         let source = tmp.path().join("desktop").join("resume.db");
         std::fs::create_dir_all(source.parent().unwrap()).unwrap();
         desktop_db(&source);
-        let herdr_home = tmp.path().join("herdr");
+        let sessions_dir = tmp.path().join("herdr");
         {
-            let (store, _) = ResumeStore::open(&herdr_home);
+            let (store, _) = ResumeStore::open(&sessions_dir);
             let key = SessionKey {
                 project: "proj".into(),
                 worktree: "alpha".into(),
             };
             store.replace(&key, CliKind::Claude, "mine-1").unwrap();
         }
-        let got = import_resume(&source, &herdr_home, &tmp.path().join("scratch")).unwrap();
+        let got = import_resume(&source, &sessions_dir, &tmp.path().join("scratch")).unwrap();
         assert_eq!(
             got,
             Some(ResumeImport {
@@ -132,7 +132,7 @@ mod tests {
                 failed: Vec::new(),
             })
         );
-        let (store, _) = ResumeStore::open(&herdr_home);
+        let (store, _) = ResumeStore::open(&sessions_dir);
         let row = |wt: &str| {
             store
                 .row(&SessionKey {
@@ -152,15 +152,15 @@ mod tests {
     #[test]
     fn no_source_is_nothing_and_a_corrupt_one_is_an_error() {
         let tmp = tempfile::TempDir::new().unwrap();
-        let herdr_home = tmp.path().join("herdr");
+        let sessions_dir = tmp.path().join("herdr");
         let scratch = tmp.path().join("scratch");
         assert_eq!(
-            import_resume(&tmp.path().join("none.db"), &herdr_home, &scratch),
+            import_resume(&tmp.path().join("none.db"), &sessions_dir, &scratch),
             Ok(None)
         );
         let bad = tmp.path().join("bad.db");
         std::fs::write(&bad, b"this is not an sqlite database, not at all").unwrap();
-        assert!(import_resume(&bad, &herdr_home, &scratch).is_err());
+        assert!(import_resume(&bad, &sessions_dir, &scratch).is_err());
         assert_eq!(
             std::fs::read(&bad).unwrap(),
             b"this is not an sqlite database, not at all"

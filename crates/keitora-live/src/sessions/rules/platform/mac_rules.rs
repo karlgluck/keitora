@@ -124,10 +124,10 @@ mod tests {
     #[test]
     fn programs_compare_byte_for_byte_and_an_unreadable_one_matches_nothing() {
         let r = MacRules;
-        assert!(r.same_image("/a/keitora-herdr", "/a/keitora-herdr"));
+        assert!(r.same_image("/a/keitora-tool", "/a/keitora-tool"));
         for (a, b) in [
-            ("/a/keitora-herdr", "/a/Keitora-herdr"),
-            ("/a/keitora-herdr", "/a/keitora-herdr/"),
+            ("/a/keitora-tool", "/a/Keitora-tool"),
+            ("/a/keitora-tool", "/a/keitora-tool/"),
             ("", ""),
             ("", "/a"),
             ("/a", ""),

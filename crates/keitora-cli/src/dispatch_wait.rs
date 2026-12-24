@@ -1,5 +1,5 @@
 //! Why a `task dispatch --wait` timed out, read from the app's `status.db`. The CLI
-//! never asks the app or herdr.
+//! never asks the app or rex.
 
 use std::path::Path;
 use std::time::Duration;
@@ -19,7 +19,7 @@ pub enum PresenceReading {
     Unavailable,
     /// No app heartbeat: no writer at all (`None`), or its last one `age_s` ago.
     Stale { age_s: Option<u64> },
-    /// An app heartbeats (whatever herdr does), with its row for this project.
+    /// An app heartbeats (whatever rex does), with its row for this project.
     Fresh { project: Option<AppProject> },
 }
 

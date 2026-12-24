@@ -5,7 +5,7 @@
 //! with one window and one shell terminal in it. A session is this home's when its label starts
 //! with `keitora/<home tag>/`; nothing else on the server is read past its label or changed.
 //!
-//! rex reports no agent the way herdr does, so [`RexHost::agents`] builds each pane's entry from
+//! rex reports no agent the way rex does, so [`RexHost::agents`] builds each pane's entry from
 //! what the terminal says runs in it (`terminal.process`) and the status its program last
 //! reported (`terminal.program_status`, which Keitora's hooks write).
 //!
@@ -24,7 +24,7 @@ use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{mpsc, Arc, Mutex};
 use std::time::{Duration, Instant};
 
-use keitora_core::herdr_agents::AgentInfo;
+use keitora_core::agent_list::AgentInfo;
 use keitora_rex::{ClientEvent, ControlError, Endpoint, RexClient, RexPane, RexPort};
 use keitora_tasks::CliKind;
 use keitora_term::stream::{Link, LinkError, PaneId, Size, StreamPort};
@@ -804,7 +804,7 @@ impl RexHost {
         let marker = agent.then(|| (AGENT_MARKER.0.to_owned(), AGENT_MARKER.1.to_owned()));
         let server = (
             keitora_core::run::env_names::TERMINAL.to_owned(),
-            keitora_core::run::TerminalBackend::Rex.name().to_owned(),
+            "rex".to_owned(),
         );
         let given = self.spec.base_env.iter().cloned().chain(pane);
         for (k, v) in given.chain(Some(server)).chain(marker) {
@@ -966,17 +966,17 @@ fn pane_processes(process: &Value) -> PaneProcesses {
     }
 }
 
-/// The agent kind a program name stands for, as herdr names kinds (`claude`, `codex`, `agy`).
+/// The agent kind a program name stands for, as rex names kinds (`claude`, `codex`, `agy`).
 fn kind_named(name: &str) -> Option<&'static str> {
     CliKind::ALL.into_iter().find_map(|cli| {
         let spec = cli.spec();
         let known = spec.binary.eq_ignore_ascii_case(name)
-            || spec.herdr_kind.eq_ignore_ascii_case(name)
+            || spec.agent_name.eq_ignore_ascii_case(name)
             || spec
-                .herdr_agent_names
+                .reported_names
                 .iter()
                 .any(|n| n.eq_ignore_ascii_case(name));
-        known.then_some(spec.herdr_kind)
+        known.then_some(spec.agent_name)
     })
 }
 
@@ -1004,7 +1004,7 @@ fn observe(process: &Value, status: &Value, made_for: Option<&str>) -> (Option<S
         CliKind::ALL
             .into_iter()
             .find(|cli| image_is_binary(image, cli.spec().binary))
-            .map(|cli| cli.spec().herdr_kind)
+            .map(|cli| cli.spec().agent_name)
     });
     let busy = chain
         .first()
@@ -1032,10 +1032,6 @@ fn observe(process: &Value, status: &Value, made_for: Option<&str>) -> (Option<S
 impl SessionHost for RexHost {
     fn rules(&self) -> &'static dyn PlatformRules {
         self.spec.rules
-    }
-
-    fn backend(&self) -> keitora_core::run::TerminalBackend {
-        keitora_core::run::TerminalBackend::Rex
     }
 
     /// Connect to the running server. Nothing is started: with no server the start fails and

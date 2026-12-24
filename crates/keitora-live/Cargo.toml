@@ -20,7 +20,7 @@ keitora-core = { path = "../keitora-core" }
 keitora-tasks = { path = "../keitora-tasks" }
 # Perf counters and stamps (no features here: only the app's perf build turns them on).
 keitora-probe-counters = { path = "../keitora-probe-counters" }
-# The herdr variables a dependency probe never inherits (the terminal's own rule).
+# Path text rules (verbatim prefixes, resolved paths) the session rules share.
 keitora-terminal = { path = "../keitora-terminal" }
 keitora-surfaces = { path = "../keitora-surfaces" }
 # The first-run migration reads the desktop app's WebKit localStorage copies (macOS); the
@@ -33,8 +33,6 @@ ureq = { version = "2.12", default-features = false, features = ["tls"] }
 keitora-term = { path = "../keitora-term", features = ["herdr"] }
 keitora-rex = { path = "../keitora-rex" }
 log = "0.4"
-# The launch record's digest of what the server was started with.
-sha2 = "0.10"
 
 # The flow guard holds a vetted exe open and reads its final path by handle.
 [target.'cfg(windows)'.dependencies]

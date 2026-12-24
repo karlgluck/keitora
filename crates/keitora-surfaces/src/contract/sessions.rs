@@ -20,7 +20,7 @@ pub fn sessions_follow_the_world(make: Make) {
     }
 }
 
-/// A session is marked stale exactly when no herdr server is connected to confirm it.
+/// A session is marked stale exactly when no rex server is connected to confirm it.
 pub fn stale_iff_no_server(make: Make) {
     let s = make(&World::standard());
     let connected =
@@ -69,7 +69,7 @@ pub fn activity_follows_the_world(make: Make) {
     assert_eq!(got, want);
 }
 
-/// Without a herdr server nothing confirms a session, so a lane works only while a
+/// Without a rex server nothing confirms a session, so a lane works only while a
 /// build runs.
 pub fn working_iff_build_without_a_server(make: Make) {
     let s = make(&World::standard().without_server());
@@ -96,7 +96,7 @@ pub fn recovery_is_quiet_without_a_server(make: Make) {
     block_on(b.sessions.recovery_resume_now()).unwrap();
 }
 
-/// The herdr server's status and stats agree, and without a connected server there is
+/// The rex server's status and stats agree, and without a connected server there is
 /// nothing to restart and no session for the quit prompt to stop.
 pub fn daemon_status_is_well_formed(make: Make) {
     let s = make(&World::standard());

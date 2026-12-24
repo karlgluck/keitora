@@ -61,17 +61,15 @@ fn run(
     status_db: Option<&std::path::Path>,
     filter: Option<&str>,
 ) -> Result<Output, ExitError> {
-    run_on(r, status_db, filter, "herdr")
+    run_on(r, status_db, filter)
 }
 
 fn run_on(
     r: &Rig,
     status_db: Option<&std::path::Path>,
     filter: Option<&str>,
-    terminal: &str,
 ) -> Result<Output, ExitError> {
     let input = StatusInput {
-        terminal,
         local: &r.local,
         project: "my-game".into(),
         worktrees: vec!["alpha".into(), "bravo".into()],
@@ -228,11 +226,11 @@ fn fresh_human_output() {
     assert_eq!(
         out.human,
         "keitora status (project my-game)
-  app       running (pid 4242, v0.6.0), herdr up, snapshot 1s ago
+  app       running (pid 4242, v0.6.0), rex up, snapshot 1s ago
   project   open in window; watcher running; 0 pending requests
   worktrees
-    @alpha  idle  claude  herdr: idle (settled)
-    @bravo  idle  codex   herdr: idle (settled)   hooks: offline, last write 2h ago
+    @alpha  idle  claude  rex: idle (settled)
+    @bravo  idle  codex   rex: idle (settled)   hooks: offline, last write 2h ago
   findings (1)
     warn  @bravo  hooks_vs_herdr  hooks_vs_herdr message"
     );
@@ -299,7 +297,7 @@ fn a_missing_status_db_reads_as_no_app() {
 }
 
 #[test]
-fn while_herdr_recovers_the_hook_rows_stand_in_marked_stale() {
+fn while_server_recovers_the_hook_rows_stand_in_marked_stale() {
     let r = rig();
     let now = r.now();
     r.local.session_upsert("bravo", "busy", None, None).unwrap();
@@ -319,13 +317,13 @@ fn while_herdr_recovers_the_hook_rows_stand_in_marked_stale() {
     let alpha = &out.value["worktrees"][0];
     assert_eq!(
         alpha["state"], "idle",
-        "no view is not offline while herdr is down"
+        "no view is not offline while rex is down"
     );
     assert_eq!(alpha["stale"], true);
     assert!(
         out.human.contains(
             "
-    @bravo  busy  codex   herdr: idle (settled) [stale]"
+    @bravo  busy  codex   rex: idle (settled) [stale]"
         ),
         "{}",
         out.human
@@ -333,20 +331,20 @@ fn while_herdr_recovers_the_hook_rows_stand_in_marked_stale() {
     assert!(
         out.human.contains(
             "
-    @alpha  idle  claude  herdr: not ready [stale]"
+    @alpha  idle  claude  rex: not ready [stale]"
         ),
         "{}",
         out.human
     );
 }
 
-/// On rex the human text names rex wherever it named herdr; the JSON keeps its keys.
+/// The human text names rex; the JSON keeps its stored keys.
 #[test]
 fn the_human_text_names_the_terminal_server_in_use() {
     let r = rig();
     let now = r.now();
     write_status_for_test(&r.status_db(), writer(now), &[view("alpha", "idle", now)]).unwrap();
-    let out = run_on(&r, Some(&r.status_db()), None, "rex").unwrap();
+    let out = run_on(&r, Some(&r.status_db()), None).unwrap();
     assert!(!out.human.contains("herdr"), "{}", out.human);
     assert!(out.human.contains("), rex "), "{}", out.human);
     assert!(out.human.contains("  rex: idle"), "{}", out.human);
@@ -397,7 +395,7 @@ fn a_worktree_filter_shows_one_worktree_and_its_findings_in_full() {
     );
     let human = &out.human;
     assert!(human.starts_with("keitora status @bravo (project my-game)\n"));
-    assert!(human.contains("\n  worktree\n    @bravo  idle  codex  herdr: idle (settled)"));
+    assert!(human.contains("\n  worktree\n    @bravo  idle  codex  rex: idle (settled)"));
     assert!(human.contains("\n    warn  hooks_vs_herdr  hooks_vs_herdr message\n"));
     assert!(human.contains(&format!(
         "          first seen {}, 1x",

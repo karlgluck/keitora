@@ -1348,7 +1348,7 @@ mod tests {
             assert!(g.update_line(ok.split(" & ").next().unwrap()).is_err());
         }
 
-        /// The app runs inside a live herdr pane, so its environment holds herdr's, Keitora's
+        /// The app runs inside a live rex pane, so its environment holds rex's, Keitora's
         /// and Claude Code's own variables: a live flow's Codex gets none of them, only the
         /// user's own folders and the built `PATH`.
         #[test]

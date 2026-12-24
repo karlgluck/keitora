@@ -137,7 +137,7 @@ impl SessionOverlay {
     }
 }
 
-/// A row whose pane runs but whose agent hasn't spoken: idle, agent starting (herdr
+/// A row whose pane runs but whose agent hasn't spoken: idle, agent starting (rex
 /// reports no pid).
 fn starting(r: &mut WorktreeSession) {
     r.state = "idle".into();

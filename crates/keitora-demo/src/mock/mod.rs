@@ -59,8 +59,8 @@ use keitora_surfaces::{
 };
 use keitora_surfaces::{
     AgentPresence, BuildState, CliKind, DaemonInfo, DaemonRecovery, DaemonState, DaemonStats,
-    DepsStatus, DoctorRow, DoctorStatus, HealthFinding, ProjectSummary, RecoveryItemState,
-    RecoveryPhase, RecoveryQueueItem, RecoverySessionRef, ResumeOutcome, SessionHint, SessionState,
+    DoctorRow, DoctorStatus, HealthFinding, ProjectSummary, RecoveryItemState, RecoveryPhase,
+    RecoveryQueueItem, RecoverySessionRef, ResumeOutcome, SessionHint, SessionState,
     WorktreeCandidate, WorktreeEntry, WorktreeInfo, WorktreeSession, WorktreeStatus,
 };
 use keitora_tasks::rules::{self, validate_worktree_name};
@@ -157,7 +157,6 @@ pub enum ActionKind {
     InjectHandoff,
     StopAllSessions,
     DaemonShutdown,
-    DepsRecheck,
     DispatchApply,
     TaskClaim,
     TaskRelease,
@@ -265,7 +264,6 @@ pub enum Action {
     },
     StopAllSessions,
     DaemonShutdown,
-    DepsRecheck,
     DispatchApply {
         worktree: String,
         task_id: i64,
@@ -458,7 +456,6 @@ impl Action {
             Action::TransferDiagnostics { .. } => ActionKind::TransferDiagnostics,
             Action::StopAllSessions => ActionKind::StopAllSessions,
             Action::DaemonShutdown => ActionKind::DaemonShutdown,
-            Action::DepsRecheck => ActionKind::DepsRecheck,
             Action::DispatchApply { .. } => ActionKind::DispatchApply,
             Action::TaskClaim { .. } => ActionKind::TaskClaim,
             Action::TaskRelease { .. } => ActionKind::TaskRelease,
@@ -644,7 +641,6 @@ struct State {
     daemon: DaemonInfo,
     stats: DaemonStats,
     recovery: DaemonRecovery,
-    deps: DepsStatus,
     health: Vec<HealthFinding>,
     next_pid: i64,
     /// Session generation per `(resolved, worktree)`; bumped by every launch.
@@ -866,7 +862,6 @@ impl State {
             daemon: s.daemon,
             stats: s.stats,
             recovery: s.recovery,
-            deps: s.deps,
             health: s.health,
             next_pid: FIRST_PID,
             gens,
@@ -1413,12 +1408,12 @@ impl State {
         Ok(())
     }
 
-    /// Stop the herdr server and every session on it; refused when none runs. Restart
+    /// Stop the rex server and every session on it; refused when none runs. Restart
     /// brings it back.
     fn daemon_shutdown(&mut self) -> BackendResult<()> {
         if !self.connected() {
             return Err(BackendError::Unavailable(
-                "no herdr server runs to shut down".into(),
+                "no rex server runs to shut down".into(),
             ));
         }
         for p in &mut self.projects {
@@ -1648,12 +1643,6 @@ impl State {
         Ok(())
     }
 
-    /// Tell the subscribers the whole deps snapshot; hand it back.
-    fn emit_deps(&mut self) -> DepsStatus {
-        self.events.push(Event::DepsStatus(self.deps.clone()));
-        self.deps.clone()
-    }
-
     /// The doctor's rows: the rex server (it answers while the terminal server is
     /// connected), git as found, then each provider from the availability and the agent
     /// update picture.
@@ -1664,22 +1653,18 @@ impl State {
                 tool: MOCK_REX_TOOL.into(),
                 path: Some(MOCK_REX_ENDPOINT.into()),
                 version: answers.then(|| MOCK_REX_VERSION.to_string()),
-                floor: None,
                 status: if answers {
                     DoctorStatus::Ok
                 } else {
                     DoctorStatus::Missing
                 },
-                action: None,
                 hint: (!answers).then(|| MOCK_REX_HINT.to_string()),
             },
             DoctorRow {
                 tool: "git".into(),
                 path: Some(MOCK_GIT.into()),
                 version: Some("2.43.0".into()),
-                floor: None,
                 status: DoctorStatus::Ok,
-                action: None,
                 hint: None,
             },
         ];
@@ -1690,25 +1675,20 @@ impl State {
                 tool: cli.as_str().into(),
                 path: entry.and_then(|e| e.exe.clone()).filter(|_| found),
                 version: entry.and_then(|e| e.installed.clone()).filter(|_| found),
-                floor: None,
                 status: if found {
                     DoctorStatus::Ok
                 } else {
                     DoctorStatus::Missing
                 },
-                action: None,
                 hint: (!found && cli == CliKind::Antigravity).then(|| MOCK_AGY_HINT.into()),
             });
         }
         rows
     }
 
-    /// The "Copy details" report: one line per doctor row, then the run.
+    /// The "Copy details" report: one line per doctor row.
     fn deps_details(&self) -> String {
         let mut out = String::from("Keitora dependencies\n");
-        if let Some(p) = &self.deps.platform {
-            out.push_str(&format!("platform: {p}\n"));
-        }
         for r in self.doctor() {
             out.push_str(&format!(
                 "{}: {:?} {} {}\n",
@@ -1718,7 +1698,6 @@ impl State {
                 r.path.as_deref().unwrap_or("-"),
             ));
         }
-        out.push_str(&format!("run: {:?}\n", self.deps.run));
         out
     }
 
@@ -2615,7 +2594,7 @@ impl State {
             .push(Event::DaemonRecovery(self.recovery.clone()));
         let before = self.health.len();
         self.health
-            .retain(|f| !(f.project.is_empty() && f.check_id == "herdr_down"));
+            .retain(|f| !(f.project.is_empty() && f.check_id == "server_down"));
         if self.health.len() != before {
             self.events.push(Event::HealthChanged(self.health.clone()));
         }
@@ -3255,7 +3234,7 @@ impl State {
         }
     }
 
-    /// Take one sample of every live session, the projects, Keitora, herdr and Other.
+    /// Take one sample of every live session, the projects, Keitora, rex and Other.
     fn perf_sample(&mut self) {
         let mut rng = XorShift32(self.perf.rng);
         let mut pid = PERF_FIRST_PID;
@@ -3331,7 +3310,13 @@ impl State {
         ));
         let cpu = 0.5 + (rng.next() % 16) as f32 / 10.0;
         let mem = (56 + u64::from(rng.next() % 9)) * MIB;
-        rows.push(system_row(PerfRowKind::Herdr, cpu, mem, (0, 0), Vec::new()));
+        rows.push(system_row(
+            PerfRowKind::Server,
+            cpu,
+            mem,
+            (0, 0),
+            Vec::new(),
+        ));
         let cpu = 5.0 + (rng.next() % 201) as f32 / 10.0;
         let mem = 2 * GIB - 64 * MIB + u64::from(rng.next() % 129) * MIB;
         let io = (rng.rate(), rng.rate());
@@ -3382,7 +3367,7 @@ fn agent_moved(s: &mut WorktreeSession, state: SessionState) {
     }
 }
 
-/// A pinned system row (Keitora, herdr, Other); its key is its kind's wire name.
+/// A pinned system row (Keitora, rex, Other); its key is its kind's wire name.
 fn system_row(
     kind: PerfRowKind,
     cpu: f32,
@@ -3392,7 +3377,7 @@ fn system_row(
 ) -> PerfRow {
     let key = match kind {
         PerfRowKind::Keitora => "keitora",
-        PerfRowKind::Herdr => "herdr",
+        PerfRowKind::Server => "server",
         _ => "other",
     };
     PerfRow {
@@ -3954,11 +3939,6 @@ impl Demo {
         });
     }
 
-    /// Replace the deps snapshot (no event: the next read or recheck sees it).
-    pub fn set_deps(&self, deps: DepsStatus) {
-        self.inner.mutate(|st| st.deps = deps);
-    }
-
     /// `[updates] agent_check_hours` as last set.
     pub fn agent_check_hours(&self) -> Option<u32> {
         self.inner.mutate(|st| st.agent_check_hours)
@@ -4051,7 +4031,7 @@ impl Demo {
         self.inner.lock().perf.active
     }
 
-    /// Crash the herdr server now, as if it exited: its sessions go offline and are queued
+    /// Crash the rex server now, as if it exited: its sessions go offline and are queued
     /// for recovery, which starts `Down`. The next tick restarts the server, unless
     /// `starved`: then recovery waits for memory (`AwaitHeadroom`, offering resume-now) and
     /// no tick moves it on; only `recovery_resume_now` or `recovery_focus` does.

@@ -125,8 +125,7 @@ impl Drop for HoldGuard {
 }
 
 /// Why nothing can be typed into a session without the home's server.
-pub(crate) const NO_PANES: &str =
-    "the sessions can't be typed into without the home's herdr server";
+pub(crate) const NO_PANES: &str = "the sessions can't be typed into without the home's rex server";
 
 /// The worktree panes of a backend with no session host: nothing runs, nothing is
 /// terminated, and a write is refused.

@@ -3,7 +3,7 @@
 use futures::future::{self, FutureExt};
 use keitora_surfaces::providers::ByCli;
 use keitora_surfaces::settings::{ProjectSettingsSave, SettingsSnapshot, UserSettingsSave};
-use keitora_surfaces::{BackendFuture, CliKind, DepsStatus, DoctorRow, HealthFinding, Settings};
+use keitora_surfaces::{BackendFuture, CliKind, DoctorRow, HealthFinding, Settings};
 
 use crate::mock::{Action, Demo, State};
 
@@ -55,14 +55,6 @@ impl Settings for Demo {
 
     fn health_list(&self) -> BackendFuture<Vec<HealthFinding>> {
         self.read(|st| st.health.clone())
-    }
-
-    fn deps_status(&self) -> BackendFuture<DepsStatus> {
-        self.read(|st| st.deps.clone())
-    }
-
-    fn deps_recheck(&self) -> BackendFuture<DepsStatus> {
-        self.act(Action::DepsRecheck, |st| Ok(st.emit_deps()))
     }
 
     fn deps_doctor(&self) -> BackendFuture<Vec<DoctorRow>> {

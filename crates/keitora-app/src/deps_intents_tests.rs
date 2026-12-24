@@ -4,7 +4,7 @@
 use std::sync::Arc;
 
 use futures::executor::block_on;
-use keitora_demo::{Action, ActionKind, Demo};
+use keitora_demo::Demo;
 use keitora_surfaces::ManualTimer;
 
 use super::*;
@@ -29,16 +29,9 @@ fn error(prefix: &str) -> Vec<(ToastKind, String)> {
 }
 
 #[test]
-fn a_recheck_writes_its_snapshot_back() {
-    let s = DepsStatus {
-        platform: Some("windows-x86_64".into()),
-        ..DepsStatus::default()
-    };
-    let f = settle(
-        &DepsIntent::Recheck,
-        DepsDone::Status(Ok(Box::new(s.clone()))),
-    );
-    assert_eq!(f.write_back.as_ref(), Some(&s));
+fn a_recheck_shows_the_rows_it_read() {
+    let f = settle(&DepsIntent::Recheck, DepsDone::Rows(Ok(Vec::new())));
+    assert_eq!(f.rows, Some(Vec::new()));
     assert!(f.notices.is_empty());
 }
 
@@ -47,7 +40,7 @@ fn each_failure_says_why_after_its_prefix() {
     let cases = [
         (
             DepsIntent::Recheck,
-            DepsDone::Status(Err(boom())),
+            DepsDone::Rows(Err(boom())),
             RECHECK_FAILED,
         ),
         (
@@ -59,10 +52,7 @@ fn each_failure_says_why_after_its_prefix() {
     for (intent, done, prefix) in cases {
         let f = settle(&intent, done);
         assert_eq!(toasts(&f), error(prefix), "{intent:?}");
-        assert!(
-            f.write_back.is_none() && f.clipboard.is_none(),
-            "{intent:?}"
-        );
+        assert!(f.rows.is_none() && f.clipboard.is_none(), "{intent:?}");
     }
 }
 
@@ -92,11 +82,10 @@ fn each_intent_reaches_the_backend_as_the_call_it_names() {
         f.rows.expect("the doctor's rows")[0].tool,
         crate::settings::deps_copy::REX_TOOL
     );
-    mock.clear_log();
+    let reads = mock.doctor_reads();
     let done = block_on(run(settings.as_ref(), &DepsIntent::Recheck));
-    let last: Action = mock.action_log().pop().expect("recorded").action;
-    assert_eq!(last.kind(), ActionKind::DepsRecheck);
-    assert!(settle(&DepsIntent::Recheck, done).write_back.is_some());
+    assert_eq!(mock.doctor_reads(), reads + 1);
+    assert!(settle(&DepsIntent::Recheck, done).rows.is_some());
     let text = block_on(run(settings.as_ref(), &DepsIntent::Details));
     assert!(settle(&DepsIntent::Details, text).clipboard.is_some());
 }

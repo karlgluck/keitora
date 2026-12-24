@@ -1,12 +1,11 @@
 //! The deps controller's calls as intents: [`run`] is the one place a deps action
 //! becomes a Surface call, and [`settle`] says, as plain code, what each answer asks of
-//! the controller: a snapshot to write back into the store, the doctor rows, the toasts,
-//! or text for the clipboard. The controller keeps its own state (the rows it shows,
+//! the controller: the doctor rows, the toasts, or text for the clipboard. The controller keeps its own state (the rows it shows,
 //! `checking`).
 
 use futures::future::BoxFuture;
 use futures::FutureExt;
-use keitora_surfaces::{BackendError, DepsStatus, DoctorRow, Settings};
+use keitora_surfaces::{BackendError, DoctorRow, Settings};
 
 use crate::intent::Notice;
 use crate::toast::Toast;
@@ -22,7 +21,7 @@ pub const DETAILS_FAILED: &str = "Could not copy details";
 pub enum DepsIntent {
     /// Read the doctor rows.
     Doctor,
-    /// `Re-check`.
+    /// `Re-check`: the doctor rows read again, a failure said.
     Recheck,
     /// `Copy details`: the backend's report.
     Details,
@@ -32,15 +31,12 @@ pub enum DepsIntent {
 #[derive(Clone, Debug, PartialEq)]
 pub enum DepsDone {
     Rows(Result<Vec<DoctorRow>, BackendError>),
-    Status(Result<Box<DepsStatus>, BackendError>),
     Text(Result<String, BackendError>),
 }
 
 /// What a settled deps intent asks of the controller.
 #[derive(Debug, Default, PartialEq)]
 pub struct DepsFolded {
-    /// A snapshot the call returned: into the store, which tells every reader.
-    pub write_back: Option<DepsStatus>,
     /// The doctor rows to show.
     pub rows: Option<Vec<DoctorRow>>,
     pub notices: Vec<Notice>,
@@ -51,11 +47,7 @@ pub struct DepsFolded {
 /// Run `intent`'s call on `s`.
 pub fn run(s: &dyn Settings, intent: &DepsIntent) -> BoxFuture<'static, DepsDone> {
     match intent {
-        DepsIntent::Doctor => s.deps_doctor().map(DepsDone::Rows).boxed(),
-        DepsIntent::Recheck => s
-            .deps_recheck()
-            .map(|r| DepsDone::Status(r.map(Box::new)))
-            .boxed(),
+        DepsIntent::Doctor | DepsIntent::Recheck => s.deps_doctor().map(DepsDone::Rows).boxed(),
         DepsIntent::Details => s.deps_details().map(DepsDone::Text).boxed(),
     }
 }
@@ -74,17 +66,13 @@ pub fn settle(intent: &DepsIntent, done: DepsDone) -> DepsFolded {
             f.rows = Some(rows);
             None
         }
-        DepsDone::Status(Ok(s)) => {
-            f.write_back = Some(*s);
-            None
-        }
         DepsDone::Text(Ok(text)) => {
             f.clipboard = Some(text);
             f.notices
                 .push(Notice::Toast(Toast::success(DETAILS_COPIED)));
             None
         }
-        DepsDone::Rows(Err(e)) | DepsDone::Status(Err(e)) | DepsDone::Text(Err(e)) => Some(e),
+        DepsDone::Rows(Err(e)) | DepsDone::Text(Err(e)) => Some(e),
     };
     if let (Some(e), Some(prefix)) = (error, prefix) {
         f.notices.push(Notice::failure(Some(prefix), &e));

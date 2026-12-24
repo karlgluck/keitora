@@ -27,7 +27,6 @@ disallowed-methods = [
     { path = "keitora_tasks::UserConfig::modify_at", reason = "writes a registry: through State::registry_for_write" },
     { path = "keitora_tasks::UserConfig::try_update_at", reason = "writes a registry: through State::registry_for_write" },
     { path = "keitora_tasks::UserConfig::save_to", reason = "writes a registry: through State::registry_for_write" },
-    { path = "keitora_tasks::UserConfig::set_herdr_bin_at", reason = "writes a registry: through State::registry_for_write" },
     { path = "keitora_tasks::UserConfig::set_skip_permissions_at", reason = "writes a registry: through State::registry_for_write" },
     { path = "keitora_tasks::config_edit::write_project_settings", reason = "writes a registry or a project's keitora.toml: through State::registry_for_write" },
     { path = "keitora_tasks::config_edit::set_archive_days", reason = "writes a registry or a project's keitora.toml: through State::registry_for_write" },
@@ -58,8 +57,6 @@ disallowed-methods = [
     { path = "keitora_tasks::git_toplevel", reason = "the process's working directory" },
     # The settings services: nothing is cleaned up or pruned under a Keitora home (nothing
     # is installed).
-    { path = "keitora_core::deps::tier2::cleanup_staging", reason = "deletes under a Keitora home" },
-    { path = "keitora_core::deps::tier2::prune", reason = "deletes under a Keitora home" },
     # A launch token: only the flow guard makes one, from a vetted CLI.
     { path = "keitora_core::transfer::seams::VettedExe::host_trusted", reason = "only FlowGuard::vet_live_codex makes a launch token" },
     # env reads: as the workspace's clippy.toml (which this file shadows) bans them; the

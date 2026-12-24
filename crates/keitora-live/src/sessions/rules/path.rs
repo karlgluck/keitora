@@ -38,20 +38,6 @@ pub fn is_under(path: &str, root: &str) -> bool {
             .is_some_and(|rest| rest.starts_with('\\') || root.ends_with('\\'))
 }
 
-/// The prefix of the private server's perf switches (`KEITORA_PERF_*`).
-/// They are server-only: every herdr call strips any inherited one.
-pub const PERF_VAR_PREFIX: &str = "KEITORA_PERF_";
-
-/// Whether an inherited variable is stripped from every herdr call: any
-/// `HERDR_*` or `KEITORA_PERF_*` (case-insensitive prefixes, as Windows names
-/// are).
-pub fn is_stripped_var(name: &str) -> bool {
-    ["HERDR_", PERF_VAR_PREFIX].iter().any(|prefix| {
-        name.get(..prefix.len())
-            .is_some_and(|p| p.eq_ignore_ascii_case(prefix))
-    })
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -76,26 +62,5 @@ mod tests {
         assert!(is_under("c:/tmp/poc", r"C:\Tmp\Poc\"));
         assert!(!is_under(r"C:\Tmp\poc-other", r"C:\Tmp\poc"));
         assert!(is_under(r"C:\anything", r"C:\"));
-    }
-
-    #[test]
-    fn only_the_two_prefixes_are_stripped_whatever_their_case() {
-        for name in [
-            "HERDR_SOCKET",
-            "herdr_pane_id",
-            "KEITORA_PERF_TRACE",
-            "keitora_perf_timer",
-        ] {
-            assert!(is_stripped_var(name), "{name}");
-        }
-        for name in [
-            "HERDRX",
-            "MY_HERDR_THING",
-            "KEITORA_PERFX",
-            "KEITORA_PERF",
-            "H\u{e9}RDR_X",
-        ] {
-            assert!(!is_stripped_var(name), "{name}");
-        }
     }
 }

@@ -1,170 +1,15 @@
-//! External dependency setup, the host-neutral part: finding, judging, installing and
-//! upgrading herdr.
-//!
-//! The pure decisions live in [`floor`], [`manifest`] and [`preflight`]; the installers in
-//! [`tier1`] (vendor script), [`tier2`] (direct download) and [`manual`]; the
-//! [`DepsService`] (snapshot, prompt, install mutex) in [`service`], over a [`DepsHost`];
-//! the run sequence in `upgrade`; the tool report in [`doctor`]. This module
-//! holds the shared run vocabulary (stages, failure kinds), failure routing, and the small
-//! [`Proc`] / [`Fs`] traits the installers run through so tests can fake them. The network
-//! is the host's: it brings a [`manifest::Net`].
+//! The external tools Keitora shells out to, looked at and never installed: the small
+//! [`Proc`] trait their probes run through (so tests never spawn), a `--version` read, and
+//! the tool report in [`doctor`].
 
 pub mod doctor;
-pub mod floor;
-#[cfg(any(test, feature = "test-support"))]
-pub mod host_fakes;
-pub mod manifest;
-pub mod manual;
-pub mod preflight;
-pub mod releases;
-pub mod service;
-#[cfg(test)]
-mod service_host_tests;
-pub mod tier1;
-pub mod tier2;
-mod upgrade;
 
-use std::collections::BTreeSet;
-use std::ffi::OsString;
 use std::fmt;
 use std::io::{self, BufRead, BufReader, Read};
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
 use std::sync::mpsc;
 use std::time::{Duration, Instant};
-
-use serde::{Deserialize, Serialize};
-
-use manifest::NetError;
-pub use preflight::Tier;
-pub use service::{
-    restart_takes_effect, DepsContext, DepsHost, DepsParts, DepsService, DepsSnapshot, HerdrConfig,
-    InstallError, Installer, ProgressEvent, PROGRESS_EVENT, STATUS_EVENT,
-};
-
-/// Progress stages of one install run. Forward-only: a run never moves to an earlier
-/// stage, and ends in exactly one of `Done` / `Failed`.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize)]
-#[serde(rename_all = "snake_case")]
-pub enum Stage {
-    Checking,
-    Downloading,
-    Installing,
-    Verifying,
-    Restarting,
-    Done,
-    Failed,
-}
-
-impl Stage {
-    pub fn is_terminal(self) -> bool {
-        matches!(self, Stage::Done | Stage::Failed)
-    }
-}
-
-/// Why an install run failed.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
-#[serde(rename_all = "snake_case")]
-pub enum FailureKind {
-    Offline,
-    /// Any other network failure, including TLS interception and proxies.
-    Network,
-    /// The script host is locked down (Constrained Language Mode, AppLocker).
-    PolicyBlocked,
-    Checksum,
-    /// The downloaded binary would not run, typically quarantined by antivirus.
-    #[serde(rename = "blocked_by_av")]
-    BlockedByAV,
-    Timeout,
-    /// The installer reported success but no usable herdr was found afterwards.
-    Incomplete,
-    /// The install finished but the resulting herdr is still below the floor.
-    TooOldAfterInstall,
-    NoCompatibleRelease,
-    Other,
-}
-
-/// What the UI offers after a failure.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(rename_all = "snake_case")]
-pub enum NextStep {
-    /// Offer "Try direct download".
-    TryDirect,
-    /// Show manual instructions and the Browse picker.
-    Manual,
-}
-
-/// After a failed run on `tier`: a failed script run falls back to a direct download
-/// when one is viable and could plausibly succeed (not offline, and a compatible
-/// release exists); everything else goes to manual.
-pub fn after_failure(kind: FailureKind, tier: Tier, direct_viable: bool) -> NextStep {
-    let direct_could_help = !matches!(
-        kind,
-        FailureKind::Offline | FailureKind::NoCompatibleRelease
-    );
-    if tier == Tier::Script && direct_viable && direct_could_help {
-        NextStep::TryDirect
-    } else {
-        NextStep::Manual
-    }
-}
-
-/// A failed install, classified for the UI.
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub struct InstallFailure {
-    pub kind: FailureKind,
-    pub message: String,
-}
-
-impl InstallFailure {
-    pub fn new(kind: FailureKind, message: impl Into<String>) -> Self {
-        InstallFailure {
-            kind,
-            message: message.into(),
-        }
-    }
-}
-
-/// A successful install: the herdr executable to pin and the version it reported.
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub struct Installed {
-    pub path: PathBuf,
-    pub version: semver::Version,
-}
-
-impl From<&NetError> for FailureKind {
-    /// Offline stays offline; TLS/proxy, HTTP and refused hosts are network failures; a
-    /// local write failure is not the network's fault.
-    fn from(e: &NetError) -> Self {
-        match e {
-            NetError::Offline => FailureKind::Offline,
-            NetError::Timeout => FailureKind::Timeout,
-            NetError::Tls(_)
-            | NetError::Http(_)
-            | NetError::HostNotAllowed(_)
-            | NetError::Other(_) => FailureKind::Network,
-            NetError::Io(_) => FailureKind::Other,
-        }
-    }
-}
-
-/// The env names that start with `HERDR_` (ASCII case-insensitive, as Windows env
-/// names are), minus `HERDR_CONFIG_PATH`, which Keitora pins itself. Sorted and
-/// deduplicated; non-UTF-8 names are skipped. A prefix rule, not a fixed list, so a
-/// variable a future herdr exports cannot leak. Pure.
-pub(crate) fn herdr_var_names(names: impl IntoIterator<Item = OsString>) -> Vec<String> {
-    let set: BTreeSet<String> = names
-        .into_iter()
-        .filter_map(|n| n.into_string().ok())
-        .filter(|n| {
-            n.get(..6).is_some_and(|p| p.eq_ignore_ascii_case("HERDR_"))
-                && !n.eq_ignore_ascii_case("HERDR_CONFIG_PATH")
-        })
-        .collect();
-    set.into_iter().collect()
-}
-
-// ── Processes ──
 
 /// One child process to run. The environment is inherited, minus `env_remove`, plus
 /// `env_set`.
@@ -271,59 +116,25 @@ impl fmt::Display for VersionError {
     }
 }
 
-/// The entries of an OS environment whose name and value are both valid UTF-8;
-/// the rest are skipped (`std::env::vars` would panic on them).
-pub fn utf8_env(vars: impl IntoIterator<Item = (OsString, OsString)>) -> Vec<(String, String)> {
-    vars.into_iter()
-        .filter_map(|(k, v)| Some((k.into_string().ok()?, v.into_string().ok()?)))
-        .collect()
-}
-
-/// The inherited variables a herdr child must not see: every `HERDR_*` name in
-/// `names` (an outer herdr's session, socket, config), including every case variant
-/// of `HERDR_CONFIG_PATH`. Always includes the canonical `HERDR_CONFIG_PATH`.
-pub fn herdr_env_removals(names: impl IntoIterator<Item = OsString>) -> Vec<String> {
-    let names: Vec<OsString> = names.into_iter().collect();
-    let mut out = herdr_var_names(names.iter().cloned());
-    out.extend(
-        names
-            .iter()
-            .filter_map(|n| n.to_str())
-            .filter(|n| n.eq_ignore_ascii_case("HERDR_CONFIG_PATH"))
-            .map(str::to_string),
-    );
-    out.push("HERDR_CONFIG_PATH".to_string());
-    out.sort();
-    out.dedup();
-    out
-}
-
-/// The `--version` probe for `exe`, run without any inherited outer-herdr variables.
-fn version_spec(exe: &Path, names: impl IntoIterator<Item = OsString>) -> ProcSpec {
-    let mut spec = ProcSpec::new(exe, &["--version"]);
-    spec.env_remove = herdr_env_removals(names);
-    spec
+/// A version from either a bare `x.y.z` or a prefixed form such as `tool 0.9.3` (what a
+/// `--version` prints). The first whitespace-separated token that parses as semver wins; a
+/// leading `v` and trailing punctuation are tolerated. `None` when nothing parses.
+pub fn parse_version(s: &str) -> Option<semver::Version> {
+    s.split_whitespace().find_map(|tok| {
+        let tok = tok.trim_matches(|c: char| matches!(c, ',' | ';' | '(' | ')' | '"'));
+        let tok = tok.strip_prefix('v').unwrap_or(tok);
+        semver::Version::parse(tok).ok()
+    })
 }
 
 /// Run `<exe> --version` and parse it. Returns the version and the trimmed output.
-#[allow(clippy::disallowed_methods)] // removed when its last callers take the Run settings' spawn env
 pub fn binary_version(
     proc_: &dyn Proc,
     exe: &Path,
 ) -> Result<(semver::Version, String), VersionError> {
-    binary_version_with(proc_, exe, std::env::vars_os().map(|(k, _)| k))
-}
-
-/// [`binary_version`] for a child that would inherit the variables `inherited_names` (the
-/// Run settings' spawn environment's names): the inherited herdr variables are dropped.
-pub fn binary_version_with(
-    proc_: &dyn Proc,
-    exe: &Path,
-    inherited_names: impl IntoIterator<Item = OsString>,
-) -> Result<(semver::Version, String), VersionError> {
     let out = proc_
         .run(
-            &version_spec(exe, inherited_names),
+            &ProcSpec::new(exe, &["--version"]),
             VERSION_TIMEOUT,
             &mut |_| {},
         )
@@ -332,7 +143,7 @@ pub fn binary_version_with(
         return Err(VersionError::Exit(out.code));
     }
     let text = out.stdout.trim().to_string();
-    match floor::parse_version(&text) {
+    match parse_version(&text) {
         Some(v) => Ok((v, text)),
         None => Err(VersionError::Unparseable(text)),
     }
@@ -439,120 +250,10 @@ impl Proc for RealProc {
     }
 }
 
-// ── Filesystem ──
-
-/// Total bytes a release archive may unpack to.
-pub const MAX_UNPACKED_BYTES: u64 = 512 * 1024 * 1024;
-
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub enum UnpackError {
-    /// An entry that would escape the destination (`..`, absolute) or is a symlink.
-    Unsafe(String),
-    /// The archive unpacks to more than the cap.
-    TooLarge,
-    /// Not a readable zip.
-    Corrupt(String),
-    Io(String),
-}
-
-impl fmt::Display for UnpackError {
-    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        match self {
-            UnpackError::Unsafe(name) => write!(f, "refused unsafe archive entry {name:?}"),
-            UnpackError::TooLarge => f.write_str("archive is larger than allowed"),
-            UnpackError::Corrupt(m) => write!(f, "archive unreadable: {m}"),
-            UnpackError::Io(m) => write!(f, "unpack failed: {m}"),
-        }
-    }
-}
-
-/// The filesystem operations the installers need, behind a trait so failures can be
-/// injected in tests.
-pub trait Fs: Send + Sync {
-    fn create_dir_all(&self, p: &Path) -> io::Result<()>;
-    fn rename(&self, from: &Path, to: &Path) -> io::Result<()>;
-    fn remove_dir_all(&self, p: &Path) -> io::Result<()>;
-    fn remove_file(&self, p: &Path) -> io::Result<()>;
-    /// The entries of directory `p` (full paths).
-    fn list(&self, p: &Path) -> io::Result<Vec<PathBuf>>;
-    fn write(&self, p: &Path, bytes: &[u8]) -> io::Result<()>;
-    fn read_to_string(&self, p: &Path) -> io::Result<String>;
-    fn exists(&self, p: &Path) -> bool;
-    fn is_dir(&self, p: &Path) -> bool;
-    /// Lowercase hex sha256 of the file at `p`.
-    fn sha256(&self, p: &Path) -> io::Result<String>;
-    /// Mark `p` executable (`0o755`); a no-op on Windows.
-    fn set_executable(&self, p: &Path) -> io::Result<()>;
-    /// Safely unpack the zip at `archive` into the existing directory `dest`.
-    fn unpack_zip(&self, archive: &Path, dest: &Path, max_bytes: u64) -> Result<(), UnpackError>;
-}
-
-/// The real [`Fs`] over `std::fs`.
-pub struct RealFs;
-
-impl Fs for RealFs {
-    fn create_dir_all(&self, p: &Path) -> io::Result<()> {
-        std::fs::create_dir_all(p)
-    }
-    fn rename(&self, from: &Path, to: &Path) -> io::Result<()> {
-        std::fs::rename(from, to)
-    }
-    fn remove_dir_all(&self, p: &Path) -> io::Result<()> {
-        std::fs::remove_dir_all(p)
-    }
-    fn remove_file(&self, p: &Path) -> io::Result<()> {
-        std::fs::remove_file(p)
-    }
-    fn list(&self, p: &Path) -> io::Result<Vec<PathBuf>> {
-        keitora_probe_counters::inc(keitora_probe_counters::Counter::DirRead);
-        std::fs::read_dir(p)?.map(|e| e.map(|e| e.path())).collect()
-    }
-    fn write(&self, p: &Path, bytes: &[u8]) -> io::Result<()> {
-        std::fs::write(p, bytes)
-    }
-    fn read_to_string(&self, p: &Path) -> io::Result<String> {
-        std::fs::read_to_string(p)
-    }
-    fn exists(&self, p: &Path) -> bool {
-        p.exists()
-    }
-    fn is_dir(&self, p: &Path) -> bool {
-        p.is_dir()
-    }
-    fn sha256(&self, p: &Path) -> io::Result<String> {
-        use sha2::{Digest, Sha256};
-        let mut file = std::fs::File::open(p)?;
-        let mut hasher = Sha256::new();
-        io::copy(&mut file, &mut hasher)?;
-        Ok(hasher
-            .finalize()
-            .iter()
-            .map(|b| format!("{b:02x}"))
-            .collect())
-    }
-    fn set_executable(&self, p: &Path) -> io::Result<()> {
-        #[cfg(unix)]
-        {
-            use std::os::unix::fs::PermissionsExt;
-            std::fs::set_permissions(p, std::fs::Permissions::from_mode(0o755))
-        }
-        #[cfg(not(unix))]
-        {
-            let _ = p;
-            Ok(())
-        }
-    }
-    fn unpack_zip(&self, archive: &Path, dest: &Path, max_bytes: u64) -> Result<(), UnpackError> {
-        let file = std::fs::File::open(archive).map_err(|e| UnpackError::Io(e.to_string()))?;
-        tier2::unpack_zip(BufReader::new(file), dest, max_bytes)
-    }
-}
-
-/// Test doubles for [`Proc`] and [`Fs`].
+/// A test double for [`Proc`].
 #[cfg(any(test, feature = "test-support"))]
 pub mod fakes {
     use super::*;
-    use std::sync::atomic::{AtomicBool, Ordering};
     use std::sync::Mutex;
 
     type Responder = Box<dyn Fn(&ProcSpec) -> Result<ProcOutput, ProcError> + Send + Sync>;
@@ -609,59 +310,6 @@ pub mod fakes {
             Ok(out)
         }
     }
-
-    /// [`RealFs`] (point it at a temp dir) with injectable failures.
-    #[derive(Default)]
-    pub struct FakeFs {
-        pub fail_rename: AtomicBool,
-    }
-
-    impl Fs for FakeFs {
-        fn create_dir_all(&self, p: &Path) -> io::Result<()> {
-            RealFs.create_dir_all(p)
-        }
-        fn rename(&self, from: &Path, to: &Path) -> io::Result<()> {
-            if self.fail_rename.load(Ordering::SeqCst) {
-                return Err(io::Error::new(io::ErrorKind::PermissionDenied, "injected"));
-            }
-            RealFs.rename(from, to)
-        }
-        fn remove_dir_all(&self, p: &Path) -> io::Result<()> {
-            RealFs.remove_dir_all(p)
-        }
-        fn remove_file(&self, p: &Path) -> io::Result<()> {
-            RealFs.remove_file(p)
-        }
-        fn list(&self, p: &Path) -> io::Result<Vec<PathBuf>> {
-            RealFs.list(p)
-        }
-        fn write(&self, p: &Path, bytes: &[u8]) -> io::Result<()> {
-            RealFs.write(p, bytes)
-        }
-        fn read_to_string(&self, p: &Path) -> io::Result<String> {
-            RealFs.read_to_string(p)
-        }
-        fn exists(&self, p: &Path) -> bool {
-            RealFs.exists(p)
-        }
-        fn is_dir(&self, p: &Path) -> bool {
-            RealFs.is_dir(p)
-        }
-        fn sha256(&self, p: &Path) -> io::Result<String> {
-            RealFs.sha256(p)
-        }
-        fn set_executable(&self, p: &Path) -> io::Result<()> {
-            RealFs.set_executable(p)
-        }
-        fn unpack_zip(
-            &self,
-            archive: &Path,
-            dest: &Path,
-            max_bytes: u64,
-        ) -> Result<(), UnpackError> {
-            RealFs.unpack_zip(archive, dest, max_bytes)
-        }
-    }
 }
 
 #[cfg(test)]
@@ -670,35 +318,17 @@ mod tests {
     use super::*;
 
     #[test]
-    fn net_errors_classify_into_failure_kinds() {
-        let cases = [
-            (NetError::Offline, FailureKind::Offline),
-            (NetError::Timeout, FailureKind::Timeout),
-            (NetError::Tls("bad cert".into()), FailureKind::Network),
-            (NetError::Http(503), FailureKind::Network),
-            (
-                NetError::HostNotAllowed("https://example.com/x".into()),
-                FailureKind::Network,
-            ),
-            (NetError::Other("reset".into()), FailureKind::Network),
-            (NetError::Io("disk full".into()), FailureKind::Other),
-        ];
-        for (err, want) in cases {
-            assert_eq!(FailureKind::from(&err), want, "{err:?}");
-        }
-    }
-
-    #[test]
     fn binary_version_table() {
-        let exe = Path::new("/opt/x/herdr");
-        let p = FakeProc::version("herdr 0.9.3\n");
+        let exe = Path::new("/opt/x/tool");
+        let p = FakeProc::version("tool 0.9.3\n");
         assert_eq!(
             binary_version(&p, exe).unwrap(),
-            (semver::Version::new(0, 9, 3), "herdr 0.9.3".to_string())
+            (semver::Version::new(0, 9, 3), "tool 0.9.3".to_string())
         );
         let (spec, timeout) = p.calls()[0].clone();
         assert_eq!(spec.program, exe);
         assert_eq!(spec.args, ["--version"]);
+        assert!(spec.env_remove.is_empty() && spec.env_set.is_empty());
         assert_eq!(timeout, VERSION_TIMEOUT);
 
         let p = FakeProc::new(|_| {
@@ -721,157 +351,12 @@ mod tests {
     }
 
     #[test]
-    fn version_probe_drops_inherited_herdr_vars() {
-        let names = ["HERDR_SOCKET_PATH", "herdr_config_path", "PATH"].map(OsString::from);
-        let spec = version_spec(Path::new("/opt/x/herdr"), names);
-        assert_eq!(
-            spec.env_remove,
-            [
-                "HERDR_CONFIG_PATH",
-                "HERDR_SOCKET_PATH",
-                "herdr_config_path"
-            ]
-        );
-        // The canonical name is removed even when the process does not carry it.
-        let spec = version_spec(Path::new("/opt/x/herdr"), Vec::<OsString>::new());
-        assert_eq!(spec.env_remove, ["HERDR_CONFIG_PATH"]);
-    }
-
-    #[test]
-    fn utf8_env_skips_entries_that_are_not_utf8() {
-        #[cfg(unix)]
-        let bad = {
-            use std::os::unix::ffi::OsStringExt;
-            OsString::from_vec(vec![b'K', 0xff])
-        };
-        #[cfg(windows)]
-        let bad = {
-            use std::os::windows::ffi::OsStringExt;
-            OsString::from_wide(&[b'K' as u16, 0xD800])
-        };
-        let got = utf8_env([
-            (OsString::from("A"), OsString::from("1")),
-            (bad.clone(), OsString::from("v")),
-            (OsString::from("B"), bad),
-        ]);
-        assert_eq!(got, [("A".to_string(), "1".to_string())]);
-    }
-
-    #[test]
-    fn real_fs_sha256_is_lowercase_hex() {
-        let tmp = tempfile::tempdir().unwrap();
-        let f = tmp.path().join("abc");
-        std::fs::write(&f, b"abc").unwrap();
-        assert_eq!(
-            RealFs.sha256(&f).unwrap(),
-            "ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad"
-        );
-    }
-
-    const ALL_KINDS: [FailureKind; 10] = [
-        FailureKind::Offline,
-        FailureKind::Network,
-        FailureKind::PolicyBlocked,
-        FailureKind::Checksum,
-        FailureKind::BlockedByAV,
-        FailureKind::Timeout,
-        FailureKind::Incomplete,
-        FailureKind::TooOldAfterInstall,
-        FailureKind::NoCompatibleRelease,
-        FailureKind::Other,
-    ];
-
-    #[test]
-    fn after_failure_table() {
-        for kind in ALL_KINDS {
-            for tier in [Tier::Script, Tier::Direct, Tier::Manual] {
-                for direct_viable in [false, true] {
-                    let want = if tier == Tier::Script
-                        && direct_viable
-                        && !matches!(
-                            kind,
-                            FailureKind::Offline | FailureKind::NoCompatibleRelease
-                        ) {
-                        NextStep::TryDirect
-                    } else {
-                        NextStep::Manual
-                    };
-                    assert_eq!(
-                        after_failure(kind, tier, direct_viable),
-                        want,
-                        "{kind:?} {tier:?} {direct_viable}"
-                    );
-                }
-            }
-        }
-        // Spot checks that pin the intent independently of the loop above.
-        assert_eq!(
-            after_failure(FailureKind::PolicyBlocked, Tier::Script, true),
-            NextStep::TryDirect
-        );
-        assert_eq!(
-            after_failure(FailureKind::Incomplete, Tier::Script, false),
-            NextStep::Manual
-        );
-        assert_eq!(
-            after_failure(FailureKind::Checksum, Tier::Direct, true),
-            NextStep::Manual
-        );
-        assert_eq!(
-            after_failure(FailureKind::Offline, Tier::Script, true),
-            NextStep::Manual
-        );
-    }
-
-    #[test]
-    fn stages_are_ordered_forward() {
-        let order = [
-            Stage::Checking,
-            Stage::Downloading,
-            Stage::Installing,
-            Stage::Verifying,
-            Stage::Restarting,
-            Stage::Done,
-        ];
-        assert!(order.windows(2).all(|w| w[0] < w[1]));
-        assert!(Stage::Done.is_terminal() && Stage::Failed.is_terminal());
-        assert!(!Stage::Restarting.is_terminal());
-    }
-
-    #[test]
-    fn wire_names_are_snake_case() {
-        let names: Vec<String> = ALL_KINDS
-            .iter()
-            .map(|k| {
-                serde_json::to_value(k)
-                    .unwrap()
-                    .as_str()
-                    .unwrap()
-                    .to_string()
-            })
-            .collect();
-        assert_eq!(
-            names,
-            [
-                "offline",
-                "network",
-                "policy_blocked",
-                "checksum",
-                "blocked_by_av",
-                "timeout",
-                "incomplete",
-                "too_old_after_install",
-                "no_compatible_release",
-                "other"
-            ]
-        );
-        assert_eq!(
-            serde_json::to_value(NextStep::TryDirect).unwrap(),
-            "try_direct"
-        );
-        assert_eq!(
-            serde_json::to_value(Stage::Restarting).unwrap(),
-            "restarting"
-        );
+    fn a_version_is_read_bare_prefixed_or_decorated() {
+        let v = |s: &str| parse_version(s).map(|v| v.to_string());
+        assert_eq!(v("1.2.3").as_deref(), Some("1.2.3"));
+        assert_eq!(v("tool 0.9.3").as_deref(), Some("0.9.3"));
+        assert_eq!(v("tool v2.0.1 (build 7)").as_deref(), Some("2.0.1"));
+        assert_eq!(v("\"1.0.0\",").as_deref(), Some("1.0.0"));
+        assert_eq!(v("usage: tool"), None);
     }
 }

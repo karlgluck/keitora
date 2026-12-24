@@ -175,20 +175,17 @@ pub fn the_dispatch_workflow_switch_reaches_the_board(make: Make) {
     );
 }
 
-/// The deps section's reads answer: the snapshot, a doctor row for the terminal server
-/// (rex, or a home's own herdr where one still runs), git and each provider in that order,
-/// and a details report naming the terminal server.
+/// The deps section's reads answer: a doctor row for the rex server, git and each provider
+/// in that order, and a details report naming the server.
 pub fn the_deps_reads_answer(make: Make) {
     let s = make(&World::standard());
     let b = &s.keitora;
-    block_on(b.settings.deps_status()).unwrap();
     let tools: Vec<String> = block_on(b.settings.deps_doctor())
         .unwrap()
         .into_iter()
         .map(|r| r.tool)
         .collect();
-    let server = tools.first().cloned().unwrap_or_default();
-    assert!(["rex", "herdr"].contains(&server.as_str()), "{tools:?}");
+    let server = "rex".to_string();
     let mut want = vec![server.clone(), "git".to_string()];
     want.extend(CLI_KINDS.iter().map(|c| c.as_str().to_string()));
     assert_eq!(tools, want);
