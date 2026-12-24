@@ -319,10 +319,10 @@ proposed decisions taken as decided. What differs from the plan, and what is sti
 - **Windows upgrade.** The installer keeps one block for an older install: when `herdr\` exists
   it runs the old exe's `--stop-managed-server` before files are replaced, then removes the
   folder. Read from the script, not run. A real upgrade from a herdr build needs doing once.
-- **macOS upgrade is blocked.** The old app's updater requires a `herdr` folder in the new
-  bundle, so an old Mac install cannot update itself onto this release, and a manual install
-  leaves the old server running. Open (user): ship one bridging Mac release, or tell Mac users
-  to quit the old app and stop its server by hand.
+- **macOS upgrade is a reinstall.** The old app's updater requires a `herdr` folder in the new
+  bundle, so an old Mac install cannot update itself onto this release. Decided: no bridging
+  release. Mac users quit the old app, stop its server by hand and install the new build. The
+  release notes must say so.
 - **The older Tauri app.** An install of it ran a stock herdr under the Keitora home and has no
   `herdr\` folder beside the exe. Nothing stops that server on upgrade. Not examined further.
 - **Perf baselines.** The scale-home suites run on the fake rex server and have no baselines
