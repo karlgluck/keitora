@@ -546,3 +546,29 @@ Corrections to this document, from the real server (1.0.1, API revision 31):
 Not built, and waiting on the questions above or a second machine: the TLS endpoint, several
 servers behind a router, any interface for hosts, the helper.
 
+### The first milestone, as built
+
+A remote terminal lane exists end to end on `llm/karl/keitora/rex-only`, run only against a
+second test server on the same machine over loopback TLS.
+
+- `keitora-rex` reaches `https://` addresses with certificate checks that a release build cannot
+  turn off, and loopback `http://`.
+- `keitora_live::remote` holds the hosts a home uses and its remote lanes
+  (`remote-hosts.json`), checks each host's `host_id` on connect, and routes panes by host.
+  New session labels carry a random id stored in the home (`home-id`); the earlier path-based
+  tag is still read on the local machine.
+- The app shows a used host as a group in the rail, has a Hosts section in Settings (add,
+  remove, accept a changed identity, new lane) and refuses everything that needs the host's
+  disk with one line saying why.
+
+Known gaps:
+
+- Nothing has run against a second machine, a real Tailscale certificate or a Windows host's
+  shell. The host list's item fields come from the API schema; this machine's list is empty.
+- No test drives the app window against the two test servers; the wrapped Surfaces, the feed,
+  the pane source and the router are tested beneath it.
+- Folder, shell and diff buttons are still drawn on a remote lane and refuse on click. A lane on
+  an unreachable host is not visibly greyed, and that host's subtitle is cut at its start.
+- The drawer's project settings still show the last local project while a host group is active.
+- The agent is started by its bare command name, with no arguments.
+
