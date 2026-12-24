@@ -4592,7 +4592,6 @@ dependencies = [
 name = "keitora-live"
 version = "0.1.0"
 dependencies = [
- "async-channel",
  "chrono",
  "dirs 6.0.0",
  "futures",
@@ -4607,7 +4606,6 @@ dependencies = [
  "keitora-term",
  "keitora-terminal",
  "keitora-test-home",
- "libc",
  "log",
  "rusqlite",
  "serde",

@@ -20,7 +20,7 @@ crates/
                         view logic, assets
   keitora-surfaces/     the Surface traits, the Keitora handle and its events, the wire types,
                         the seam rules; the contract suites and World behind `contract`
-  keitora-live/         every Surface over a home: sessions, the herdr server module, flows,
+  keitora-live/         every Surface over a home: sessions, the rex session host, flows,
                         poll, status, the first-run migration
   keitora-demo/         the Demo world (`Demo`): in memory, loaded from JSON scenarios
   keitora-terminal/     the pane source seam, pane status, prompt chrome, themes, file drops

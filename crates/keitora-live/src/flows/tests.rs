@@ -100,8 +100,7 @@ fn only_two_files_send_to_panes() {
             .unwrap()
             .to_string_lossy()
             .replace('\\', "/");
-        // The server module defines the verbs every other file sends through.
-        if allowed.contains(&rel.as_str()) || rel.starts_with("server/") {
+        if allowed.contains(&rel.as_str()) {
             continue;
         }
         let text = std::fs::read_to_string(&file).unwrap();

@@ -56,8 +56,6 @@ disallowed-methods = [
     { path = "keitora_tasks::current_worktree", reason = "the process's working directory; the app acts as keitora" },
     { path = "keitora_tasks::current_worktree_in", reason = "runs git; the app acts as keitora" },
     { path = "keitora_tasks::git_toplevel", reason = "the process's working directory" },
-    # herdr environments that resolve the Keitora home from the process.
-    { path = "keitora_live::server::herdr::keitora_home", reason = "the herdr environment and the Keitora home come from RunSettings" },
     # The settings services: nothing is cleaned up or pruned under a Keitora home (nothing
     # is installed).
     { path = "keitora_core::deps::tier2::cleanup_staging", reason = "deletes under a Keitora home" },
