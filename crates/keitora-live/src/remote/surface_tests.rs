@@ -15,6 +15,7 @@ fn lane(folder: &str, status: Option<&str>, state: HostState, ended: bool) -> La
         last_seen: Some(1_700_000_000),
         host_state: state,
         ended,
+        ended_why: ended.then_some(crate::remote::LANE_ENDED),
         unavailable: &Feature::ALL,
     }
 }

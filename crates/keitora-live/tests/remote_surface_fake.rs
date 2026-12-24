@@ -65,6 +65,7 @@ fn machine() -> FakeRex {
 fn quick() -> RemoteTuning {
     RemoteTuning {
         call_wait: Duration::from_secs(20),
+        probe_wait: Duration::from_millis(1500),
         reconnect_grace: Duration::from_millis(1500),
     }
 }

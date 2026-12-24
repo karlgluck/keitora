@@ -65,6 +65,15 @@ pub(crate) trait RexApi: Send + Sync {
     /// Open the connection if there is none; the server's API revision (0 when it says none).
     fn connect(&self) -> Result<u32, ControlError>;
     fn call(&self, method: &str, payload: Value) -> Result<Value, ControlError>;
+    /// [`RexApi::call`] that waits at most `wait` for the answer, where the API can.
+    fn call_within(
+        &self,
+        method: &str,
+        payload: Value,
+        _wait: Duration,
+    ) -> Result<Value, ControlError> {
+        self.call(method, payload)
+    }
     /// Whether the connection ended within `wait` (or none was ever opened).
     fn closed_within(&self, wait: Duration) -> bool;
     /// What the connection brings from now on: each connection made and every event the
@@ -82,6 +91,15 @@ impl RexApi for RexClient {
 
     fn call(&self, method: &str, payload: Value) -> Result<Value, ControlError> {
         RexClient::call(self, method, payload, CALL_WAIT)
+    }
+
+    fn call_within(
+        &self,
+        method: &str,
+        payload: Value,
+        wait: Duration,
+    ) -> Result<Value, ControlError> {
+        RexClient::call(self, method, payload, wait)
     }
 
     fn closed_within(&self, wait: Duration) -> bool {
@@ -193,7 +211,10 @@ fn gone(e: &ControlError) -> bool {
 
 /// Whether the server could not be reached at all.
 fn unreachable(e: &ControlError) -> bool {
-    matches!(e, ControlError::Io(_) | ControlError::Closed)
+    matches!(
+        e,
+        ControlError::Io(_) | ControlError::Refused(_) | ControlError::Closed
+    )
 }
 
 /// Whether the server may have carried the call out though no answer to it came.
@@ -204,7 +225,9 @@ fn maybe_done(e: &ControlError) -> bool {
 fn host_error(what: &str, e: ControlError) -> HostError {
     let text = format!("{what}: {e}");
     match e {
-        ControlError::Io(_) | ControlError::Closed => HostError::Down(text),
+        ControlError::Io(_) | ControlError::Refused(_) | ControlError::Closed => {
+            HostError::Down(text)
+        }
         _ => HostError::Failed(text),
     }
 }
@@ -1536,6 +1559,15 @@ impl RexHost {
     /// why it cannot be talked to (another machine answering among the reasons).
     pub fn probe(&self) -> Result<u32, ControlError> {
         self.api.connect()
+    }
+
+    /// [`RexHost::probe`], and then one small question the server must answer within `wait`.
+    /// A connection that is still open and has gone silent fails this long before its own
+    /// pings give it up.
+    pub fn answers_within(&self, wait: Duration) -> Result<u32, ControlError> {
+        let revision = self.api.connect()?;
+        self.api.call_within("server.status", json!({}), wait)?;
+        Ok(revision)
     }
 
     /// Whether this host's server is another machine's.

@@ -46,6 +46,10 @@ pub struct StoredLane {
     /// The host answered and no longer has the lane's terminal.
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub ended: bool,
+    /// The user accepted another machine at the host's address while this lane ran. A lane
+    /// that then ends did so because the machine it ran on is no longer the host.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub host_changed: bool,
 }
 
 /// The whole file.
@@ -115,6 +119,7 @@ mod tests {
                 last_status: Some("working".into()),
                 last_seen: Some(1_800_000_000),
                 ended: false,
+                host_changed: false,
             }],
         }
     }

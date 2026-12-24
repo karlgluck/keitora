@@ -255,9 +255,13 @@ accepts the change. A remote lane is a terminal only: a folder on the host, in t
 form, and an agent started there by name. The host's terminal is asked whether the folder is
 there (`list_dir`), since the server opens a terminal in its own default folder without a word
 when it is not: a missing folder closes that terminal and refuses the lane. Whatever needs the host's disk (worktrees, git, the
-diff, hooks, the task store, a resume, a pasted image) is refused on it by name. A host that
-stops answering is reconnecting, then unreachable, and its lanes keep the status they last
-had: only a host that answers can say a lane ended. `RemoteHosts` is what an interface calls
+diff, hooks, the task store, a resume, a pasted image) is refused on it by name. A host is
+asked one small question on every look and has a few seconds to answer it (`PROBE_WAIT`). One
+that goes silent is reconnecting, and unreachable once the time a dropped connection takes
+to come back has passed (`RECONNECT_GRACE`); one whose machine refuses the connection is
+unreachable at once. Its lanes keep the status they last had: only a host that answers can
+say a lane ended, and a lane that ends after another machine was accepted at its host's
+address says that. `RemoteHosts` is what an interface calls
 (list, add, remove, accept a changed identity, open and close a lane); `HostRouter` puts this
 machine's host and the others behind the session seams, a pane's address naming its host.
 Nothing here turns on Tailscale, pairs a device or opens a listener: the user does that with

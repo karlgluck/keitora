@@ -865,6 +865,19 @@ fn a_certificate_for_another_name_is_refused() {
     assert_eq!(server.clients(), 0);
 }
 
+// A machine with no server at the address refuses the connection, and that is told apart
+// from a connection that broke: waiting does not bring it back.
+#[test]
+fn an_address_nothing_listens_at_is_refused() {
+    let server = FakeRex::start_loopback(0).unwrap();
+    let endpoint = server.endpoint().clone();
+    drop(server);
+    let client = RexClient::new(endpoint);
+    let err = client.connect(Duration::from_secs(20)).unwrap_err();
+    assert!(matches!(err, ControlError::Refused(_)), "{err:?}");
+    assert!(err.to_string().starts_with("nothing listens"), "{err}");
+}
+
 // The local end of a forward: plain TCP on this machine's loopback.
 #[test]
 fn a_server_on_the_loopback_answers_in_plain() {

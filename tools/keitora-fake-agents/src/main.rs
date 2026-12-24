@@ -16,7 +16,8 @@
 //!   names in `<name>.record` beside itself, answers each line typed (ended by `\r`, `\n`
 //!   or both) on its own row, followed by the prompt, and exits on `exit`: `echo <text>`
 //!   prints `<text>` the way a shell does (so `<text>` starts its row, which is what the
-//!   app's session smoke looks for), any other line is echoed as typed; every
+//!   app's session smoke looks for), `report <state>` also writes the status report an
+//!   agent sends its terminal server (OSC 7501), any other line is echoed as typed; every
 //!   byte it reads is logged as hex to `<name>.input` beside itself (one line per read);
 //! - a `claude` pane launch keeps Claude's transcripts in the Test home's own Claude home
 //!   (`CLAUDE_CONFIG_DIR\projects\<encoded cwd>`, used only when `CLAUDE_CONFIG_DIR` is set
@@ -492,6 +493,13 @@ fn agent(name: &str, args: &[String], dir: &Path, root: &Path, mode: AgentMode) 
         if turn {
             hooks.prompt();
         }
+        // A status report goes out the way an agent's does, in its output, before the answer.
+        for report in prompt
+            .split('\n')
+            .filter_map(|line| status_report(line, name))
+        {
+            let _ = write!(stdout, "{report}");
+        }
         let _ = write!(stdout, "{}\r\n{name}>", lines.join("\r\n"));
         let _ = stdout.flush();
         if turn {
@@ -499,6 +507,15 @@ fn agent(name: &str, args: &[String], dir: &Path, root: &Path, mode: AgentMode) 
         }
     }
     ExitCode::SUCCESS
+}
+
+/// The status report a typed `report <state>` line asks for: what an agent writes to tell
+/// its terminal server how it stands (`working`, `idle`, …), naming `name` as the program.
+/// `None` for any other line, and for a state that is not one plain word.
+fn status_report(line: &str, name: &str) -> Option<String> {
+    let state = line.strip_prefix("report ")?.trim();
+    let plain = !state.is_empty() && state.chars().all(|c| c.is_ascii_lowercase());
+    plain.then(|| format!("\x1b]7501;state={state}:app={name}\x1b\\"))
 }
 
 /// The variable that picks how a pane launch draws.
@@ -1421,6 +1438,15 @@ mod tests {
     fn echo_prints_its_text_and_any_other_line_comes_back_as_typed() {
         assert_eq!(answer("echo e2e-0123456789-1"), "e2e-0123456789-1");
         assert_eq!(answer("echo hi there"), "hi there");
+        // A typed `report <state>` is an agent's status report; nothing else makes one.
+        assert_eq!(
+            status_report("report working", "claude").as_deref(),
+            Some("\x1b]7501;state=working:app=claude\x1b\\")
+        );
+        assert_eq!(status_report("report", "claude"), None);
+        assert_eq!(status_report("report two words", "claude"), None);
+        assert_eq!(status_report("report a:b=c", "claude"), None);
+        assert_eq!(status_report("echo report working", "claude"), None);
         assert_eq!(answer("hello"), "hello");
         assert_eq!(answer("echoes"), "echoes");
         assert_eq!(answer(""), "");

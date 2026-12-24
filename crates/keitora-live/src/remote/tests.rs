@@ -59,6 +59,7 @@ fn a_home_reads_its_file_and_keeps_a_host_it_cannot_reach() {
             last_status: Some("working".into()),
             last_seen: Some(1_800_000_000),
             ended: false,
+            host_changed: false,
         }],
     };
     store::save(&dir.path().join(store::STORE_FILE), &stored).unwrap();
@@ -78,4 +79,56 @@ fn a_home_reads_its_file_and_keeps_a_host_it_cannot_reach() {
     ));
     assert!(hosts.remove_host("host-a-id").is_err());
     assert_eq!(hosts.lanes().len(), 1);
+}
+
+// What a host that did not answer reads as. A refused connection has no server to wait for;
+// a silence is given the time a dropped connection takes to come back, and no longer.
+#[test]
+fn a_host_that_does_not_answer_reads_by_why_and_for_how_long() {
+    let grace = Duration::from_secs(70);
+    let silent = ControlError::TimedOut;
+    let closed = ControlError::Closed;
+    let refused = ControlError::Refused("nothing listens".into());
+    for early in [Duration::ZERO, Duration::from_secs(69)] {
+        assert_eq!(down_state(&silent, early, grace), HostState::Reconnecting);
+        assert_eq!(down_state(&closed, early, grace), HostState::Reconnecting);
+        assert_eq!(down_state(&refused, early, grace), HostState::Unreachable);
+    }
+    for late in [grace, Duration::from_secs(600)] {
+        assert_eq!(down_state(&silent, late, grace), HostState::Unreachable);
+        assert_eq!(down_state(&closed, late, grace), HostState::Unreachable);
+    }
+    // Another machine answering is said as that whenever it is seen.
+    let other = ControlError::WrongHost {
+        expected: "host-a-id".into(),
+        found: Some("host-b-id".into()),
+    };
+    assert_eq!(
+        down_state(&other, Duration::from_secs(600), grace),
+        HostState::IdentityChanged {
+            found: Some("host-b-id".into())
+        }
+    );
+}
+
+// The bounds an interface shows a host's state within: a silent host is asked for seconds,
+// and called unreachable only after the server's minute for a dropped client has passed.
+#[test]
+fn the_waits_of_a_host_are_seconds_and_past_the_servers_minute() {
+    let tuning = RemoteTuning::default();
+    assert_eq!(tuning.probe_wait, PROBE_WAIT);
+    assert_eq!(tuning.reconnect_grace, RECONNECT_GRACE);
+    assert!(PROBE_WAIT <= Duration::from_secs(5));
+    assert!(RECONNECT_GRACE > Duration::from_secs(60));
+    assert!(RECONNECT_GRACE <= Duration::from_secs(90));
+}
+
+// An ended lane says why in one line, and a lane that has not ended says nothing.
+#[test]
+fn an_ended_lane_says_why() {
+    assert_eq!(ended_why(false, false), None);
+    assert_eq!(ended_why(false, true), None);
+    assert_eq!(ended_why(true, false), Some(LANE_ENDED));
+    assert_eq!(ended_why(true, true), Some(LANE_ENDED_HOST_CHANGED));
+    assert!(LANE_ENDED_HOST_CHANGED.starts_with("The host's identity changed"));
 }

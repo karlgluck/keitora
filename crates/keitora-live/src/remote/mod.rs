@@ -150,17 +150,45 @@ pub struct LaneView {
     /// The host answered and no longer has the lane's terminal. Never set by a host that
     /// did not answer: the agent may well be running there.
     pub ended: bool,
+    /// Why, in one line, for a lane that ended.
+    pub ended_why: Option<&'static str>,
     /// What the lane cannot do ([`unavailable`]).
     pub unavailable: &'static [Feature],
 }
+
+/// What an ended lane says: its host answered and no longer has its terminal.
+pub const LANE_ENDED: &str = "The lane's terminal on the host has ended";
+
+/// What a lane says that ended because another machine was accepted at its host's address.
+pub const LANE_ENDED_HOST_CHANGED: &str = "The host's identity changed: the machine now at \
+     its address does not have this lane's terminal";
+
+/// Why an ended lane ended; `None` for one that has not.
+fn ended_why(ended: bool, host_changed: bool) -> Option<&'static str> {
+    match (ended, host_changed) {
+        (false, _) => None,
+        (true, true) => Some(LANE_ENDED_HOST_CHANGED),
+        (true, false) => Some(LANE_ENDED),
+    }
+}
+
+/// How long a host has to answer the small question each look asks it. Past this the host
+/// reads as reconnecting, though its connection may still be open.
+pub const PROBE_WAIT: Duration = Duration::from_secs(4);
+
+/// How long a host that stopped answering still counts as reconnecting. The server keeps a
+/// dropped client for about a minute; this is that and a margin, so a host is called
+/// unreachable only once nothing of the old connection can come back.
+pub const RECONNECT_GRACE: Duration = Duration::from_secs(70);
 
 /// The waits of the hosts; tests shorten them.
 #[derive(Clone, Copy, Debug)]
 pub struct RemoteTuning {
     /// How long one call to a server may take.
     pub call_wait: Duration,
-    /// How long after a host stopped answering it still counts as reconnecting. The server
-    /// keeps a dropped client for about a minute.
+    /// [`PROBE_WAIT`].
+    pub probe_wait: Duration,
+    /// [`RECONNECT_GRACE`].
     pub reconnect_grace: Duration,
 }
 
@@ -168,8 +196,24 @@ impl Default for RemoteTuning {
     fn default() -> RemoteTuning {
         RemoteTuning {
             call_wait: Duration::from_secs(20),
-            reconnect_grace: Duration::from_secs(60),
+            probe_wait: PROBE_WAIT,
+            reconnect_grace: RECONNECT_GRACE,
         }
+    }
+}
+
+/// What a host that did not answer reads as: `error` is why, `down_for` how long it has not
+/// answered. A machine that refuses the connection outright has no server to wait for, so it
+/// is unreachable at once; a silence may be a network that comes back, so it is
+/// reconnecting until `grace` has passed.
+fn down_state(error: &ControlError, down_for: Duration, grace: Duration) -> HostState {
+    match error {
+        ControlError::WrongHost { found, .. } => HostState::IdentityChanged {
+            found: found.clone(),
+        },
+        ControlError::Refused(_) => HostState::Unreachable,
+        _ if down_for < grace => HostState::Reconnecting,
+        _ => HostState::Unreachable,
     }
 }
 
@@ -344,7 +388,7 @@ impl RemoteHosts {
 
     /// Looks at one host: its connection's state, and, when it answers, its lanes.
     fn look(&self, remote: &Remote) {
-        let probed = remote.host.probe();
+        let probed = remote.host.answers_within(self.tuning.probe_wait);
         let state = {
             let mut seen = lock(&remote.seen);
             seen.state = match &probed {
@@ -352,15 +396,9 @@ impl RemoteHosts {
                     seen.down_since = None;
                     HostState::Connected
                 }
-                Err(ControlError::WrongHost { found, .. }) => HostState::IdentityChanged {
-                    found: found.clone(),
-                },
-                Err(_) => {
+                Err(e) => {
                     let since = *seen.down_since.get_or_insert_with(Instant::now);
-                    match since.elapsed() < self.tuning.reconnect_grace {
-                        true => HostState::Reconnecting,
-                        false => HostState::Unreachable,
-                    }
+                    down_state(e, since.elapsed(), self.tuning.reconnect_grace)
                 }
             };
             seen.state.clone()
@@ -602,7 +640,7 @@ impl RemoteHosts {
     /// Accepts that the host kept as `host_id` now names another id: the one its server gave
     /// when the change was found. Only the user's own act calls this; nothing accepts a
     /// change by itself. The host's lanes stay with it, and those the new server does not
-    /// have show as ended once it answers.
+    /// have show as ended once it answers, saying that the host's identity changed.
     pub fn accept_identity(&self, host_id: &str) -> Result<String, String> {
         let remote = self.remote(host_id).ok_or("no such host is used")?;
         let found = match lock(&remote.seen).state.clone() {
@@ -630,6 +668,8 @@ impl RemoteHosts {
         }
         for lane in (inner.stored.lanes.iter_mut()).filter(|l| l.host_id == host_id) {
             lane.host_id.clone_from(&found);
+            // A lane running until now ran on the machine that is no longer the host.
+            lane.host_changed = !lane.ended;
         }
         let made = used
             .ok_or_else(|| "no such host is used".to_owned())
@@ -674,6 +714,7 @@ impl RemoteHosts {
             last_seen: lane.last_seen,
             host_state: self.state_of(inner, &lane.host_id),
             ended: lane.ended,
+            ended_why: ended_why(lane.ended, lane.host_changed),
             unavailable: &Feature::ALL,
         }
     }
@@ -733,6 +774,7 @@ impl RemoteHosts {
             last_status: None,
             last_seen: Some(now_secs()),
             ended: false,
+            host_changed: false,
         };
         // Kept before the agent starts: a lane that runs is never one the home forgot.
         {

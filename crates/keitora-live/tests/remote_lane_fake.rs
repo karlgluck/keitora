@@ -11,7 +11,7 @@ mod rex_flow;
 
 use std::path::Path;
 use std::sync::Arc;
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use keitora_live::remote::{store, Feature, HostState, LaneView, RemoteHosts, RemoteTuning};
 use keitora_live::sessions::{HostError, PaneIo, PaneKey, SessionHost};
@@ -49,6 +49,7 @@ fn list(local: &FakeRex, label: &str, host: &FakeRex) {
 fn quick() -> RemoteTuning {
     RemoteTuning {
         call_wait: Duration::from_secs(20),
+        probe_wait: Duration::from_millis(1500),
         reconnect_grace: Duration::from_millis(1500),
     }
 }
@@ -225,7 +226,13 @@ fn a_host_that_stops_answering_keeps_its_lane_and_its_last_status() {
     }
     let (local, host, home) = (FakeRex::start(), machine(0), tempfile::tempdir().unwrap());
     list(&local, "host-a", &host);
-    let hosts = open(home.path(), &local);
+    // A long grace: only a refusal brings "unreachable" before it has passed.
+    let tuning = RemoteTuning {
+        reconnect_grace: Duration::from_secs(60),
+        ..quick()
+    };
+    let hosts =
+        Arc::new(RemoteHosts::open_with(home.path(), local.endpoint().clone(), tuning).unwrap());
     hosts.add_host("host-a").unwrap();
     let host_id = host.host_id();
     hosts
@@ -236,20 +243,19 @@ fn a_host_that_stops_answering_keeps_its_lane_and_its_last_status() {
     });
     let pane = seen.pane.clone().unwrap();
 
+    // Its server gone, the machine refuses the connection: nothing to wait for, so it is
+    // out of reach well inside the time a silent host is given.
     drop(host);
-    hosts.refresh();
-    let first = hosts.lanes().remove(0);
-    assert!(
-        matches!(
-            first.host_state,
-            HostState::Reconnecting | HostState::Unreachable
-        ),
-        "{:?}",
-        first.host_state
-    );
+    let gone = Instant::now();
     let lane = lane_when(&hosts, "the host out of reach", |l| {
         l.host_state == HostState::Unreachable
     });
+    // Windows takes a couple of seconds to refuse a loopback connection, once per address.
+    assert!(
+        gone.elapsed() < Duration::from_secs(15),
+        "{:?}",
+        gone.elapsed()
+    );
     assert!(!lane.ended);
     assert_eq!(lane.status.as_deref(), Some("working"));
     assert_eq!(lane.last_seen, seen.last_seen.max(lane.last_seen));
@@ -268,6 +274,63 @@ fn a_host_that_stops_answering_keeps_its_lane_and_its_last_status() {
     assert_eq!(hosts.lanes().len(), 1);
     let shown = hosts.hosts().unwrap();
     assert_eq!(shown[1].state, Some(HostState::Unreachable));
+}
+
+// A host whose network swallows everything reads as reconnecting within the wait of one
+// question, though its connection is still open, and as unreachable only once the time a
+// dropped connection takes to come back has passed. Its lane is kept throughout, and the
+// host is connected again when the network is.
+#[test]
+fn a_silent_host_reads_as_reconnecting_and_then_as_unreachable() {
+    if in_a_pane() {
+        return;
+    }
+    let (local, host, home) = (FakeRex::start(), machine(0), tempfile::tempdir().unwrap());
+    list(&local, "host-a", &host);
+    let tuning = RemoteTuning {
+        call_wait: Duration::from_secs(20),
+        probe_wait: Duration::from_millis(500),
+        reconnect_grace: Duration::from_secs(3),
+    };
+    let hosts =
+        Arc::new(RemoteHosts::open_with(home.path(), local.endpoint().clone(), tuning).unwrap());
+    hosts.add_host("host-a").unwrap();
+    hosts
+        .create_lane(&host.host_id(), FOLDER, CliKind::Claude)
+        .unwrap();
+    lane_when(&hosts, "the agent at work", |l| {
+        l.host_state == HostState::Connected && l.status.as_deref() == Some("working")
+    });
+
+    host.set_silent(true);
+    let silent = Instant::now();
+    hosts.refresh();
+    let lane = hosts.lanes().remove(0);
+    assert_eq!(lane.host_state, HostState::Reconnecting);
+    assert!(
+        silent.elapsed() < Duration::from_secs(2),
+        "{:?}",
+        silent.elapsed()
+    );
+    assert!(!lane.ended);
+    assert_eq!(lane.status.as_deref(), Some("working"));
+
+    let lane = lane_when(&hosts, "the host out of reach", |l| {
+        l.host_state == HostState::Unreachable
+    });
+    assert!(
+        silent.elapsed() >= tuning.reconnect_grace,
+        "{:?}",
+        silent.elapsed()
+    );
+    assert!(!lane.ended);
+
+    host.set_silent(false);
+    let lane = lane_when(&hosts, "the host back", |l| {
+        l.host_state == HostState::Connected
+    });
+    assert!(!lane.ended);
+    assert_eq!(host.labels().len(), 1);
 }
 
 // Another machine at the host's address is found on the next connection and asked nothing
@@ -327,6 +390,11 @@ fn another_machine_at_the_hosts_address_is_not_talked_to_until_accepted() {
     });
     assert_eq!(lane.host_id, new_id);
     assert!(lane.ended, "the new machine has no such terminal");
+    assert_eq!(
+        lane.ended_why,
+        Some(keitora_live::remote::LANE_ENDED_HOST_CHANGED)
+    );
+    assert!(second.labels().is_empty(), "nothing was started on it");
     let kept = store::load(&home.path().join(store::STORE_FILE)).unwrap();
     assert_eq!(kept.hosts[0].host_id, new_id);
     assert!(hosts.accept_identity(&new_id).is_err());

@@ -428,8 +428,7 @@ impl BindingFeed for RemoteFeed {
             return self.home.failure(key, worktree);
         }
         let lane = self.world.lane(key, worktree)?;
-        lane.ended
-            .then(|| "The lane's terminal on the host has ended".to_owned())
+        lane.ended_why.map(str::to_owned)
     }
 
     fn changes(&self) -> BoxStream<'static, (String, String)> {

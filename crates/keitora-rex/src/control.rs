@@ -109,6 +109,9 @@ pub enum ControlError {
     Incompatible(String),
     /// A transport error.
     Io(String),
+    /// Nothing listens at the server's address: the machine answered and refused the
+    /// connection. Unlike a connection that goes silent, waiting does not bring this back.
+    Refused(String),
     /// The server that answered is not the one expected: it names another `host_id` (`None`
     /// when it names none). Nothing else was asked of it.
     WrongHost {
@@ -124,7 +127,9 @@ impl fmt::Display for ControlError {
             ControlError::Closed => f.write_str("the control connection closed"),
             ControlError::TimedOut => f.write_str("the server did not answer in time"),
             ControlError::TooLarge => f.write_str("the request exceeds the message limit"),
-            ControlError::Incompatible(text) | ControlError::Io(text) => f.write_str(text),
+            ControlError::Incompatible(text)
+            | ControlError::Io(text)
+            | ControlError::Refused(text) => f.write_str(text),
             ControlError::WrongHost { .. } => {
                 f.write_str("another machine answers at this host's address")
             }
@@ -146,9 +151,10 @@ impl From<ControlError> for LinkError {
             ControlError::Closed => LinkError::Closed,
             ControlError::Incompatible(text) => LinkError::Incompatible(text),
             ControlError::WrongHost { .. } => LinkError::Refused(text),
-            ControlError::TimedOut | ControlError::TooLarge | ControlError::Io(_) => {
-                LinkError::Io(text)
-            }
+            ControlError::TimedOut
+            | ControlError::TooLarge
+            | ControlError::Io(_)
+            | ControlError::Refused(_) => LinkError::Io(text),
         }
     }
 }
@@ -288,6 +294,9 @@ pub(crate) fn upgrade_error(e: WsError) -> ControlError {
             ))
         }
         WsError::Protocol(e) => ControlError::Incompatible(format!("not a rex server: {e}")),
+        WsError::Io(e) if e.kind() == std::io::ErrorKind::ConnectionRefused => {
+            ControlError::Refused(format!("nothing listens at the rex server's address: {e}"))
+        }
         e => ControlError::Io(format!("connect to the rex server: {e}")),
     }
 }

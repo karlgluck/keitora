@@ -60,6 +60,10 @@ use crate::stats::ms;
 /// How long a host may take to be seen connected, gone or changed: the poll of the used
 /// hosts, a connection's silence limit and the grace before "unreachable".
 const HOST_TIMEOUT: Duration = Duration::from_secs(90);
+/// How long a host whose server was ended may take to read as unreachable. Its machine
+/// refuses the connection, so nothing waits out the grace a silent host is given: this is
+/// the poll of the used hosts and the time the system takes to refuse.
+const REFUSED_TIMEOUT: Duration = Duration::from_secs(20);
 /// The folder the lane is opened in, in the host's own form. It is only ever sent to the
 /// host.
 const FOLDER: &str = "/home/me/proj";
@@ -474,20 +478,43 @@ impl Driver<'_> {
 
     /// Wait until the rail shows the lane's agent present and idle.
     async fn idle(&mut self, lane: &str) -> Result<(), String> {
+        self.reads(lane, AgentPresence::Present, SessionState::Idle)
+            .await
+            .map(|_| ())
+    }
+
+    /// Wait until the rail shows the lane with its agent as `agent` and in `state`; gives
+    /// how long that took.
+    async fn reads(
+        &mut self,
+        lane: &str,
+        agent: AgentPresence,
+        state: SessionState,
+    ) -> Result<Duration, String> {
+        let at = Instant::now();
         let (shell, group) = (self.shell.clone(), self.group.clone());
         let seen = poll_for(self.cx, STEP_TIMEOUT, |cx| {
-            rail_row(&shell, cx, &group, lane).is_some_and(|r| {
-                r.agent == Some(AgentPresence::Present) && r.state == SessionState::Idle
-            })
+            rail_row(&shell, cx, &group, lane)
+                .is_some_and(|r| r.agent == Some(agent) && r.state == state)
         })
         .await;
         if seen {
-            Ok(())
+            Ok(at.elapsed())
         } else {
             Err(format!(
-                "the rail never showed {group}/{lane} idle; it shows {:?}",
+                "the rail never showed {group}/{lane} as {agent:?} and {state:?}; it shows {:?}",
                 rail_row(&shell, self.cx, &group, lane).map(|r| (r.agent, r.state))
             ))
+        }
+    }
+
+    /// Have the lane's agent report `state` to its terminal server, the way an agent does: a
+    /// status report in its output. The stand-in agent writes one when asked to.
+    fn report(&mut self, pane: &Entity<TerminalPane>, state: &str) -> Result<(), String> {
+        let line = format!("report {state}\r");
+        match pane.update(self.cx, |p, cx| p.send_text(&line, cx)) {
+            true => Ok(()),
+            false => Err("the pane took no input".into()),
         }
     }
 
@@ -652,6 +679,24 @@ async fn open_phase(d: &mut Driver<'_>, steps: &mut Steps) -> Option<String> {
                 .map(|t| Some(format!("{} ms", ms(t))))
         );
         step!(steps, "rail_shows_idle", d.idle(&name).await.map(|()| None));
+        step!(steps, "rail_shows_working", {
+            match d.report(&pane, "working") {
+                Ok(()) => d
+                    .reads(&name, AgentPresence::Present, SessionState::Busy)
+                    .await
+                    .map(|t| Some(format!("{} ms", ms(t)))),
+                Err(e) => Err(e),
+            }
+        });
+        step!(steps, "rail_shows_idle_again", {
+            match d.report(&pane, "idle") {
+                Ok(()) => d
+                    .reads(&name, AgentPresence::Present, SessionState::Idle)
+                    .await
+                    .map(|t| Some(format!("{} ms", ms(t)))),
+                Err(e) => Err(e),
+            }
+        });
         step!(steps, "diff_refused", {
             let (shell, group, lane) = (d.shell.clone(), d.group.clone(), name.clone());
             let asked = d.window.update(d.cx, |_, window, cx| {
@@ -781,7 +826,7 @@ async fn return_phase(d: &mut Driver<'_>, steps: &mut Steps) -> Option<String> {
     step!(
         steps,
         "host_unreachable",
-        d.row_is("unreachable", HOST_TIMEOUT, |h| h.link
+        d.row_is("unreachable", REFUSED_TIMEOUT, |h| h.link
             == Some(HostLink::Unreachable))
             .await
             .map(|h| Some(format!("{} lanes kept", h.lanes)))
@@ -845,6 +890,15 @@ async fn return_phase(d: &mut Driver<'_>, steps: &mut Steps) -> Option<String> {
             == Some(HostLink::Connected))
             .await
             .map(|h| Some(format!("{} lanes", h.lanes)))
+    );
+    // The lane ran on the machine that is no longer the host: it reads as ended, not as
+    // running on a machine that never had it.
+    step!(
+        steps,
+        "earlier_lane_reads_ended",
+        d.reads(&lane, AgentPresence::Absent, SessionState::Offline)
+            .await
+            .map(|t| Some(format!("{} ms", ms(t))))
     );
     d.close_settings();
     // Whatever happened, the server this run started ends with it.
