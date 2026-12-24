@@ -231,7 +231,7 @@ mod tests {
         probe_existing(&db).unwrap();
         {
             let c = Connection::open(&db).unwrap();
-            c.execute_batch("DROP TABLE drive_turns").unwrap();
+            c.execute_batch("DROP TABLE session_flags").unwrap();
         }
         let before = std::fs::read(&db).unwrap();
         let e = probe_existing(&db).unwrap_err();
@@ -247,7 +247,7 @@ mod tests {
         current_db(&db);
         {
             let c = Connection::open(&db).unwrap();
-            c.execute_batch("DROP TABLE drive_turns").unwrap();
+            c.execute_batch("DROP TABLE session_flags").unwrap();
         }
         let before = std::fs::read(&db).unwrap();
         assert!(matches!(
@@ -256,7 +256,7 @@ mod tests {
         ));
         let c = Connection::open(&db).unwrap();
         assert!(
-            !crate::sqlite_backend::table_exists(&c, "drive_turns").unwrap(),
+            !crate::sqlite_backend::table_exists(&c, "session_flags").unwrap(),
             "no migration ran"
         );
         drop(c);
@@ -312,6 +312,137 @@ mod tests {
         let ro = SqliteBackend::open_read_only(&db).unwrap();
         let got = futures::executor::block_on(ro.get(t.id)).unwrap().unwrap();
         assert_eq!(got.task.title, "a task");
+    }
+
+    /// The tables of a feature that is gone, as an earlier build made them, each with a
+    /// row; two with an index.
+    const RETIRED_SCHEMA: &str = "
+        CREATE TABLE drives (driven TEXT PRIMARY KEY, driver TEXT NOT NULL);
+        CREATE INDEX idx_drives_driver ON drives(driver);
+        INSERT INTO drives VALUES ('alpha', 'main');
+        CREATE TABLE drive_prompts (id INTEGER PRIMARY KEY, driven TEXT NOT NULL, status TEXT);
+        CREATE INDEX idx_drive_prompts_driven_status ON drive_prompts(driven, status);
+        INSERT INTO drive_prompts (driven, status) VALUES ('alpha', 'pending');
+        CREATE TABLE drive_requests (id INTEGER PRIMARY KEY, kind TEXT NOT NULL, status TEXT);
+        CREATE INDEX idx_drive_requests_status ON drive_requests(status);
+        INSERT INTO drive_requests (kind, status) VALUES ('send', 'pending');
+        CREATE TABLE drive_turns (id INTEGER PRIMARY KEY, driven TEXT NOT NULL);
+        INSERT INTO drive_turns (driven) VALUES ('alpha');
+        CREATE TABLE session_replies (worktree TEXT PRIMARY KEY, last_message TEXT);
+        INSERT INTO session_replies VALUES ('alpha', 'done');";
+
+    /// A current DB at `path` that also carries the retired tables, with one task and one
+    /// session row. Returns the task's id.
+    fn db_with_retired_tables(path: &Path) -> i64 {
+        let store = SqliteBackend::open(path.to_str().unwrap()).unwrap();
+        let t = futures::executor::block_on(store.create("app", "a task", "", "normal", &[], None))
+            .unwrap();
+        drop(store);
+        let local = LocalStore::open(path.to_str().unwrap()).unwrap();
+        local.session_upsert("alpha", "busy", None, None).unwrap();
+        drop(local);
+        let c = Connection::open(path).unwrap();
+        c.execute_batch(RETIRED_SCHEMA).unwrap();
+        t.id
+    }
+
+    fn retired_left(path: &Path) -> Vec<String> {
+        let c = Connection::open(path).unwrap();
+        let mut left: Vec<String> = c
+            .prepare(
+                "SELECT name FROM sqlite_master WHERE name NOT LIKE 'sqlite_%' \
+                 AND (name LIKE '%drive%' OR name = 'session_replies')",
+            )
+            .unwrap()
+            .query_map([], |r| r.get(0))
+            .unwrap()
+            .collect::<rusqlite::Result<_>>()
+            .unwrap();
+        left.sort();
+        left
+    }
+
+    #[test]
+    fn a_db_with_the_retired_tables_is_refused_until_a_read_write_open_drops_them() {
+        let dir = tmp();
+        let db = dir.path().join("tasks.db");
+        db_with_retired_tables(&db);
+        let before = std::fs::read(&db).unwrap();
+        assert!(matches!(
+            probe_existing(&db),
+            Err(ExistingDbError::Schema { .. })
+        ));
+        assert_eq!(
+            std::fs::read(&db).unwrap(),
+            before,
+            "the refusal drops nothing"
+        );
+        assert_eq!(retired_left(&db).len(), 8, "five tables and three indexes");
+    }
+
+    #[test]
+    fn a_read_write_open_drops_the_retired_tables_and_keeps_the_rest() {
+        let dir = tmp();
+        let db = dir.path().join("tasks.db");
+        let task = db_with_retired_tables(&db);
+        let local = LocalStore::open(db.to_str().unwrap()).unwrap();
+        assert_eq!(retired_left(&db), Vec::<String>::new());
+        let sessions = local.sessions_list().unwrap();
+        assert_eq!(sessions.len(), 1);
+        assert_eq!(
+            (sessions[0].worktree.as_str(), sessions[0].state.as_str()),
+            ("alpha", "busy")
+        );
+        drop(local);
+        probe_existing(&db).unwrap();
+        let store = SqliteBackend::open_existing(&db).unwrap();
+        let got = futures::executor::block_on(store.get(task))
+            .unwrap()
+            .unwrap();
+        assert_eq!(got.task.title, "a task");
+    }
+
+    /// The task store's own read-write open drops them too, not only the local store's.
+    #[test]
+    fn the_task_store_open_drops_the_retired_tables_too() {
+        let dir = tmp();
+        let db = dir.path().join("tasks.db");
+        db_with_retired_tables(&db);
+        current_db(&db);
+        assert_eq!(retired_left(&db), Vec::<String>::new());
+        probe_existing(&db).unwrap();
+    }
+
+    /// With nothing to drop, the schema step writes nothing another connection can see.
+    #[test]
+    fn a_second_read_write_open_changes_nothing() {
+        let dir = tmp();
+        let db = dir.path().join("tasks.db");
+        db_with_retired_tables(&db);
+        current_db(&db);
+        let watcher = Connection::open(&db).unwrap();
+        let version = |c: &Connection| -> i64 {
+            c.query_row("PRAGMA data_version", [], |r| r.get(0))
+                .unwrap()
+        };
+        let before = version(&watcher);
+        let schema = task_schema_version(&watcher).unwrap();
+        current_db(&db);
+        drop(LocalStore::open(db.to_str().unwrap()).unwrap());
+        assert_eq!(version(&watcher), before, "no commit was made");
+        assert_eq!(task_schema_version(&watcher).unwrap(), schema);
+    }
+
+    /// A read-only handle runs no schema step, so it drops nothing.
+    #[test]
+    fn a_read_only_open_leaves_the_retired_tables() {
+        let dir = tmp();
+        let db = dir.path().join("tasks.db");
+        db_with_retired_tables(&db);
+        let ro = LocalStore::open_read_only(db.to_str().unwrap()).unwrap();
+        assert_eq!(ro.sessions_list().unwrap().len(), 1);
+        drop(ro);
+        assert_eq!(retired_left(&db).len(), 8);
     }
 
     #[test]

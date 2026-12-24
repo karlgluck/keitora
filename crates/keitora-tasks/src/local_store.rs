@@ -25,15 +25,8 @@ use crate::{Error, Result};
 /// [`SqliteBackend`](crate::SqliteBackend) (WAL-safe concurrent opens).
 pub struct LocalStore {
     pub(crate) conn: rusqlite::Connection,
-    /// Set once the drive tables are seen; they are never dropped, so a positive
-    /// answer is cached and the `sqlite_master` probe runs at most once.
-    pub(crate) drive_tables_seen: std::cell::Cell<bool>,
     /// Set once `worktree_sessions.session_id` is seen (columns are never dropped).
     session_id_seen: std::cell::Cell<bool>,
-    /// Set once `drives.delivery_id` is seen.
-    pub(crate) delivery_columns_seen: std::cell::Cell<bool>,
-    /// Set once the `drive_turns` table is seen.
-    pub(crate) drive_turns_seen: std::cell::Cell<bool>,
 }
 
 /// One `resume_sessions` row: the agent conversation a (project, worktree)
@@ -88,18 +81,6 @@ pub(crate) fn open_ro_conn(path: &std::path::Path) -> rusqlite::Result<rusqlite:
     open_ro(path.as_os_str(), rusqlite::OpenFlags::empty())
 }
 
-/// [`open_ro_conn`] with SQLite's `immutable=1`: no locks are taken and no `-wal` or
-/// `-shm` file is ever created beside the file. Only for a file no one is writing
-/// through a write-ahead log (another process's file read while it is idle).
-pub(crate) fn open_ro_conn_immutable(
-    path: &std::path::Path,
-) -> rusqlite::Result<rusqlite::Connection> {
-    open_ro(
-        std::ffi::OsStr::new(&sqlite_file_uri(path, "immutable=1")),
-        rusqlite::OpenFlags::SQLITE_OPEN_URI,
-    )
-}
-
 fn open_ro(
     target: &std::ffi::OsStr,
     extra: rusqlite::OpenFlags,
@@ -115,44 +96,6 @@ fn open_ro(
     Ok(conn)
 }
 
-/// `path` as an SQLite `file:` URI with `query`. The authority is always empty: a UNC
-/// path (`\\server\share\..`, or verbatim `\\?\UNC\server\share\..`) keeps its two
-/// leading slashes in the URI path (`file:////server/share/..`), and a verbatim drive
-/// path (`\\?\C:\..`) loses its prefix. `%`, `?`, `#` and spaces are escaped.
-fn sqlite_file_uri(path: &std::path::Path, query: &str) -> String {
-    let raw = path.to_string_lossy();
-    let raw = if let Some(rest) = raw
-        .strip_prefix(r"\\?\UNC\")
-        .or_else(|| raw.strip_prefix(r"\\.\UNC\"))
-    {
-        format!(r"\\{rest}")
-    } else if let Some(rest) = raw
-        .strip_prefix(r"\\?\")
-        .or_else(|| raw.strip_prefix(r"\\.\"))
-    {
-        rest.to_string()
-    } else {
-        raw.into_owned()
-    };
-    let mut p = raw.replace('\\', "/");
-    if p.starts_with("//") {
-        // `file://` followed by a host is an authority; SQLite takes only an empty one.
-        p.insert_str(0, "//");
-    } else if !p.starts_with('/') {
-        p.insert(0, '/');
-    }
-    let mut out = String::from("file:");
-    for c in p.chars() {
-        match c {
-            '%' | '?' | '#' | ' ' => out.push_str(&format!("%{:02X}", c as u32)),
-            _ => out.push(c),
-        }
-    }
-    out.push('?');
-    out.push_str(query);
-    out
-}
-
 impl LocalStore {
     /// Open (creating if needed) the DB at `db_path`. Runs the same WAL PRAGMAs
     /// and full schema init as [`SqliteBackend::open`](crate::SqliteBackend::open),
@@ -164,10 +107,7 @@ impl LocalStore {
         init_schema(&conn)?;
         Ok(LocalStore {
             conn,
-            drive_tables_seen: std::cell::Cell::new(false),
             session_id_seen: std::cell::Cell::new(false),
-            delivery_columns_seen: std::cell::Cell::new(false),
-            drive_turns_seen: std::cell::Cell::new(false),
         })
     }
 
@@ -185,10 +125,7 @@ impl LocalStore {
         let conn = open_ro_conn(&path)?;
         Ok(LocalStore {
             conn,
-            drive_tables_seen: std::cell::Cell::new(false),
             session_id_seen: std::cell::Cell::new(false),
-            delivery_columns_seen: std::cell::Cell::new(false),
-            drive_turns_seen: std::cell::Cell::new(false),
         })
     }
 
@@ -202,10 +139,7 @@ impl LocalStore {
         })?;
         Ok(LocalStore {
             conn,
-            drive_tables_seen: std::cell::Cell::new(false),
             session_id_seen: std::cell::Cell::new(false),
-            delivery_columns_seen: std::cell::Cell::new(false),
-            drive_turns_seen: std::cell::Cell::new(false),
         })
     }
 
@@ -255,11 +189,6 @@ impl LocalStore {
                session_id = excluded.session_id",
             params![worktree, state, current_task_id, pid, session_id],
         )?;
-        // A brokered prompt is answered while the session is `waiting` (the gate
-        // writes that itself); any other state means the prompt is no longer live.
-        if state != "waiting" {
-            self.drive_prompts_withdraw(worktree)?;
-        }
         Ok(())
     }
 
@@ -288,7 +217,6 @@ impl LocalStore {
                last_heartbeat = datetime('now'), session_id = NULL",
             params![worktree],
         )?;
-        self.drive_prompts_withdraw(worktree)?;
         Ok(())
     }
 
@@ -328,23 +256,22 @@ impl LocalStore {
         Ok(rows)
     }
 
-    /// Every worktree session, by name, with its drive fields. On a DB without the
-    /// drive tables (an old schema behind a read-only handle) those fields default.
+    /// Every worktree session, by name.
     pub fn sessions_list(&self) -> Result<Vec<WorktreeSession>> {
         // current_task_id is a hook-written cache; validated here against the
         // authoritative tasks table — the pointer is nulled unless it names a
         // task that is still status='active' AND assigned_to = this worktree.
-        let drive_cols = if self.drive_tables_exist()? {
-            format!(
-                "d.driver,                  EXISTS(SELECT 1 FROM drive_prompts p                         WHERE p.driven = s.worktree AND p.status = 'pending' AND NOT ({stale})),                  CASE WHEN s.state = 'waiting' THEN                    (SELECT CASE WHEN p.status = 'escalated' THEN p.reason END                       FROM drive_prompts p WHERE p.driven = s.worktree                      ORDER BY p.id DESC LIMIT 1)                  END                  FROM worktree_sessions s                  LEFT JOIN drives d ON d.driven = s.worktree",
-                stale = crate::drive_store::stale_sql("p")
-            )
-        } else {
-            "NULL, 0, NULL FROM worktree_sessions s".to_string()
-        };
-        let mut stmt = self.conn.prepare(&format!(
-            "SELECT s.worktree, s.state,                     CASE WHEN t.id IS NOT NULL THEN s.current_task_id END AS current_task_id,                     s.pid, s.last_heartbeat, {drive_cols}              LEFT JOIN tasks t                ON t.id = s.current_task_id               AND t.assigned_to = s.worktree               AND t.status = 'active'              ORDER BY s.worktree"
-        ))?;
+        let mut stmt = self.conn.prepare(
+            "SELECT s.worktree, s.state, \
+                    CASE WHEN t.id IS NOT NULL THEN s.current_task_id END AS current_task_id, \
+                    s.pid, s.last_heartbeat \
+             FROM worktree_sessions s \
+             LEFT JOIN tasks t \
+               ON t.id = s.current_task_id \
+              AND t.assigned_to = s.worktree \
+              AND t.status = 'active' \
+             ORDER BY s.worktree",
+        )?;
         let rows = stmt
             .query_map([], |r| {
                 Ok(WorktreeSession {
@@ -356,9 +283,6 @@ impl LocalStore {
                     current_task_id: r.get(2)?,
                     pid: r.get(3)?,
                     last_heartbeat: r.get(4)?,
-                    driven_by: r.get(5)?,
-                    brokered: r.get(6)?,
-                    escalated_reason: r.get(7)?,
                     agent: None,
                     herdr_status: None,
                     stale: false,
@@ -390,21 +314,18 @@ impl LocalStore {
     /// `Stop`) don't trip `sessions://changed` — only real state transitions **or a
     /// change in the reconciled active-task pointer** (task leaving `active`, or being
     /// reassigned) do. `rid` is the reconciled task id (empty string when none).
-    ///
-    /// With the drive tables present each row also carries the driver, whether a
-    /// pending prompt exists and the newest prompt id
-    /// (`"{worktree}={state}:{rid}:{driver}:{0|1}:{max_prompt_id}"`), so binding, a new
-    /// prompt and a prompt leaving `pending` all change the marker.
     pub fn session_revision(&self) -> Result<String> {
-        let drive_suffix = if self.drive_tables_exist()? {
-            " || ':' || COALESCE((SELECT d.driver FROM drives d WHERE d.driven = worktree), '')              || ':' || (EXISTS (SELECT 1 FROM drive_prompts p                                 WHERE p.driven = worktree AND p.status = 'pending'))              || ':' || COALESCE((SELECT MAX(p.id) FROM drive_prompts p WHERE p.driven = worktree), 0)"
-        } else {
-            ""
-        };
         let rev: Option<String> = self.conn.query_row(
-            &format!(
-                "SELECT group_concat(worktree || '=' || state || ':' || COALESCE(rid, ''){drive_suffix}, ';')                  FROM (                    SELECT s.worktree, s.state,                           (SELECT t.id FROM tasks t                             WHERE t.id = s.current_task_id                               AND t.assigned_to = s.worktree                               AND t.status = 'active') AS rid                    FROM worktree_sessions s                    ORDER BY s.worktree                  )"
-            ),
+            "SELECT group_concat(worktree || '=' || state || ':' || COALESCE(rid, ''), ';') \
+             FROM ( \
+               SELECT s.worktree, s.state, \
+                      (SELECT t.id FROM tasks t \
+                        WHERE t.id = s.current_task_id \
+                          AND t.assigned_to = s.worktree \
+                          AND t.status = 'active') AS rid \
+               FROM worktree_sessions s \
+               ORDER BY s.worktree \
+             )",
             [],
             |r| r.get(0),
         )?;
@@ -853,7 +774,7 @@ fn row_to_resume_row(r: &rusqlite::Row) -> rusqlite::Result<ResumeRow> {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use std::path::{Path, PathBuf};
+    use std::path::PathBuf;
     use std::sync::atomic::{AtomicU32, Ordering};
 
     #[test]
@@ -867,61 +788,6 @@ mod tests {
         let copy = LocalStore::open(&to.to_string_lossy()).unwrap();
         assert_eq!(copy.resume_list().unwrap(), db.resume_list().unwrap());
         assert!(db.copy_into(&to).is_err());
-    }
-
-    #[test]
-    fn file_uri_escapes_and_roots_the_path() {
-        assert_eq!(
-            sqlite_file_uri(Path::new(r"C:\Users\x\a b#?%.db"), "immutable=1"),
-            "file:/C:/Users/x/a%20b%23%3F%25.db?immutable=1"
-        );
-        assert_eq!(
-            sqlite_file_uri(Path::new("/Users/me/c.db"), "mode=ro"),
-            "file:/Users/me/c.db?mode=ro"
-        );
-    }
-
-    #[test]
-    fn file_uri_keeps_unc_and_verbatim_paths_out_of_the_authority() {
-        for unc in [
-            r"\\srv\share\x.db",
-            r"\\?\UNC\srv\share\x.db",
-            "//srv/share/x.db",
-        ] {
-            assert_eq!(
-                sqlite_file_uri(Path::new(unc), "mode=ro"),
-                "file:////srv/share/x.db?mode=ro",
-                "{unc}"
-            );
-        }
-        assert_eq!(
-            sqlite_file_uri(Path::new(r"\\srv\my share\a#1.db"), "mode=ro"),
-            "file:////srv/my%20share/a%231.db?mode=ro"
-        );
-        assert_eq!(
-            sqlite_file_uri(Path::new(r"\\?\C:\Users\x\a.db"), "immutable=1"),
-            "file:/C:/Users/x/a.db?immutable=1"
-        );
-    }
-
-    /// SQLite itself accepts the URI of a verbatim path (what `canonicalize` gives on
-    /// Windows) and of a path needing escapes.
-    #[test]
-    fn file_uri_opens_the_file() {
-        let dir = tempfile::tempdir().unwrap();
-        // `?` is no legal file name character on Windows.
-        let path = dir.path().join("a b#%.db");
-        std::fs::File::create(&path).unwrap();
-        let path = std::fs::canonicalize(&path).unwrap();
-        rusqlite::Connection::open(&path)
-            .unwrap()
-            .execute_batch("CREATE TABLE t (x)")
-            .unwrap();
-        let conn = open_ro_conn_immutable(&path).unwrap();
-        let n: i64 = conn
-            .query_row("SELECT count(*) FROM t", [], |r| r.get(0))
-            .unwrap();
-        assert_eq!(n, 0);
     }
 
     static COUNTER: AtomicU32 = AtomicU32::new(0);

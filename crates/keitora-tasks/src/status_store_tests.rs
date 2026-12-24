@@ -47,8 +47,6 @@ fn view(project: &str, worktree: &str, state: &str, agent: &str) -> StatusSessio
         agent_session: None,
         state_change_seq: Some(3),
         completion_seq: None,
-        brokered: false,
-        escalated_reason: None,
         last_change_at: T0,
     }
 }
@@ -291,6 +289,61 @@ fn version_mismatch_is_recreated_without_a_fresh_owner() {
     let r = reader(&path);
     assert!(r.sessions("proj").unwrap().is_empty());
     assert_eq!(r.writer().unwrap().unwrap().instance_id, "b");
+}
+
+/// A file an earlier build wrote, with a row whose broker columns are set, is the same
+/// schema version: it is read as it is and never recreated, and a new write leaves those
+/// columns at their defaults.
+#[test]
+fn a_file_with_broker_columns_set_is_read_and_kept() {
+    let (_d, path) = db();
+    {
+        let mut a = owned(&path, "a", T0);
+        a.publish_sessions(&[view("proj", "alpha", "waiting", "present")], T0)
+            .unwrap();
+    }
+    {
+        let c = Connection::open(&path).unwrap();
+        let n = c
+            .execute(
+                "UPDATE sessions SET brokered = 1, escalated_reason = 'needs a human'",
+                [],
+            )
+            .unwrap();
+        assert_eq!(n, 1);
+    }
+    let r = reader(&path);
+    assert_eq!(
+        r.sessions("proj").unwrap(),
+        [view("proj", "alpha", "waiting", "present")]
+    );
+    drop(r);
+    // After the old owner's lease lapses a new writer takes the same file over.
+    match StatusWriter::open_or_recreate(&path, T0 + 16_000).unwrap() {
+        WriterOpen::Ready(mut w) => {
+            assert_eq!(
+                w.try_acquire(&me("b"), T0 + 16_000).unwrap(),
+                LeaseOutcome::Owned
+            );
+            assert_eq!(
+                reader(&path).sessions("proj").unwrap().len(),
+                1,
+                "the file was not recreated"
+            );
+            w.publish_sessions(&[view("proj", "bravo", "idle", "present")], T0 + 16_000)
+                .unwrap();
+        }
+        WriterOpen::Held { .. } => panic!("the lease had lapsed"),
+    }
+    let c = Connection::open(&path).unwrap();
+    let (brokered, reason): (i64, Option<String>) = c
+        .query_row(
+            "SELECT brokered, escalated_reason FROM sessions WHERE worktree = 'bravo'",
+            [],
+            |r| Ok((r.get(0)?, r.get(1)?)),
+        )
+        .unwrap();
+    assert_eq!((brokered, reason), (0, None));
 }
 
 #[test]
@@ -765,9 +818,6 @@ fn row(worktree: &str, state: &str) -> WorktreeSession {
         current_task_id: Some(5),
         pid: Some(1234),
         last_heartbeat: "2026-11-26 00:00:00".to_string(),
-        driven_by: None,
-        brokered: true,
-        escalated_reason: Some("needs a human".to_string()),
         agent: None,
         herdr_status: None,
         stale: false,
@@ -784,41 +834,30 @@ fn find<'a>(out: &'a [WorktreeSession], wt: &str) -> &'a WorktreeSession {
 
 #[test]
 fn overlay_sessions_table() {
-    let none = HashMap::new();
-
     // A fresh view beats a stale `offline` row (A1).
     let v = views(&[view("proj", "alpha", "idle", "present")]);
-    let out = overlay_sessions(vec![row("alpha", "offline")], Some(&v), &[], &none);
+    let out = overlay_sessions(vec![row("alpha", "offline")], Some(&v), &[]);
     let a = find(&out, "alpha");
     assert_eq!(a.state, "idle");
     assert_eq!(a.agent.as_deref(), Some("present"));
     assert_eq!(a.herdr_status.as_deref(), Some("idle"));
     assert!(!a.stale);
     assert_eq!(a.current_task_id, Some(5), "a live view keeps the task");
-    assert!(!a.brokered, "non-waiting clears brokered");
-    assert_eq!(a.escalated_reason, None);
-
-    // A waiting view keeps the broker fields.
-    let v = views(&[view("proj", "alpha", "waiting", "present")]);
-    let out = overlay_sessions(vec![row("alpha", "idle")], Some(&v), &[], &none);
-    assert!(find(&out, "alpha").brokered);
-    assert!(find(&out, "alpha").escalated_reason.is_some());
 
     // A bare shell (agent absent) with an `idle` row stays offline, task/pid cleared.
     let v = views(&[view("proj", "alpha", "offline", "absent")]);
-    let out = overlay_sessions(vec![row("alpha", "idle")], Some(&v), &[], &none);
+    let out = overlay_sessions(vec![row("alpha", "idle")], Some(&v), &[]);
     let a = find(&out, "alpha");
     assert_eq!(a.state, "offline");
     assert_eq!(a.agent.as_deref(), Some("absent"));
     assert_eq!((a.current_task_id, a.pid), (None, None));
-    assert!(!a.brokered);
 
     // A stale view (a worktree the writer has no lane in, or an old snapshot) keeps the
     // hook row's state, task and pid, only marked stale.
     let mut stale = view("proj", "alpha", "offline", "absent");
     stale.stale = true;
     let v = views(&[stale]);
-    let out = overlay_sessions(vec![row("alpha", "busy")], Some(&v), &[], &none);
+    let out = overlay_sessions(vec![row("alpha", "busy")], Some(&v), &[]);
     let a = find(&out, "alpha");
     assert_eq!(a.state, "busy", "the hook row's state");
     assert_eq!(
@@ -830,7 +869,7 @@ fn overlay_sessions_table() {
     let mut stale = view("proj", "delta", "offline", "absent");
     stale.stale = true;
     let v = views(&[stale]);
-    let out = overlay_sessions(vec![], Some(&v), &[], &none);
+    let out = overlay_sessions(vec![], Some(&v), &[]);
     let d = find(&out, "delta");
     assert_eq!(
         (d.state.as_str(), d.agent.as_deref()),
@@ -840,29 +879,26 @@ fn overlay_sessions_table() {
 
     // Row without a view, engine ready: offline, absent, offline rule applied.
     let v = views(&[]);
-    let out = overlay_sessions(vec![row("bravo", "busy")], Some(&v), &[], &none);
+    let out = overlay_sessions(vec![row("bravo", "busy")], Some(&v), &[]);
     let b = find(&out, "bravo");
     assert_eq!(b.state, "offline");
     assert_eq!(b.agent.as_deref(), Some("absent"));
     assert_eq!((b.current_task_id, b.pid), (None, None));
-    assert_eq!(b.escalated_reason, None);
 
-    // View without a row: synthesized with driven_by.
-    let drivers = HashMap::from([("charlie".to_string(), "alpha".to_string())]);
+    // View without a row: synthesized.
     let v = views(&[view("proj", "charlie", "busy", "present")]);
-    let out = overlay_sessions(vec![], Some(&v), &[], &drivers);
+    let out = overlay_sessions(vec![], Some(&v), &[]);
     let c = find(&out, "charlie");
     assert_eq!(c.state, "busy");
     assert_eq!(c.project, "");
     assert_eq!(c.last_heartbeat, "");
-    assert_eq!(c.driven_by.as_deref(), Some("alpha"));
     assert_eq!(c.agent.as_deref(), Some("present"));
     assert_eq!((c.current_task_id, c.pid), (None, None));
 
     // A stale view carries its stale flag.
     let mut sv = view("proj", "alpha", "busy", "present");
     sv.stale = true;
-    let out = overlay_sessions(vec![row("alpha", "idle")], Some(&views(&[sv])), &[], &none);
+    let out = overlay_sessions(vec![row("alpha", "idle")], Some(&views(&[sv])), &[]);
     assert!(find(&out, "alpha").stale);
 
     // Not ready (`None`): rows as-is, scoped, marked stale.
@@ -875,7 +911,6 @@ fn overlay_sessions_table() {
         ],
         None,
         &configured,
-        &none,
     );
     assert_eq!(
         out.iter().map(|s| s.worktree.as_str()).collect::<Vec<_>>(),
@@ -884,7 +919,6 @@ fn overlay_sessions_table() {
     assert!(out.iter().all(|s| s.stale));
     assert_eq!(find(&out, "alpha").state, "offline");
     assert_eq!(find(&out, "bravo").current_task_id, Some(5));
-    assert!(find(&out, "bravo").brokered, "not ready leaves rows as-is");
 
     // Unconfigured names (rows and views) are dropped; output sorted.
     let v = views(&[
@@ -895,7 +929,6 @@ fn overlay_sessions_table() {
         vec![row("wt", "idle"), row("alpha", "idle")],
         Some(&v),
         &configured,
-        &none,
     );
     assert_eq!(
         out.iter().map(|s| s.worktree.as_str()).collect::<Vec<_>>(),
@@ -907,12 +940,11 @@ fn overlay_sessions_table() {
 
 #[test]
 fn overlay_sessions_marks_a_starting_agent() {
-    let none = HashMap::new();
     let v = views(&[
         view("proj", "alpha", "busy", "starting"),
         view("proj", "bravo", "busy", "present"),
     ]);
-    let out = overlay_sessions(vec![row("alpha", "offline")], Some(&v), &[], &none);
+    let out = overlay_sessions(vec![row("alpha", "offline")], Some(&v), &[]);
     assert!(
         find(&out, "alpha").is_starting(),
         "a row overlaid by a starting view"
@@ -923,7 +955,7 @@ fn overlay_sessions_marks_a_starting_agent() {
     );
 
     let v = views(&[view("proj", "charlie", "busy", "starting")]);
-    let out = overlay_sessions(vec![], Some(&v), &[], &none);
+    let out = overlay_sessions(vec![], Some(&v), &[]);
     assert!(
         find(&out, "charlie").is_starting(),
         "a synthesized row keeps it too"
@@ -931,7 +963,7 @@ fn overlay_sessions_marks_a_starting_agent() {
 
     let mut r = row("alpha", "busy");
     r.agent = Some("starting".to_string());
-    let out = overlay_sessions(vec![r], Some(&views(&[])), &[], &none);
+    let out = overlay_sessions(vec![r], Some(&views(&[])), &[]);
     assert!(
         !find(&out, "alpha").is_starting(),
         "no view means no agent, not starting"

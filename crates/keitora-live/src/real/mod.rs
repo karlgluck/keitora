@@ -817,7 +817,7 @@ impl State {
                 (None, None) => Arc::new(NoPanes),
             };
             State {
-                activity: ActivityEngine::new(ubt, Arc::clone(&stores)),
+                activity: ActivityEngine::new(ubt),
                 stores,
                 perf: Arc::default(),
                 perf_roots: Arc::default(),

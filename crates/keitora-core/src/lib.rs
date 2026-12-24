@@ -3,8 +3,6 @@
 //!
 //! - [`activity`]: per-worktree activity (workflow stage, branch, build progress).
 //! - [`agent_updates`]: agent CLI update tracking (versions, checks, skips, run bookkeeping).
-//! - [`drive`]: the drive views (bindings with their pending prompts), the human's release,
-//!   take over and pause, and the gate-free helpers of the drive request runner.
 //! - [`deps`]: herdr's version floor, install preflight and installers.
 //! - [`emit`]: the [`EmitSink`] seam every module reports changes through.
 //! - [`projects`]: the project registry and worktrees.
@@ -36,7 +34,6 @@ pub mod auto_title;
 pub mod deps;
 pub mod diff;
 pub use keitora_tasks::digest;
-pub mod drive;
 pub mod emit;
 pub mod headroom;
 pub mod health;

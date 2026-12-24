@@ -8,8 +8,6 @@ pub mod model;
 pub mod pending;
 pub mod presence;
 pub mod publisher;
-pub mod transcripts;
-pub mod turns;
 
 /// How the engine's link to herdr stands.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]

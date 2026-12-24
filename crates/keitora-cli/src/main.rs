@@ -1523,7 +1523,6 @@ fn watch_sessions(
         rows,
         Some(&views),
         worktrees,
-        &std::collections::HashMap::new(),
     ))
 }
 
@@ -2519,8 +2518,6 @@ mod tests {
             agent_session: None,
             state_change_seq: Some(2),
             completion_seq: None,
-            brokered: false,
-            escalated_reason: None,
             last_change_at: now,
         };
         let writer = keitora_tasks::WriterRow {
@@ -2576,9 +2573,6 @@ mod tests {
             current_task_id: task,
             pid: None,
             last_heartbeat: beat.into(),
-            driven_by: None,
-            brokered: false,
-            escalated_reason: None,
             agent: None,
             herdr_status: None,
             stale: false,

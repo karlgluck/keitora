@@ -48,16 +48,6 @@ pub struct WorktreeSession {
     pub current_task_id: Option<i64>,
     pub pid: Option<i64>,
     pub last_heartbeat: String,
-    /// The worktree driving this one, if it is driven.
-    #[serde(default)]
-    pub driven_by: Option<String>,
-    /// A brokered prompt (pending and not stale) is waiting on the driver.
-    #[serde(default)]
-    pub brokered: bool,
-    /// While the session is `waiting` and its newest prompt was escalated to the
-    /// human, why it was escalated.
-    #[serde(default)]
-    pub escalated_reason: Option<String>,
     /// Agent presence from the session engine (`present` | `starting` | `absent`);
     /// `None` when no engine view was overlaid (a bare hook row).
     #[serde(default)]
@@ -287,5 +277,37 @@ impl TaskUpdate {
             && self.pr_url.is_none()
             && self.pending.is_none()
             && self.tags.is_none()
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// A session row an earlier build serialized carries fields this one dropped; they
+    /// are ignored.
+    #[test]
+    fn a_session_with_fields_from_an_earlier_build_still_reads() {
+        let old = serde_json::json!({
+            "project": "proj",
+            "worktree": "alpha",
+            "state": "waiting",
+            "current_task_id": 5,
+            "pid": null,
+            "last_heartbeat": "2026-11-26 00:00:00",
+            "driven_by": "main",
+            "brokered": true,
+            "escalated_reason": "needs a human",
+            "agent": "present",
+            "herdr_status": "blocked",
+            "stale": false
+        });
+        let s: WorktreeSession = serde_json::from_value(old).unwrap();
+        assert_eq!(
+            (s.worktree.as_str(), s.state.as_str()),
+            ("alpha", "waiting")
+        );
+        assert_eq!(s.current_task_id, Some(5));
+        assert_eq!(s.agent.as_deref(), Some("present"));
     }
 }

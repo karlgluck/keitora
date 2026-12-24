@@ -3,8 +3,7 @@
 //! [`View`], and the per-key [`KeyMemory`] carried between snapshots.
 
 pub use crate::health::HookEvidence;
-use std::collections::{HashMap, HashSet};
-use std::sync::Arc;
+use std::collections::HashMap;
 use std::time::Instant;
 
 use serde::Serialize;
@@ -178,8 +177,6 @@ pub struct View {
     pub agent_session: Option<String>,
     pub state_change_seq: Option<u64>,
     pub completion_seq: Option<u64>,
-    pub brokered: bool,
-    pub escalated_reason: Option<String>,
     /// Unix ms of the last change of any field above except `stale`.
     pub last_change_at_ms: i64,
 }
@@ -214,8 +211,6 @@ impl View {
             agent_session: self.agent_session.clone(),
             state_change_seq: seq(self.state_change_seq),
             completion_seq: seq(self.completion_seq),
-            brokered: self.brokered,
-            escalated_reason: self.escalated_reason.clone(),
             last_change_at: self.last_change_at_ms,
         }
     }
@@ -239,26 +234,12 @@ pub struct KeyMemory {
     pub generation: Generation,
 }
 
-/// One project's hook rows and configured worktrees, plus the drive state the turn
-/// tracker reads.
+/// One project's hook rows and configured worktrees.
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct ProjectEvidence {
     pub db_path: String,
     pub configured: Vec<String>,
     pub rows: HashMap<String, HookEvidence>,
-    /// Shared with the evidence cache: reused untouched while the DB is unchanged.
-    pub drive: Arc<DriveEvidence>,
-}
-
-/// One project's drive state, as the turn tracker reads it.
-#[derive(Clone, Debug, Default, PartialEq, Eq)]
-pub struct DriveEvidence {
-    /// Drives with a send outstanding (`awaiting_turn` set) and no turn recorded yet.
-    pub deliveries: Vec<keitora_tasks::Delivery>,
-    /// Every driven worktree.
-    pub driven: HashSet<String>,
-    /// The hook-recorded last turn of each driven worktree that has one.
-    pub replies: HashMap<String, keitora_tasks::SessionReply>,
 }
 
 /// Each key's health facts from its memory, sorted by key (the health checks' input).
@@ -286,11 +267,9 @@ pub fn key_health_of(
 #[derive(Clone, Default)]
 pub struct DbEvidence {
     pub rows: HashMap<String, HookEvidence>,
-    pub drive: Arc<DriveEvidence>,
 }
 
-/// One DB's evidence: the hook rows keyed by worktree, and the drive state (all
-/// empty on a DB without the drive tables or the delivery columns).
+/// One DB's evidence: the hook rows keyed by worktree.
 pub fn read_rows(store: &keitora_tasks::LocalStore) -> keitora_tasks::Result<DbEvidence> {
     let ids = store.session_ids()?;
     let rows = store
@@ -301,40 +280,11 @@ pub fn read_rows(store: &keitora_tasks::LocalStore) -> keitora_tasks::Result<DbE
                 written_ms: keitora_tasks::sqlite_utc_to_ms(&s.last_heartbeat),
                 session_id: ids.get(&s.worktree).cloned(),
                 state: s.state,
-                brokered: s.brokered,
-                escalated_reason: s.escalated_reason,
             };
             (s.worktree, ev)
         })
         .collect();
-    let drive = DriveEvidence {
-        deliveries: store.drive_deliveries()?,
-        driven: store.drives_list()?.into_iter().map(|d| d.driven).collect(),
-        replies: store
-            .drive_session_replies()?
-            .into_iter()
-            .map(|r| (r.worktree.clone(), r))
-            .collect(),
-    };
-    Ok(DbEvidence {
-        rows,
-        drive: Arc::new(drive),
-    })
-}
-
-/// Pure: the baseline a delivery is judged against, from the fresh read `obs`.
-pub fn baseline_of(obs: &AgentObs, delivered_at_ms: i64) -> keitora_tasks::Baseline {
-    keitora_tasks::Baseline {
-        agent: obs.agent.clone(),
-        pane_id: obs.pane_id.clone(),
-        terminal_id: obs.terminal_id.clone(),
-        agent_session: obs.agent_session.clone(),
-        state_change_seq: obs.state_change_seq,
-        completion_seq: obs.completion_seq,
-        status: obs.agent_status.clone(),
-        delivered_at_ms,
-        server: None,
-    }
+    Ok(DbEvidence { rows })
 }
 
 /// Test helper: an agent entry for `pane` with `status` and the two seqs.
@@ -375,8 +325,6 @@ mod tests {
             agent_session: Some("s-1".into()),
             state_change_seq: Some(7),
             completion_seq: None,
-            brokered: false,
-            escalated_reason: None,
             last_change_at_ms: 1_000,
         }
     }

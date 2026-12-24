@@ -293,8 +293,6 @@ fn unseen(key: &SessionKey, since: i64) -> StatusSession {
         agent_session: None,
         state_change_seq: None,
         completion_seq: None,
-        brokered: false,
-        escalated_reason: None,
         last_change_at: since,
     }
 }

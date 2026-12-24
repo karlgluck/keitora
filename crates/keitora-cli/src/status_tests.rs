@@ -101,8 +101,6 @@ fn view(wt: &str, status: &str, now: i64) -> StatusSession {
         agent_session: Some("00000000-0000-4000-8000-000000000001".into()),
         state_change_seq: Some(4),
         completion_seq: Some(3),
-        brokered: false,
-        escalated_reason: None,
         last_change_at: now - 31_000,
     }
 }

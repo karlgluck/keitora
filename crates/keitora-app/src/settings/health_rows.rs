@@ -371,7 +371,7 @@ mod tests {
             },
             HealthFinding {
                 worktree: String::new(),
-                check_id: "pipeline_stalled".into(),
+                check_id: "watcher_restarted".into(),
                 ..finding()
             },
             HealthFinding {
@@ -412,7 +412,7 @@ mod tests {
             [
                 "bravo:hooks_vs_herdr",
                 "alpha:hooks_vs_herdr",
-                ":pipeline_stalled"
+                ":watcher_restarted"
             ]
         );
     }
@@ -523,7 +523,7 @@ mod tests {
             f("proj", "bravo", "hooks_vs_herdr", Severity::Warn),
             f("proj", "alpha", "x", Severity::Info),
             f("proj", "alpha", "y", Severity::Error),
-            f("proj", "", "pipeline_stalled", Severity::Warn),
+            f("proj", "", "watcher_restarted", Severity::Warn),
             f("", "", "herdr_link", Severity::Warn),
             f("my-game", "main", "hooks_vs_herdr", Severity::Warn),
         ]);

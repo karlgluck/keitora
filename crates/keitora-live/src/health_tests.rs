@@ -689,8 +689,6 @@ fn lane(status: &str, present_since_ms: Option<i64>, unknown_since_ms: Option<i6
             agent_session: Some("s1".into()),
             state_change_seq: Some(1),
             completion_seq: None,
-            brokered: false,
-            escalated_reason: None,
             last_change_at_ms: 0,
         },
         idle_first: None,
@@ -782,8 +780,6 @@ fn a_present_agent_whose_hooks_stay_silent_is_reported_in_cores_words() {
         let hook = HookEvidence {
             state: state.into(),
             written_ms: f.detail["hook_written_at"].as_i64(),
-            brokered: false,
-            escalated_reason: None,
             session_id: Some(session.into()),
         };
         assert_eq!(

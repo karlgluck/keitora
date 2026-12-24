@@ -13,9 +13,6 @@ fn row(state: &str) -> WorktreeSession {
         current_task_id: None,
         pid: None,
         last_heartbeat: "2026-01-01 00:00:00".into(),
-        driven_by: None,
-        brokered: false,
-        escalated_reason: None,
         agent: Some("present".into()),
         herdr_status: None,
         stale: false,
@@ -107,14 +104,14 @@ fn a_failed_send_waits_for_the_session_to_report_again() {
     assert!(!misses.skip("proj", "alpha", 5, "hb1"));
 }
 
-/// A task DB on this build's schema whose `drive_turns` table is dropped: an older schema.
+/// A task DB on this build's schema whose `session_flags` table is dropped: an older schema.
 fn older_db(dir: &Path) -> PathBuf {
     let db = dir.join("tasks.db");
     #[allow(clippy::disallowed_methods)] // the test's own temp DB
     drop(SqliteBackend::open(&db.to_string_lossy()).unwrap());
     rusqlite::Connection::open(&db)
         .unwrap()
-        .execute_batch("DROP TABLE drive_turns")
+        .execute_batch("DROP TABLE session_flags")
         .unwrap();
     db
 }

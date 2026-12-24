@@ -196,8 +196,6 @@ pub struct StatusSession {
     pub agent_session: Option<String>,
     pub state_change_seq: Option<i64>,
     pub completion_seq: Option<i64>,
-    pub brokered: bool,
-    pub escalated_reason: Option<String>,
     pub last_change_at: i64,
 }
 
@@ -856,8 +854,8 @@ fn insert_session(conn: &Connection, s: &StatusSession, now_ms: i64) -> Result<(
     conn.execute(
         "INSERT OR REPLACE INTO sessions (project, worktree, state, agent, agent_kind, \
          herdr_status, settled, stale, interactive_ready, pane_id, terminal_id, agent_session, \
-         state_change_seq, completion_seq, brokered, escalated_reason, last_change_at, written_at) \
-         VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14, ?15, ?16, ?17, ?18)",
+         state_change_seq, completion_seq, last_change_at, written_at) \
+         VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14, ?15, ?16)",
         params![
             s.project,
             s.worktree,
@@ -873,8 +871,6 @@ fn insert_session(conn: &Connection, s: &StatusSession, now_ms: i64) -> Result<(
             s.agent_session,
             s.state_change_seq,
             s.completion_seq,
-            s.brokered,
-            s.escalated_reason,
             s.last_change_at,
             now_ms,
         ],
@@ -884,7 +880,7 @@ fn insert_session(conn: &Connection, s: &StatusSession, now_ms: i64) -> Result<(
 
 const SESSION_COLS: &str = "project, worktree, state, agent, agent_kind, herdr_status, settled, \
      stale, interactive_ready, pane_id, terminal_id, agent_session, state_change_seq, \
-     completion_seq, brokered, escalated_reason, last_change_at";
+     completion_seq, last_change_at";
 
 fn row_to_session(r: &rusqlite::Row) -> rusqlite::Result<StatusSession> {
     Ok(StatusSession {
@@ -902,9 +898,7 @@ fn row_to_session(r: &rusqlite::Row) -> rusqlite::Result<StatusSession> {
         agent_session: r.get(11)?,
         state_change_seq: r.get(12)?,
         completion_seq: r.get(13)?,
-        brokered: r.get(14)?,
-        escalated_reason: r.get(15)?,
-        last_change_at: r.get(16)?,
+        last_change_at: r.get(14)?,
     })
 }
 
@@ -1200,15 +1194,13 @@ impl EngineRead {
 /// - Scope: worktrees in `configured` (all when empty) that have a row or a view;
 ///   sorted by worktree.
 /// - A view sets `state`, `agent`, `herdr_status`, `stale`. An `offline` view
-///   clears the task, pid and broker fields; any non-`waiting` view clears
-///   `brokered` and `escalated_reason`.
-/// - A view without a row synthesizes one (`driven_by` from `drivers`).
+///   clears the task and pid.
+/// - A view without a row synthesizes one.
 /// - A row without a view, once the engine is ready, reads `offline` / `absent`.
 pub fn overlay_sessions(
     rows: Vec<WorktreeSession>,
     views: Option<&HashMap<String, StatusSession>>,
     configured: &[String],
-    drivers: &HashMap<String, String>,
 ) -> Vec<WorktreeSession> {
     let in_scope = |wt: &str| configured.is_empty() || configured.iter().any(|c| c == wt);
     let Some(views) = views else {
@@ -1245,9 +1237,6 @@ pub fn overlay_sessions(
                 current_task_id: None,
                 pid: None,
                 last_heartbeat: String::new(),
-                driven_by: drivers.get(&wt).cloned(),
-                brokered: false,
-                escalated_reason: None,
                 agent: None,
                 herdr_status: None,
                 stale: false,
@@ -1281,16 +1270,11 @@ pub fn overlay_sessions(
         .collect()
 }
 
-/// Offline clears the task, pid and broker fields; only `waiting` keeps the broker
-/// fields.
+/// Offline clears the task and pid.
 fn apply_state_rules(r: &mut WorktreeSession) {
     if r.state == "offline" {
         r.current_task_id = None;
         r.pid = None;
-    }
-    if r.state != "waiting" {
-        r.brokered = false;
-        r.escalated_reason = None;
     }
 }
 

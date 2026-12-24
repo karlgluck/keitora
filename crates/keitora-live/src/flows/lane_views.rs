@@ -176,7 +176,6 @@ impl LaneViews {
                             db_path: db.to_string_lossy().into_owned(),
                             configured: Vec::new(),
                             rows: db_ev.rows,
-                            drive: db_ev.drive,
                         },
                     );
                 }

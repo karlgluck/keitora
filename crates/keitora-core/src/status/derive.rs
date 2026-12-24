@@ -134,7 +134,6 @@ pub fn derive(input: &DeriveInput) -> Derived {
     // Identity comes from herdr's entry whenever the pane has an agent (or a launch
     // in flight); an absent agent has none.
     let ident = obs.filter(|_| presence != Presence::Absent);
-    let waiting_hook = hook.filter(|_| state == "waiting");
     let mut view = View {
         state,
         agent: presence,
@@ -148,8 +147,6 @@ pub fn derive(input: &DeriveInput) -> Derived {
         agent_session: ident.and_then(|o| o.agent_session.clone()),
         state_change_seq: ident.map(|o| o.state_change_seq),
         completion_seq: ident.and_then(|o| o.completion_seq),
-        brokered: waiting_hook.is_some_and(|h| h.brokered),
-        escalated_reason: waiting_hook.and_then(|h| h.escalated_reason.clone()),
         last_change_at_ms: now_ms,
     };
     if let Some(p) = prev.filter(|p| p.view.same_content(&view)) {
@@ -241,8 +238,6 @@ mod tests {
         HookEvidence {
             state: state.to_string(),
             written_ms: Some(T0_MS + ms),
-            brokered: false,
-            escalated_reason: None,
             session_id: None,
         }
     }
@@ -283,8 +278,6 @@ mod tests {
             assert_eq!(v.agent_session, None);
             assert_eq!(v.state_change_seq, None);
             assert_eq!(v.completion_seq, None);
-            assert!(!v.brokered);
-            assert_eq!(v.escalated_reason, None);
         }
     }
 
@@ -570,31 +563,6 @@ mod tests {
         assert_eq!(c.mem().generation, Generation(2));
         let v = c.step(2_000, Some(&idle), None);
         assert!(v.settled);
-    }
-
-    #[test]
-    fn brokered_and_escalated_only_while_waiting() {
-        let gated = HookEvidence {
-            brokered: true,
-            escalated_reason: Some("needs a human".into()),
-            ..row("waiting", 1_500)
-        };
-        // herdr blocked: waiting, with the gate's prompt details.
-        let v = once(Some(&obs("w1:p1", "blocked", 3, None)), Some(&gated));
-        assert!(v.brokered);
-        assert_eq!(v.escalated_reason.as_deref(), Some("needs a human"));
-        // A waiting row that vetoes an idle carries them too.
-        let mut c = Clock::new();
-        let idle = obs("w1:p1", "idle", 3, None);
-        settle(&mut c, &idle, None);
-        let v = c.step(2_000, Some(&idle), Some(&gated));
-        assert_eq!(v.state, "waiting");
-        assert!(v.brokered);
-        // Any other state drops them.
-        let v = once(Some(&obs("w1:p1", "working", 3, None)), Some(&gated));
-        assert_eq!(v.state, "busy");
-        assert!(!v.brokered);
-        assert_eq!(v.escalated_reason, None);
     }
 
     #[test]

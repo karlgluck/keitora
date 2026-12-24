@@ -33,8 +33,6 @@ fn view(agent: &str, status: &str) -> StatusSession {
         agent_session: Some("s-live".into()),
         state_change_seq: Some(4),
         completion_seq: Some(3),
-        brokered: false,
-        escalated_reason: None,
         last_change_at: T0,
     }
 }
@@ -51,8 +49,6 @@ fn hook(state: &str, written: Option<i64>, session: Option<&str>) -> HookEvidenc
     HookEvidence {
         state: state.into(),
         written_ms: written,
-        brokered: false,
-        escalated_reason: None,
         session_id: session.map(str::to_string),
     }
 }

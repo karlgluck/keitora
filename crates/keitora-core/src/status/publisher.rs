@@ -493,8 +493,6 @@ mod tests {
             agent_session: None,
             state_change_seq: Some(3),
             completion_seq: None,
-            brokered: false,
-            escalated_reason: None,
             last_change_at: T0,
         }
     }

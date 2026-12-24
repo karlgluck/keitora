@@ -3,7 +3,7 @@ name = "keitora-core"
 version = "0.1.0"
 edition = "2021"
 license = "MIT"
-description = "Keitora's backend core, with no UI dependency: the project registry and worktrees, sessions and their resume, drive turns, transfers, health, deps and agent updates, behind the EmitSink seam, and the worktree diff engine. Shared by the app, the CLI and the harness."
+description = "Keitora's backend core, with no UI dependency: the project registry and worktrees, sessions and their resume, transfers, health, deps and agent updates, behind the EmitSink seam, and the worktree diff engine. Shared by the app, the CLI and the harness."
 
 [features]
 # Test doubles (the agent update prober and event recorder) and the process liveness probe
