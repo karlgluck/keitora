@@ -61,7 +61,17 @@ fn run(
     status_db: Option<&std::path::Path>,
     filter: Option<&str>,
 ) -> Result<Output, ExitError> {
+    run_on(r, status_db, filter, "herdr")
+}
+
+fn run_on(
+    r: &Rig,
+    status_db: Option<&std::path::Path>,
+    filter: Option<&str>,
+    terminal: &str,
+) -> Result<Output, ExitError> {
     let input = StatusInput {
+        terminal,
         local: &r.local,
         project: "my-game".into(),
         worktrees: vec!["alpha".into(), "bravo".into()],
@@ -328,6 +338,24 @@ fn while_herdr_recovers_the_hook_rows_stand_in_marked_stale() {
         "{}",
         out.human
     );
+}
+
+/// On rex the human text names rex wherever it named herdr; the JSON keeps its keys.
+#[test]
+fn the_human_text_names_the_terminal_server_in_use() {
+    let r = rig();
+    let now = r.now();
+    write_status_for_test(&r.status_db(), writer(now), &[view("alpha", "idle", now)]).unwrap();
+    let out = run_on(&r, Some(&r.status_db()), None, "rex").unwrap();
+    assert!(!out.human.contains("herdr"), "{}", out.human);
+    assert!(out.human.contains("), rex "), "{}", out.human);
+    assert!(out.human.contains("  rex: idle"), "{}", out.human);
+    assert!(out.human.contains("  rex: no agent"), "{}", out.human);
+    assert!(out.value["app"]["herdr_link"].is_string());
+    assert!(out.value["worktrees"][0]
+        .as_object()
+        .unwrap()
+        .contains_key("herdr_status"));
 }
 
 #[test]

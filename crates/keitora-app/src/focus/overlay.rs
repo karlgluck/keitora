@@ -204,9 +204,10 @@ pub fn session_overlay_spec(
             spinner: true,
             ..OverlaySpec::new(recovery_message, if has_item { RECOVERING } else { &[] })
         },
-        Status::Suspended => {
-            OverlaySpec::new("Suspended after herdr crash — click to resume", SUSPENDED)
-        }
+        Status::Suspended => OverlaySpec::new(
+            crate::terminal::suspended_line(crate::terminal::backend()),
+            SUSPENDED,
+        ),
         Status::DaemonDown => OverlaySpec::new("Session paused — daemon unreachable", RETRY),
         Status::Terminated => OverlaySpec::new("Session terminated", LAUNCH),
         Status::SpawnFailed => OverlaySpec {

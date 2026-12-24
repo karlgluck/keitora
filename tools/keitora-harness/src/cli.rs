@@ -21,7 +21,7 @@
 //! keitora-harness session-smoke --home DIR [--lane group/lane] [--perf-out f.json]
 //! keitora-harness perf session-start --home DIR [--launches 5] [--lane group/lane]
 //!              [--perf-out f.json]
-//! keitora-harness perf resume --home DIR --phase seed|boot [--sessions 12] [--perf-out f.json]
+//! keitora-harness perf resume --home DIR --phase seed|boot|hold|adopt [--sessions 12] [--perf-out f.json]
 //!
 //! LOOK:    --scenario --theme --reduced-motion --tick-ms --expanded --hints --width --height
 //! TERM:    --terminal-theme --font-size --present eager|vsync
@@ -100,6 +100,12 @@ pub enum ResumePhase {
     Seed,
     /// Boot again and time the recovery that resumes them.
     Boot,
+    /// Launch the sessions like `seed`, then stay up until the process is killed: a crash
+    /// with sessions live.
+    Hold,
+    /// Boot again on sessions an earlier run left running on a server that outlived it: each
+    /// is taken back as it was (no resume), typed into, and one agent then exits by itself.
+    Adopt,
 }
 
 /// What the typed pane shows while `perf typing` types (`--screen`, the mock only).
@@ -2033,6 +2039,10 @@ mod tests {
     fn resume_phase_is_required_and_sessions_range() {
         assert!(parse(&["perf", "resume", "--home", "D:/th"]).is_err());
         assert!(parse(&["perf", "resume", "--home", "D:/th", "--phase", "later"]).is_err());
+        for (word, phase) in [("hold", ResumePhase::Hold), ("adopt", ResumePhase::Adopt)] {
+            let o = parse(&["perf", "resume", "--home", "D:/th", "--phase", word]).unwrap();
+            assert_eq!(o.resume_phase, Some(phase));
+        }
         let o = parse(&["perf", "resume", "--home", "D:/th", "--phase", "seed"]).unwrap();
         assert_eq!(o.resume_phase, Some(ResumePhase::Seed));
         assert_eq!(o.sessions, DEFAULT_SESSIONS);

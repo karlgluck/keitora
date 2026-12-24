@@ -411,6 +411,52 @@ fn the_server_outlives_the_app_unless_the_launch_env_ends_it_with_the_app() {
 }
 
 #[test]
+fn the_sessions_run_on_herdr_unless_the_launch_env_names_rex() {
+    let installed = RunArgs {
+        installed: true,
+        ..args()
+    };
+    assert_eq!(
+        homes_of(resolved(&installed, profile_env()).unwrap()).terminal,
+        TerminalBackend::Herdr
+    );
+    // Under a `--home` root too.
+    let rooted = RunArgs {
+        home_root: Some(abs("t/root")),
+        ..args()
+    };
+    for a in [&installed, &rooted] {
+        for (text, want) in [
+            ("rex", TerminalBackend::Rex),
+            (" herdr ", TerminalBackend::Herdr),
+        ] {
+            let mut vars = profile_env();
+            vars.push((env_names::TERMINAL, OsString::from(text)));
+            assert_eq!(homes_of(resolved(a, vars).unwrap()).terminal, want);
+        }
+    }
+    // The rex server's address is taken as given; blank counts as unset.
+    for (given, want) in [
+        (None, None),
+        (Some("  "), None),
+        (
+            Some(" npipe:////./pipe/rex-x "),
+            Some("npipe:////./pipe/rex-x"),
+        ),
+    ] {
+        let mut vars = profile_env();
+        vars.extend(given.map(|g| (env_names::REX_ENDPOINT, OsString::from(g))));
+        let h = homes_of(resolved(&rooted, vars).unwrap());
+        assert_eq!(h.rex_endpoint.as_deref(), want);
+    }
+    let mut vars = profile_env();
+    vars.push((env_names::TERMINAL, OsString::from("tmux")));
+    let err = resolved(&installed, vars).unwrap_err();
+    assert_eq!(err, RunError::BadTerminal("tmux".into()));
+    assert!(err.to_string().contains(env_names::TERMINAL));
+}
+
+#[test]
 fn an_unknown_pane_env_is_an_error() {
     let mut vars = profile_env();
     vars.push((env_names::PANE_ENV, OsString::from("registry")));

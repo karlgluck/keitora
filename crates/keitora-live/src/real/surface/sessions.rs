@@ -127,6 +127,12 @@ impl keitora_surfaces::Sessions for Exec {
         let Some((se, _)) = &self.sessions else {
             return no_sessions(&self.state);
         };
+        // The user's rex is theirs to restart: a restart here would only end the home's
+        // sessions on it.
+        if self.state.home().host().terminal == keitora_core::run::TerminalBackend::Rex {
+            let why = crate::rex_deps::NOT_MANAGED.to_string();
+            return future::ready(Err(BackendError::Unavailable(why))).boxed();
+        }
         if let Err(e) = se.refuse_held() {
             return future::ready(Err(e)).boxed();
         }

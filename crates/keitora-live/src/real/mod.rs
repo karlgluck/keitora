@@ -122,6 +122,10 @@ pub struct HostEnv {
     /// Where the run finds its tools ([`keitora_core::run::RunSettings::tool_env`]): one
     /// value for the whole host, so the login shell is asked once. `None`: no run's.
     pub tools: Option<keitora_core::run::ToolEnv>,
+    /// The terminal server this home's sessions run on.
+    pub terminal: keitora_core::run::TerminalBackend,
+    /// Where the rex server listens, when the run names it; else `rex` itself is asked.
+    pub rex_endpoint: Option<String>,
 }
 
 impl HostEnv {
@@ -137,6 +141,8 @@ impl HostEnv {
             no_agent_integration: settings.knobs.no_agent_integration,
             managed_cli_base: homes.and_then(|h| h.managed_cli_base.clone()),
             app_version: settings.app_version,
+            terminal: homes.map(|h| h.terminal).unwrap_or_default(),
+            rex_endpoint: homes.and_then(|h| h.rex_endpoint.clone()),
         }
     }
 }
@@ -156,6 +162,8 @@ impl HostEnv {
             managed_cli_base: None,
             app_version: "",
             tools: None,
+            terminal: keitora_core::run::TerminalBackend::Herdr,
+            rex_endpoint: None,
         }
     }
 }

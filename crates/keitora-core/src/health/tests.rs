@@ -102,6 +102,7 @@ fn project(w: WorktreeInputs) -> ProjectInputs {
 
 fn inputs(projects: Vec<ProjectInputs>) -> HealthInputs {
     HealthInputs {
+        terminal: Default::default(),
         link: Some(LinkFacts {
             link: HerdrLink::Up,
             since_ms: T0,
@@ -571,6 +572,32 @@ fn herdr_link_warns_at_15s_and_errors_at_120s() {
         "herdr unavailable for 2m (down); status is stale (no snapshot yet)"
     );
     assert!(only(&link(HerdrLink::Up, Some(T0)), T0 + 600 * S, HERDR_LINK).is_none());
+}
+
+/// On rex every message names rex, and the lost link says how to bring it back.
+#[test]
+fn the_findings_name_the_terminal_server_in_use() {
+    use crate::run::TerminalBackend::Rex;
+    let mut i = link(HerdrLink::Down, None);
+    i.terminal = Rex;
+    assert_eq!(
+        only(&i, T0 + 120 * S, HERDR_LINK).unwrap().message,
+        "rex unavailable for 2m (down); status is stale (no snapshot yet); start it with \
+         `rex server start`"
+    );
+    let mut i = present_with(None);
+    i.terminal = Rex;
+    for f in evaluate(&i, T0 + 600 * S) {
+        assert!(
+            !f.message.contains("herdr"),
+            "{}: {}",
+            f.check_id,
+            f.message
+        );
+    }
+    let f = only(&i, T0 + 600 * S, HOOKS_VS_HERDR).expect("the silent hooks are found");
+    assert!(f.message.contains("rex sees a"), "{}", f.message);
+    assert!(f.message.contains("rex's view"), "{}", f.message);
 }
 
 #[test]

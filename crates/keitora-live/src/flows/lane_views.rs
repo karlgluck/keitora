@@ -189,9 +189,7 @@ impl LaneViews {
         let agents: HashMap<String, AgentObs> = match sessions.host().agents() {
             Ok(list) => {
                 lock(&self.inner).last_read = Some(Ok(now_ms));
-                list.iter()
-                    .map(|a| (a.pane_id.clone(), AgentObs::from_info(a)))
-                    .collect()
+                observed(&list)
             }
             // Nothing to judge against this pass: keep what we had.
             Err(e) => {
@@ -206,6 +204,39 @@ impl LaneViews {
         }
         step(
             &mut inner, &keyed, &agents, &evidence, generation, now, now_ms,
+        );
+    }
+}
+
+/// The host's agent list as the derivation reads it, by pane.
+fn observed(list: &[keitora_core::herdr_agents::AgentInfo]) -> HashMap<String, AgentObs> {
+    list.iter()
+        .map(|a| (a.pane_id.clone(), AgentObs::from_info(a)))
+        .collect()
+}
+
+#[cfg(test)]
+impl LaneViews {
+    /// One pass's derivation over `lanes` (each with its pane) from a host's agent list and
+    /// the projects' hook rows, as [`LaneViews::pass`] runs it once it has read them.
+    pub(crate) fn derive_from(
+        &self,
+        lanes: &[(SessionKey, String)],
+        list: &[keitora_core::herdr_agents::AgentInfo],
+        evidence: &HashMap<String, ProjectEvidence>,
+        now: Instant,
+        now_ms: i64,
+    ) {
+        let generation = keitora_core::server::Generation::default();
+        let mut inner = lock(&self.inner);
+        step(
+            &mut inner,
+            lanes,
+            &observed(list),
+            evidence,
+            generation,
+            now,
+            now_ms,
         );
     }
 }

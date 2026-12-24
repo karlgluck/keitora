@@ -1237,9 +1237,62 @@ fn the_session_poll_timer_ends_when_its_stop_sender_goes() {
         |_| true,
         std::time::Duration::from_secs(3600),
         None,
+        None,
     );
     drop(stop);
     timer.join().unwrap();
+}
+
+/// A message from the session host queues a tick at once, long before the period; more
+/// messages while that tick waits its turn queue no second one, and one after it started
+/// queues the next.
+#[test]
+fn a_host_change_queues_a_tick_at_once_and_one_at_a_time() {
+    let (th, state) = test_state(&World::standard());
+    let poller = Poller::new();
+    let jobs: Arc<Mutex<Vec<Job>>> = Arc::default();
+    let q = Arc::clone(&jobs);
+    let ticks = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+    let t = Arc::clone(&ticks);
+    let after: crate::poll::AfterTick = Arc::new(move || {
+        t.fetch_add(1, Ordering::SeqCst);
+    });
+    let (tx, rx) = std::sync::mpsc::channel();
+    let (stop, timer) = poller.spawn(
+        Arc::downgrade(&state),
+        move |job| {
+            q.lock().unwrap().push(job);
+            true
+        },
+        std::time::Duration::from_secs(3600),
+        Some(after),
+        Some(rx),
+    );
+    let queued = || jobs.lock().unwrap().len();
+    let wait = |n: usize| {
+        crate::test_util::wait_until(
+            "a woken tick",
+            std::time::Duration::from_secs(20),
+            std::time::Duration::from_millis(2),
+            || queued() == n,
+        )
+    };
+    for _ in 0..3 {
+        tx.send(()).unwrap();
+    }
+    wait(1);
+    std::thread::sleep(std::time::Duration::from_millis(30));
+    assert_eq!(queued(), 1, "one tick for the three messages");
+    let first = jobs.lock().unwrap().pop().unwrap();
+    first();
+    assert_eq!(ticks.load(Ordering::SeqCst), 1);
+    tx.send(()).unwrap();
+    wait(1);
+    // Both threads end: the timer on its stop, the wake on its sender going.
+    drop(stop);
+    timer.join().unwrap();
+    drop(tx);
+    drop(th);
 }
 
 /// The after-tick hook queues one quit check at a time: a second tick before the first
@@ -2258,6 +2311,49 @@ pub(crate) mod settings {
         let snap = block_on(backend.deps_status()).unwrap();
         assert_eq!(snap.pinned_bin, Some(herdr.display().to_string()));
         assert!(snap.herdr_installed);
+    }
+
+    /// On rex the dependency section is about rex: its row comes first and offers nothing,
+    /// herdr has no row, the status asks for nothing, and every herdr action is refused.
+    #[test]
+    fn a_home_on_rex_shows_rex_and_manages_no_server() {
+        let tmp = tempfile::TempDir::new().unwrap();
+        let sb = TestHome::create(&tmp.path().join("sb"), &World::standard()).unwrap();
+        let home = Home::new(&sb.run_settings().unwrap()).unwrap();
+        let host = crate::real::HostEnv {
+            terminal: keitora_core::run::TerminalBackend::Rex,
+            // No local address: nothing is asked of any server.
+            rex_endpoint: Some("tcp://example.com:1".into()),
+            ..home.host().clone()
+        };
+        let backend = Live::with_settings(
+            home.with_host(host),
+            Arc::new(RecordingOpener::default()),
+            parts(Arc::default()),
+        );
+        // No herdr is found on this home, yet nothing reads as missing.
+        let status = block_on(backend.deps_status()).unwrap();
+        assert_eq!(status, crate::rex_deps::deps_status());
+        assert_eq!(block_on(backend.deps_recheck()).unwrap(), status);
+        let rows = block_on(backend.deps_doctor()).unwrap();
+        assert_eq!(rows[0].tool, "rex");
+        assert_eq!(rows[0].status, keitora_surfaces::DoctorStatus::Missing);
+        assert_eq!(rows[0].hint.as_deref(), Some(crate::rex_deps::START_HINT));
+        assert!(rows.iter().all(|r| r.tool != "herdr"), "{rows:?}");
+        assert!(rows.iter().any(|r| r.tool == "git"), "{rows:?}");
+        for refused in [
+            block_on(backend.deps_install(None, false)).map(|_| ()),
+            block_on(backend.deps_set_herdr_bin(None)).map(|_| ()),
+            block_on(backend.deps_restart_to_finish()).map(|_| ()),
+        ] {
+            assert_eq!(
+                refused,
+                Err(BackendError::Unavailable(
+                    crate::rex_deps::NOT_MANAGED.into()
+                ))
+            );
+        }
+        backend.quiesce();
     }
 
     /// The production backend refuses the manual tier in its own words, as the mock does.

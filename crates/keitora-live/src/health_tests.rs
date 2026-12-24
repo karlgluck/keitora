@@ -729,7 +729,8 @@ fn core_hooks_vs_herdr(engine: &LaneViews, hook: Option<HookEvidence>, now_ms: i
         name: "proj-core".into(),
         ..ProjectInputs::default()
     };
-    keitora_core::health::hooks_vs_herdr(&p, &w, now_ms).expect("core's finding")
+    keitora_core::health::hooks_vs_herdr(&p, &w, now_ms, Default::default())
+        .expect("core's finding")
 }
 
 #[test]

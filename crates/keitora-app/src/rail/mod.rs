@@ -1806,10 +1806,7 @@ fn daemon(
             mem,
             count,
         } => {
-            let name = match version {
-                Some(v) => format!("herdr {v}"),
-                None => "herdr".to_string(),
-            };
+            let name = crate::terminal::card_name(crate::terminal::backend(), version.as_deref());
             let row = || {
                 div()
                     .flex()

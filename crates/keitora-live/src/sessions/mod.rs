@@ -468,6 +468,18 @@ pub(crate) struct TestHooks {
     pub(crate) watch_start: Mutex<Option<LaneHook>>,
 }
 
+/// Why a session action is refused while the server is away. Keitora starts its own herdr;
+/// the user starts rex.
+pub(crate) fn not_running(server: keitora_core::run::TerminalBackend) -> String {
+    use keitora_core::run::TerminalBackend;
+    match server {
+        TerminalBackend::Herdr => "the home's herdr server is not running".into(),
+        TerminalBackend::Rex => {
+            "the rex server is not running; start it with `rex server start`".into()
+        }
+    }
+}
+
 fn now_secs() -> u64 {
     std::time::SystemTime::now()
         .duration_since(std::time::UNIX_EPOCH)
@@ -698,9 +710,7 @@ impl Sessions {
         if self.connected() {
             return Ok(());
         }
-        Err(BackendError::Unavailable(
-            "the home's herdr server is not running".into(),
-        ))
+        Err(BackendError::Unavailable(not_running(self.host.backend())))
     }
 
     /// Start the server (the session worker's first job) and listen for it exiting by

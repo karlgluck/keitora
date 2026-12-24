@@ -89,6 +89,9 @@ fn only_two_files_send_to_panes() {
         // The home's host: the server's verbs as `pane_io`'s, and the host contract.
         "host.rs",
         "host_tests.rs",
+        // The host over a rex server: the same verbs, as rex's terminal writes.
+        "rex_host.rs",
+        "rex_host_tests.rs",
         // A gated test, typing as the user does to start an agent in a shell of its own
         // server's (the backend itself still types only through `pane_io`).
         "home_dispatch_gated.rs",

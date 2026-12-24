@@ -1072,6 +1072,10 @@ impl AppModel {
     /// daemon: a confirm, then the restart; a watched one is followed until recovery says
     /// how it went (its toasts; `restart_watched` meanwhile).
     pub fn restart_daemon(&mut self, watched: bool, cx: &mut Context<Self>) {
+        // Only a server Keitora manages is restarted from here.
+        if !crate::terminal::managed() {
+            return;
+        }
         if let Some(t) = self.restart(Restart::Daemon { watch: watched }, cx) {
             t.detach();
         }
@@ -1123,6 +1127,9 @@ impl AppModel {
     /// A restart with no confirm (the settings drawer's restart prompt, which is its own
     /// question): whether it went through, or `None` when none could start.
     pub fn restart_now(&mut self, cx: &mut Context<Self>) -> Option<Task<bool>> {
+        if !crate::terminal::managed() {
+            return None;
+        }
         self.restart(Restart::Now, cx)
     }
 

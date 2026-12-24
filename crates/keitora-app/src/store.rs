@@ -570,7 +570,9 @@ pub fn dock_model(s: &Snapshot, requesting: bool) -> DockModel {
             },
             DaemonState::Disconnected => DaemonView::Offline {
                 reason: info.reason.clone(),
-                restart: show_rail_restart(info).then_some(can_restart),
+                // Only a server Keitora manages has a restart.
+                restart: (show_rail_restart(info) && crate::terminal::managed())
+                    .then_some(can_restart),
             },
         },
     };

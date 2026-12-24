@@ -119,6 +119,10 @@ impl AgentArgs {
 pub trait SessionHost: Send + Sync {
     /// The system rules this host's panes are judged by: its server's own.
     fn rules(&self) -> &'static dyn crate::server::platform::PlatformRules;
+    /// Which terminal server this host is on, for the messages that name it.
+    fn backend(&self) -> keitora_core::run::TerminalBackend {
+        keitora_core::run::TerminalBackend::Herdr
+    }
     /// Start the server; refused when anything already answers its pipe.
     fn start(&self) -> Result<HostStatus, HostError>;
     fn status(&self) -> Result<HostStatus, HostError>;
@@ -162,6 +166,12 @@ pub trait SessionHost: Send + Sync {
     /// One message (why) once the server the last [`SessionHost::start`] started exits by
     /// itself; never for a [`SessionHost::stop`]. `None` when the host can't tell.
     fn exited(&self) -> Option<std::sync::mpsc::Receiver<String>> {
+        None
+    }
+    /// One message each time the host learns that what it says of its panes
+    /// ([`SessionHost::list`], [`SessionHost::agents`]) may have changed, so its reader need
+    /// not wait for its next look. `None` from a host that learns of nothing by itself.
+    fn changes(&self) -> Option<std::sync::mpsc::Receiver<()>> {
         None
     }
 }

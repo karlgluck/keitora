@@ -84,6 +84,7 @@ mod startup_phases;
 mod state_file;
 mod sticky_note;
 mod store;
+mod terminal;
 mod theme;
 mod toast;
 mod updates;

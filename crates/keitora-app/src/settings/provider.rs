@@ -24,6 +24,17 @@ use crate::ids;
 use crate::theme::{hsla, RailTheme};
 
 pub const RESTART_PROMPT: &str = "New sessions use this setting automatically. To apply it to sessions that are already running, restart the daemon — running agents are interrupted mid-turn and resume with the new setting (their transcript is kept).";
+/// The prompt where Keitora restarts no server (the sessions run on the user's rex): each
+/// session is restarted from its own lane.
+pub const RESTART_PROMPT_UNMANAGED: &str = "New sessions use this setting automatically. To apply it to a session that is already running, restart that session from its lane — its agent is interrupted mid-turn and resumes with the new setting (its transcript is kept).";
+
+/// The restart prompt's text, and whether it offers to restart the server.
+pub fn restart_prompt(managed: bool) -> (&'static str, bool) {
+    match managed {
+        true => (RESTART_PROMPT, true),
+        false => (RESTART_PROMPT_UNMANAGED, false),
+    }
+}
 
 pub struct ProviderGroup {
     cli: CliKind,
@@ -176,26 +187,31 @@ impl Render for RestartPrompt {
             return div().into_any_element();
         }
         let form = self.form.downgrade();
+        let (text, offers_restart) = restart_prompt(crate::terminal::managed());
         panel(&t)
             .id(ids::SETTINGS_RESTART_PROMPT)
             .flex()
             .flex_col()
             .gap(px(8.))
             .py(px(10.))
-            .child(warn(RESTART_PROMPT, t.busy))
+            .child(warn(text, t.busy))
             .child(
                 div()
                     .flex()
                     .gap(px(8.))
-                    .child(
+                    .children(offers_restart.then(|| {
                         Button::new(ids::SETTINGS_RESTART, "Restart daemon", Tone::Primary)
                             .focus(self.stops.of(ids::SETTINGS_RESTART, cx))
-                            .on_click(on(&form, |f, cx| f.restart(cx))),
-                    )
+                            .on_click(on(&form, |f, cx| f.restart(cx)))
+                    }))
                     .child(
-                        Button::new(ids::SETTINGS_RESTART_LATER, "Later", Tone::Ghost)
-                            .focus(self.stops.of(ids::SETTINGS_RESTART_LATER, cx))
-                            .on_click(on(&form, |f, cx| f.dismiss_restart(cx))),
+                        Button::new(
+                            ids::SETTINGS_RESTART_LATER,
+                            if offers_restart { "Later" } else { "OK" },
+                            Tone::Ghost,
+                        )
+                        .focus(self.stops.of(ids::SETTINGS_RESTART_LATER, cx))
+                        .on_click(on(&form, |f, cx| f.dismiss_restart(cx))),
                     ),
             )
             .test_support()

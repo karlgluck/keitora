@@ -27,6 +27,8 @@ crates/
                         (no process spawning)
   keitora-term/         the terminal model, the keitora-herdr byte-stream client, keys, paste,
                         selection, links (tagged term-vX.Y.Z)
+  keitora-rex/          the rex terminal server client: a stream port over its local socket
+                        and a blocking control client (keitora-live's rex host uses both)
   keitora-probe-counters/
                         the perf counters, histograms, stamps and Tracy zones (a std-only leaf)
   keitora-core/         domain logic with no UI: registry, worktrees, sessions, status,
@@ -58,11 +60,12 @@ Dependency direction (only `[dependencies]`; dev-dependencies may reach further)
   `keitora-demo` and `keitora-live`, but only `boot` names them: it builds one world, takes its
   `Keitora` handle and hands that to the views.
 - `keitora-live` → `keitora-core`, `keitora-tasks`, `keitora-terminal`, `keitora-term`,
-  `keitora-surfaces`.
+  `keitora-rex`, `keitora-surfaces`.
 - `keitora-demo` → `keitora-surfaces`, `keitora-tasks`, `keitora-core`.
 - `keitora-surfaces` → `keitora-terminal`, `keitora-term`, `keitora-tasks`. The terminal crate
   never depends on the surfaces.
 - `keitora-terminal` → `keitora-term`. `keitora-term` → `keitora-probe-counters` only.
+- `keitora-rex` → `keitora-term` only.
 - `keitora-core` → `keitora-tasks`. Neither knows anything of the UI.
 - `keitora-cli` → `keitora-tasks` only, so the CLI and the app agree on task rules.
 - The tools sit on top: the harness on the app lib, the test home on core, tasks and surfaces
@@ -225,6 +228,17 @@ of the app, the panes are still there: the server kept them, and the next run ta
 When the server itself goes away, the recovery machine (`sessions/recovery.rs`) brings it back
 and resumes the lanes on a pool of `resume_concurrency` threads, active project first; a user
 launch is admitted while they resume, and a per-lane claim keeps the two off the same lane.
+
+A home can run its Sessions on the user's own rex server instead (`KEITORA_TERMINAL=rex`;
+herdr is the default). `keitora_live::rex_host` is then the session host: it connects to the
+server that already runs (the address `rex server status` prints, or `KEITORA_REX_ENDPOINT`) and
+never starts, stops or reconfigures it. Each Pane is one rex session with one shell terminal,
+labelled `keitora/<home tag>/<worktree folder>`; the tag comes from the home's data folder, so
+two homes never see each other's sessions, and only sessions with the home's label prefix are
+ever typed into, read or ended. A lane's agent and status are read from the terminal: what runs
+in its foreground, and the status its program last reported, which is what Keitora's hooks
+write. Stopping the "server" ends the home's sessions and leaves rex running; the bundled herdr,
+its ownership checks, its update stop and the move from an older install play no part.
 
 What differs between systems (socket and folder rules, the pane shell, the run line, how an agent's
 path is vetted) is a `PlatformRules` set (`server/platform/`), and both the server and the

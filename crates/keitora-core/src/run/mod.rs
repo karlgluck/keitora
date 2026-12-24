@@ -26,7 +26,7 @@ pub use env::{parse_after_pid, OsDirs, ProcessEnv, SpawnEnv};
 pub use guard::{real_homes, refuse_real_homes, Guard};
 pub use layout::{DataLayout, SERVER_DIR};
 pub use resolve::{resolve, resolve_with};
-pub use server::{ServerLife, ServerSettings};
+pub use server::{ServerLife, ServerSettings, TerminalBackend};
 pub use tools::ToolEnv;
 
 /// One value, resolved once in `main`, that every path, home, server name and knob comes from.
@@ -87,6 +87,10 @@ pub struct Homes {
     pub pane_env: PaneEnv,
     /// How long the terminal server lives (`KEITORA_SERVER_LIFE`; detached by default).
     pub server_life: ServerLife,
+    /// The terminal server the sessions run on (`KEITORA_TERMINAL`; herdr by default).
+    pub terminal: TerminalBackend,
+    /// Where the rex server listens (`KEITORA_REX_ENDPOINT`); `None` asks `rex` itself.
+    pub rex_endpoint: Option<String>,
     /// Whether the activity engine may scan the process list for running builds; off
     /// under a `--home` root.
     pub scan_processes: bool,
@@ -350,6 +354,8 @@ pub enum RunError {
     BadPaneEnv(String),
     /// `KEITORA_SERVER_LIFE` is neither `detached` nor `kill-on-close`.
     BadServerLife(String),
+    /// `KEITORA_TERMINAL` is neither `herdr` nor `rex`.
+    BadTerminal(String),
     /// A guarded test build was pointed at (or around) one of the user's real homes.
     RealHome { path: PathBuf, home: PathBuf },
     /// The OS has no default for this path, and none was given.
@@ -385,6 +391,11 @@ impl fmt::Display for RunError {
                 f,
                 "{} must be `detached` or `kill-on-close`, got {v:?}",
                 env_names::SERVER_LIFE
+            ),
+            RunError::BadTerminal(v) => write!(
+                f,
+                "{} must be `herdr` or `rex`, got {v:?}",
+                env_names::TERMINAL
             ),
             RunError::RealHome { path, home } => write!(
                 f,

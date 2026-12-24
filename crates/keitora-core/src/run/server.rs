@@ -29,6 +29,36 @@ impl ServerLife {
     }
 }
 
+/// The terminal server a run's sessions run on.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum TerminalBackend {
+    /// The bundled keitora-herdr, started and stopped by the app. A run's default.
+    #[default]
+    Herdr,
+    /// The user's own rex server, which the app connects to and never starts or stops.
+    Rex,
+}
+
+impl TerminalBackend {
+    /// The server's name as the user reads it, and as `KEITORA_TERMINAL` spells it. Every
+    /// message that names the terminal server takes it from here.
+    pub fn name(self) -> &'static str {
+        match self {
+            TerminalBackend::Herdr => "herdr",
+            TerminalBackend::Rex => "rex",
+        }
+    }
+
+    /// `herdr` or `rex`.
+    pub fn parse(s: &str) -> Option<TerminalBackend> {
+        match s.trim() {
+            "herdr" => Some(TerminalBackend::Herdr),
+            "rex" => Some(TerminalBackend::Rex),
+            _ => None,
+        }
+    }
+}
+
 /// The server's settings.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct ServerSettings {

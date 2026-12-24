@@ -533,14 +533,23 @@ fn row_action(kind: RowActionKind) -> RowAction {
     }
 }
 
+/// A missing tool's detail, and the rex server's when it does not answer. A row with
+/// either shows its hint.
+pub const NOT_FOUND: &str = "not found";
+pub const NOT_RUNNING: &str = "not running";
+/// The rex server's row (Keitora connects to it and never installs it).
+pub const REX_TOOL: &str = "rex";
+
 fn row_detail(row: &DoctorRow) -> (String, RowTone) {
     match row.status {
         DoctorStatus::Ok => (
             row.version.clone().unwrap_or_else(|| "found".to_string()),
             RowTone::Ok,
         ),
+        // The user starts rex themselves, so its row says what is wrong, not "not found".
+        DoctorStatus::Missing if row.tool == REX_TOOL => (NOT_RUNNING.to_string(), RowTone::Error),
         DoctorStatus::Missing => (
-            "not found".to_string(),
+            NOT_FOUND.to_string(),
             if row.tool == "herdr" {
                 RowTone::Error
             } else {
@@ -1281,6 +1290,49 @@ mod tests {
         assert_eq!(m.rows[2].tone, RowTone::Muted);
         assert_eq!(m.pinned.as_deref(), Some("/Users/me/.herdr/bin/herdr"));
         assert_eq!((m.running, m.failure, m.manual), (None, None, None));
+    }
+
+    /// The rex server's row: its API revision when it answers; when it does not, an error
+    /// that says how to start it. Either way no action, whatever herdr's floor says.
+    #[test]
+    fn the_rex_row_offers_nothing_and_says_how_to_start_it() {
+        let row = |tool: &str, path: Option<&str>, version: Option<&str>, status| DoctorRow {
+            tool: tool.into(),
+            path: path.map(Into::into),
+            version: version.map(Into::into),
+            floor: None,
+            status,
+            action: None,
+            hint: None,
+        };
+        let up = row(
+            "rex",
+            Some("npipe:////./pipe/rex-x"),
+            Some("API revision 31"),
+            DoctorStatus::Ok,
+        );
+        let down = DoctorRow {
+            hint: Some("start it with `rex server start`".into()),
+            ..row("rex", None, None, DoctorStatus::Missing)
+        };
+        let s = DepsStatus {
+            floor: FloorState::RestartToFinish {
+                binary: "0.9.5".into(),
+                server: "0.9.1".into(),
+            },
+            ..full()
+        };
+        let m = settings_model(Some(&s), &[up, down], None);
+        assert_eq!(m.rows[0].detail, "API revision 31");
+        assert_eq!(m.rows[0].tone, RowTone::Ok);
+        assert_eq!(m.rows[0].path.as_deref(), Some("npipe:////./pipe/rex-x"));
+        assert_eq!(m.rows[1].detail, NOT_RUNNING);
+        assert_eq!(m.rows[1].tone, RowTone::Error);
+        assert_eq!(
+            m.rows[1].hint.as_deref(),
+            Some("start it with `rex server start`")
+        );
+        assert!(m.rows.iter().all(|r| r.action.is_none()));
     }
 
     #[test]
