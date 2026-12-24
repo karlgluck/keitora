@@ -17,7 +17,6 @@
 //! - [`procs`]: reading the process table.
 //! - [`platform`]: the force-kill of a process group, and a liveness probe for tests.
 //! - [`headroom`]: how much memory the machine can still give.
-//! - [`herdr_bundle`]: the keitora-herdr build an app bundles, its exact build gate and discovery.
 //! - [`launch_error`]: the reason text a failed agent launch carries to the pane's screen.
 //! - [`recovery`]: the policy that brings a terminal server's sessions back.
 //! - [`run`]: the Run settings: every path, home and knob a run uses, resolved once in
@@ -39,8 +38,6 @@ pub mod agent_list;
 pub mod emit;
 pub mod headroom;
 pub mod health;
-pub mod herdr_build;
-pub mod herdr_bundle;
 pub mod hooks;
 pub mod launch_error;
 pub mod locks;

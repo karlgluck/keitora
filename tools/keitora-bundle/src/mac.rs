@@ -161,8 +161,8 @@ pub fn minos_of(otool_output: &str) -> Option<String> {
 }
 
 /// What is wrong with the app tree `app`, in words, empty when it is whole: the updater's
-/// required files and the CLI are there, and its programs, the terminal helper and every
-/// other file in `Contents/MacOS` can run.
+/// required files and the CLI are there, and its programs and every other file in
+/// `Contents/MacOS` can run.
 pub fn missing_or_unrunnable(app: &Path) -> Vec<String> {
     use keitora_updater::bundle;
     let macos = Path::new("Contents/MacOS");
@@ -243,13 +243,13 @@ pub fn check_layout(app: &Path) -> Result<(), String> {
 pub struct Check {
     /// Gatekeeper's verdict and the stapled ticket.
     pub notarized: bool,
-    /// The Apple Team ID the app, its CLI and the terminal helper must be signed by, with a
+    /// The Apple Team ID the app and its CLI must be signed by, with a
     /// Developer ID certificate, Apple's chain and the hardened runtime.
     pub team: Option<String>,
 }
 
 /// Verify one copy of the app: whole ([`check_whole`]), its signature, a stable designated
-/// requirement, then what `check` asks: the signer of the app, the CLI and the helper, and
+/// requirement, then what `check` asks: the signer of the app and the CLI, and
 /// (when notarized) Gatekeeper's verdict and the stapled ticket.
 pub fn verify_app(app: &Path, check: &Check) -> Result<(), String> {
     let notarized = check.notarized;
@@ -283,15 +283,12 @@ pub fn verify_app(app: &Path, check: &Check) -> Result<(), String> {
     Ok(())
 }
 
-/// The signed code in an app that a release's signer check covers: the app, the CLI and the
-/// terminal helper. [`check_whole`] has already required all three.
-fn signed_parts(app: &Path) -> [PathBuf; 3] {
+/// The signed code in an app that a release's signer check covers: the app and the CLI.
+/// [`check_whole`] has already required both.
+fn signed_parts(app: &Path) -> [PathBuf; 2] {
     [
         app.to_path_buf(),
         app.join("Contents/MacOS").join(plan::CLI_BUNDLED),
-        app.join("Contents/Resources")
-            .join(plan::SIDECAR_DIR)
-            .join(plan::SIDECAR),
     ]
 }
 
@@ -396,19 +393,15 @@ mod tests {
             std::fs::write(&p, "x").unwrap();
             chmod(rel, mode);
         };
-        let helper = "Contents/Resources/herdr/keitora-herdr";
+        let marker = "Contents/Resources/installed-build";
         put("Contents/Info.plist", 0o644);
         put("Contents/MacOS/keitora-app", 0o755);
         put("Contents/MacOS/keitora-cli", 0o755);
-        put(helper, 0o755);
+        put(marker, 0o644);
         assert_eq!(missing_or_unrunnable(app), Vec::<String>::new());
         check_whole(app).unwrap();
 
-        for program in [
-            "Contents/MacOS/keitora-app",
-            "Contents/MacOS/keitora-cli",
-            helper,
-        ] {
+        for program in ["Contents/MacOS/keitora-app", "Contents/MacOS/keitora-cli"] {
             chmod(program, 0o644);
             let problems = missing_or_unrunnable(app);
             assert_eq!(problems, [format!("{program} can't be run")]);
@@ -421,7 +414,7 @@ mod tests {
             ["Contents/MacOS/extra can't be run"]
         );
         std::fs::remove_file(app.join("Contents/MacOS/extra")).unwrap();
-        for part in ["Contents/Info.plist", "Contents/MacOS/keitora-cli", helper] {
+        for part in ["Contents/Info.plist", "Contents/MacOS/keitora-cli", marker] {
             std::fs::remove_file(app.join(part)).unwrap();
             assert_eq!(missing_or_unrunnable(app), [format!("no {part}")]);
             put(part, 0o755);

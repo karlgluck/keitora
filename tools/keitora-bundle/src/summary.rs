@@ -3,7 +3,7 @@
 
 use serde::Serialize;
 
-use crate::plan::{Host, Sidecar, Signing, ARTIFACT_PREFIX, IDENTIFIER, PRODUCT_NAME};
+use crate::plan::{Host, Signing, ARTIFACT_PREFIX, IDENTIFIER, PRODUCT_NAME};
 
 /// One published file.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize)]
@@ -32,22 +32,19 @@ pub struct Summary {
     pub platform: &'static str,
     pub files: Vec<File>,
     pub signing: Steps,
-    /// The bundled keitora-herdr's version, when the bundle ships it.
-    pub keitora_herdr: Option<String>,
     /// The executables staged beside the app's own (the `keitora` CLI).
     pub binaries: Vec<&'static str>,
     /// What a release would expect but this bundle lacks, in words.
     pub notes: Vec<String>,
 }
 
-/// The summary for `files` published on `host` with `signing`, the bundled keitora-herdr
-/// when it ships too, and the CLI when it was staged beside the app (`cli_staged`).
+/// The summary for `files` published on `host` with `signing`, and the CLI when it was staged
+/// beside the app (`cli_staged`).
 pub fn summary(
     host: Host,
     version: &str,
     signing: &Signing,
     files: Vec<File>,
-    sidecar: Option<&Sidecar>,
     cli_staged: bool,
 ) -> Summary {
     let mut notes = Vec::new();
@@ -89,7 +86,6 @@ pub fn summary(
             notarized: !on_windows && signing.notarize,
             updater_signatures: signing.updater.is_some(),
         },
-        keitora_herdr: sidecar.map(|s| s.version.clone()),
         binaries: cli_staged
             .then_some(crate::plan::CLI_BUNDLED)
             .into_iter()
@@ -129,8 +125,6 @@ mod tests {
         }
     }
 
-    const HERDR: &str = "0.9.5-keitora.0123456789ab";
-
     #[test]
     fn an_unsigned_windows_bundle_says_what_it_lacks() {
         let s = summary(
@@ -138,41 +132,25 @@ mod tests {
             "0.1.0",
             &Signing::default(),
             Vec::new(),
-            None,
             false,
         );
         assert_eq!(s.signing.authenticode, "unsigned");
         assert!(!s.signing.updater_signatures);
         assert_eq!(s.notes.len(), 2);
-        assert_eq!(s.keitora_herdr, None);
         assert!(s.binaries.is_empty(), "none staged, none named");
         assert_eq!(s.identifier, "com.keitora.dispatch");
     }
 
     #[test]
     fn an_unsigned_mac_bundle_lacks_its_updater_payload() {
-        let s = summary(
-            Host::MacOs,
-            "0.1.0",
-            &Signing::default(),
-            Vec::new(),
-            None,
-            false,
-        );
+        let s = summary(Host::MacOs, "0.1.0", &Signing::default(), Vec::new(), false);
         assert!(!s.signing.macos_codesign && !s.signing.notarized);
         assert!(s.notes.iter().any(|n| n.contains("app.tar.gz")));
     }
 
     #[test]
     fn a_bundle_names_keitora() {
-        let s = summary(
-            Host::MacOs,
-            "0.6.0",
-            &Signing::default(),
-            Vec::new(),
-            None,
-            false,
-        );
+        let s = summary(Host::MacOs, "0.6.0", &Signing::default(), Vec::new(), false);
         assert_eq!(
             (s.product, s.identifier),
             ("Keitora", "com.keitora.dispatch")
@@ -186,7 +164,7 @@ mod tests {
     #[test]
     fn a_fully_signed_bundle_has_no_notes_and_names_no_secret() {
         for host in [Host::Windows, Host::MacOs] {
-            let s = summary(host, "0.1.0", &signed(), Vec::new(), None, true);
+            let s = summary(host, "0.1.0", &signed(), Vec::new(), true);
             assert!(s.notes.is_empty(), "{host:?}: {:?}", s.notes);
             let json = serde_json::to_string(&s).unwrap();
             for secret in ["SECRET", "ts.example.com"] {
@@ -197,34 +175,21 @@ mod tests {
 
     #[test]
     fn steps_follow_the_host() {
-        let w = summary(Host::Windows, "0.1.0", &signed(), Vec::new(), None, true);
+        let w = summary(Host::Windows, "0.1.0", &signed(), Vec::new(), true);
         assert_eq!(w.signing.authenticode, "sign command");
         assert!(!w.signing.macos_codesign && !w.signing.notarized);
-        let m = summary(Host::MacOs, "0.1.0", &signed(), Vec::new(), None, true);
+        let m = summary(Host::MacOs, "0.1.0", &signed(), Vec::new(), true);
         assert_eq!(m.signing.authenticode, "unsigned");
         assert!(m.signing.macos_codesign && m.signing.notarized);
     }
 
     #[test]
-    fn the_summary_names_the_bundled_keitora_herdr() {
-        let herdr = Sidecar {
-            dir: Default::default(),
-            version: HERDR.into(),
-            info: Default::default(),
-            fingerprint: String::new(),
-        };
-        // Signed with the app (a copy of it is): nothing more to say about it.
-        let s = summary(
-            Host::Windows,
-            "0.1.0",
-            &signed(),
-            Vec::new(),
-            Some(&herdr),
-            true,
-        );
-        assert_eq!(s.keitora_herdr.as_deref(), Some(HERDR));
+    fn the_summary_names_the_staged_cli() {
+        let s = summary(Host::Windows, "0.1.0", &signed(), Vec::new(), true);
         assert_eq!(s.binaries, ["keitora-cli"], "the staged CLI is named");
         assert!(s.notes.is_empty(), "{:?}", s.notes);
+        let json = serde_json::to_string(&s).unwrap();
+        assert!(!json.contains("herdr"), "{json}");
     }
 
     #[test]

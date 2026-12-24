@@ -4,9 +4,6 @@
 #
 #   pwsh scripts/bundle.ps1                        # build, package, publish
 #   pwsh scripts/bundle.ps1 -SkipBuild             # package the release build that's there
-#   pwsh scripts/bundle.ps1 -SidecarDir target\keitora-herdr\<id>\sidecar   # ship keitora-herdr
-#       (the folder scripts/herdr-fork-build.py writes; it lands in the install's herdr\ folder)
-#   pwsh scripts/bundle.ps1 -NoSidecar   # bundle without keitora-herdr (a dry run only)
 #   pwsh scripts/bundle.ps1 -UpdaterPubkey <key or file>   # check the updater signatures
 #       against this key instead of the app's (the release dry run's throwaway key)
 #
@@ -17,8 +14,6 @@
 param(
     [ValidateRange(1, 64)][int]$Jobs = 4,
     [switch]$SkipBuild,
-    [string]$SidecarDir = '',
-    [switch]$NoSidecar,
     [string]$UpdaterPubkey = ''
 )
 
@@ -27,8 +22,6 @@ $root = Split-Path -Parent $PSScriptRoot
 
 $bundleArgs = @('--jobs', $Jobs)
 if ($SkipBuild) { $bundleArgs += '--skip-build' }
-if ($SidecarDir) { $bundleArgs += @('--sidecar-dir', $SidecarDir) }
-if ($NoSidecar) { $bundleArgs += '--no-sidecar' }
 if ($UpdaterPubkey) { $bundleArgs += @('--updater-pubkey', $UpdaterPubkey) }
 
 Push-Location $root

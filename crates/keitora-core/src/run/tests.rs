@@ -739,10 +739,51 @@ fn a_disarmed_guard_accepts_real_homes() {
 }
 
 #[test]
-fn an_installed_build_is_a_release_build_with_the_bundled_herdr() {
+fn an_installed_build_is_a_release_build_with_the_bundle_s_marker() {
     assert!(!installed_build(None));
     let temp = tempfile::TempDir::new().expect("a temp dir");
-    assert!(!installed_build(Some(&temp.path().join("app.exe"))));
+    let exe = temp.path().join("app.exe");
+    assert!(!installed_build(Some(&exe)));
+    assert!(!has_installed_marker(&exe));
+    std::fs::write(temp.path().join(INSTALLED_MARKER), "Keitora 1.0.0\n").expect("a marker");
+    assert!(has_installed_marker(&exe));
+    // A debug build is never the installed one, whatever sits beside it.
+    assert_eq!(installed_build(Some(&exe)), !cfg!(debug_assertions));
+}
+
+#[test]
+fn the_marker_of_a_mac_app_is_in_its_resources() {
+    let temp = tempfile::TempDir::new().expect("a temp dir");
+    let contents = temp.path().join("Keitora.app").join("Contents");
+    let exe = contents.join("MacOS").join("keitora-app");
+    assert_eq!(
+        installed_marker_path(&exe),
+        Some(contents.join("Resources").join(INSTALLED_MARKER))
+    );
+    std::fs::create_dir_all(contents.join("Resources")).expect("a folder");
+    std::fs::create_dir_all(contents.join("MacOS")).expect("a folder");
+    // A marker beside the executable is not the bundle's.
+    std::fs::write(contents.join("MacOS").join(INSTALLED_MARKER), "x").expect("a file");
+    assert!(!has_installed_marker(&exe));
+    std::fs::write(contents.join("Resources").join(INSTALLED_MARKER), "x").expect("a file");
+    assert!(has_installed_marker(&exe));
+    // A `MacOS` folder outside an app bundle is an ordinary folder.
+    let plain = temp.path().join("MacOS").join("keitora-app");
+    assert_eq!(
+        installed_marker_path(&plain),
+        Some(temp.path().join("MacOS").join(INSTALLED_MARKER))
+    );
+}
+
+/// An install from before Keitora ran on rex is told apart by its bundled server's folder, which
+/// a current bundle does not ship: that folder alone no longer makes a build the installed one.
+#[test]
+fn an_older_install_s_server_folder_is_not_the_marker() {
+    let temp = tempfile::TempDir::new().expect("a temp dir");
+    let exe = temp.path().join("app.exe");
+    std::fs::create_dir_all(temp.path().join("herdr")).expect("a folder");
+    std::fs::write(temp.path().join("herdr").join("keitora-herdr.exe"), "x").expect("a file");
+    assert!(!has_installed_marker(&exe));
 }
 
 /// Every clippy.toml that lints a crate below `main` bans the environment and OS-folder

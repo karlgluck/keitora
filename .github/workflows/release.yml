@@ -9,7 +9,7 @@ name: Release
 # must name the app crate's version (crates/keitora-app/Cargo.toml); the `version` job stops the release before
 # anything builds when it does not. A tag publishes only when both platforms built.
 #
-# Each platform has a helper job (sidecar, sidecar-macos) and a pair of build jobs: windows-build and macos-build run
+# Each platform has a pair of build jobs: windows-build and macos-build run
 # on every other run (PR, schedule, dispatch), never see a secret, build unsigned and publish nothing;
 # windows-release and macos-release run on a tag in the `release` environment. They sign the updater files with the
 # updater key (TAURI_SIGNING_PRIVATE_KEY*) and check that each .sig was made by the committed updater key
@@ -49,8 +49,6 @@ on:
       - "scripts/check-updater-sig.ts"
       - "scripts/cli.ts"
       - "scripts/bundle.ps1"
-      - "scripts/herdr-fork.json"
-      - "scripts/herdr-fork-build.py"
       # Toolchain and dependency changes can break a release build that ci.yml's debug build doesn't catch.
       - "rust-toolchain.toml"
       - "Cargo.lock"
@@ -94,154 +92,11 @@ jobs:
         id: version
         run: yarn --silent tsx scripts/release-version.ts --ref "$GITHUB_REF" | tee -a "$GITHUB_OUTPUT"
 
-  # The bundled keitora-herdr, built from the fork at the commit scripts/herdr-fork.json pins. The fork's location is
-  # that file's `repo`; while it is empty (the fork isn't hosted) a release tag fails here with a message saying so,
-  # and every other run bundles without it.
-  sidecar:
-    # The Visual Studio 2022 image: windows-latest and windows-2025 now ship Visual Studio 2026,
-    # whose headers require Clang 22, newer than the Clang in the pinned Zig that builds the
-    # fork's libghostty-vt (STL1000).
-    runs-on: windows-2022
-    timeout-minutes: 90
-    outputs:
-      hosted: ${{ steps.pin.outputs.hosted }}
-    steps:
-      - uses: actions/checkout@v7
-
-      - name: Read the fork pin
-        id: pin
-        run: |
-          python - <<'PY' >> "$GITHUB_OUTPUT"
-          import json
-          pin = json.load(open("scripts/herdr-fork.json"))
-          print(f"hosted={'true' if pin['repo'].strip() else 'false'}")
-          print(f"id={pin['build_id']}")
-          PY
-
-      - name: Require a hosted fork
-        if: ${{ steps.pin.outputs.hosted != 'true' && startsWith(github.ref, 'refs/tags/v') }}
-        run: |
-          echo "::error::The keitora-herdr fork is not hosted: set repo in scripts/herdr-fork.json to its clone URL (a public repository)."
-          exit 1
-
-      # The Zig toolchain and caches and the fork's cargo target, keyed on the pin (its commit, Zig version and
-      # sha256 are all in it).
-      - name: Restore the fork build cache
-        if: ${{ steps.pin.outputs.hosted == 'true' }}
-        id: fork-cache
-        uses: actions/cache/restore@v6
-        with:
-          path: |
-            target/keitora-herdr/${{ steps.pin.outputs.id }}/work/zig
-            target/keitora-herdr/${{ steps.pin.outputs.id }}/work/zig-cache
-            target/keitora-herdr/${{ steps.pin.outputs.id }}/work/target
-          key: keitora-herdr-${{ runner.os }}-${{ hashFiles('scripts/herdr-fork.json') }}
-
-      # Clones the fork at the pinned commit, builds it with the pinned build channel and id, checks its version,
-      # stages the exact ConPTY set and writes the licenses (scripts/herdr-fork-build.py).
-      - name: Build the sidecar
-        if: ${{ steps.pin.outputs.hosted == 'true' }}
-        run: python scripts/herdr-fork-build.py --jobs 4
-
-      - name: Save the fork build cache
-        if: ${{ steps.pin.outputs.hosted == 'true' && env.SAVE_RELEASE_CACHE == 'true' && steps.fork-cache.outputs.cache-hit != 'true' }}
-        uses: actions/cache/save@v6
-        with:
-          path: |
-            target/keitora-herdr/${{ steps.pin.outputs.id }}/work/zig
-            target/keitora-herdr/${{ steps.pin.outputs.id }}/work/zig-cache
-            target/keitora-herdr/${{ steps.pin.outputs.id }}/work/target
-          key: keitora-herdr-${{ runner.os }}-${{ hashFiles('scripts/herdr-fork.json') }}
-
-      - if: ${{ steps.pin.outputs.hosted == 'true' }}
-        uses: actions/upload-artifact@v7
-        with:
-          name: keitora-windows-sidecar
-          path: target/keitora-herdr/${{ steps.pin.outputs.id }}/sidecar
-          if-no-files-found: error
-          retention-days: 14
-
-  # The bundled keitora-herdr for the Mac app, built from the same pin on an Apple silicon runner. It runs beside the
-  # Windows helper job rather than after it, so it reads the pin itself. It always runs and fails when the fork isn't
-  # hosted: a Mac app is never built without its helper.
-  #
-  # The helper travels to the Mac jobs as one tar file, never as a folder: upload-artifact can drop a file's
-  # executable bit, and a tar keeps it.
-  sidecar-macos:
-    runs-on: macos-latest
-    timeout-minutes: 90
-    steps:
-      - uses: actions/checkout@v7
-
-      # The published DMG's name carries the build machine's architecture.
-      - name: Require an Apple silicon runner
-        run: |
-          if [ "$(uname -m)" != "arm64" ]; then
-            echo "::error::This job must run on Apple silicon (arm64), not $(uname -m)."
-            exit 1
-          fi
-
-      - name: Read the fork pin
-        id: pin
-        run: |
-          repo="$(jq -r '.repo' scripts/herdr-fork.json)"
-          if [ -z "${repo// /}" ]; then
-            echo "::error::The keitora-herdr fork is not hosted: set repo in scripts/herdr-fork.json to its clone URL (a public repository)."
-            exit 1
-          fi
-          echo "id=$(jq -r '.build_id' scripts/herdr-fork.json)" | tee -a "$GITHUB_OUTPUT"
-
-      # The same paths and key as the Windows job's; runner.os keeps the two entries apart.
-      - name: Restore the fork build cache
-        id: fork-cache
-        uses: actions/cache/restore@v6
-        with:
-          path: |
-            target/keitora-herdr/${{ steps.pin.outputs.id }}/work/zig
-            target/keitora-herdr/${{ steps.pin.outputs.id }}/work/zig-cache
-            target/keitora-herdr/${{ steps.pin.outputs.id }}/work/target
-          key: keitora-herdr-${{ runner.os }}-${{ hashFiles('scripts/herdr-fork.json') }}
-
-      - name: Build the helper
-        run: python3 scripts/herdr-fork-build.py --jobs 4
-
-      - name: Save the fork build cache
-        if: ${{ env.SAVE_RELEASE_CACHE == 'true' && steps.fork-cache.outputs.cache-hit != 'true' }}
-        uses: actions/cache/save@v6
-        with:
-          path: |
-            target/keitora-herdr/${{ steps.pin.outputs.id }}/work/zig
-            target/keitora-herdr/${{ steps.pin.outputs.id }}/work/zig-cache
-            target/keitora-herdr/${{ steps.pin.outputs.id }}/work/target
-          key: keitora-herdr-${{ runner.os }}-${{ hashFiles('scripts/herdr-fork.json') }}
-
-      # COPYFILE_DISABLE keeps macOS's extra "._" files out of the tar.
-      - name: Pack the helper
-        env:
-          ID: ${{ steps.pin.outputs.id }}
-        run: |
-          set -euo pipefail
-          tar_file="$RUNNER_TEMP/keitora-macos-sidecar.tar"
-          COPYFILE_DISABLE=1 tar -C "target/keitora-herdr/$ID/sidecar" -cf "$tar_file" .
-          mode="$(tar -tvf "$tar_file" | awk '$NF ~ /(^|\/)herdr\/keitora-herdr$/ {print $1}')"
-          case "$mode" in
-            -rwx*) echo "herdr/keitora-herdr is packed as $mode" ;;
-            *) echo "::error::herdr/keitora-herdr is missing from the tar or can't run (mode '$mode')."; exit 1 ;;
-          esac
-
-      - uses: actions/upload-artifact@v7
-        with:
-          name: keitora-macos-sidecar
-          path: ${{ runner.temp }}/keitora-macos-sidecar.tar
-          if-no-files-found: error
-          retention-days: 14
-
   # Two Windows jobs rather than one job with a conditional `environment:`: the signing secrets live in the `release`
   # environment, and a job either names an environment or it does not, so the secret-free job (PR, dispatch,
   # schedule) is kept entirely separate from the tag job. Exactly one of the two runs.
   windows-build:
     if: ${{ !startsWith(github.ref, 'refs/tags/v') }}
-    needs: sidecar
     runs-on: windows-latest
     timeout-minutes: 120
     steps:
@@ -256,18 +111,9 @@ jobs:
 
       - uses: ./.github/actions/setup-node-yarn
 
-      - if: ${{ needs.sidecar.outputs.hosted == 'true' }}
-        uses: actions/download-artifact@v8
-        with:
-          name: keitora-windows-sidecar
-          path: sidecar
-
       - name: Bundle the app (unsigned)
         shell: pwsh
-        run: |
-          $sidecar = @('-NoSidecar')
-          if (Test-Path sidecar) { $sidecar = @('-SidecarDir', (Resolve-Path sidecar).Path) }
-          pwsh scripts/bundle.ps1 -Jobs 4 @sidecar
+        run: pwsh scripts/bundle.ps1 -Jobs 4
 
       - uses: actions/upload-artifact@v7
         with:
@@ -289,12 +135,11 @@ jobs:
           trim: target/keitora-bundle
 
   # The Mac pair, split for the same reason as the Windows pair. This one runs on every run that isn't a tag (PR,
-  # schedule, dispatch), with no environment and no secret. It bundles the app unsigned, with the helper and a throwaway
-  # updater key, so the bundle's own checks run (it refuses a missing helper, a file that can't run and a wrong macOS
+  # schedule, dispatch), with no environment and no secret. It bundles the app unsigned, with a throwaway
+  # updater key, so the bundle's own checks run (it refuses a missing part, a file that can't run and a wrong macOS
   # target), then checks the result as the release would, with that key's public half.
   macos-build:
     if: ${{ !startsWith(github.ref, 'refs/tags/v') && !(github.event_name == 'workflow_dispatch' && inputs.signed-trial) }}
-    needs: sidecar-macos
     runs-on: macos-latest
     timeout-minutes: 120
     steps:
@@ -314,13 +159,6 @@ jobs:
 
       - uses: ./.github/actions/setup-node-yarn
 
-      - uses: actions/download-artifact@v8
-        with:
-          name: keitora-macos-sidecar
-
-      - name: Unpack the helper
-        run: mkdir sidecar && tar -xf keitora-macos-sidecar.tar -C sidecar
-
       # Not a tag, so the version job gives no version: the app crate's is what the bundle ships at.
       - name: Read the app version
         id: version
@@ -335,7 +173,7 @@ jobs:
         run: |
           export TAURI_SIGNING_PRIVATE_KEY="$RUNNER_TEMP/dry-key/updater.key"
           export TAURI_SIGNING_PRIVATE_KEY_PASSWORD=dry-run
-          cargo run -q --locked -j 4 -p keitora-bundle -- --jobs 4 --sidecar-dir sidecar --updater-pubkey "$RUNNER_TEMP/dry-key/updater.pub"
+          cargo run -q --locked -j 4 -p keitora-bundle -- --jobs 4 --updater-pubkey "$RUNNER_TEMP/dry-key/updater.pub"
 
       - name: Check the Mac release files
         env:
@@ -363,11 +201,11 @@ jobs:
           trim: target/keitora-bundle
 
   # Tag runs only: Keitora_<v>_x64-setup.exe and its .sig, signed with the updater key (a tag without it fails), and
-  # Authenticode when its secrets are set (the bundle signs the app, its copy of keitora-herdr and the installer).
+  # Authenticode when its secrets are set (the bundle signs the app, the bundled CLI and the installer).
   # Never saves the cache (tag-scoped entries are wasted quota).
   windows-release:
     if: ${{ startsWith(github.ref, 'refs/tags/v') }}
-    needs: [version, sidecar]
+    needs: version
     runs-on: windows-latest
     timeout-minutes: 120
     environment: release
@@ -412,21 +250,6 @@ jobs:
 
       - uses: ./.github/actions/setup-node-yarn
 
-      - uses: actions/download-artifact@v8
-        with:
-          name: keitora-windows-sidecar
-          path: sidecar
-
-      # Microsoft's ConPTY files ship as they are (hash-pinned by the fork, never re-signed): check their own
-      # signatures hold.
-      - name: Verify the ConPTY signatures
-        shell: pwsh
-        run: |
-          foreach ($f in 'conpty.dll', 'x64/OpenConsole.exe', 'arm64/OpenConsole.exe') {
-            $sig = Get-AuthenticodeSignature (Join-Path sidecar/herdr/conpty $f)
-            if ($sig.Status -ne 'Valid') { Write-Error "$f's signature is $($sig.Status)"; exit 1 }
-          }
-
       # The only step that sees the updater key. The bundle refuses an exe that isn't "Keitora" at the release
       # version, signs the published installer and checks the signature against the app's embedded key, so a wrong
       # key fails here.
@@ -436,7 +259,7 @@ jobs:
           TAURI_SIGNING_PRIVATE_KEY: ${{ secrets.TAURI_SIGNING_PRIVATE_KEY }}
           TAURI_SIGNING_PRIVATE_KEY_PASSWORD: ${{ secrets.TAURI_SIGNING_PRIVATE_KEY_PASSWORD }}
           KEITORA_WINDOWS_SIGN_COMMAND: ${{ vars.KEITORA_WINDOWS_SIGN_COMMAND }}
-        run: pwsh scripts/bundle.ps1 -Jobs 4 -SidecarDir (Resolve-Path sidecar).Path
+        run: pwsh scripts/bundle.ps1 -Jobs 4
 
       # The two files the release carries, flat, under the names the Tauri updater looks for.
       - name: Collect the installer and its signature
@@ -473,7 +296,7 @@ jobs:
   # keitora-macos-trial, which publish never reads. Never saves the cache (tag-scoped entries are wasted quota).
   macos-release:
     if: ${{ startsWith(github.ref, 'refs/tags/v') || (github.event_name == 'workflow_dispatch' && inputs.signed-trial) }}
-    needs: [version, sidecar-macos]
+    needs: version
     runs-on: macos-latest
     timeout-minutes: 150
     environment: release
@@ -613,16 +436,9 @@ jobs:
           # find-identity -v lists only identities whose chain is complete and trusted.
           security find-identity -v -p codesigning "$KC" | grep -i -F "$MACOS_SIGNING_SHA1"
 
-      - uses: actions/download-artifact@v8
-        with:
-          name: keitora-macos-sidecar
-
-      - name: Unpack the helper
-        run: mkdir sidecar && tar -xf keitora-macos-sidecar.tar -C sidecar
-
       # The only step that sees the updater key and the notarization key. The bundle signs by the pinned SHA-1
       # (codesign accepts a hash), so the certificate checked is the one used; notarizes and staples the app and the
-      # DMG; refuses any copy of the app, its CLI or the helper not signed by the team's Developer ID with the
+      # DMG; refuses any copy of the app or its CLI not signed by the team's Developer ID with the
       # hardened runtime; and signs the update archive, checking it against the app's embedded key. Tauri's
       # certificate-import variable is deliberately never set: codesign finds the identity in the keychain search
       # list. The App Store Connect key is written to a private file for notarytool and removed whatever happens.
@@ -643,7 +459,7 @@ jobs:
           mkdir -m 700 "$RUNNER_TEMP/notary"
           (umask 077 && printf '%s\n' "$APPLE_API_KEY_P8" > "$APPLE_API_KEY_PATH")
           unset APPLE_API_KEY_P8
-          cargo run -q --locked -j 4 -p keitora-bundle -- --jobs 4 --sidecar-dir sidecar
+          cargo run -q --locked -j 4 -p keitora-bundle -- --jobs 4
 
       # The three Mac files, flat, under the names the Tauri updater looks for, checked with the app's embedded key.
       - name: Collect and check the Mac release files

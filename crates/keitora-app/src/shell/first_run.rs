@@ -50,7 +50,7 @@ const PREF_KEYS: &[(&str, &str)] = &[
 ];
 
 /// Where rex is installed from.
-pub const REX_INSTALL_PAGE: &str = "https://www.superlogical.com/rex";
+pub const REX_INSTALL_PAGE: &str = "https://www.superlogical.com/rex/docs/what-is-rex";
 
 /// The first run's line when no rex server answers: Keitora's sessions run on rex, where to
 /// get it and how to start it.

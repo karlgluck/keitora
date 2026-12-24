@@ -400,13 +400,40 @@ impl fmt::Display for RunError {
 
 impl std::error::Error for RunError {}
 
+/// The file a bundle carries to say it is the installed build. The bundler writes it
+/// (`keitora-bundle`); a `cargo` build has none.
+pub const INSTALLED_MARKER: &str = "installed-build";
+
+/// Where the installed-build marker is for an app whose executable is `current_exe`: beside the
+/// executable, or in `Contents/Resources` when the executable sits in a macOS app bundle's
+/// `Contents/MacOS`.
+pub fn installed_marker_path(current_exe: &Path) -> Option<PathBuf> {
+    let exe_dir = current_exe.parent()?;
+    let named = |p: &Path, n: &str| p.file_name().is_some_and(|f| f == n);
+    let contents = Some(exe_dir)
+        .filter(|d| named(d, "MacOS"))
+        .and_then(Path::parent)
+        .filter(|c| named(c, "Contents"))
+        .filter(|c| {
+            c.parent()
+                .and_then(Path::extension)
+                .is_some_and(|e| e == "app")
+        });
+    Some(match contents {
+        Some(contents) => contents.join("Resources").join(INSTALLED_MARKER),
+        None => exe_dir.join(INSTALLED_MARKER),
+    })
+}
+
+/// Whether a bundle's marker is in place for `current_exe`.
+pub fn has_installed_marker(current_exe: &Path) -> bool {
+    installed_marker_path(current_exe).is_some_and(|p| p.is_file())
+}
+
 /// Whether the executable `current_exe` is the installed build: a release build with the
-/// bundled keitora-herdr beside it (never a `cargo run` or the harness).
+/// bundle's marker beside it (never a `cargo run` or the harness).
 pub fn installed_build(current_exe: Option<&Path>) -> bool {
-    !cfg!(debug_assertions)
-        && current_exe
-            .and_then(crate::herdr_bundle::bundled_herdr_dir)
-            .is_some()
+    !cfg!(debug_assertions) && current_exe.is_some_and(has_installed_marker)
 }
 
 #[cfg(test)]

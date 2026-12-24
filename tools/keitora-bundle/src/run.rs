@@ -18,12 +18,6 @@ pub struct Options {
     pub jobs: u32,
     /// Bundle the release build that's already there.
     pub skip_build: bool,
-    /// The keitora-herdr sidecar folder `scripts/herdr-fork-build.py` wrote, to ship in the
-    /// install's `herdr\` folder. Every bundle needs one, unless `no_sidecar`.
-    pub sidecar_dir: Option<PathBuf>,
-    /// Bundle a Windows installer without keitora-herdr (a dry run): it never stops the
-    /// installed server or touches `herdr\`. Refused with a sidecar, and on macOS.
-    pub no_sidecar: bool,
     /// Check the updater signatures against this public key instead of the app's embedded
     /// one (a dry run signing with a throwaway key; a release never passes it).
     pub updater_pubkey: Option<String>,
@@ -69,59 +63,20 @@ fn check_installer_template(repo: &Path) -> Result<(), String> {
             plan::NSIS_UPSTREAM
         ));
     }
-    if !plan::template_is_upstream_plus_additions(
-        &read(&repo.join(plan::NSIS_TEMPLATE))?,
-        &upstream,
-    ) {
+    let vendored = read(&repo.join(plan::NSIS_TEMPLATE))?;
+    if !plan::template_is_upstream_plus_additions(&vendored, &upstream) {
         return Err(format!(
             "{} differs from the upstream template outside its marked additions",
             plan::NSIS_TEMPLATE
         ));
     }
+    if !plan::installer_stops_an_older_server(&vendored) {
+        return Err(format!(
+            "{} no longer stops an older install's terminal server before replacing its files",
+            plan::NSIS_TEMPLATE
+        ));
+    }
     Ok(())
-}
-
-/// Render the vendored installer template for this bundle's `sidecar` (the staged copy, or
-/// none) to [`Paths::nsis_template`], and check the script installs exactly the staged `herdr/`.
-fn write_installer_template(paths: &Paths, sidecar: Option<&plan::Sidecar>) -> Result<(), String> {
-    let vendored = paths.repo.join(plan::NSIS_TEMPLATE);
-    let template = std::fs::read_to_string(&vendored)
-        .map_err(|e| format!("read {}: {e}", vendored.display()))?;
-    let rendered = render_installer_for(&template, sidecar)?;
-    let to = paths.nsis_template();
-    std::fs::write(&to, rendered).map_err(|e| format!("write {}: {e}", to.display()))?;
-    step(format!(
-        "rendered the installer template to {}",
-        to.display()
-    ));
-    Ok(())
-}
-
-/// The installer `template` rendered for `sidecar`, checked against the files the staged
-/// `herdr/` holds (listed again from disk, not from the block it was rendered from).
-pub(crate) fn render_installer_for(
-    template: &str,
-    sidecar: Option<&plan::Sidecar>,
-) -> Result<String, String> {
-    let block = sidecar.map(plan::HerdrBlock::of_staged);
-    let rendered = plan::render_installer(template, block.as_ref())?;
-    let staged = sidecar.map_or_else(Vec::new, |s| plan::staged_herdr_files(&s.dir));
-    plan::check_rendered_installer(&rendered, &staged)?;
-    Ok(rendered)
-}
-
-/// A fresh copy of the checked sidecar `s` at `to`, with the build's fingerprint written into
-/// its `herdr/` folder. It runs before anything is signed: the fingerprint names the build and
-/// whether the bundle signs its `keitora-herdr.exe` (`signed`), not the signed bytes. The
-/// build's own folder is never written.
-pub(crate) fn stage_sidecar(
-    s: &plan::Sidecar,
-    to: &Path,
-    signed: bool,
-) -> Result<plan::Sidecar, String> {
-    let staged = plan::stage_sidecar(s, to, signed)?;
-    crate::fingerprint::write_into(&staged.dir, &staged.info, signed)?;
-    Ok(staged)
 }
 
 /// Empty `dir`, then make it.
@@ -143,21 +98,6 @@ pub fn run(o: &Options) -> Result<Summary, String> {
     let paths = Paths { repo: root, target };
     let signing = plan::signing(&|k| std::env::var(k).ok())?;
     step(format!("{} {version}: {signing:?}", plan::PRODUCT_NAME));
-
-    // First: a bundle that can't ship is refused before anything is built.
-    let sidecar_dir = o
-        .sidecar_dir
-        .clone()
-        .or_else(|| std::env::var_os(plan::env::SIDECAR_DIR).map(PathBuf::from));
-    let sidecar = match sidecar_dir {
-        Some(dir) => {
-            let pin = std::fs::read_to_string(paths.repo.join("scripts/herdr-fork.json"))
-                .map_err(|e| format!("read the herdr fork pin: {e}"))?;
-            Some(plan::sidecar(&dir, host, &plan::pinned_version(&pin)?)?)
-        }
-        None => None,
-    };
-    let sidecar = plan::require_sidecar(host, sidecar, o.no_sidecar)?;
 
     if !o.skip_build {
         step("building the release app");
@@ -212,35 +152,19 @@ pub fn run(o: &Options) -> Result<Summary, String> {
         crate::authenticode::sign_file(auth, &signing.timestamp_url, &staged_cli)?;
     }
 
-    // The bundled keitora-herdr ships from a copy, signed with the app's own settings
-    // (cargo-packager signs only the app, the installer and the uninstaller). The copy gets its
-    // fingerprint file before it is signed, and the fingerprint says whether it will be.
-    let sidecar = match sidecar {
-        Some(s) => {
-            let signs = signing.authenticode.as_ref();
-            let staged = stage_sidecar(&s, &paths.bin_dir().join("sidecar"), signs.is_some())?;
-            if let Some(auth) = signs {
-                step("signing the bundled keitora-herdr");
-                crate::authenticode::sign_file(
-                    auth,
-                    &signing.timestamp_url,
-                    &staged.dir.join(host.sidecar_exe()),
-                )?;
-            }
-            Some(staged)
-        }
-        None => None,
-    };
+    // The marker that tells the app it is the installed build.
+    let marker = paths.staged_marker();
+    std::fs::write(&marker, plan::marker_text(&version))
+        .map_err(|e| format!("write {}: {e}", marker.display()))?;
     if host == Host::Windows {
         check_installer_template(&paths.repo)?;
-        write_installer_template(&paths, sidecar.as_ref())?;
     }
 
     // The packager reads its own Apple variables; only the plan's choices may reach it.
     for var in plan::vars_to_clear(&signing) {
         std::env::remove_var(var);
     }
-    let config = plan::config(host, &version, &paths, &signing, sidecar.as_ref());
+    let config = plan::config(host, &version, &paths, &signing);
     step(format!("packaging {:?}", host.formats()));
     let outputs = cargo_packager::package(&config).map_err(|e| format!("package: {e}"))?;
     // The DMG is made from the checked (and signed) app, and stapled before anything is
@@ -271,7 +195,6 @@ pub fn run(o: &Options) -> Result<Summary, String> {
         &paths,
         &signing,
         &published,
-        sidecar.as_ref(),
         o.updater_pubkey.as_deref(),
     )
 }
@@ -333,14 +256,12 @@ fn updater_payloads(
 }
 
 /// Copy the files under their published names, hash them and write the summary.
-#[allow(clippy::too_many_arguments)]
 fn publish(
     host: Host,
     version: &str,
     paths: &Paths,
     signing: &Signing,
     files: &[PathBuf],
-    sidecar: Option<&plan::Sidecar>,
     updater_pubkey: Option<&str>,
 ) -> Result<Summary, String> {
     let dir = paths.publish_dir(version);
@@ -395,7 +316,7 @@ fn publish(
     }
     // The CLI the packager packed beside the app: named only when it was staged.
     let cli_staged = paths.staged_cli(host).is_file();
-    let s = summary::summary(host, version, signing, listed, sidecar, cli_staged);
+    let s = summary::summary(host, version, signing, listed, cli_staged);
     let json = serde_json::to_string_pretty(&s).map_err(|e| e.to_string())?;
     std::fs::write(dir.join("bundle-summary.json"), json)
         .map_err(|e| format!("write the summary: {e}"))?;

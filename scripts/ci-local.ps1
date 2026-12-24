@@ -20,7 +20,7 @@
 #
 # CI's cache-only env (CARGO_INCREMENTAL=0, CARGO_PROFILE_DEV_DEBUG=0) is deliberately not
 # mirrored: it changes no result, and it would rebuild the shared target/ now and again on
-# the next normal build. Nothing here touches herdr.
+# the next normal build. Nothing here starts a terminal server.
 
 param(
     [ValidateRange(1, 64)][int]$Jobs = 4,

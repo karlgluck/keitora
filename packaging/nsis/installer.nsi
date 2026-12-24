@@ -473,8 +473,21 @@ Section Install
   SetOutPath $INSTDIR
 
   !insertmacro CheckIfAppIsRunning
-  ; keitora: herdr stop and files (keitora-bundle replaces the next line with the generated block)
-  ;@keitora-herdr-block@
+  ; keitora: an install from before Keitora ran on rex kept a terminal server of its own in
+  ; herdr\. The app in $INSTDIR is still that older one here (its files are replaced below),
+  ; and it stops its own server; then the folder goes, so this runs once. A server that won't
+  ; stop aborts the install before anything is replaced. A current app answers 0 and does nothing.
+  ${If} ${FileExists} "$INSTDIR\herdr\*.*"
+    ${If} ${FileExists} "$INSTDIR\${MAINBINARYNAME}.exe"
+      nsExec::Exec '"$INSTDIR\${MAINBINARYNAME}.exe" --stop-managed-server'
+      Pop $R0
+      ; 1: it runs and could not be stopped (2 is an older build without the flag: none runs).
+      ${If} $R0 == 1
+        Abort "${PRODUCTNAME}'s terminal server is still running and could not be stopped. Close ${PRODUCTNAME} and try again."
+      ${EndIf}
+    ${EndIf}
+    RMDir /r "$INSTDIR\herdr"
+  ${EndIf}
   ; keitora: end
   ; keitora: a session hook may be running the bundled keitora-cli.exe: Windows lets a running
   ; exe be renamed, so move it aside and the new copy lands; the old one goes next time.
@@ -598,16 +611,7 @@ FunctionEnd
 
 Section Uninstall
   !insertmacro CheckIfAppIsRunning
-  ; keitora: stop this install's managed terminal server (the bundled keitora-herdr holds
-  ; herdr\ locked while it runs) and clear herdr\, so no stale file is left beside it.
-  ${If} ${FileExists} "$INSTDIR\${MAINBINARYNAME}.exe"
-    nsExec::Exec '"$INSTDIR\${MAINBINARYNAME}.exe" --stop-managed-server'
-    Pop $R0
-    ; 1: it runs and could not be stopped (2 is an older build without the flag: none runs).
-    ${If} $R0 == 1
-      Abort "${PRODUCTNAME}'s terminal server is still running and could not be stopped. Close ${PRODUCTNAME} and try again."
-    ${EndIf}
-  ${EndIf}
+  ; keitora: a folder an older install may have left, and the CLI copies an update moved aside.
   RMDir /r "$INSTDIR\herdr"
   ; Copies of keitora-cli.exe moved aside by an update (see the install section).
   Delete /REBOOTOK "$INSTDIR\keitora-cli.exe.old"
