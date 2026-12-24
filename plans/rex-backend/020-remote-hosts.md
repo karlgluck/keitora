@@ -577,3 +577,15 @@ Known gaps:
 - Sessions under a lost random home tag belong to no home; nothing ends them.
 - The agent is started by its bare command name, with no arguments, so it must be on the
   host's `PATH`.
+
+### Facts found later, on an isolated private rex server (1.0.1)
+
+- After a server restart (a stop or a kill) every session and block returns under the same
+  ids as a new bare shell with a cleared screen: no program, no status records, no resume
+  records. Rex resumes nothing itself. Keitora now remembers the server's `instance_id`; on a
+  new run the local home ends the restored shells and resumes each lane once, and a lane on
+  another machine ends with a line saying the host's server restarted.
+- Rex refuses a plain TCP listener (`--extra-listen http://127.0.0.1:...`) unless
+  `--allow-anonymous` is given. The loopback `http://` endpoint in `keitora-rex` therefore has
+  no supported use yet, and the network transport has still only run against the test server.
+
