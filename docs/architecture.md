@@ -219,7 +219,12 @@ Each Pane is one rex session with one shell terminal, labelled
 data folder (`home-id`), so two homes never see each other's sessions, on this machine or on a
 host they share, and only sessions with the home's label prefix are ever typed into, read or
 ended. Sessions an earlier version labelled by the data folder's path are still the home's on
-this machine's server. A lane's agent and status are read from the terminal: what runs in its
+this machine's server. An empty `home-id` (a write that never finished) is filled; one that
+holds something else is left alone and the path's tag stands in, and sessions under a tag the
+home can no longer show is its own are nobody's and are never touched. This machine's own
+server is reached through the user's own socket and is not held to an identity: its `host_id`
+is asked each time and kept nowhere, so a reinstall that changes it changes nothing.
+A lane's agent and status are read from the terminal: what runs in its
 foreground, and the status its program last reported, which is what Keitora's hooks write.
 Stopping the "server" ends the home's sessions and leaves rex running.
 

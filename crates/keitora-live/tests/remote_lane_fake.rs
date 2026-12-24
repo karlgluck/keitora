@@ -440,3 +440,47 @@ fn a_folder_the_host_does_not_have_starts_no_lane() {
         .unwrap();
     assert_eq!(host.labels().len(), 2);
 }
+
+// This machine's own server is never held to an identity: it is reached through this
+// user's own socket, which no other machine can answer at, and its `host_id` is asked
+// afresh each time and kept nowhere. A reinstall that gives it another id locks nothing:
+// the hosts, their lanes and new lanes all go on, in this run and after a restart.
+#[test]
+fn this_machines_server_changing_its_identity_locks_nothing() {
+    if in_a_pane() {
+        return;
+    }
+    let (local, host, home) = (FakeRex::start(), machine(0), tempfile::tempdir().unwrap());
+    list(&local, "host-a", &host);
+    let hosts = open(home.path(), &local);
+    hosts.add_host("host-a").unwrap();
+    let host_id = host.host_id();
+    hosts
+        .create_lane(&host_id, FOLDER, CliKind::Claude)
+        .unwrap();
+    let before = local.host_id();
+
+    local.set_host_id("f00d0000-0000-4000-8000-00000000beef");
+    let after = local.host_id();
+    assert_ne!(before, after);
+    for hosts in [Arc::clone(&hosts), open(home.path(), &local)] {
+        let shown = hosts.hosts().unwrap();
+        assert!(shown[0].local && shown[0].host_id.as_deref() == Some(after.as_str()));
+        assert_eq!(
+            shown[0].state,
+            Some(HostState::Connected),
+            "this machine is never shown as another"
+        );
+        assert!(shown[1].used && shown[1].host_id.as_deref() == Some(host_id.as_str()));
+        hosts.refresh();
+        assert_eq!(hosts.hosts().unwrap()[1].state, Some(HostState::Connected));
+        assert!(!hosts.lanes().is_empty());
+        hosts
+            .create_lane(&host_id, "/home/me/other-proj", CliKind::Claude)
+            .unwrap();
+    }
+    assert_eq!(host.labels().len(), 3);
+    let stored = store::load(&home.path().join(store::STORE_FILE)).unwrap();
+    let text = format!("{stored:?}");
+    assert!(!text.contains(&before) && !text.contains(&after), "{text}");
+}

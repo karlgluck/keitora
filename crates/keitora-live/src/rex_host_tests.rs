@@ -413,6 +413,52 @@ fn a_spoiled_tag_file_falls_back_to_the_folders_tag() {
     assert_eq!(home_tag(dir.path()), path_tag(dir.path()));
 }
 
+// A tag file with nothing in it is a write that never finished: it is filled, and the tag
+// is then the same on every run. No part file is left beside it.
+#[test]
+fn an_empty_tag_file_is_filled_once() {
+    for left in ["", "\r\n  "] {
+        let dir = tempfile::tempdir().unwrap();
+        std::fs::write(dir.path().join(HOME_ID_FILE), left).unwrap();
+        let tag = home_tag(dir.path());
+        assert!(tag.starts_with('r') && tag.len() == 25, "{tag}");
+        assert_ne!(tag, path_tag(dir.path()));
+        assert_eq!(home_tag(dir.path()), tag);
+        let kept = std::fs::read_to_string(dir.path().join(HOME_ID_FILE)).unwrap();
+        assert_eq!(kept, tag);
+        let names: Vec<_> = std::fs::read_dir(dir.path())
+            .unwrap()
+            .map(|e| e.unwrap().file_name())
+            .collect();
+        assert_eq!(names, [HOME_ID_FILE], "{names:?}");
+    }
+}
+
+// A home whose tag file was spoiled runs under its folder's tag, which is also the tag an
+// earlier version gave it: the sessions that version made are still listed and ended, and
+// the ones made under the lost tag are no home's, so nothing here touches them.
+#[test]
+fn a_home_with_a_spoiled_tag_file_keeps_the_earlier_sessions_and_leaves_the_lost_ones() {
+    let dir = tempfile::tempdir().unwrap();
+    let lost = home_tag(dir.path());
+    std::fs::write(dir.path().join(HOME_ID_FILE), "not a tag\n../x").unwrap();
+    let (now, earlier) = (home_tag(dir.path()), path_tag(dir.path()));
+    assert_eq!(now, earlier);
+
+    let (fake, w) = (Arc::new(Fake::default()), world());
+    let old = fake.add(&format!("keitora/{earlier}/alpha"));
+    let orphan = fake.add(&format!("keitora/{lost}/alpha"));
+    let mut spec = spec(&w, &now);
+    // What a home is given: its tag, and the folder's as the earlier one.
+    spec.earlier_tags = vec![earlier.clone()];
+    let host = host_of(&fake, spec);
+    assert_eq!(host.start().unwrap().how, HostStart::Adopted);
+    assert_eq!(host.list().unwrap(), std::slice::from_ref(&old));
+    assert!(host.close(&orphan).is_err(), "not this home's to end");
+    host.stop().unwrap();
+    assert_eq!(fake.labels(), [format!("keitora/{lost}/alpha")]);
+}
+
 // Sessions an earlier version labelled with the folder's tag are still this home's: listed,
 // adopted and ended with it. New ones get the home's own tag, and another home's are left.
 #[test]

@@ -100,6 +100,12 @@ const HOME_ID_FILE: &str = "home-id";
 /// kept in the folder, so no two homes share one, whatever machines and folders they are on.
 /// A home whose folder cannot keep it falls back to the tag its folder's text gives
 /// ([`path_tag`]), which is the same on every run.
+///
+/// A file with nothing in it is a write that never finished (a full disk, a run ended
+/// between making the file and filling it): it is filled now. A file that holds something
+/// else is not believed and not touched, and the folder's tag stands in. Either way the
+/// sessions made under the tag the file once held belong to no home any more: nothing lists
+/// or ends them, since no home may claim sessions by a tag it cannot show is its own.
 pub fn home_tag(data_dir: &Path) -> String {
     let file = data_dir.join(HOME_ID_FILE);
     let stored = |file: &Path| {
@@ -112,6 +118,17 @@ pub fn home_tag(data_dir: &Path) -> String {
     }
     let fresh = format!("r{:024x}", rand::random::<u128>() >> 32);
     let _ = std::fs::create_dir_all(data_dir);
+    let empty = std::fs::read(&file).is_ok_and(|b| b.iter().all(u8::is_ascii_whitespace));
+    if empty {
+        // Filled through a file of its own and a rename, so no run reads half a tag. Two
+        // runs filling it at once both end with the one the file then holds.
+        let part = data_dir.join(format!("{HOME_ID_FILE}.{}.part", std::process::id()));
+        let filled = std::fs::write(&part, &fresh).and_then(|()| std::fs::rename(&part, &file));
+        if filled.is_err() {
+            let _ = std::fs::remove_file(&part);
+        }
+        return stored(&file).unwrap_or_else(|| path_tag(data_dir));
+    }
     let written = std::fs::OpenOptions::new()
         .write(true)
         .create_new(true)
