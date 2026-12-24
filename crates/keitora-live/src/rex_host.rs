@@ -176,6 +176,11 @@ pub(crate) struct RexTuning {
     pub(crate) retry_wait: Duration,
     /// How long after an agent's line was typed a pane counts as launching without one seen.
     pub(crate) launch_grace: Duration,
+    /// The least time between text typed into a pane and an Enter that follows it. An
+    /// agent reads an Enter that arrives with the text as part of a paste, and does not
+    /// submit; the calls to this server return in about a millisecond, so nothing else
+    /// keeps the two apart.
+    pub(crate) enter_gap: Duration,
 }
 
 impl Default for RexTuning {
@@ -185,6 +190,7 @@ impl Default for RexTuning {
             retries: 5,
             retry_wait: Duration::from_secs(1),
             launch_grace: Duration::from_secs(15),
+            enter_gap: Duration::from_millis(300),
         }
     }
 }
@@ -201,10 +207,15 @@ struct Tracked {
     last: Option<(Option<String>, String)>,
     /// Bumped whenever `last` changes.
     seq: u64,
+    /// The agent has been seen at work since its last finished work. A wait that follows
+    /// no work (a question an agent asks as it starts) finishes none.
+    worked: bool,
     /// The host-wide stamp of this pane's last finished work.
     completion: Option<u64>,
     /// The programs the terminal last named, by pid.
     images: HashMap<u32, String>,
+    /// When text was last typed into the pane, until a key follows it.
+    typed: Option<Instant>,
 }
 
 #[derive(Default)]
@@ -1009,13 +1020,22 @@ impl SessionHost for RexHost {
                 .launched
                 .is_some_and(|at| at.elapsed() < self.tuning.launch_grace);
             if t.last.as_ref() != Some(&now) {
-                let was_busy = t.last.as_ref().is_some_and(|(agent, state)| {
-                    agent.is_some() && matches!(state.as_str(), "working" | "blocked")
-                });
+                if now.0.is_some() && now.1 == "working" {
+                    t.worked = true;
+                }
                 let rests = now.0.is_some() && matches!(now.1.as_str(), "idle" | "done");
-                if was_busy && rests {
+                // An agent that says it is done finished work even when no look caught it
+                // working: a short turn fits between two looks.
+                let says_done = now.1 == "done"
+                    && t.last
+                        .as_ref()
+                        .is_some_and(|(agent, state)| agent.is_some() && state != "done");
+                if rests && (t.worked || says_done) {
                     st.completions += 1;
                     t.completion = Some(st.completions);
+                }
+                if rests || now.0.is_none() {
+                    t.worked = false;
                 }
                 t.seq += 1;
                 t.last = Some(now.clone());
@@ -1119,8 +1139,11 @@ impl PaneIo for RexHost {
         }
         let rex = self.owned(pane)?;
         self.terminal(&rex, "write", json!({"data": text}))
-            .map(drop)
-            .map_err(|e| host_error("type into the pane", e))
+            .map_err(|e| host_error("type into the pane", e))?;
+        if let Some(t) = lock(&self.state).panes.get_mut(&pane.pane_id) {
+            t.typed = Some(Instant::now());
+        }
+        Ok(())
     }
 
     fn send_keys(&self, pane: &HostPane, key: PaneKey) -> Result<(), HostError> {
@@ -1130,6 +1153,13 @@ impl PaneIo for RexHost {
             PaneKey::CtrlC => "\x03",
         };
         let rex = self.owned(pane)?;
+        let typed = lock(&self.state)
+            .panes
+            .get_mut(&pane.pane_id)
+            .and_then(|t| t.typed.take());
+        if let (PaneKey::Enter, Some(at)) = (key, typed) {
+            std::thread::sleep(self.tuning.enter_gap.saturating_sub(at.elapsed()));
+        }
         self.terminal(&rex, "write", json!({"data": data}))
             .map(drop)
             .map_err(|e| host_error("press a key in the pane", e))

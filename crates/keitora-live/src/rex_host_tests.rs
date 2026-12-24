@@ -287,6 +287,7 @@ fn quick() -> RexTuning {
         retries: 2,
         retry_wait: TICK,
         launch_grace: Duration::from_secs(600),
+        enter_gap: Duration::ZERO,
     }
 }
 
@@ -719,6 +720,27 @@ fn agents_count_each_panes_changes_and_stamp_finished_work() {
     assert_eq!(agent_of(&all, &a).completion_seq, Some(3));
     assert_eq!(agent_of(&all, &a).state_change_seq, 5);
     assert_eq!(agent_of(&all, &b).completion_seq, Some(2));
+    // A wait that followed no work finishes none: an agent's question as it starts.
+    set(&a, "idle");
+    host.agents().unwrap();
+    set(&a, "blocked");
+    host.agents().unwrap();
+    set(&a, "idle");
+    let all = host.agents().unwrap();
+    assert_eq!(agent_of(&all, &a).completion_seq, Some(3));
+    // A wait in the middle of work does not end it; the rest after it does.
+    set(&a, "working");
+    host.agents().unwrap();
+    set(&a, "blocked");
+    let all = host.agents().unwrap();
+    assert_eq!(agent_of(&all, &a).completion_seq, Some(3));
+    set(&a, "idle");
+    let all = host.agents().unwrap();
+    assert_eq!(agent_of(&all, &a).completion_seq, Some(4));
+    // A turn too short to be seen at work still ends in "done".
+    set(&a, "done");
+    let all = host.agents().unwrap();
+    assert_eq!(agent_of(&all, &a).completion_seq, Some(5));
 }
 
 /// What the agent in a terminal reports to rex is what its lane shows: the report is read
@@ -821,6 +843,42 @@ fn a_lane_shows_what_its_agent_reports_to_rex() {
     let (alpha, bravo) = pass(secs(71), Some(hook));
     assert_eq!((alpha.state, alpha.settled), ("busy", false));
     assert_eq!(bravo.state, "offline");
+}
+
+/// An Enter waits out the gap after typed text, and only then: an agent takes an Enter that
+/// arrives with the text for part of a paste.
+#[test]
+fn an_enter_keeps_its_distance_from_the_text_before_it() {
+    let (fake, w) = (Arc::new(Fake::default()), world());
+    let gap = Duration::from_millis(150);
+    let tuning = RexTuning {
+        enter_gap: gap,
+        ..quick()
+    };
+    let host = RexHost::with_api(fake.clone(), spec(&w, "t1"), None, tuning).unwrap();
+    let pane = host.create(&w.lane, &pane_vars(), None).unwrap();
+    // No text before it: at once.
+    let start = Instant::now();
+    host.send_keys(&pane, PaneKey::Enter).unwrap();
+    assert!(start.elapsed() < gap);
+    // After text: the gap, counted from the text.
+    host.send_text(&pane, "hello").unwrap();
+    let typed = Instant::now();
+    host.send_keys(&pane, PaneKey::Enter).unwrap();
+    assert!(typed.elapsed() >= gap);
+    // The gap is spent: a second Enter, and any other key after text, go at once.
+    let start = Instant::now();
+    host.send_keys(&pane, PaneKey::Enter).unwrap();
+    host.send_text(&pane, "hello").unwrap();
+    host.send_keys(&pane, PaneKey::Escape).unwrap();
+    host.send_keys(&pane, PaneKey::Enter).unwrap();
+    assert!(start.elapsed() < gap);
+    // Text typed long ago needs no wait.
+    host.send_text(&pane, "hello").unwrap();
+    std::thread::sleep(gap);
+    let start = Instant::now();
+    host.send_keys(&pane, PaneKey::Enter).unwrap();
+    assert!(start.elapsed() < gap);
 }
 
 #[test]
