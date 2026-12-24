@@ -80,8 +80,25 @@ pub struct RexClient {
 }
 
 impl RexClient {
+    /// A client of the server at `endpoint`, kept up the way its kind of endpoint asks
+    /// ([`Endpoint::policy`]).
     pub fn new(endpoint: Endpoint) -> RexClient {
-        RexClient::with_policy(endpoint, LinkPolicy::LOCAL)
+        let policy = endpoint.policy();
+        RexClient::with_policy(endpoint, policy)
+    }
+
+    /// A client that talks only to the server naming `host_id`: on every connection it makes
+    /// the server is asked who it is first, and another one fails every call with
+    /// [`ControlError::WrongHost`].
+    pub fn for_host(endpoint: Endpoint, host_id: &str) -> RexClient {
+        let policy = endpoint.policy();
+        RexClient {
+            shared: Arc::new(Shared {
+                connection: Reconnecting::new(endpoint, policy).expecting(host_id.to_owned()),
+                listeners: Mutex::new(Vec::new()),
+            }),
+            runtime: Mutex::new(None),
+        }
     }
 
     /// A client that keeps its connection up the way `policy` says.

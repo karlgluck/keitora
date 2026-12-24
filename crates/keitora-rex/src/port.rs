@@ -194,8 +194,24 @@ pub struct RexPort {
 }
 
 impl RexPort {
+    /// A port to the server at `endpoint`, its links kept up the way its kind of endpoint
+    /// asks ([`Endpoint::policy`]).
     pub fn new(endpoint: Endpoint) -> RexPort {
-        RexPort::with_policy(endpoint, LinkPolicy::LOCAL)
+        let policy = endpoint.policy();
+        RexPort::with_policy(endpoint, policy)
+    }
+
+    /// A port that opens terminals only on the server naming `host_id`
+    /// ([`crate::RexClient::for_host`]).
+    pub fn for_host(endpoint: Endpoint, host_id: &str) -> RexPort {
+        let policy = endpoint.policy();
+        RexPort {
+            shared: Arc::new(Shared {
+                connection: Reconnecting::new(endpoint, policy).expecting(host_id.to_owned()),
+                diagnostics: Diagnostics::default(),
+            }),
+            runtime: Mutex::new(None),
+        }
     }
 
     /// A port whose links keep their connections up the way `policy` says.

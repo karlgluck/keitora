@@ -84,23 +84,23 @@ pub(crate) fn unique_endpoint() -> Endpoint {
 }
 
 #[cfg(windows)]
-struct Listener {
+struct LocalListener {
     name: String,
     next: tokio::net::windows::named_pipe::NamedPipeServer,
 }
 
 #[cfg(windows)]
-impl Listener {
+impl LocalListener {
     /// Fails when a server already listens there: the fake never joins another's pipe.
-    fn bind(endpoint: &Endpoint) -> io::Result<Listener> {
+    fn bind(endpoint: &Endpoint) -> io::Result<LocalListener> {
         use tokio::net::windows::named_pipe::ServerOptions;
         let Endpoint::Pipe(name) = endpoint else {
-            return Err(io::Error::other("a Unix socket on Windows"));
+            return Err(io::Error::other("not a named pipe"));
         };
         let next = ServerOptions::new()
             .first_pipe_instance(true)
             .create(name)?;
-        Ok(Listener {
+        Ok(LocalListener {
             name: name.clone(),
             next,
         })
@@ -117,19 +117,19 @@ impl Listener {
 }
 
 #[cfg(unix)]
-struct Listener {
+struct LocalListener {
     path: std::path::PathBuf,
     socket: tokio::net::UnixListener,
 }
 
 #[cfg(unix)]
-impl Listener {
+impl LocalListener {
     /// Fails when the path is taken: the fake never replaces another's socket.
-    fn bind(endpoint: &Endpoint) -> io::Result<Listener> {
+    fn bind(endpoint: &Endpoint) -> io::Result<LocalListener> {
         let Endpoint::Unix(path) = endpoint else {
-            return Err(io::Error::other("a named pipe on Unix"));
+            return Err(io::Error::other("not a Unix socket"));
         };
-        Ok(Listener {
+        Ok(LocalListener {
             path: path.clone(),
             socket: tokio::net::UnixListener::bind(path)?,
         })
@@ -142,6 +142,104 @@ impl Listener {
 
     fn close(self) {
         let _ = std::fs::remove_file(&self.path);
+    }
+}
+
+/// The certificate and key a TLS listener answers with.
+#[derive(Clone)]
+pub(crate) struct TlsIdentity(Arc<rustls::ServerConfig>);
+
+impl TlsIdentity {
+    /// A fresh certificate for `localhost`, signed by itself, which this process's clients
+    /// trust from now on ([`crate::tls`]): the only way a test's server is verified.
+    fn new() -> io::Result<TlsIdentity> {
+        let made = rcgen::generate_simple_self_signed(vec!["localhost".to_owned()])
+            .map_err(io::Error::other)?;
+        let cert = made.cert.der().clone();
+        let key = rustls::pki_types::PrivateKeyDer::Pkcs8(made.key_pair.serialize_der().into());
+        crate::tls::trust_for_tests(cert.clone());
+        let provider = Arc::new(rustls::crypto::ring::default_provider());
+        let config = rustls::ServerConfig::builder_with_provider(provider)
+            .with_safe_default_protocol_versions()
+            .map_err(io::Error::other)?
+            .with_no_client_auth()
+            .with_single_cert(vec![cert], key)
+            .map_err(io::Error::other)?;
+        Ok(TlsIdentity(Arc::new(config)))
+    }
+}
+
+/// Where a fake server listens: a local pipe or socket, or this machine's loopback over TCP,
+/// with or without TLS. It never listens on any other address.
+enum Listener {
+    Local(LocalListener),
+    Tcp {
+        socket: tokio::net::TcpListener,
+        tls: Option<tokio_rustls::TlsAcceptor>,
+    },
+}
+
+impl Listener {
+    /// Returns the listener and the endpoint it is reached at (a port of `0` is chosen by the
+    /// system).
+    fn bind(endpoint: &Endpoint) -> io::Result<(Listener, Endpoint)> {
+        let tcp = |port: u16| -> io::Result<(tokio::net::TcpListener, u16)> {
+            let socket = std::net::TcpListener::bind((std::net::Ipv4Addr::LOCALHOST, port))?;
+            socket.set_nonblocking(true)?;
+            let port = socket.local_addr()?.port();
+            Ok((tokio::net::TcpListener::from_std(socket)?, port))
+        };
+        match endpoint {
+            Endpoint::Pipe(_) | Endpoint::Unix(_) => Ok((
+                Listener::Local(LocalListener::bind(endpoint)?),
+                endpoint.clone(),
+            )),
+            Endpoint::Loopback { port, .. } => {
+                let (socket, port) = tcp(*port)?;
+                let at = Endpoint::Loopback {
+                    host: "127.0.0.1".into(),
+                    port,
+                };
+                Ok((Listener::Tcp { socket, tls: None }, at))
+            }
+            Endpoint::Tls { port, .. } => {
+                let (socket, port) = tcp(*port)?;
+                let tls = Some(tokio_rustls::TlsAcceptor::from(TlsIdentity::new()?.0));
+                let at = Endpoint::Tls {
+                    host: "localhost".into(),
+                    port,
+                };
+                Ok((Listener::Tcp { socket, tls }, at))
+            }
+        }
+    }
+
+    async fn accept(&mut self) -> io::Result<Socket> {
+        match self {
+            Listener::Local(local) => local.accept().await,
+            Listener::Tcp { socket, tls } => loop {
+                let (tcp, _) = socket.accept().await?;
+                let _ = tcp.set_nodelay(true);
+                match tls {
+                    None => return Ok(Box::new(tcp)),
+                    // A caller that fails the handshake (it does not trust this server) is
+                    // let go; the next one is waited for.
+                    Some(acceptor) => {
+                        let handshake =
+                            tokio::time::timeout(Duration::from_secs(5), acceptor.accept(tcp));
+                        if let Ok(Ok(stream)) = handshake.await {
+                            return Ok(Box::new(stream));
+                        }
+                    }
+                }
+            },
+        }
+    }
+
+    fn close(self) {
+        if let Listener::Local(local) = self {
+            local.close();
+        }
     }
 }
 
@@ -163,13 +261,24 @@ impl Drop for Serving {
 
 /// Listens on `endpoint` on a thread of its own and hands each connection to `handler`, until
 /// the returned [`Serving`] is dropped. Returns once it listens.
+#[cfg(test)]
 pub(crate) fn serve<H, F>(endpoint: Endpoint, handler: H) -> io::Result<Serving>
 where
     H: Fn(Socket) -> F + Send + 'static,
     F: Future<Output = ()> + Send + 'static,
 {
+    serve_at(endpoint, handler).map(|(serving, _)| serving)
+}
+
+/// [`serve`], with the endpoint the server is reached at: the one asked for, its port filled
+/// in when the system chose it.
+pub(crate) fn serve_at<H, F>(endpoint: Endpoint, handler: H) -> io::Result<(Serving, Endpoint)>
+where
+    H: Fn(Socket) -> F + Send + 'static,
+    F: Future<Output = ()> + Send + 'static,
+{
     let (stop, stopped) = oneshot::channel::<()>();
-    let (listening, ready) = std_mpsc::channel::<io::Result<()>>();
+    let (listening, ready) = std_mpsc::channel::<io::Result<Endpoint>>();
     let thread = thread::Builder::new()
         .name("fake-rex".into())
         .spawn(move || {
@@ -185,13 +294,15 @@ where
             };
             rt.block_on(async {
                 let mut listener = match Listener::bind(&endpoint) {
-                    Ok(listener) => listener,
+                    Ok((listener, at)) => {
+                        let _ = listening.send(Ok(at));
+                        listener
+                    }
                     Err(e) => {
                         let _ = listening.send(Err(e));
                         return;
                     }
                 };
-                let _ = listening.send(Ok(()));
                 let accept = async {
                     while let Ok(socket) = listener.accept().await {
                         tokio::spawn(handler(socket));
@@ -204,13 +315,14 @@ where
                 listener.close();
             });
         })?;
-    ready
+    let at = ready
         .recv()
         .map_err(|_| io::Error::other("the fake server's thread ended"))??;
-    Ok(Serving {
+    let serving = Serving {
         stop: Some(stop),
         thread: Some(thread),
-    })
+    };
+    Ok((serving, at))
 }
 
 /// The WebSocket upgrade of either kind of connection: the path asked for and the socket, or
@@ -383,6 +495,22 @@ struct State {
     lose_reply: Option<String>,
     /// The response of each `session.create` that carried an idempotency key.
     keyed: HashMap<String, Value>,
+    /// What `server.status` gives as `host_id`.
+    host_id: String,
+    /// What `hosts.list` gives.
+    hosts: Vec<Value>,
+    /// The programs a bare word typed at the shell runs, as ones on a machine's `PATH` are:
+    /// the word, then the program's path and arguments.
+    commands: HashMap<String, WordCommand>,
+}
+
+/// A program a bare word runs: its path, its arguments, and variables it is given on top of
+/// the terminal's.
+#[derive(Clone)]
+struct WordCommand {
+    path: String,
+    words: Vec<String>,
+    env: Vec<(String, String)>,
 }
 
 type Shared = Arc<Mutex<State>>;
@@ -701,7 +829,11 @@ fn answer(
     payload: &Value,
 ) -> Result<Value, Fail> {
     match method {
-        "server.status" => return Ok(json!({"pid": std::process::id()})),
+        "server.status" => {
+            return Ok(json!({"pid": std::process::id(), "host_id": st.host_id,
+                "session_count": st.sessions.len()}))
+        }
+        "hosts.list" => return Ok(json!({"hosts": st.hosts})),
         "session.list" => {
             let all: Vec<Value> = (st.sessions.iter())
                 .map(|s| json!({"session_id": s.id, "label": s.label}))
@@ -1020,6 +1152,16 @@ fn run_line(shared: &Shared, st: &mut State, session: &str, line: &str) {
             st.prompt(session);
         }
         Line::Unknown => {
+            // A bare word runs the program the server was told that word names, as a shell
+            // finds one on its `PATH`. Unlike a real shell, the fake's ends with it.
+            if let Some(found) = st.commands.get(line.trim()).cloned() {
+                let WordCommand { path, words, env } = found;
+                if let Err(e) = start(shared, st, session, &path, words, false, &env) {
+                    st.show(session, format!("fake shell: {path}: {e}\r\n").as_bytes());
+                    st.close_terminal(session, Some(127));
+                }
+                return;
+            }
             st.show(session, b"fake shell: not a line it knows\r\n");
             st.prompt(session);
         }
@@ -1028,7 +1170,7 @@ fn run_line(shared: &Shared, st: &mut State, session: &str, line: &str) {
             words,
             replaces,
         } => {
-            if let Err(e) = start(shared, st, session, &path, words, replaces) {
+            if let Err(e) = start(shared, st, session, &path, words, replaces, &[]) {
                 st.show(session, format!("fake shell: {path}: {e}\r\n").as_bytes());
                 // Either line ends its shell when the program can't run.
                 st.close_terminal(session, Some(127));
@@ -1064,6 +1206,7 @@ fn start(
     path: &str,
     words: Vec<String>,
     replaces: bool,
+    more_env: &[(String, String)],
 ) -> io::Result<()> {
     let t = st
         .terminal(session)
@@ -1071,6 +1214,7 @@ fn start(
     let mut cmd = Command::new(path);
     cmd.args(&words)
         .envs(t.env.iter().map(|(k, v)| (k, v)))
+        .envs(more_env.iter().map(|(k, v)| (k, v)))
         .env("REX_BLOCK", &t.block)
         .stdin(Stdio::piped())
         .stdout(Stdio::piped())
@@ -1078,7 +1222,14 @@ fn start(
     if let Some(path) = path_of(t) {
         cmd.env("PATH", path);
     }
-    if let Some(cwd) = &t.cwd {
+    // The real server makes a terminal whose folder does not exist all the same (seen on
+    // one); where its shell then starts is not known here, so the program starts in the
+    // server's own folder.
+    if let Some(cwd) = t
+        .cwd
+        .as_ref()
+        .filter(|cwd| std::path::Path::new(cwd).is_dir())
+    {
         cmd.current_dir(cwd);
     }
     #[cfg(windows)]
@@ -1484,8 +1635,16 @@ impl FakeRex {
     /// A server on `endpoint`. Fails when something already listens there.
     pub fn start_at(endpoint: Endpoint) -> io::Result<FakeRex> {
         let state = Shared::default();
+        {
+            static NEXT: AtomicUsize = AtomicUsize::new(0);
+            let n = NEXT.fetch_add(1, Ordering::Relaxed);
+            lock(&state).host_id = format!(
+                "00000000-0000-4000-8000-{:06x}{n:06x}",
+                std::process::id() & 0xff_ffff
+            );
+        }
         let shared = state.clone();
-        let serving = serve(endpoint.clone(), move |socket| {
+        let (serving, endpoint) = serve_at(endpoint, move |socket| {
             let shared = shared.clone();
             async move {
                 let mut silence = lock(&shared).silence.0.subscribe();
@@ -1513,12 +1672,58 @@ impl FakeRex {
         &self.endpoint
     }
 
-    /// The endpoint as `rex server status` prints one, which [`Endpoint::parse`] reads.
+    /// A server on this machine's loopback, reached over TLS at `https://localhost:<port>`
+    /// with a certificate of its own that this process's clients trust from then on. `port`
+    /// 0 lets the system choose. It stands for a server on another machine.
+    pub fn start_tls(port: u16) -> io::Result<FakeRex> {
+        FakeRex::start_at(Endpoint::Tls {
+            host: "localhost".into(),
+            port,
+        })
+    }
+
+    /// A server on this machine's loopback over plain TCP (`http://127.0.0.1:<port>`), as the
+    /// local end of a forward is. `port` 0 lets the system choose.
+    pub fn start_loopback(port: u16) -> io::Result<FakeRex> {
+        FakeRex::start_at(Endpoint::Loopback {
+            host: "127.0.0.1".into(),
+            port,
+        })
+    }
+
+    /// The endpoint as text: what `rex server status` prints for a local one
+    /// ([`Endpoint::parse`] reads it), what a host is listed with for the others
+    /// ([`Endpoint::parse_host`]).
     pub fn address(&self) -> String {
-        match &self.endpoint {
-            Endpoint::Pipe(name) => format!("npipe://{}", name.replace('\\', "/")),
-            Endpoint::Unix(path) => format!("unix://{}", path.display()),
-        }
+        self.endpoint.address()
+    }
+
+    /// What `server.status` names as this server's `host_id`.
+    pub fn host_id(&self) -> String {
+        lock(&self.state).host_id.clone()
+    }
+
+    /// Makes the server report `host_id`, as another machine at the same address would.
+    pub fn set_host_id(&self, host_id: &str) {
+        host_id.clone_into(&mut lock(&self.state).host_id);
+    }
+
+    /// What `hosts.list` gives from now on: each a host as rex lists one.
+    pub fn set_hosts(&self, hosts: Vec<Value>) {
+        lock(&self.state).hosts = hosts;
+    }
+
+    /// From now on the bare word `name`, typed at a terminal's shell, runs the program at
+    /// `path` with `words` and the variables `env`: a program on this "machine's" `PATH`.
+    pub fn set_command(&self, name: &str, path: &str, words: &[&str], env: &[(&str, &str)]) {
+        let command = WordCommand {
+            path: path.to_owned(),
+            words: words.iter().map(|w| (*w).to_owned()).collect(),
+            env: (env.iter())
+                .map(|(k, v)| ((*k).to_owned(), (*v).to_owned()))
+                .collect(),
+        };
+        lock(&self.state).commands.insert(name.to_owned(), command);
     }
 
     /// The label of every session, in the order they were made.

@@ -807,3 +807,122 @@ fn alive(pid: u32) -> bool {
         .unwrap();
     !String::from_utf8_lossy(&out.stdout).trim().is_empty()
 }
+
+// A server reached over TLS, verified by its certificate: a terminal is made on it, a bare
+// word runs the program the "machine" has under that name, and its stream shows it.
+#[test]
+fn a_server_over_tls_runs_a_terminal() {
+    let server = FakeRex::start_tls(0).unwrap();
+    let endpoint = server.endpoint().clone();
+    assert!(matches!(&endpoint, Endpoint::Tls { host, .. } if host == "localhost"));
+    assert_eq!(
+        Endpoint::parse_host(&server.address()),
+        Ok(endpoint.clone())
+    );
+    let exe = std::env::current_exe().unwrap();
+    server.set_command(
+        "claude",
+        exe.to_str().unwrap(),
+        &["--exact", "fake::tests::stand_in"],
+        &[],
+    );
+    let client = RexClient::for_host(endpoint.clone(), &server.host_id());
+    let pane = session(&client, "ktest-tls");
+    attach(&client, &pane);
+    let port = RexPort::for_host(endpoint, &server.host_id());
+    let size = Size { cols: 80, rows: 24 };
+    let link = port.open(&pane.pane_id(), size, 0).unwrap();
+    let mut seen = String::new();
+    client
+        .call_terminal(&pane, "write", json!({"data": "claude\r"}), CALL)
+        .unwrap();
+    output_with(&*link, &mut seen, "stand-in ready");
+    let status = wait_for("the program's report", || {
+        let got = client
+            .call_terminal(&pane, "program_status", json!({}), CALL)
+            .unwrap();
+        got["records"][0]["state"].as_str().map(str::to_owned)
+    });
+    assert_eq!(status, "working");
+}
+
+// A certificate nobody vouches for is refused: the only root a test adds is its own server's,
+// and that one does not vouch for another name.
+#[test]
+fn a_certificate_for_another_name_is_refused() {
+    let server = FakeRex::start_tls(0).unwrap();
+    let Endpoint::Tls { port, .. } = server.endpoint().clone() else {
+        panic!("not over TLS");
+    };
+    // The same server, by the loopback address its certificate does not name.
+    let wrong = Endpoint::Tls {
+        host: "127.0.0.1".into(),
+        port,
+    };
+    let client = RexClient::new(wrong);
+    let err = client.connect(CALL).unwrap_err();
+    assert!(matches!(err, ControlError::Io(_)), "{err:?}");
+    assert_eq!(server.clients(), 0);
+}
+
+// The local end of a forward: plain TCP on this machine's loopback.
+#[test]
+fn a_server_on_the_loopback_answers_in_plain() {
+    let server = FakeRex::start_loopback(0).unwrap();
+    let client = RexClient::new(server.endpoint().clone());
+    let status = call(&client, "server.status", json!({})).unwrap();
+    assert_eq!(status["host_id"].as_str(), Some(server.host_id().as_str()));
+}
+
+// A client made for one host talks to no other: a server naming another id fails every call,
+// and nothing but the question of who it is reaches it.
+#[test]
+fn a_server_naming_another_host_is_not_talked_to() {
+    let server = FakeRex::start_tls(0).unwrap();
+    let endpoint = server.endpoint().clone();
+    let client = RexClient::for_host(endpoint.clone(), "host-a");
+    for _ in 0..2 {
+        match call(&client, "session.list", json!({})) {
+            Err(ControlError::WrongHost { expected, found }) => {
+                assert_eq!(expected, "host-a");
+                assert_eq!(found, Some(server.host_id()));
+            }
+            other => panic!("answered: {other:?}"),
+        }
+    }
+    let port = RexPort::for_host(endpoint, "host-a");
+    let pane = RexPane::parse(
+        "session:00000000-0000-7000-8000-000000000001 block:00000000-0000-7000-8000-000000000002",
+    )
+    .unwrap();
+    let size = Size { cols: 80, rows: 24 };
+    assert!(port.open(&pane.pane_id(), size, 0).is_err());
+    // Once it names the expected id, the same client goes on.
+    server.set_host_id("host-a");
+    assert!(call(&client, "session.list", json!({})).is_ok());
+    // And when the address later leads to another machine, the next connection finds out.
+    server.set_host_id("host-b");
+    server.hang_up();
+    wait_for("the changed host", || {
+        let wrong = matches!(
+            call(&client, "session.list", json!({})),
+            Err(ControlError::WrongHost { .. })
+        );
+        wrong.then_some(())
+    });
+}
+
+// The host list is read as the server gives it.
+#[test]
+fn the_host_list_is_served() {
+    let server = FakeRex::start();
+    let client = RexClient::new(server.endpoint().clone());
+    assert_eq!(
+        call(&client, "hosts.list", json!({})).unwrap()["hosts"],
+        json!([])
+    );
+    server.set_hosts(vec![json!({"id": "host:1", "label": "host-a",
+        "endpoints": ["https://host-a.example.com"], "host_id": "host-a"})]);
+    let hosts = call(&client, "hosts.list", json!({})).unwrap();
+    assert_eq!(hosts["hosts"][0]["label"], "host-a");
+}

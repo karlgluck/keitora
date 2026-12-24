@@ -109,6 +109,12 @@ pub enum ControlError {
     Incompatible(String),
     /// A transport error.
     Io(String),
+    /// The server that answered is not the one expected: it names another `host_id` (`None`
+    /// when it names none). Nothing else was asked of it.
+    WrongHost {
+        expected: String,
+        found: Option<String>,
+    },
 }
 
 impl fmt::Display for ControlError {
@@ -119,6 +125,9 @@ impl fmt::Display for ControlError {
             ControlError::TimedOut => f.write_str("the server did not answer in time"),
             ControlError::TooLarge => f.write_str("the request exceeds the message limit"),
             ControlError::Incompatible(text) | ControlError::Io(text) => f.write_str(text),
+            ControlError::WrongHost { .. } => {
+                f.write_str("another machine answers at this host's address")
+            }
         }
     }
 }
@@ -136,6 +145,7 @@ impl From<ControlError> for LinkError {
             },
             ControlError::Closed => LinkError::Closed,
             ControlError::Incompatible(text) => LinkError::Incompatible(text),
+            ControlError::WrongHost { .. } => LinkError::Refused(text),
             ControlError::TimedOut | ControlError::TooLarge | ControlError::Io(_) => {
                 LinkError::Io(text)
             }
@@ -462,6 +472,9 @@ pub(crate) struct Reconnecting {
     endpoint: Endpoint,
     policy: LinkPolicy,
     slot: tokio::sync::Mutex<Slot>,
+    /// The `host_id` the server must name, checked on every connection made before anything
+    /// else is asked through it. `None`: any server (this machine's own).
+    expected_host: Option<String>,
     /// Counts the times the connections were broken on purpose ([`Reconnecting::sever`]).
     severed: watch::Sender<u64>,
 }
@@ -480,8 +493,16 @@ impl Reconnecting {
             endpoint,
             policy,
             slot: tokio::sync::Mutex::default(),
+            expected_host: None,
             severed: watch::channel(0).0,
         }
+    }
+
+    /// Only the server that names `host_id` is talked to: a connection to any other is closed
+    /// and every call fails with [`ControlError::WrongHost`].
+    pub(crate) fn expecting(mut self, host_id: String) -> Reconnecting {
+        self.expected_host = Some(host_id);
+        self
     }
 
     /// Breaks the control connection, and whatever else follows [`Reconnecting::severed`],
@@ -518,6 +539,18 @@ impl Reconnecting {
         let severed = self.severed.subscribe();
         let control =
             Control::connect_severable(&self.endpoint, guard, token, self.policy, severed).await?;
+        if let Some(expected) = &self.expected_host {
+            // Asked on every connection, a continued one too: the address may now lead to
+            // another machine. The token is kept either way; another server does not know it.
+            let status = control.call("server.status", serde_json::json!({})).await?;
+            let found = status["host_id"].as_str().filter(|id| !id.is_empty());
+            if found != Some(expected.as_str()) {
+                return Err(ControlError::WrongHost {
+                    expected: expected.clone(),
+                    found: found.map(str::to_owned),
+                });
+            }
+        }
         let control = Arc::new(control);
         if let Some(token) = control.reconnect_token() {
             slot.token = Some(token.to_owned());

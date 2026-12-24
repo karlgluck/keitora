@@ -33,6 +33,7 @@ fn endpoint_text(endpoint: &Endpoint) -> String {
             format!("npipe:////./pipe/{name}")
         }
         Endpoint::Unix(path) => format!("unix://{}", path.display()),
+        other => other.address(),
     }
 }
 

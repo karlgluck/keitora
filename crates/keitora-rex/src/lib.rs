@@ -32,10 +32,11 @@ mod reseed;
 mod seed;
 #[cfg(test)]
 mod tests;
+mod tls;
 
 pub use client::{ClientEvent, RexClient};
 pub use control::{ApiError, Control, ControlError, ControlEvent, LinkPolicy};
-pub use endpoint::{Endpoint, EndpointError};
+pub use endpoint::{AddressError, Endpoint, EndpointError};
 pub use port::{RexDiagnostics, RexPane, RexPort};
 
 use std::sync::{Mutex, MutexGuard};
