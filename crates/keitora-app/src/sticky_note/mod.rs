@@ -22,9 +22,9 @@ use gpui_kit::base::TestTextExt;
 use gpui_kit::component::input::{Escape, InputEvent, Textarea, TextareaState};
 use gpui_kit::prelude::*;
 use gpui_kit::{
-    div, px, BoxShadow, Context, CursorStyle, Entity, EventEmitter, MouseButton, MouseDownEvent,
-    MouseMoveEvent, MouseUpEvent, Pixels, Point, Render, Role, SharedString, Subscription, Task,
-    TestSupportExt, Window,
+    div, px, relative, BoxShadow, Context, CursorStyle, Entity, EventEmitter, MouseButton,
+    MouseDownEvent, MouseMoveEvent, MouseUpEvent, Pixels, Point, Render, Role, SharedString,
+    Subscription, Task, TestSupportExt, Window,
 };
 use keitora_surfaces::{BackendError, Projects, StickyNote};
 
@@ -406,7 +406,9 @@ impl Render for StickyNotes {
                             .min_h_0()
                             .p(px(6.))
                             .text_size(px(12.))
-                            .child(Textarea::new(&self.text)),
+                            // A textarea sizes to its text unless given a height; fill
+                            // the note's body so a click anywhere in it types.
+                            .child(Textarea::new(&self.text).h(relative(1.))),
                     )
                     .test_support()
                     .test_text(title)
