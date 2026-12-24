@@ -350,7 +350,7 @@ fn the_live_launcher_takes_a_claude_in_its_own_home_and_never_one_in_the_data_fo
     );
     assert_eq!(
         forbidden,
-        crate::server::agent::live_agent_forbidden(
+        crate::sessions::rules::agent::live_agent_forbidden(
             crate::sessions::fake::build_rules().flavor(),
             &data,
             keitora_core::herdr_bundle::bundled_or_pinned(None, Some(&app)).as_deref(),

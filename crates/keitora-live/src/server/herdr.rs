@@ -55,40 +55,9 @@ pub use keitora_terminal::herdr::HerdrError;
 
 // ---- environment ------------------------------------------------------------
 
-/// Case-insensitive lookup over a captured environment, as Windows env names are: `name`'s
-/// value when it is set and not empty.
-pub fn lookup<'a, K: AsRef<OsStr>>(vars: &'a [(K, OsString)], name: &str) -> Option<&'a OsStr> {
-    vars.iter()
-        .find(|(k, v)| {
-            k.as_ref()
-                .to_str()
-                .is_some_and(|k| k.eq_ignore_ascii_case(name))
-                && !v.is_empty()
-        })
-        .map(|(_, v)| v.as_os_str())
-}
-
-/// A path folded for comparison: no `\\?\` prefix, `\` separators, no trailing
-/// separator, lowercase (Windows paths are case-insensitive).
-pub fn normalize_path(path: &str) -> String {
-    let mut out = keitora_terminal::text::strip_verbatim(path)
-        .replace('/', r"\")
-        .to_lowercase();
-    while out.len() > 1 && out.ends_with('\\') && !out.ends_with(r":\") {
-        out.pop();
-    }
-    out
-}
-
-/// Whether `path` is `root` or lies under it (normalised, component-aligned).
-pub fn is_under(path: &str, root: &str) -> bool {
-    let path = normalize_path(path);
-    let root = normalize_path(root);
-    path == root
-        || path
-            .strip_prefix(&root)
-            .is_some_and(|rest| rest.starts_with('\\') || root.ends_with('\\'))
-}
+pub use crate::sessions::rules::path::{
+    is_stripped_var, is_under, lookup, normalize_path, PERF_VAR_PREFIX,
+};
 
 /// Whether a path is absolute in the Windows sense (`X:\…`, a UNC `\\…` path, or any
 /// `\\?\` extended-length path), judged on its text so the check is the same on every
@@ -125,20 +94,6 @@ pub fn keitora_home(vars: &[(OsString, OsString)]) -> Option<PathBuf> {
 /// The user's home folder: `%USERPROFILE%`, then on Unix `$HOME`.
 fn lookup_profile(vars: &[(OsString, OsString)]) -> Option<&OsStr> {
     lookup(vars, "USERPROFILE").or_else(|| lookup(vars, "HOME").filter(|_| cfg!(unix)))
-}
-
-/// The prefix of the private server's perf switches (`KEITORA_PERF_*`).
-/// They are server-only: every herdr call strips any inherited one.
-pub const PERF_VAR_PREFIX: &str = "KEITORA_PERF_";
-
-/// Whether an inherited variable is stripped from every herdr call: any
-/// `HERDR_*` or `KEITORA_PERF_*` (case-insensitive prefixes, as Windows names
-/// are).
-pub fn is_stripped_var(name: &str) -> bool {
-    ["HERDR_", PERF_VAR_PREFIX].iter().any(|prefix| {
-        name.get(..prefix.len())
-            .is_some_and(|p| p.eq_ignore_ascii_case(prefix))
-    })
 }
 
 /// The environment and binary every herdr call runs with, matching how Keitora
@@ -1005,17 +960,6 @@ pub(crate) mod tests {
         let refused = runner.run(&["server".to_string()], QUICK_DEADLINE);
         assert!(matches!(refused, Err(HerdrError::Refused(_))));
     }
-    #[test]
-    fn normalize_and_is_under() {
-        assert_eq!(normalize_path(r"\\?\C:\A\b\"), r"c:\a\b");
-        assert_eq!(normalize_path("C:/A/b"), r"c:\a\b");
-        assert_eq!(normalize_path(r"C:\"), r"c:\");
-        assert!(is_under(r"C:\Tmp\poc\run\1", "c:/tmp/poc"));
-        assert!(is_under("c:/tmp/poc", r"C:\Tmp\Poc\"));
-        assert!(!is_under(r"C:\Tmp\poc-other", r"C:\Tmp\poc"));
-        assert!(is_under(r"C:\anything", r"C:\"));
-    }
-
     fn discover_with(
         env_override: Option<&str>,
         path: Option<&str>,

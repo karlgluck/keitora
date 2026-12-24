@@ -340,7 +340,7 @@ fn a_launch_runs_the_cli_in_the_worktree_with_the_home_s_pane_env() {
         .iter()
         .map(|(k, v)| (k.to_string(), v.clone()))
         .collect();
-    if let Err(e) = crate::server::lifecycle::check_pane_env_against(&fixed, &env) {
+    if let Err(e) = crate::sessions::rules::pane::check_pane_env_against(&fixed, &env) {
         panic!("the server would refuse the launch's pane env: {e}");
     }
     // Bound for the pane source, live in the store, idle and confirmed on the rail.
@@ -2195,8 +2195,8 @@ fn recorded(b: &Live, host: &Arc<FakeHost>) -> (Arc<Sessions>, Told) {
 /// told to play Windows rules makes its sessions read a pane as Windows would.
 #[test]
 fn sessions_judge_a_pane_by_their_host_s_rules() {
-    use crate::server::agent::Flavor;
-    use crate::server::platform::{MacRules, PlatformRules, WindowsRules};
+    use crate::sessions::rules::agent::Flavor;
+    use crate::sessions::rules::platform::{MacRules, PlatformRules, WindowsRules};
     let (_tmp, sb) = test_home();
     let b = backend(&sb, &Arc::new(FakeHost::default()));
     let paths = b.sessions_for_test().unwrap().paths().clone();
@@ -4507,7 +4507,7 @@ mod live_agents {
 /// any other.
 #[test]
 fn a_launch_resumes_only_an_id_the_server_takes() {
-    use crate::server::agent::{resume_id, RESUME_ID_MAX};
+    use crate::sessions::rules::agent::{resume_id, RESUME_ID_MAX};
     let max = "a".repeat(RESUME_ID_MAX);
     let long = "a".repeat(RESUME_ID_MAX + 1);
     for id in [

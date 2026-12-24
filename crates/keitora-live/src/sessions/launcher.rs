@@ -14,7 +14,7 @@
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
-use crate::server::agent::{vet_live_agent, Flavor};
+use crate::sessions::rules::agent::{vet_live_agent, Flavor};
 use keitora_surfaces::BackendError;
 use keitora_tasks::CliKind;
 

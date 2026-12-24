@@ -659,7 +659,7 @@ fn the_live_gate_is_made_only_for_a_home_that_passes_its_own_checks() {
 /// Both rule sets build the same home from settings either can read.
 #[test]
 fn each_rule_set_names_its_own_endpoints_and_shell() {
-    let build = |rules: &'static dyn PlatformRules, home: &str, vars: &[(OsString, OsString)]| {
+    let build = |rules: &'static dyn ServerRules, home: &str, vars: &[(OsString, OsString)]| {
         let s = ServerSettings::for_tests("/b/keitora-herdr".into(), home.into());
         ServerHome::assemble_with(rules, false, s, &[], vars, Vec::new(), || {
             Ok(HomeScope {

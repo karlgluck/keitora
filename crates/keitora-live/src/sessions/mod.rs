@@ -114,6 +114,7 @@ pub mod pane_io;
 pub(crate) mod park;
 pub(crate) mod recovery;
 pub(crate) mod resume;
+pub mod rules;
 
 // Another crate's tests run the backend over it too, and use only part of it.
 #[cfg(any(test, feature = "test-support"))]
@@ -369,7 +370,7 @@ fn model_outcome(o: ResumeOutcome) -> keitora_surfaces::ResumeOutcome {
 /// server's own rule (over [`host::RESUME_ID_MAX`] bytes, or not a safe id).
 fn degrade(d: ResumeDecision) -> ResumeDecision {
     match d {
-        ResumeDecision::Resume { ref id, .. } if !crate::server::agent::resume_id(id) => {
+        ResumeDecision::Resume { ref id, .. } if !crate::sessions::rules::agent::resume_id(id) => {
             keitora_core::resume::next_fallback(&d).unwrap_or(ResumeDecision::Fresh)
         }
         d => d,
@@ -685,7 +686,7 @@ impl Sessions {
     }
 
     /// Whose rules this host's panes are judged by: its host's.
-    pub(crate) fn flavor(&self) -> crate::server::agent::Flavor {
+    pub(crate) fn flavor(&self) -> crate::sessions::rules::agent::Flavor {
         self.host.rules().flavor()
     }
 

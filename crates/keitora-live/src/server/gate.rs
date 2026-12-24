@@ -31,7 +31,8 @@ use crate::server::isolation::{
     filetime_unix_nanos, is_herdr_image, is_stock_herdr_image, Marker, Peer, PipeProbe,
     ProcessFacts,
 };
-use crate::server::platform::{MacRules, OwnershipProof, PlatformRules};
+use crate::server::platform::{MacRules, OwnershipProof, ServerRules};
+use crate::sessions::rules::platform::PlatformRules as _;
 
 /// What the gate reads of the live machine (tests fake it).
 pub trait LiveReads {
@@ -351,7 +352,7 @@ fn peers_down(r: &dyn LiveReads) -> Result<bool, String> {
 /// herdr call; otherwise it must pass the five steps and have no pane in or above the
 /// worktree (an empty pane list passes); any doubt refuses.
 pub fn lane_gate(
-    rules: &dyn PlatformRules,
+    rules: &dyn ServerRules,
     r: &dyn LiveReads,
     worktree: &Path,
 ) -> Result<LaneFacts, String> {
@@ -397,7 +398,7 @@ pub fn old_herdr_is_down(r: &dyn LiveReads) -> bool {
 /// Steps 1–5 for `worktree`: a verified server with no pane in or above it, folders
 /// compared by `rules`.
 fn lane_clear(
-    rules: &dyn PlatformRules,
+    rules: &dyn ServerRules,
     r: &dyn LiveReads,
     worktree: &Path,
 ) -> Result<LaneFacts, String> {

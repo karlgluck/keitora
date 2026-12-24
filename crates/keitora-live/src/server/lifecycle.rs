@@ -80,7 +80,7 @@ use crate::server::ops::ServerOps;
 use crate::server::owned::OwnedPanes;
 use crate::server::paths::ServerPaths;
 pub use crate::server::platform::windows_rules::{server_config, PIPE_MAX};
-use crate::server::platform::{OwnershipProof, PlatformRules};
+use crate::server::platform::{OwnershipProof, ServerRules};
 use crate::server::scratch_source::OwnedPort;
 use crate::server::settings::{PaneEnv, ServerLife, ServerSettings};
 use crate::server::start_record::{self, Record};
@@ -91,10 +91,7 @@ use crate::server::start_record::{self, Record};
 /// the value exactly (lower case); any other value keeps its stock behaviour. A server whose
 /// settings ask for [`PaneEnv::Process`] is started with it, set after the scrub.
 pub const PANE_ENV_CARRIER: Option<(&str, &str)> = Some(("KEITORA_PANE_ENV", "process"));
-/// The most text one `pane send-text` may carry, in bytes.
-pub const SEND_TEXT_MAX: usize = 8 * 1024;
-/// The most lines one `pane read` may ask for.
-pub const READ_LINES_MAX: u32 = 2000;
+pub use crate::sessions::rules::pane::{AGENT_MARKER, READ_LINES_MAX, SEND_TEXT_MAX};
 /// The keys `pane send-keys` may press, as herdr names them.
 pub const SEND_KEYS: [&str; 3] = ["Enter", "Escape", "C-c"];
 
@@ -157,9 +154,9 @@ fn from_herdr(e: HerdrError) -> ServerError {
 
 /// Whether `a` is, holds, or lies under `b`: as written, or where they are on disk (one
 /// spelled with an 8.3 short name, a link or another case is still the same folder). Only
-/// ever used to refuse, so where the rules say so ([`PlatformRules::overlap_folds_case`]),
+/// ever used to refuse, so where the rules say so ([`ServerRules::overlap_folds_case`]),
 /// case never counts, whatever the disk does.
-pub(crate) fn overlaps(rules: &dyn PlatformRules, a: &Path, b: &Path) -> bool {
+pub(crate) fn overlaps(rules: &dyn ServerRules, a: &Path, b: &Path) -> bool {
     use keitora_tasks::path_key::{disk_key, under};
     let either = |a: &str, b: &str| is_under(a, b) || is_under(b, a);
     let (ta, tb) = (a.to_string_lossy(), b.to_string_lossy());
@@ -203,11 +200,6 @@ impl HomeScope {
 /// there; this build types only absolute, vetted programs, and sets it too.
 pub const NO_CWD_EXE: (&str, &str) = ("NoDefaultCurrentDirectoryInExePath", "1");
 
-/// The variable (and value) [`Server::create`] puts on every pane it makes for an agent:
-/// [`keitora_tasks::AGENT_ENV`], which the `keitora` CLI reads to refuse what only a human
-/// may do.
-pub const AGENT_MARKER: (&str, &str) = (keitora_tasks::AGENT_ENV, "1");
-
 /// A home's reads of the live machine, for the live gate ([`crate::server::gate::lane_gate`]).
 #[derive(Clone)]
 pub struct LiveGate {
@@ -230,7 +222,7 @@ impl LiveGate {
     /// with folders compared by `rules`.
     fn check(
         &self,
-        rules: &dyn PlatformRules,
+        rules: &dyn ServerRules,
         cwd: &Path,
     ) -> Result<crate::server::gate::LaneFacts, ServerError> {
         let reads = self.reads.as_ref();
@@ -288,7 +280,7 @@ const NO_LANES: &str = "a home built to stop its server opens no pane";
 pub struct LiveShellSpec<'a> {
     /// The system rules the home is built and judged by: the host's own in production
     /// ([`crate::server::platform::current`]), whichever set a test needs otherwise.
-    pub rules: &'static dyn PlatformRules,
+    pub rules: &'static dyn ServerRules,
     pub server: ServerSettings,
     pub data_dir: &'a Path,
     pub allowed: Vec<PathBuf>,
@@ -348,7 +340,7 @@ pub struct ServerHome {
     shell: PathBuf,
     /// Whether the environment the panes' shell starts with says UTF-8.
     utf8: bool,
-    rules: &'static dyn PlatformRules,
+    rules: &'static dyn ServerRules,
     login_path: Option<LoginPath>,
     scope: HomeScope,
     /// The panes' exact variables (no `PATH`: the pane keeps the server's).
@@ -427,7 +419,7 @@ impl ServerHome {
     /// (the installer's and the updater's stop): the same checks as a lane's home, but no
     /// lane, so no pane can be made in it and the live machine is never read.
     pub fn to_stop(
-        rules: &'static dyn PlatformRules,
+        rules: &'static dyn ServerRules,
         settings: ServerSettings,
         vars: &[(OsString, OsString)],
     ) -> Result<Self, ServerError> {
@@ -440,7 +432,7 @@ impl ServerHome {
     /// made last, once every check has passed. A home only `to_stop` its server needs no
     /// shell.
     fn assemble_with(
-        rules: &'static dyn PlatformRules,
+        rules: &'static dyn ServerRules,
         to_stop: bool,
         settings: ServerSettings,
         live: &[PathBuf],
@@ -574,7 +566,7 @@ impl ServerHome {
     }
 
     /// This home's system rules.
-    pub fn rules(&self) -> &'static dyn PlatformRules {
+    pub fn rules(&self) -> &'static dyn ServerRules {
         self.rules
     }
 
@@ -773,8 +765,8 @@ fn value(s: &str) -> Option<&str> {
     (!s.is_empty() && !s.starts_with('-') && !s.chars().any(char::is_control)).then_some(s)
 }
 
-/// A typed agent run: exactly a line `rules` make ([`PlatformRules::is_run_line`]).
-fn quoted<'a>(rules: &dyn PlatformRules, s: &'a str) -> Option<&'a str> {
+/// A typed agent run: exactly a line `rules` make ([`ServerRules::is_run_line`]).
+fn quoted<'a>(rules: &dyn ServerRules, s: &'a str) -> Option<&'a str> {
     rules.is_run_line(s).then_some(s)
 }
 
@@ -799,7 +791,7 @@ fn read_lines(s: &str) -> Option<u32> {
 /// The server call an argv is, when it is one of the exact server shapes (a typed agent run
 /// in the live grammar, as `rules` make it).
 pub fn classify_call<'a>(
-    rules: &dyn PlatformRules,
+    rules: &dyn ServerRules,
     args: &[&'a str],
 ) -> Result<ServerCall<'a>, HerdrError> {
     let call = match *args {
@@ -853,36 +845,7 @@ pub fn check_pane_env(
     home: &ServerHome,
     env: &[(String, OsString)],
 ) -> Result<Vec<(String, String)>, ServerError> {
-    check_pane_env_against(&home.pane_vars, env)
-}
-
-/// [`check_pane_env`] against a home's variables `fixed`: `env` holds exactly those, each
-/// with its value. Anything a pane carries besides them (the agent marker, an update pane's
-/// [`NO_CWD_EXE`]) is the server's to add, never the caller's.
-pub(crate) fn check_pane_env_against(
-    fixed: &[(String, OsString)],
-    env: &[(String, OsString)],
-) -> Result<Vec<(String, String)>, ServerError> {
-    let mut out: Vec<(String, String)> = Vec::new();
-    for (k, v) in env {
-        let Some((key, want)) = fixed.iter().find(|(f, _)| f.eq_ignore_ascii_case(k)) else {
-            return Err(refused(format!("`{k}` is not a pane variable here")));
-        };
-        if out.iter().any(|(o, _)| o == key) {
-            return Err(refused(format!("`{key}` is set twice")));
-        }
-        if v != want {
-            return Err(refused(format!("`{key}` isn't this home's")));
-        }
-        let v = v
-            .to_str()
-            .ok_or_else(|| refused(format!("`{key}` has an unusable value")))?;
-        out.push((key.clone(), v.to_string()));
-    }
-    if out.len() != fixed.len() {
-        return Err(refused("a pane needs every one of its home's variables"));
-    }
-    Ok(out)
+    crate::sessions::rules::pane::check_pane_env_against(&home.pane_vars, env).map_err(refused)
 }
 
 /// The variables a pane may carry: the Keitora pane marker (required), the `keitora` CLI,
@@ -976,7 +939,7 @@ pub fn started_log_line(started: &Started, home: &ServerHome) -> String {
 }
 
 /// What an endpoint is called.
-fn endpoint_word(rules: &dyn PlatformRules) -> &'static str {
+fn endpoint_word(rules: &dyn ServerRules) -> &'static str {
     match rules.proof() {
         OwnershipProof::Markers => "pipe",
         OwnershipProof::SocketPeers => "socket",
@@ -985,7 +948,7 @@ fn endpoint_word(rules: &dyn PlatformRules) -> &'static str {
 
 /// The user's home folders, as `vars` name them.
 fn profiles<'a>(
-    rules: &dyn PlatformRules,
+    rules: &dyn ServerRules,
     vars: &'a [(OsString, OsString)],
 ) -> impl Iterator<Item = &'a OsStr> {
     rules
@@ -2545,7 +2508,7 @@ impl Server {
     }
 
     /// Type the agent at `exe` (quoted) and the words of `tail` into a pane this server made,
-    /// as this system's shells run it ([`PlatformRules::run_line`]): the pane ends when the
+    /// as this system's shells run it ([`ServerRules::run_line`]): the pane ends when the
     /// agent does. `exe` passes
     /// [`check_live_agent_path`] and is the agent the pane was made for, `tail` is one the
     /// live grammar takes ([`live_tail_ok`]), and the live gate is checked again for the

@@ -5,7 +5,7 @@
 use std::path::PathBuf;
 
 use crate::server::isolation::{client_socket_for, SocketPaths, SESSION_FILE};
-use crate::server::platform::{app_dir, PlatformRules};
+use crate::server::platform::{app_dir, ServerRules};
 
 use super::ServerSettings;
 
@@ -31,7 +31,7 @@ pub struct ServerPaths {
 impl ServerPaths {
     /// The paths of the server `settings` describe, by `rules` (where its default API
     /// socket is).
-    pub fn new(rules: &dyn PlatformRules, settings: &ServerSettings) -> ServerPaths {
+    pub fn new(rules: &dyn ServerRules, settings: &ServerSettings) -> ServerPaths {
         let home = settings.home.clone();
         let api_socket = settings
             .api_socket
@@ -83,7 +83,7 @@ impl ServerPaths {
     }
 
     /// What the two sockets are served on by `rules`, API first.
-    pub fn endpoints(&self, rules: &dyn PlatformRules) -> Result<[String; 2], String> {
+    pub fn endpoints(&self, rules: &dyn ServerRules) -> Result<[String; 2], String> {
         Ok([
             rules.endpoint(&self.api_socket)?,
             rules.endpoint(&self.client_socket)?,

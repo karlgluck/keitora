@@ -61,9 +61,9 @@ use crate::health::HealthParts;
 use crate::hooks::HookParts;
 use crate::opener::Opener;
 use crate::registry_view::RegistryView;
-use crate::server::herdr::lookup;
 use crate::sessions::pane_io::SessionPanes;
 use crate::sessions::recovery::{GpuiExecutor, Recovery, WorkerLink};
+use crate::sessions::rules::path::lookup;
 use crate::sessions::{HostParts, LiveLane, SessionPaths, SessionTuning, Sessions};
 use crate::settings::{Discover, Discovery, SettingsParts, Tools};
 
@@ -454,7 +454,7 @@ impl Home {
     pub(crate) fn live_flows(
         &self,
         app_env: Vec<(String, OsString)>,
-        rules: &'static dyn crate::server::platform::PlatformRules,
+        rules: &'static dyn crate::sessions::rules::platform::PlatformRules,
     ) -> Option<LiveFlows> {
         let paths = self.sessions.as_ref()?;
         let transfer = self.data.transfer.clone();
@@ -583,7 +583,7 @@ pub(crate) fn live_agy_brain(dirs: &LiveDirs) -> Option<PathBuf> {
 /// sessions, nobody ([`Unlaunchable`](crate::sessions::launcher::Unlaunchable)).
 pub(crate) fn live_launcher(
     home: &Home,
-    flavor: Option<crate::server::agent::Flavor>,
+    flavor: Option<crate::sessions::rules::agent::Flavor>,
 ) -> Arc<dyn crate::sessions::launcher::LiveAgentLauncher> {
     use crate::sessions::launcher::{RealCliLauncher, Unlaunchable};
     let Some(flavor) = flavor.filter(|_| home.sessions.is_some()) else {
@@ -601,19 +601,19 @@ pub(crate) fn live_launcher(
 
 /// The folders no live agent of `home` may lie in, for the app
 /// running as `exe`: the terminal server's own set
-/// ([`crate::server::agent::live_agent_forbidden`]) over the run's data folder
+/// ([`crate::sessions::rules::agent::live_agent_forbidden`]) over the run's data folder
 /// (`<data>\live-herdr\herdr` is the server's home), the herdr bundled beside the app, the
 /// app's folder and the user's home, by `flavor`'s rules.
 pub(crate) fn live_agent_forbidden_of(
     home: &Home,
-    flavor: crate::server::agent::Flavor,
+    flavor: crate::sessions::rules::agent::Flavor,
     exe: Option<&Path>,
 ) -> Vec<PathBuf> {
     let Some(data_dir) = home.data.root.parent() else {
         return Vec::new();
     };
     let herdr_bin = keitora_core::herdr_bundle::bundled_or_pinned(None, exe);
-    crate::server::agent::live_agent_forbidden(
+    crate::sessions::rules::agent::live_agent_forbidden(
         flavor,
         data_dir,
         herdr_bin.as_deref(),

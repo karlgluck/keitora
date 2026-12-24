@@ -559,7 +559,8 @@ impl EmitSink for SettingsSink {
 fn without_herdr_vars(spec: &ProcSpec, inherited: impl IntoIterator<Item = String>) -> ProcSpec {
     let mut spec = spec.clone();
     for name in inherited {
-        if crate::server::herdr::is_stripped_var(&name) && !spec.env_remove.contains(&name) {
+        if crate::sessions::rules::path::is_stripped_var(&name) && !spec.env_remove.contains(&name)
+        {
             spec.env_remove.push(name);
         }
     }

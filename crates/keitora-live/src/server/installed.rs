@@ -124,7 +124,7 @@ pub fn running_build(
 /// `ops` (`None`: this platform starts no server, so none runs). Reads the record and the
 /// process's facts only: nothing is started, stopped or written.
 pub fn running_build_on(
-    rules: &'static dyn super::platform::PlatformRules,
+    rules: &'static dyn super::platform::ServerRules,
     server: ServerSettings,
     vars: &[(OsString, OsString)],
     ops: Option<Arc<dyn ServerOps>>,
@@ -159,7 +159,7 @@ fn real_ops() -> Option<Arc<dyn ServerOps>> {
 /// Stop the server `server` describes, by `rules`, through `ops` (`None`: this platform
 /// starts none, so there is nothing to stop), with the app's child environment `vars`.
 pub fn stop_on(
-    rules: &'static dyn super::platform::PlatformRules,
+    rules: &'static dyn super::platform::ServerRules,
     server: ServerSettings,
     vars: &[(OsString, OsString)],
     ops: Option<Arc<dyn ServerOps>>,

@@ -30,11 +30,11 @@ use super::host::{HostError, HostPane, SessionHost};
 use super::map::Binding;
 use super::Sessions;
 use crate::real::State;
-use crate::server::agent::Flavor;
+use crate::sessions::rules::agent::Flavor;
 
 /// The most text one line typed into a pane may carry, in bytes, and the most lines a pane
 /// read may ask for: the server's own limits.
-pub use crate::server::lifecycle::{READ_LINES_MAX as READ_MAX, SEND_TEXT_MAX as SEND_MAX};
+pub use crate::sessions::rules::pane::{READ_LINES_MAX as READ_MAX, SEND_TEXT_MAX as SEND_MAX};
 
 /// How long a typed line or a launch holds its program's vetted handle waiting to see the
 /// pane run it, and how often it looks.

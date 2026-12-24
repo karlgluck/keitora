@@ -28,7 +28,7 @@ use keitora_core::transfer::transcript::encoded_cwd_dir_name;
 
 use super::host::{AgentArgs, HostError, HostPane, HostStart, HostStatus, SessionHost};
 use super::pane_io::{PaneIo, PaneKey, PaneProcesses, ProcessImage};
-use crate::server::platform::PlatformRules;
+use crate::sessions::rules::platform::PlatformRules;
 
 /// A create's cwd and pane env.
 pub(crate) type Created = (PathBuf, Vec<(String, OsString)>);
@@ -158,7 +158,7 @@ pub struct FakeHost {
 /// The rules a fake host plays by unless told otherwise: the build's own family's, as its
 /// images and paths are.
 pub(crate) fn build_rules() -> &'static dyn PlatformRules {
-    crate::server::platform::current()
+    crate::sessions::rules::platform::current()
 }
 
 /// The first server start's pid; each later start reports the next one (unless the host

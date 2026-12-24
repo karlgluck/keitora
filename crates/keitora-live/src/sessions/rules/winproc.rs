@@ -73,6 +73,15 @@ fn open_query(pid: u32) -> Option<Opened> {
     (ok != 0).then(|| Opened::Running(String::from_utf16_lossy(&buf[..len as usize])))
 }
 
+/// The full path of the program process `pid` runs, while it runs: `None` when it has exited,
+/// is gone, or can't be opened for a query.
+pub fn running_image(pid: u32) -> Option<String> {
+    match open_query(pid)? {
+        Opened::Running(path) => Some(path),
+        Opened::Exited => None,
+    }
+}
+
 /// The image file name (`keitora-app.exe`) of running process `pid`, or
 /// `None` when no such process runs. One process is opened by PID; only when
 /// it cannot be opened does this walk a Toolhelp snapshot instead.
@@ -179,6 +188,30 @@ mod tests {
         assert_eq!(image_name(4).as_deref(), Some("System"));
         // No process: nothing.
         assert_eq!(image_name(u32::MAX - 3), None);
+    }
+
+    #[test]
+    fn a_running_process_gives_its_full_path_and_an_exited_or_missing_one_nothing() {
+        let me = running_image(std::process::id()).expect("this process runs");
+        let exe = std::env::current_exe().unwrap();
+        assert!(
+            me.eq_ignore_ascii_case(&exe.to_string_lossy()),
+            "{me} is not {}",
+            exe.display()
+        );
+        // The System process can't be opened for a query.
+        assert_eq!(running_image(4), None);
+        assert_eq!(running_image(u32::MAX - 3), None);
+        let mut child = Command::new("cmd.exe")
+            .args(["/d", "/c", "exit", "0"])
+            .stdin(Stdio::null())
+            .stdout(Stdio::null())
+            .spawn()
+            .unwrap();
+        // The child's handle keeps its process object after the exit: it reads as exited.
+        let pid = child.id();
+        let _ = child.wait();
+        assert_eq!(running_image(pid), None);
     }
 
     #[test]

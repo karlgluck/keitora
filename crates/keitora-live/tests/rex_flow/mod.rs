@@ -168,7 +168,7 @@ pub struct Home(pub Arc<RexHost>);
 impl Home {
     pub fn new(server: &Server, w: &World, name: &str) -> Home {
         let vars: Vec<(OsString, OsString)> = std::env::vars_os().collect();
-        let rules = keitora_live::server::platform::current();
+        let rules = keitora_live::sessions::rules::platform::current();
         let spec = RexSpec {
             rules,
             tag: format!("ktest-{}-{name}", std::process::id()),

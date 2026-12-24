@@ -343,7 +343,7 @@ impl Sessions {
         id: String,
         wt: &str,
     ) -> Result<Agent, BackendError> {
-        if !crate::server::agent::resume_id(&id) {
+        if !crate::sessions::rules::agent::resume_id(&id) {
             return Err(BackendError::Invalid(
                 "its conversation's id can't be typed".into(),
             ));

@@ -323,7 +323,7 @@ fn pane_vars() -> Vec<(String, OsString)> {
 
 fn spec(w: &World, tag: &str) -> RexSpec {
     RexSpec {
-        rules: crate::server::platform::current(),
+        rules: crate::sessions::rules::platform::current(),
         tag: tag.to_owned(),
         shell: PathBuf::from(if cfg!(windows) {
             r"C:\Windows\System32\cmd.exe"

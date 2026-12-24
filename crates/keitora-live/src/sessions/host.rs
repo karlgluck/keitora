@@ -73,7 +73,7 @@ impl From<HostError> for BackendError {
 
 /// The longest conversation id a launch resumes (the home server's own limit); a longer
 /// stored id continues instead.
-pub use crate::server::agent::RESUME_ID_MAX;
+pub use crate::sessions::rules::agent::RESUME_ID_MAX;
 
 /// What follows the agent's path on the typed line, as separate words: on the home the
 /// CLI's resume words for a decision (Claude's `--resume <id>` or `--continue`, Codex's
@@ -118,7 +118,7 @@ impl AgentArgs {
 /// The server sessions run on: the home's own, and nothing else.
 pub trait SessionHost: Send + Sync {
     /// The system rules this host's panes are judged by: its server's own.
-    fn rules(&self) -> &'static dyn crate::server::platform::PlatformRules;
+    fn rules(&self) -> &'static dyn crate::sessions::rules::platform::PlatformRules;
     /// Which terminal server this host is on, for the messages that name it.
     fn backend(&self) -> keitora_core::run::TerminalBackend {
         keitora_core::run::TerminalBackend::Herdr

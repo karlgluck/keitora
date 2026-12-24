@@ -3,6 +3,7 @@
 
 use super::*;
 use crate::server::platform::{MacRules, WindowsRules};
+use crate::sessions::rules::platform::PlatformRules as _;
 
 const MAC_AGENT: &str = "/opt/tools/claude";
 const WIN_AGENT: &str = r"C:\tools\claude.exe";
@@ -11,7 +12,7 @@ const WIN_AGENT: &str = r"C:\tools\claude.exe";
 fn a_run_line_is_judged_by_the_injected_rules() {
     let mac_line = MacRules.run_line(MAC_AGENT, &[]).unwrap();
     let win_line = WindowsRules.run_line(WIN_AGENT, &[]).unwrap();
-    let run = |rules: &dyn PlatformRules, typed: &str| {
+    let run = |rules: &dyn ServerRules, typed: &str| {
         classify_call(rules, &["pane", "run", "p1", typed]).is_ok()
     };
     assert!(run(&MacRules, &mac_line), "{mac_line}");
@@ -23,7 +24,7 @@ fn a_run_line_is_judged_by_the_injected_rules() {
 #[test]
 fn overlap_case_folding_follows_the_injected_rules() {
     // Paths as written fold case under both sets: overlap only ever refuses.
-    for rules in [&MacRules as &dyn PlatformRules, &WindowsRules] {
+    for rules in [&MacRules as &dyn ServerRules, &WindowsRules] {
         assert!(overlaps(
             rules,
             Path::new("/t/Repos/a"),
@@ -66,7 +67,7 @@ fn a_home_built_by_one_family_refuses_the_other_s_paths() {
     .map(|(k, v)| (OsString::from(k), OsString::from(v)))
     .collect();
     let settings = |bin: &str, home: &str| ServerSettings::for_tests(bin.into(), home.into());
-    let built = |rules: &'static dyn PlatformRules, s: ServerSettings| {
+    let built = |rules: &'static dyn ServerRules, s: ServerSettings| {
         ServerHome::assemble_with(rules, false, s, &[], &vars, Vec::new(), no_scope)
     };
     let mac = || settings("/b/keitora-herdr", "/t/h");
@@ -79,7 +80,7 @@ fn a_home_built_by_one_family_refuses_the_other_s_paths() {
 
 #[test]
 fn the_managed_cli_folder_follows_the_injected_rules() {
-    let get = |rules: &dyn PlatformRules, dir: &'static str| {
+    let get = |rules: &dyn ServerRules, dir: &'static str| {
         CliDir::new(move || Some(PathBuf::from(dir)))
             .get(rules)
             .map(str::to_string)

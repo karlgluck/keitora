@@ -125,9 +125,6 @@ pub const CONTEXT: &str = "FocusShell";
 /// At most this many panes are open; opening another closes the least recently used.
 pub const MAX_PANES: usize = 4;
 
-// A full grid never asks the source for more panes than it can hold.
-const _: () = assert!(MAX_PANES <= keitora_live::server::scratch_source::SCRATCH_CAP);
-
 /// The grid's gap between cells and rows (`.stage.grid`'s `gap: 8px`).
 const GRID_GAP: f32 = 8.;
 /// The grid's shortest row (`grid-auto-rows: minmax(200px, 1fr)`).

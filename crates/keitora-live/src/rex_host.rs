@@ -30,13 +30,13 @@ use keitora_tasks::CliKind;
 use keitora_term::stream::{Link, LinkError, PaneId, Size, StreamPort};
 use serde_json::{json, Map, Value};
 
-use crate::server::agent::{live_tail_ok, vet_live_agent, CliDir, LIVE_AGENT_STEMS};
-use crate::server::lifecycle::{
-    check_pane_env_against, AGENT_MARKER, READ_LINES_MAX, SEND_TEXT_MAX,
-};
-use crate::server::platform::PlatformRules;
 use crate::sessions::host::{AgentArgs, HostStart};
 use crate::sessions::pane_io::{image_is_binary, PaneKey, PaneProcesses, ProcessImage};
+use crate::sessions::rules::agent::{live_tail_ok, vet_live_agent, CliDir, LIVE_AGENT_STEMS};
+use crate::sessions::rules::pane::{
+    check_pane_env_against, AGENT_MARKER, READ_LINES_MAX, SEND_TEXT_MAX,
+};
+use crate::sessions::rules::platform::PlatformRules;
 use crate::sessions::{HostError, HostPane, HostStatus, PaneIo, SessionHost};
 
 /// The block flavor of a pane's terminal.
@@ -447,14 +447,7 @@ impl Drop for RexHost {
 
 #[cfg(windows)]
 fn os_images() -> Option<ImageReader> {
-    use crate::server::lifecycle::RealServerOps;
-    use crate::server::ops::ServerOps;
-    Some(Box::new(|pid| {
-        RealServerOps
-            .process(pid)
-            .filter(|f| f.alive)
-            .map(|f| f.image)
-    }))
+    Some(Box::new(crate::sessions::rules::winproc::running_image))
 }
 
 #[cfg(not(windows))]
@@ -806,7 +799,7 @@ impl RexHost {
     /// terminal server's name (so `keitora status` in the lane names rex) and the agent
     /// marker. A later one replaces an earlier one of the same name.
     fn pane_env(&self, pane: Vec<(String, String)>, agent: bool) -> Map<String, Value> {
-        let fold = self.spec.rules.flavor() == crate::server::agent::Flavor::Windows;
+        let fold = self.spec.rules.flavor() == crate::sessions::rules::agent::Flavor::Windows;
         let mut out: Vec<(String, String)> = Vec::new();
         let marker = agent.then(|| (AGENT_MARKER.0.to_owned(), AGENT_MARKER.1.to_owned()));
         let server = (
@@ -1108,7 +1101,7 @@ impl SessionHost for RexHost {
         let cwd_s = cwd
             .to_str()
             .ok_or_else(|| refused("the cwd is not UTF-8"))?;
-        if crate::server::agent::has_relative_part(cwd_s) {
+        if crate::sessions::rules::agent::has_relative_part(cwd_s) {
             return Err(refused(format!("the cwd {cwd_s} has a relative part")));
         }
         let same = |p: &PathBuf| rules.same_path(&p.to_string_lossy(), cwd_s);
@@ -1118,8 +1111,8 @@ impl SessionHost for RexHost {
                 return Err(refused(format!("{cwd_s} is not the lane's worktree")));
             }
         }
-        let pane_env =
-            check_pane_env_against(&self.spec.pane_vars, env).map_err(crate::host::host_error)?;
+        let pane_env = check_pane_env_against(&self.spec.pane_vars, env)
+            .map_err(|why| HostError::Refused(format!("refused: {why}")))?;
         let mut front: Vec<String> = Vec::new();
         if let Some(dir) = self.spec.cli_dir.as_ref().and_then(|d| d.get(rules)) {
             front.push(dir.to_owned());
@@ -1538,7 +1531,7 @@ pub(crate) fn rex_home_spec(
         .homes
         .as_ref()
         .ok_or("a run without a home has no terminal server")?;
-    let rules = crate::server::platform::current();
+    let rules = crate::sessions::rules::platform::current();
     let vars = settings.spawn_env.pairs();
     let shell = rules.shell(vars)?;
     // A home whose panes take this process's environment (a Test home) gives it to each
@@ -1563,7 +1556,7 @@ pub(crate) fn rex_home_spec(
         rules,
         tag: home_tag(&homes.data_dir),
         shell,
-        utf8: crate::server::agent::says_utf8(vars),
+        utf8: crate::sessions::rules::agent::says_utf8(vars),
         allowed: lanes.lanes.iter().map(|l| l.dir.clone()).collect(),
         update_home: Some(homes.user.home.clone()),
         // A lane runs the user's own CLI, never one in the app's install folder.

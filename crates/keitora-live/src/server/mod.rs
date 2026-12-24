@@ -41,7 +41,7 @@ pub mod scratch_source;
 pub mod settings;
 pub mod start_record;
 #[cfg(windows)]
-pub mod winproc;
+pub use crate::sessions::rules::winproc;
 
 pub use installed::stop_installed;
 pub use lifecycle::{AdoptReport, Ensured, Server, ServerError, ServerHome, StopFound};
