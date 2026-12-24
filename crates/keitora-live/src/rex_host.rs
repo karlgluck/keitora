@@ -8,6 +8,14 @@
 //! rex reports no agent the way herdr does, so [`RexHost::agents`] builds each pane's entry from
 //! what the terminal says runs in it (`terminal.process`) and the status its program last
 //! reported (`terminal.program_status`, which Keitora's hooks write).
+//!
+//! Those two answers are kept per pane and read again only when the server says they may have
+//! changed: the connection is attached to each of the home's sessions, so it hears the
+//! terminal's events (a status report, a change of foreground process, its program's exit) and
+//! the session's end. A new connection, and events the client had to drop, put every pane in
+//! doubt; so does [`RexTuning::refresh`] passing, which bounds how long a change the server
+//! sent no event for can go unseen. Each change is passed on through
+//! [`SessionHost::changes`], so the poll looks at once.
 
 use std::collections::{HashMap, HashSet};
 use std::ffi::OsString;
@@ -17,7 +25,7 @@ use std::sync::{mpsc, Arc, Mutex};
 use std::time::{Duration, Instant};
 
 use keitora_core::herdr_agents::AgentInfo;
-use keitora_rex::{ControlError, Endpoint, RexClient, RexPane, RexPort};
+use keitora_rex::{ClientEvent, ControlError, Endpoint, RexClient, RexPane, RexPort};
 use keitora_tasks::CliKind;
 use keitora_term::stream::{Link, LinkError, PaneId, Size, StreamPort};
 use serde_json::{json, Map, Value};
@@ -59,6 +67,12 @@ pub(crate) trait RexApi: Send + Sync {
     fn call(&self, method: &str, payload: Value) -> Result<Value, ControlError>;
     /// Whether the connection ended within `wait` (or none was ever opened).
     fn closed_within(&self, wait: Duration) -> bool;
+    /// What the connection brings from now on: each connection made and every event the
+    /// server sends on it. `None` from an API that tells nothing: every pane is then read
+    /// again each time it is asked about.
+    fn events(&self) -> Option<mpsc::Receiver<ClientEvent>> {
+        None
+    }
 }
 
 impl RexApi for RexClient {
@@ -72,6 +86,10 @@ impl RexApi for RexClient {
 
     fn closed_within(&self, wait: Duration) -> bool {
         RexClient::closed_within(self, wait)
+    }
+
+    fn events(&self) -> Option<mpsc::Receiver<ClientEvent>> {
+        Some(RexClient::events(self))
     }
 }
 
@@ -181,6 +199,11 @@ pub(crate) struct RexTuning {
     /// submit; the calls to this server return in about a millisecond, so nothing else
     /// keeps the two apart.
     pub(crate) enter_gap: Duration,
+    /// How long a pane's terminal and what it said of itself are believed without an event:
+    /// after it they are read again. The server sends an event for every change the host
+    /// reads (found by trying it), so this only bounds the harm of one that never arrived;
+    /// at two calls a pane it costs nothing worth saving.
+    pub(crate) refresh: Duration,
 }
 
 impl Default for RexTuning {
@@ -191,6 +214,7 @@ impl Default for RexTuning {
             retry_wait: Duration::from_secs(1),
             launch_grace: Duration::from_secs(15),
             enter_gap: Duration::from_millis(300),
+            refresh: Duration::from_secs(30),
         }
     }
 }
@@ -218,6 +242,16 @@ struct Tracked {
     typed: Option<Instant>,
 }
 
+/// What a session's terminal last said of itself.
+#[derive(Clone, Debug)]
+struct Facts {
+    process: Value,
+    status: Value,
+    at: Instant,
+    /// [`State::mark`] of the session, taken before the two were asked for.
+    mark: (u64, u64),
+}
+
 #[derive(Default)]
 struct State {
     panes: HashMap<String, Tracked>,
@@ -225,8 +259,150 @@ struct State {
     attached: HashSet<String>,
     /// Each known session's terminal.
     blocks: HashMap<String, String>,
+    /// When each session was last asked for its terminal.
+    verified: HashMap<String, Instant>,
+    /// This home's sessions as last listed, and when; `None` once the list is in doubt.
+    ours: Vec<String>,
+    listed_at: Option<Instant>,
+    /// What each session's terminal last said of itself.
+    facts: HashMap<String, Facts>,
+    /// Bumped, by session, by each event that may have changed its terminal's answers.
+    changed: HashMap<String, u64>,
+    /// Bumped by whatever may have changed every session's.
+    changed_all: u64,
+    /// Counts the sessions this host made: a list asked for before one was made lacks it.
+    made: u64,
     /// Counts finished work across the panes.
     completions: u64,
+}
+
+impl State {
+    /// A session's place in the stream of changes: its facts hold while this does.
+    fn mark(&self, session: &str) -> (u64, u64) {
+        (
+            self.changed.get(session).copied().unwrap_or(0),
+            self.changed_all,
+        )
+    }
+
+    fn knows(&self, session: &str) -> bool {
+        self.blocks.contains_key(session) || self.ours.iter().any(|s| s == session)
+    }
+
+    /// Forget everything kept of `session`.
+    fn drop_session(&mut self, session: &str) {
+        self.attached.remove(session);
+        self.blocks.remove(session);
+        self.verified.remove(session);
+        self.facts.remove(session);
+        self.changed.remove(session);
+        self.ours.retain(|s| s != session);
+        self.panes
+            .retain(|id, _| RexPane::parse(id).is_none_or(|p| p.session() != session));
+    }
+
+    /// Put everything in doubt: a new connection is attached to nothing, and what the
+    /// server sent meanwhile was not heard.
+    fn doubt_all(&mut self) {
+        self.changed_all += 1;
+        self.listed_at = None;
+        self.verified.clear();
+    }
+
+    /// Take in one thing the connection brought. `true` when the host's answers may have
+    /// changed by it.
+    fn hear(&mut self, event: &ClientEvent) -> bool {
+        let event = match event {
+            ClientEvent::Connected => {
+                self.attached.clear();
+                self.doubt_all();
+                return true;
+            }
+            ClientEvent::Missed => {
+                self.doubt_all();
+                return true;
+            }
+            ClientEvent::Event(event) => event,
+        };
+        let Some(session) = event.payload["session_id"].as_str() else {
+            return false;
+        };
+        if !self.knows(session) {
+            // A session another client made may be this home's: the list is asked again.
+            if event.kind == "session_created" {
+                self.listed_at = None;
+            }
+            return false;
+        }
+        match event.kind.as_str() {
+            "session_destroyed" => {
+                self.drop_session(session);
+                self.listed_at = None;
+                true
+            }
+            "session_event" => {
+                let inner = &event.payload["event"];
+                match inner["type"].as_str() {
+                    // A terminal's own event. Three change what the host reads: what its
+                    // program reported, its foreground process, and its shell's exit. The
+                    // rest (a title an agent redraws many times a second, a bell, a copy)
+                    // change nothing, and must not have the pane read again.
+                    Some("block_event") => {
+                        let name = inner["payload"]["name"].as_str().unwrap_or_default();
+                        let told = ["program_status_changed", "process_changed", "child_exited"];
+                        if !told.contains(&name) {
+                            return false;
+                        }
+                        *self.changed.entry(session.to_owned()).or_default() += 1;
+                        // A shell that ended takes its terminal with it.
+                        if name == "child_exited" {
+                            self.verified.remove(session);
+                        }
+                        true
+                    }
+                    // The terminal is gone: the session is asked for it again.
+                    Some("block_closed") => {
+                        self.blocks.remove(session);
+                        self.verified.remove(session);
+                        self.facts.remove(session);
+                        self.listed_at = None;
+                        true
+                    }
+                    _ => false,
+                }
+            }
+            _ => false,
+        }
+    }
+}
+
+/// The receivers of [`SessionHost::changes`].
+type Wakers = Arc<Mutex<Vec<mpsc::Sender<()>>>>;
+
+/// Hear `events` into `state` until the host is gone, telling `wakers` of each change.
+fn listen(
+    events: mpsc::Receiver<ClientEvent>,
+    state: std::sync::Weak<Mutex<State>>,
+    wakers: Wakers,
+    look: Duration,
+) {
+    loop {
+        let event = match events.recv_timeout(look) {
+            Ok(event) => Some(event),
+            Err(mpsc::RecvTimeoutError::Timeout) => None,
+            Err(mpsc::RecvTimeoutError::Disconnected) => return,
+        };
+        let Some(state) = state.upgrade() else {
+            return;
+        };
+        let Some(event) = event else {
+            continue;
+        };
+        let changed = lock(&state).hear(&event);
+        if changed {
+            lock(&wakers).retain(|tx| tx.send(()).is_ok());
+        }
+    }
 }
 
 /// Tells the sessions the server went away.
@@ -246,7 +422,10 @@ pub struct RexHost {
     endpoint: Option<Endpoint>,
     spec: RexSpec,
     prefix: String,
-    state: Mutex<State>,
+    state: Arc<Mutex<State>>,
+    /// Whether the server's events are heard: without them nothing kept is believed.
+    hears: bool,
+    wakers: Wakers,
     watch: Arc<Watch>,
     /// Reads a running process's image from the system; without one the terminal's own last
     /// answer is used.
@@ -302,12 +481,28 @@ impl RexHost {
             return Err(format!("`{}` is no home tag", spec.tag));
         }
         let prefix = label_prefix(&spec.tag);
+        let state: Arc<Mutex<State>> = Arc::default();
+        let wakers = Wakers::default();
+        // Listening from before the first connection, so nothing it brings is missed.
+        let hears = match api.events() {
+            None => false,
+            Some(events) => {
+                let (weak, tell, look) = (Arc::downgrade(&state), wakers.clone(), tuning.poll);
+                std::thread::Builder::new()
+                    .name("keitora-rex-events".into())
+                    .spawn(move || listen(events, weak, tell, look))
+                    .map_err(|e| format!("start the rex event listener: {e}"))?;
+                true
+            }
+        };
         Ok(RexHost {
             api,
             endpoint: None,
             spec,
             prefix,
-            state: Mutex::default(),
+            state,
+            hears,
+            wakers,
             watch: Arc::default(),
             images,
             tuning,
@@ -382,13 +577,89 @@ impl RexHost {
             .collect())
     }
 
-    /// The ids of this home's sessions.
+    /// The ids of this home's sessions, asked of the server.
     fn sessions(&self) -> Result<Vec<String>, ControlError> {
+        let (asked, made) = (Instant::now(), lock(&self.state).made);
         let all = self.all_sessions()?;
-        Ok(all
+        let ours: Vec<String> = all
             .into_iter()
             .filter_map(|(id, ours)| ours.then_some(id))
-            .collect())
+            .collect();
+        let mut st = lock(&self.state);
+        if st.made != made {
+            // A session made meanwhile may be missing from this list: nothing is kept or
+            // forgotten by it, and the next look asks again.
+            st.listed_at = None;
+            return Ok(ours);
+        }
+        let gone: Vec<String> = (st.blocks.keys())
+            .filter(|s| !ours.contains(s))
+            .cloned()
+            .collect();
+        for session in gone {
+            st.drop_session(&session);
+        }
+        st.ours = ours.clone();
+        st.listed_at = Some(asked);
+        Ok(ours)
+    }
+
+    /// Whether something read at `at` is still believed.
+    fn fresh(&self, at: Instant) -> bool {
+        self.hears && at.elapsed() < self.tuning.refresh
+    }
+
+    /// This home's sessions: the last list while it is believed, else asked again.
+    fn known_sessions(&self) -> Result<Vec<String>, ControlError> {
+        {
+            let st = lock(&self.state);
+            if st.listed_at.is_some_and(|at| self.fresh(at)) {
+                return Ok(st.ours.clone());
+            }
+        }
+        self.sessions()
+    }
+
+    /// The terminal of `session`: the one last found while that is believed, else asked
+    /// again. Asking attaches the connection to the session, so its events are heard.
+    fn known_block(&self, session: &str) -> Result<Option<String>, ControlError> {
+        {
+            let st = lock(&self.state);
+            let believed = (st.verified.get(session)).is_some_and(|&at| self.fresh(at))
+                && st.attached.contains(session);
+            if let (true, Some(block)) = (believed, st.blocks.get(session)) {
+                return Ok(Some(block.clone()));
+            }
+        }
+        self.block_of(session)
+    }
+
+    /// What `pane`'s terminal says runs in it and what its program reported: the answers
+    /// last read while no event has put them in doubt, else read again.
+    fn facts(&self, pane: &RexPane) -> Result<(Value, Value), ControlError> {
+        let mark = {
+            let st = lock(&self.state);
+            let mark = st.mark(pane.session());
+            if let Some(f) = st.facts.get(pane.session()) {
+                if f.mark == mark && self.fresh(f.at) && st.attached.contains(pane.session()) {
+                    return Ok((f.process.clone(), f.status.clone()));
+                }
+            }
+            mark
+        };
+        let at = Instant::now();
+        let process = self.terminal(pane, "process", json!({}))?;
+        let status = self.terminal(pane, "program_status", json!({}))?;
+        lock(&self.state).facts.insert(
+            pane.session().to_owned(),
+            Facts {
+                process: process.clone(),
+                status: status.clone(),
+                at,
+                mark,
+            },
+        );
+        Ok((process, status))
     }
 
     /// The terminal of `session`, asked of the server: `None` when it has none left (its shell
@@ -407,8 +678,15 @@ impl RexHost {
             .map(str::to_owned);
         let mut st = lock(&self.state);
         match &block {
-            Some(b) => st.blocks.insert(session.to_owned(), b.clone()),
-            None => st.blocks.remove(session),
+            Some(b) => {
+                st.blocks.insert(session.to_owned(), b.clone());
+                st.verified.insert(session.to_owned(), Instant::now());
+            }
+            None => {
+                st.blocks.remove(session);
+                st.verified.remove(session);
+                st.facts.remove(session);
+            }
         };
         Ok(block)
     }
@@ -419,11 +697,7 @@ impl RexHost {
         let out = self
             .attach(session)
             .and_then(|()| self.api.call("session.destroy", payload));
-        let mut st = lock(&self.state);
-        st.attached.remove(session);
-        st.blocks.remove(session);
-        st.panes
-            .retain(|id, _| RexPane::parse(id).is_none_or(|p| p.session() != session));
+        lock(&self.state).drop_session(session);
         match out {
             Err(e) if !gone(&e) => Err(e),
             _ => Ok(()),
@@ -441,9 +715,10 @@ impl RexHost {
     /// This home's panes, each session asked for its terminal. A session of ours whose shell
     /// ended has no terminal left: it is ended, and not listed.
     fn listed(&self) -> Result<Vec<HostPane>, ControlError> {
+        let made = lock(&self.state).made;
         let mut out = Vec::new();
         for session in self.sessions()? {
-            match self.block_of(&session) {
+            match self.known_block(&session) {
                 Ok(Some(block)) => out.extend(RexHost::pane(&session, &block)),
                 Ok(None) => {
                     if let Err(e) = self.destroy(&session) {
@@ -455,8 +730,11 @@ impl RexHost {
             }
         }
         let mut st = lock(&self.state);
-        st.panes
-            .retain(|id, _| out.iter().any(|p| &p.pane_id == id));
+        // A pane made while the list was asked for is not in it, and is not forgotten.
+        if st.made == made {
+            st.panes
+                .retain(|id, _| out.iter().any(|p| &p.pane_id == id));
+        }
         Ok(out)
     }
 
@@ -783,6 +1061,8 @@ impl SessionHost for RexHost {
             let mut st = lock(&self.state);
             st.attached.clear();
             st.blocks.clear();
+            st.facts.clear();
+            st.doubt_all();
         }
         self.watch_connection();
         Ok(HostStatus {
@@ -895,7 +1175,11 @@ impl SessionHost for RexHost {
             return Err(HostError::Failed("session.create named no terminal".into()));
         };
         let mut st = lock(&self.state);
+        st.made += 1;
         st.blocks.insert(session.to_owned(), block.to_owned());
+        if !st.ours.iter().any(|s| s == session) {
+            st.ours.push(session.to_owned());
+        }
         st.panes.insert(
             pane.pane_id.clone(),
             Tracked {
@@ -974,29 +1258,24 @@ impl SessionHost for RexHost {
         let fail = |e| host_error("read the rex terminals", e);
         let mut out = Vec::new();
         let mut present: Vec<String> = Vec::new();
-        for session in self.sessions().map_err(fail)? {
-            let known = lock(&self.state).blocks.get(&session).cloned();
-            let block = match known {
-                Some(b) => Some(b),
-                None => match self.block_of(&session) {
-                    Ok(b) => b,
-                    Err(e) if gone(&e) => None,
-                    Err(e) => return Err(fail(e)),
-                },
+        for session in self.known_sessions().map_err(fail)? {
+            let block = match self.known_block(&session) {
+                Ok(b) => b,
+                Err(e) if gone(&e) => None,
+                Err(e) => return Err(fail(e)),
             };
             let Some(rex) = block.and_then(|b| RexPane::new(&session, &b)) else {
                 continue;
             };
-            let read = self.terminal(&rex, "process", json!({})).and_then(|p| {
-                let s = self.terminal(&rex, "program_status", json!({}))?;
-                Ok((p, s))
-            });
-            let (process, status) = match read {
+            let (process, status) = match self.facts(&rex) {
                 Ok(both) => both,
                 // The server answered and refused: the terminal is not what the host
                 // remembers. The next pass asks the session for it again.
                 Err(ControlError::Api(_)) => {
-                    lock(&self.state).blocks.remove(&session);
+                    let mut st = lock(&self.state);
+                    st.blocks.remove(&session);
+                    st.verified.remove(&session);
+                    st.facts.remove(&session);
                     continue;
                 }
                 Err(e) => return Err(fail(e)),
@@ -1102,6 +1381,15 @@ impl SessionHost for RexHost {
             Some(e) => Err(host_error("end a rex session", e)),
             None => Ok(()),
         }
+    }
+
+    fn changes(&self) -> Option<mpsc::Receiver<()>> {
+        if !self.hears {
+            return None;
+        }
+        let (tx, rx) = mpsc::channel();
+        lock(&self.wakers).push(tx);
+        Some(rx)
     }
 
     fn exited(&self) -> Option<mpsc::Receiver<String>> {

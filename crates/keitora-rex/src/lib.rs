@@ -22,7 +22,7 @@ mod seed;
 #[cfg(test)]
 mod tests;
 
-pub use client::RexClient;
+pub use client::{ClientEvent, RexClient};
 pub use control::{ApiError, Control, ControlError, ControlEvent};
 pub use endpoint::{Endpoint, EndpointError};
 pub use port::{RexDiagnostics, RexPane, RexPort};

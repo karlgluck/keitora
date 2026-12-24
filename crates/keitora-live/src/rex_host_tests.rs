@@ -53,6 +53,12 @@ struct Fake {
     st: Mutex<FakeState>,
     /// The connection ended.
     closed: AtomicBool,
+    /// Whether the connection brings events ([`Fake::hearing`]).
+    hears: bool,
+    /// Where the host listens, once it does.
+    listener: Mutex<Option<mpsc::Sender<ClientEvent>>>,
+    /// Run once, after the next list of sessions is made up and before it is answered.
+    after_list: Mutex<Option<Box<dyn FnOnce() + Send>>>,
 }
 
 impl Fake {
@@ -93,6 +99,49 @@ impl Fake {
     /// The connection drops and a new one, attached to nothing, takes its place.
     fn reconnect(&self) {
         lock(&self.st).attached.clear();
+        self.send(ClientEvent::Connected);
+    }
+
+    /// A server whose connection brings events.
+    fn hearing() -> Arc<Fake> {
+        Arc::new(Fake {
+            hears: true,
+            ..Fake::default()
+        })
+    }
+
+    fn send(&self, event: ClientEvent) {
+        if let Some(tx) = lock(&self.listener).as_ref() {
+            let _ = tx.send(event);
+        }
+    }
+
+    /// The server's event `kind` about `pane`'s session, carrying `more`.
+    fn event(&self, kind: &str, pane: &HostPane, more: Value) {
+        let rex = RexPane::parse(&pane.pane_id).unwrap();
+        let mut payload = json!({"session_id": rex.session()});
+        if let (Some(to), Some(from)) = (payload.as_object_mut(), more.as_object()) {
+            to.extend(from.clone());
+        }
+        self.send(ClientEvent::Event(keitora_rex::ControlEvent {
+            seq: 1,
+            kind: kind.to_owned(),
+            payload,
+        }));
+    }
+
+    /// The event `name` of `pane`'s terminal, as an attached connection gets it.
+    fn terminal_event(&self, pane: &HostPane, name: &str) {
+        let block = json!({"block_id": pane.terminal_id, "creator_name": "com.superlogical.terminal",
+            "name": name, "payload": {}});
+        let inner = json!({"type": "block_event", "payload": block});
+        self.event("session_event", pane, json!({"event": inner}));
+    }
+
+    /// The calls made since the last look, the list of sessions aside.
+    fn take_calls(&self) -> Vec<String> {
+        let all = std::mem::take(&mut lock(&self.st).calls);
+        all.into_iter().filter(|c| c != "session.list").collect()
     }
 }
 
@@ -121,6 +170,10 @@ impl RexApi for Fake {
                     .iter()
                     .map(|s| json!({"session_id": s.id, "label": s.label}))
                     .collect();
+                drop(st);
+                if let Some(then) = lock(&self.after_list).take() {
+                    then();
+                }
                 return Ok(json!({"sessions": all}));
             }
             "session.create" => {
@@ -222,6 +275,12 @@ impl RexApi for Fake {
         std::thread::sleep(wait);
         false
     }
+
+    fn events(&self) -> Option<mpsc::Receiver<ClientEvent>> {
+        let (tx, rx) = mpsc::channel();
+        *lock(&self.listener) = Some(tx);
+        self.hears.then_some(rx)
+    }
 }
 
 /// A lane folder and an agent CLI in a folder of its own.
@@ -288,6 +347,7 @@ fn quick() -> RexTuning {
         retry_wait: TICK,
         launch_grace: Duration::from_secs(600),
         enter_gap: Duration::ZERO,
+        refresh: Duration::from_secs(600),
     }
 }
 
@@ -1066,4 +1126,214 @@ fn a_test_homes_spec_carries_its_own_tag_lanes_and_environment() {
     settings.homes.as_mut().unwrap().rex_endpoint = Some("npipe:////./pipe/rex-x".into());
     let host = rex_home_host(&lanes, &settings, None).unwrap();
     assert_eq!(host.label_prefix(), format!("keitora/{}/", spec.tag));
+}
+
+/// A hearing host with two panes made for the agent, read once, and its change messages.
+fn heard_pair(fake: &Arc<Fake>, w: &World, tuning: RexTuning) -> (RexHost, [HostPane; 2]) {
+    let host = RexHost::with_api(fake.clone(), spec(w, "t1"), None, tuning).unwrap();
+    let a = host.create(&w.lane, &pane_vars(), Some(&w.agent)).unwrap();
+    let b = host.create(&w.lane, &pane_vars(), Some(&w.agent)).unwrap();
+    assert_eq!(host.agents().unwrap().len(), 2);
+    fake.take_calls();
+    (host, [a, b])
+}
+
+/// The agent in `pane` reports `state`, as the server would next answer.
+fn reports(fake: &Fake, pane: &HostPane, state: &str) {
+    fake.with(pane, |s| {
+        s.process = json!({"child": {"pid": 10, "name": "cmd.exe"},
+            "foreground": {"pid": 20, "name": "claude.exe"}});
+        s.status = json!({"records": [{"state": state, "app": "claude"}]});
+    });
+}
+
+fn status_of(host: &RexHost, pane: &HostPane) -> String {
+    agent_of(&host.agents().unwrap(), pane).agent_status.clone()
+}
+
+const READ_BOTH: [&str; 2] = [
+    "com.superlogical.terminal.process",
+    "com.superlogical.terminal.program_status",
+];
+
+#[test]
+fn a_host_that_hears_nothing_has_no_changes_to_tell() {
+    let (fake, w) = (Arc::new(Fake::default()), world());
+    assert!(host(&fake, &w).changes().is_none());
+}
+
+#[test]
+fn a_quiet_look_asks_the_terminals_nothing() {
+    let (fake, w) = (Fake::hearing(), world());
+    let (host, [a, _]) = heard_pair(&fake, &w, quick());
+    let first = host.agents().unwrap();
+    for _ in 0..3 {
+        assert_eq!(host.agents().unwrap(), first);
+    }
+    assert_eq!(lock(&fake.st).calls, [] as [&str; 0], "not even the list");
+    // What no event told of is not seen before the refresh.
+    reports(&fake, &a, "working");
+    assert_eq!(status_of(&host, &a), "idle");
+    // The pane list asks for the sessions, and no terminal.
+    assert_eq!(host.list().unwrap().len(), 2);
+    assert_eq!(lock(&fake.st).calls, ["session.list"]);
+}
+
+#[test]
+fn a_terminals_event_reads_that_pane_again_and_tells_the_reader() {
+    let (fake, w) = (Fake::hearing(), world());
+    let (host, [a, b]) = heard_pair(&fake, &w, quick());
+    let woke = host.changes().unwrap();
+    reports(&fake, &a, "working");
+    reports(&fake, &b, "working");
+    for name in ["program_status_changed", "process_changed", "child_exited"] {
+        fake.terminal_event(&a, name);
+        assert_eq!(woke.recv_timeout(WAIT), Ok(()), "{name}");
+    }
+    let all = host.agents().unwrap();
+    let now = agent_of(&all, &a);
+    assert_eq!(now.agent.as_deref(), Some("claude"));
+    assert_eq!(now.agent_status, "working");
+    assert_eq!(now.state_change_seq, 2);
+    assert_eq!(agent_of(&all, &b).agent_status, "idle", "no event, no look");
+    // The shell's exit also has the session asked for its terminal again.
+    let calls = fake.take_calls();
+    assert_eq!(calls[0], "session.list_blocks");
+    assert_eq!(calls[1..], READ_BOTH);
+    // The work ends: the rule that stamps finished work runs on what the events brought.
+    reports(&fake, &a, "idle");
+    fake.terminal_event(&a, "program_status_changed");
+    woke.recv_timeout(WAIT).unwrap();
+    let all = host.agents().unwrap();
+    assert_eq!(agent_of(&all, &a).completion_seq, Some(1));
+    assert_eq!(agent_of(&all, &a).state_change_seq, 3);
+    assert_eq!(fake.take_calls(), READ_BOTH);
+    // A title, a bell, a copy, and another home's or another client's session tell nothing.
+    for name in ["title_changed", "bell", "clipboard_written", "later"] {
+        fake.terminal_event(&a, name);
+    }
+    fake.terminal_event(&fake.add("work"), "program_status_changed");
+    fake.terminal_event(&fake.add("keitora/t2/alpha"), "process_changed");
+    assert!(woke.recv_timeout(Duration::from_millis(50)).is_err());
+    host.agents().unwrap();
+    assert_eq!(fake.take_calls(), [] as [&str; 0]);
+}
+
+#[test]
+fn a_new_connection_attaches_again_and_reads_every_pane() {
+    let (fake, w) = (Fake::hearing(), world());
+    let (host, [a, b]) = heard_pair(&fake, &w, quick());
+    let woke = host.changes().unwrap();
+    // Reported while no connection was there to hear it.
+    reports(&fake, &a, "working");
+    reports(&fake, &b, "blocked");
+    fake.reconnect();
+    woke.recv_timeout(WAIT).unwrap();
+    assert_eq!(status_of(&host, &a), "working");
+    assert_eq!(status_of(&host, &b), "blocked");
+    let calls = fake.take_calls();
+    let count = |m: &str| calls.iter().filter(|c| *c == m).count();
+    assert_eq!(count("session.attach"), 2, "{calls:?}");
+    assert_eq!(count(READ_BOTH[0]), 2, "{calls:?}");
+    assert_eq!(count(READ_BOTH[1]), 2, "{calls:?}");
+    // Attached again, its events are heard again, and a quiet look asks nothing.
+    host.agents().unwrap();
+    assert_eq!(fake.take_calls(), [] as [&str; 0]);
+}
+
+#[test]
+fn dropped_events_have_every_pane_read_again() {
+    let (fake, w) = (Fake::hearing(), world());
+    let (host, [a, b]) = heard_pair(&fake, &w, quick());
+    let woke = host.changes().unwrap();
+    reports(&fake, &a, "working");
+    reports(&fake, &b, "working");
+    fake.send(ClientEvent::Missed);
+    woke.recv_timeout(WAIT).unwrap();
+    assert_eq!(status_of(&host, &a), "working");
+    assert_eq!(status_of(&host, &b), "working");
+}
+
+#[test]
+fn a_change_no_event_told_of_is_seen_at_the_refresh() {
+    let (fake, w) = (Fake::hearing(), world());
+    let tuning = RexTuning {
+        refresh: Duration::from_millis(150),
+        ..quick()
+    };
+    let (host, [a, _]) = heard_pair(&fake, &w, tuning);
+    reports(&fake, &a, "working");
+    let before = Instant::now();
+    let unseen = status_of(&host, &a) == "idle";
+    assert!(unseen || before.elapsed() >= Duration::from_millis(150));
+    wait_until("the refresh", WAIT, TICK, || {
+        status_of(&host, &a) == "working"
+    });
+}
+
+#[test]
+fn a_closed_terminal_and_an_ended_session_take_their_panes_away() {
+    let (fake, w) = (Fake::hearing(), world());
+    let (host, [a, b]) = heard_pair(&fake, &w, quick());
+    let kept = host.create(&w.lane, &pane_vars(), None).unwrap();
+    assert_eq!(host.agents().unwrap().len(), 3);
+    let woke = host.changes().unwrap();
+    // The terminal closes: the session is asked again, and has none.
+    fake.with(&a, |s| s.block = None);
+    fake.event(
+        "session_event",
+        &a,
+        json!({"event": {"type": "block_closed", "payload": {"block_id": a.terminal_id}}}),
+    );
+    woke.recv_timeout(WAIT).unwrap();
+    let left = host.agents().unwrap();
+    assert_eq!(left.len(), 2);
+    assert!(left.iter().all(|x| x.pane_id != a.pane_id));
+    // The session ends (another client's doing): gone before anything is asked.
+    let rex = RexPane::parse(&b.pane_id).unwrap();
+    lock(&fake.st).sessions.retain(|s| s.id != rex.session());
+    fake.take_calls();
+    fake.event("session_destroyed", &b, json!({}));
+    woke.recv_timeout(WAIT).unwrap();
+    assert!(!lock(&host.state).panes.contains_key(&b.pane_id));
+    assert_eq!(lock(&fake.st).calls, [] as [&str; 0]);
+    let left = host.agents().unwrap();
+    assert_eq!(left.len(), 1);
+    assert_eq!(left[0].pane_id, kept.pane_id);
+    assert_eq!(host.list().unwrap(), [kept]);
+}
+
+/// A list of sessions asked for before a pane was made, and answered after, lacks the pane:
+/// the pane is kept, with the agent it was made for.
+#[test]
+fn a_list_older_than_a_new_pane_forgets_nothing() {
+    let (fake, w) = (Fake::hearing(), world());
+    let host = Arc::new(host(&fake, &w));
+    host.create(&w.lane, &pane_vars(), None).unwrap();
+    let made: Arc<Mutex<Option<HostPane>>> = Arc::default();
+    let (h, m, lane, agent) = (host.clone(), made.clone(), w.lane.clone(), w.agent.clone());
+    *lock(&fake.after_list) = Some(Box::new(move || {
+        *lock(&m) = h.create(&lane, &pane_vars(), Some(&agent)).ok();
+    }));
+    assert_eq!(
+        host.list().unwrap().len(),
+        1,
+        "the list as it was asked for"
+    );
+    let new = lock(&made).take().expect("the pane was made");
+    host.run_agent(&new, &w.agent, AgentArgs::none())
+        .expect("still the pane made for the agent");
+    assert_eq!(host.agents().unwrap().len(), 2);
+    assert_eq!(host.list().unwrap().len(), 2);
+}
+
+#[test]
+fn a_pane_made_since_the_last_look_is_read_without_an_event() {
+    let (fake, w) = (Fake::hearing(), world());
+    let (host, _) = heard_pair(&fake, &w, quick());
+    let new = host.create(&w.lane, &pane_vars(), Some(&w.agent)).unwrap();
+    reports(&fake, &new, "working");
+    assert_eq!(status_of(&host, &new), "working");
+    let calls = fake.take_calls();
+    assert_eq!(calls[calls.len() - 2..], READ_BOTH, "{calls:?}");
 }

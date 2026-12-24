@@ -20,7 +20,7 @@ use keitora_term::stream::{
     WireEndReason,
 };
 
-use crate::{lock, ControlError, Endpoint, RexClient, RexPane, RexPort};
+use crate::{lock, ClientEvent, ControlError, Endpoint, RexClient, RexPane, RexPort};
 
 const SESSION: &str = "session:00000000-0000-7000-8000-00000000000a";
 const BLOCK: &str = "block:00000000-0000-7000-8000-00000000000b";
@@ -955,6 +955,39 @@ fn a_blocking_client_reconnects_after_a_drop() {
     let reply = client.call_terminal(&pane(), "write", json!({"data": "x"}), CALL);
     assert_eq!(reply, Ok(json!({"bytes_written": 1})));
     assert_eq!(lock(&server.state).controls, 2);
+}
+
+// A listener hears each connection as it is made and every event the server sends on it; a
+// second listener hears the same from when it began.
+#[test]
+fn a_blocking_clients_listener_hears_connections_and_events() {
+    let server = Server::start(Script::default());
+    let client = RexClient::new(server.endpoint.clone());
+    let heard = client.events();
+    let next = |rx: &std_mpsc::Receiver<ClientEvent>| rx.recv_timeout(PATIENCE).unwrap();
+    let kind = |e: ClientEvent| match e {
+        ClientEvent::Event(e) => e.kind,
+        other => panic!("{other:?}"),
+    };
+    client.connect(CALL).unwrap();
+    assert_eq!(next(&heard), ClientEvent::Connected);
+    // The scripted server sends one event before each answer.
+    client
+        .call("session.attach", json!({"session_id": SESSION}), CALL)
+        .unwrap();
+    assert_eq!(kind(next(&heard)), "x");
+    let late = client.events();
+    let tx = lock(&server.state).drop_control.take().unwrap();
+    tx.send(()).unwrap();
+    assert!(client.closed_within(PATIENCE));
+    client
+        .call("session.attach", json!({"session_id": SESSION}), CALL)
+        .unwrap();
+    for rx in [&heard, &late] {
+        assert_eq!(next(rx), ClientEvent::Connected);
+        assert_eq!(kind(next(rx)), "x");
+    }
+    assert!(heard.try_recv().is_err());
 }
 
 // No server at the endpoint: the call fails, and a later one tries again.

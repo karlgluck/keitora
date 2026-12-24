@@ -38,6 +38,10 @@ pub(crate) type AfterTick = Arc<dyn Fn() + Send + Sync>;
 /// How often the task DBs are read.
 pub(crate) const PERIOD: Duration = Duration::from_millis(2500);
 
+/// The least time between two ticks a session host's changes bring: the first comes at
+/// once, and a host that keeps changing gets ten a second at most.
+pub(crate) const WAKE_GAP: Duration = Duration::from_millis(100);
+
 /// A task DB's revisions: its sessions' and its tasks'.
 #[derive(Clone, Debug, Default, PartialEq)]
 struct DbRevisions {
@@ -524,16 +528,24 @@ impl Poller {
     /// the state is gone or `queue` refuses; each tick that read anything ends with
     /// `after_tick`. The caller queues the baseline tick itself, ahead of any read, so no
     /// hook write slips between a first read and the baseline.
+    ///
+    /// With `wake` (a session host's [`changes`](crate::sessions::SessionHost::changes)) a
+    /// tick is also queued as soon as a message comes, on a thread of its own that ends
+    /// within a period of the timer's end. Messages that come while such a tick waits its
+    /// turn queue no second one, and two such ticks are queued at least [`WAKE_GAP`] apart,
+    /// so a host that changes without pause can't fill the worker with ticks.
     pub(crate) fn spawn(
         self: &Arc<Self>,
         state: Weak<State>,
-        queue: impl Fn(Box<dyn FnOnce() + Send>) -> bool + Send + 'static,
+        queue: impl Fn(Box<dyn FnOnce() + Send>) -> bool + Send + Sync + 'static,
         period: Duration,
         after_tick: Option<AfterTick>,
+        wake: Option<mpsc::Receiver<()>>,
     ) -> (mpsc::Sender<()>, std::thread::JoinHandle<()>) {
         let (stop, stopped) = mpsc::channel::<()>();
         let poller = Arc::clone(self);
-        let tick = move || -> bool {
+        // `waiting`: the flag of a woken tick, cleared as the tick starts.
+        let tick = move |waiting: Option<Arc<AtomicBool>>| -> bool {
             let Some(state) = state.upgrade() else {
                 return false;
             };
@@ -548,6 +560,9 @@ impl Poller {
             let poller = Arc::clone(&poller);
             let after = after_tick.clone();
             queue(Box::new(move || {
+                if let Some(waiting) = waiting {
+                    waiting.store(false, Ordering::SeqCst);
+                }
                 let read = !poller.quiet.load(Ordering::SeqCst) && state.is_live();
                 poller.run_once(&state);
                 if let (true, Some(after)) = (read, after) {
@@ -555,14 +570,53 @@ impl Poller {
                 }
             }))
         };
+        let tick = Arc::new(tick);
+        let ended = Arc::new(AtomicBool::new(false));
+        if let Some(wake) = wake {
+            let (tick, ended) = (Arc::clone(&tick), Arc::clone(&ended));
+            let waiting = Arc::new(AtomicBool::new(false));
+            std::thread::Builder::new()
+                .name("keitora-session-wake".into())
+                .spawn(move || {
+                    let mut last: Option<std::time::Instant> = None;
+                    loop {
+                        let woken = match wake.recv_timeout(period) {
+                            Ok(()) => true,
+                            Err(mpsc::RecvTimeoutError::Timeout) => false,
+                            Err(mpsc::RecvTimeoutError::Disconnected) => break,
+                        };
+                        if ended.load(Ordering::SeqCst) {
+                            break;
+                        }
+                        if !woken {
+                            continue;
+                        }
+                        if let Some(early) = last.and_then(|at| WAKE_GAP.checked_sub(at.elapsed()))
+                        {
+                            std::thread::sleep(early);
+                        }
+                        // One tick answers every message that came before it was queued.
+                        while wake.try_recv().is_ok() {}
+                        if waiting.swap(true, Ordering::SeqCst) {
+                            continue;
+                        }
+                        last = Some(std::time::Instant::now());
+                        if !tick(Some(Arc::clone(&waiting))) {
+                            break;
+                        }
+                    }
+                })
+                .expect("spawning the session poll's wake");
+        }
         let thread = std::thread::Builder::new()
             .name("keitora-session-poll".into())
             .spawn(move || {
                 while let Err(mpsc::RecvTimeoutError::Timeout) = stopped.recv_timeout(period) {
-                    if !tick() {
+                    if !tick(None) {
                         break;
                     }
                 }
+                ended.store(true, Ordering::SeqCst);
             })
             .expect("spawning the session poll");
         (stop, thread)

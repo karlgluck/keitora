@@ -168,12 +168,15 @@ impl Exec {
                 tx.send(job).is_ok()
             })
         });
+        // What the session host learns by itself brings a tick at once.
+        let wake = sessions.as_ref().and_then(|(se, _)| se.host().changes());
         // Never joined: the timer ends by itself once `_stop_poll` goes.
         let (stop, _poll_thread) = poller.spawn(
             Arc::downgrade(&state),
             move |job| queue.send(job).is_ok(),
             POLL_PERIOD,
             after_tick,
+            wake,
         );
         let hooks = hooks.and_then(|parts| HookWriter::spawn(state.view.clone(), parts));
         Exec {

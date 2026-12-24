@@ -168,6 +168,12 @@ pub trait SessionHost: Send + Sync {
     fn exited(&self) -> Option<std::sync::mpsc::Receiver<String>> {
         None
     }
+    /// One message each time the host learns that what it says of its panes
+    /// ([`SessionHost::list`], [`SessionHost::agents`]) may have changed, so its reader need
+    /// not wait for its next look. `None` from a host that learns of nothing by itself.
+    fn changes(&self) -> Option<std::sync::mpsc::Receiver<()>> {
+        None
+    }
 }
 
 #[cfg(test)]

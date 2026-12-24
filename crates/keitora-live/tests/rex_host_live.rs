@@ -51,8 +51,16 @@ fn terminal() -> (std::fs::File, std::fs::File) {
     (open(input), open(output))
 }
 
+/// Now, in milliseconds of the machine's clock.
+fn clock_ms() -> u128 {
+    let now = std::time::SystemTime::now();
+    now.duration_since(std::time::UNIX_EPOCH)
+        .unwrap()
+        .as_millis()
+}
+
 /// The agent a test pane runs: says it works, and after each line typed to it says what it
-/// got and that it waits. `quit` ends it.
+/// got, when, and that it waits (or, for the line `work`, that it works). `quit` ends it.
 #[test]
 fn stand_in_agent() {
     if std::env::var_os(STAND_IN).is_none() {
@@ -80,7 +88,12 @@ fn stand_in_agent() {
         if line == "quit" {
             return;
         }
-        say(&mut out, format!("got <{line}>\r\n{}", report("idle")));
+        let state = match line {
+            "work" => "working",
+            _ => "idle",
+        };
+        let got = format!("got <{line}> at={}.\r\n", clock_ms());
+        say(&mut out, got + &report(state));
     }
 }
 
@@ -272,4 +285,69 @@ fn a_second_host_adopts_and_a_stop_ends_only_its_own_homes_sessions() {
     assert_eq!(first.list().unwrap(), []);
     assert_eq!(other_home.list().unwrap(), [theirs]);
     assert_eq!(second.start().unwrap().how, HostStart::Started);
+}
+
+/// What the agent reports to rex is in the host's agent list as soon as rex tells of it: the
+/// host says so through its change messages, and no look at the list is needed to find out.
+/// Prints how long each report took to show.
+#[test]
+#[ignore = "needs a rex server running on this machine"]
+fn a_report_shows_in_the_agent_list_without_waiting_for_a_look() {
+    /// Far under the 2.5 s between two looks of the app's poll.
+    const SOON_MS: u128 = 1000;
+    let w = world();
+    let host = Home::new(&w, "soon");
+    host.start().unwrap();
+    let woke = host.changes().expect("the rex host tells of changes");
+    let pane = host.create(&w.lane, &pane_vars(), Some(&w.agent)).unwrap();
+    host.run_agent(&pane, &w.agent, AgentArgs::none()).unwrap();
+    // Each look is taken only when the host said something changed.
+    let shows = |want: &str| -> u128 {
+        loop {
+            let all = host.agents().unwrap();
+            if all.first().is_some_and(|a| a.agent_status == want) {
+                return clock_ms();
+            }
+            woke.recv_timeout(PATIENCE)
+                .unwrap_or_else(|_| panic!("the host never told of `{want}`"));
+        }
+    };
+    shows("working");
+    let mut took = Vec::new();
+    for round in 0..5 {
+        for (line, want) in [
+            (format!("rest{round}"), "idle"),
+            ("work".to_owned(), "working"),
+        ] {
+            // `work` is typed each round: only its answer from this round counts.
+            let before = clock_ms();
+            host.send_text(&pane, &line).unwrap();
+            host.send_keys(&pane, PaneKey::Enter).unwrap();
+            let seen = shows(want);
+            let said = wait_for("the agent's own time", || {
+                let screen = host.read(&pane, 200).ok()?;
+                let mark = format!("got <{line}> at=");
+                let times = screen.rmatch_indices(&mark).filter_map(|(at, _)| {
+                    let rest = &screen[at + mark.len()..];
+                    rest[..rest.find('.')?].parse::<u128>().ok()
+                });
+                times.into_iter().find(|&t| t >= before)
+            });
+            took.push(seen.saturating_sub(said));
+        }
+    }
+    // A look with nothing new asks the server nothing: it costs no call.
+    let quiet = Instant::now();
+    for _ in 0..100 {
+        host.agents().unwrap();
+    }
+    let quiet = quiet.elapsed() / 100;
+    took.sort_unstable();
+    eprintln!(
+        "report to agent list, ms: {took:?} (median {}, worst {}); a quiet look takes {quiet:?}",
+        took[took.len() / 2],
+        took[took.len() - 1]
+    );
+    assert!(took[took.len() - 1] < SOON_MS, "{took:?}");
+    assert!(quiet < Duration::from_millis(5), "{quiet:?}");
 }

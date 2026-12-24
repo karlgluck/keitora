@@ -1237,9 +1237,62 @@ fn the_session_poll_timer_ends_when_its_stop_sender_goes() {
         |_| true,
         std::time::Duration::from_secs(3600),
         None,
+        None,
     );
     drop(stop);
     timer.join().unwrap();
+}
+
+/// A message from the session host queues a tick at once, long before the period; more
+/// messages while that tick waits its turn queue no second one, and one after it started
+/// queues the next.
+#[test]
+fn a_host_change_queues_a_tick_at_once_and_one_at_a_time() {
+    let (th, state) = test_state(&World::standard());
+    let poller = Poller::new();
+    let jobs: Arc<Mutex<Vec<Job>>> = Arc::default();
+    let q = Arc::clone(&jobs);
+    let ticks = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+    let t = Arc::clone(&ticks);
+    let after: crate::poll::AfterTick = Arc::new(move || {
+        t.fetch_add(1, Ordering::SeqCst);
+    });
+    let (tx, rx) = std::sync::mpsc::channel();
+    let (stop, timer) = poller.spawn(
+        Arc::downgrade(&state),
+        move |job| {
+            q.lock().unwrap().push(job);
+            true
+        },
+        std::time::Duration::from_secs(3600),
+        Some(after),
+        Some(rx),
+    );
+    let queued = || jobs.lock().unwrap().len();
+    let wait = |n: usize| {
+        crate::test_util::wait_until(
+            "a woken tick",
+            std::time::Duration::from_secs(20),
+            std::time::Duration::from_millis(2),
+            || queued() == n,
+        )
+    };
+    for _ in 0..3 {
+        tx.send(()).unwrap();
+    }
+    wait(1);
+    std::thread::sleep(std::time::Duration::from_millis(30));
+    assert_eq!(queued(), 1, "one tick for the three messages");
+    let first = jobs.lock().unwrap().pop().unwrap();
+    first();
+    assert_eq!(ticks.load(Ordering::SeqCst), 1);
+    tx.send(()).unwrap();
+    wait(1);
+    // Both threads end: the timer on its stop, the wake on its sender going.
+    drop(stop);
+    timer.join().unwrap();
+    drop(tx);
+    drop(th);
 }
 
 /// The after-tick hook queues one quit check at a time: a second tick before the first

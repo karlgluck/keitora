@@ -10,25 +10,63 @@ use std::time::Duration;
 
 use serde_json::Value;
 
-use crate::control::{Control, ControlError};
+use tokio::sync::broadcast::error::RecvError;
+
+use crate::control::{Control, ControlError, ControlEvent};
 use crate::endpoint::Endpoint;
 use crate::lock;
 use crate::port::{Alive, RexPane, Runtime};
 
+/// What a [`RexClient`]'s listener hears.
+#[derive(Debug, Clone, PartialEq)]
+pub enum ClientEvent {
+    /// A connection was made, the first or one after a drop. A new connection is attached to
+    /// no session, and whatever the server sent between the two connections was not heard.
+    Connected,
+    /// An event the server sent.
+    Event(ControlEvent),
+    /// The server sent events faster than they were read and some were dropped.
+    Missed,
+}
+
 struct Shared {
     endpoint: Endpoint,
     control: tokio::sync::Mutex<Option<Arc<Control>>>,
+    listeners: Mutex<Vec<std_mpsc::Sender<ClientEvent>>>,
 }
 
 impl Shared {
-    async fn control(&self, alive: &Alive) -> Result<Arc<Control>, ControlError> {
+    async fn control(self: &Arc<Self>, alive: &Alive) -> Result<Arc<Control>, ControlError> {
         let mut slot = self.control.lock().await;
         if let Some(control) = slot.as_ref().filter(|c| !c.is_closed()) {
             return Ok(control.clone());
         }
         let control = Arc::new(Control::connect_guarded(&self.endpoint, alive.clone()).await?);
         *slot = Some(control.clone());
+        // Subscribed before anyone can call through the connection, so no event it brings
+        // is lost.
+        let mut events = control.events();
+        self.tell(ClientEvent::Connected);
+        let shared = Arc::downgrade(self);
+        tokio::spawn(async move {
+            loop {
+                let heard = match events.recv().await {
+                    Ok(event) => ClientEvent::Event(event),
+                    Err(RecvError::Lagged(_)) => ClientEvent::Missed,
+                    Err(RecvError::Closed) => return,
+                };
+                match shared.upgrade() {
+                    Some(shared) => shared.tell(heard),
+                    None => return,
+                }
+            }
+        });
         Ok(control)
+    }
+
+    /// Hand `event` to every listener still there.
+    fn tell(&self, event: ClientEvent) {
+        lock(&self.listeners).retain(|tx| tx.send(event.clone()).is_ok());
     }
 }
 
@@ -45,6 +83,7 @@ impl RexClient {
             shared: Arc::new(Shared {
                 endpoint,
                 control: tokio::sync::Mutex::new(None),
+                listeners: Mutex::new(Vec::new()),
             }),
             runtime: Mutex::new(None),
         }
@@ -62,6 +101,15 @@ impl RexClient {
         let rt = Runtime::start()?;
         *slot = Some(rt.clone());
         Ok(rt)
+    }
+
+    /// What the connection brings from now on: each connection made (so a listener that
+    /// starts before the first call hears that one too) and every event the server sends on
+    /// it. The server sends a session's events only to a connection attached to it.
+    pub fn events(&self) -> std_mpsc::Receiver<ClientEvent> {
+        let (tx, rx) = std_mpsc::channel();
+        lock(&self.shared.listeners).push(tx);
+        rx
     }
 
     /// Runs `work` with the connection, opening it first when there is none, and waits at most
