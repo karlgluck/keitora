@@ -10,7 +10,7 @@ mod rex_flow;
 
 use std::time::Duration;
 
-use keitora_live::sessions::{AgentArgs, HostError, HostStart, SessionHost};
+use keitora_live::sessions::{AgentArgs, HostError, HostStart, PaneIo, PaneKey, SessionHost};
 use keitora_rex::fake::FakeRex;
 use keitora_term::stream::{ClientMsg, Link, LinkMsg, Size, WireEndReason};
 use rex_flow::{pane_vars, wait_for, world, Home, Server, Wiring};
@@ -143,6 +143,73 @@ fn a_lane_is_launched_shown_typed_into_terminated_and_launched_again() {
     host.stop().unwrap();
     assert_eq!(next_run.list().unwrap(), []);
     assert_eq!(fake.labels(), [""; 0]);
+}
+
+// A network that drops every connection without a word: the server kept the host's client and
+// the pane's stream, so the lane goes on. The output continues on the same link, the agent's
+// status still arrives, and what is typed through the link afterwards reaches the agent.
+#[test]
+fn a_lane_outlives_dropped_connections() {
+    if rex_flow::in_a_pane() {
+        return;
+    }
+    let fake = FakeRex::start();
+    let server = on(&fake);
+    let w = world();
+    let host = Home::new(&server, &w, "drop");
+    host.start().unwrap();
+    let port = host.stream_port().unwrap();
+    let pane = host.create(&w.lane, &pane_vars(), Some(&w.agent)).unwrap();
+    host.run_agent(&pane, &w.agent, AgentArgs::none()).unwrap();
+    let id = keitora_term::stream::PaneId(pane.terminal_id.clone());
+    let link = port.open(&id, Size::new(120, 40), 1000).unwrap();
+    let Ok(LinkMsg::Snapshot(first)) = link.recv() else {
+        panic!("a Snapshot comes first");
+    };
+    let mut seen = String::from_utf8_lossy(first.ansi()).into_owned();
+    output_with(&*link, &mut seen, "stand-in ready pane=1");
+    let status = |want: &str| {
+        wait_for(want, || {
+            let all = host.agents().ok()?;
+            (all.first()?.agent_status == want).then_some(())
+        });
+    };
+    link.send(ClientMsg::Input(b"work\r".to_vec())).unwrap();
+    output_with(&*link, &mut seen, "got <work>");
+    status("working");
+
+    fake.drop_links();
+    // A call caught by the drop fails; the next one finds the client continued.
+    wait_for("the host typing again", || {
+        host.send_text(&pane, "rest1").ok()
+    });
+    wait_for("the host pressing Enter", || {
+        host.send_keys(&pane, PaneKey::Enter).ok()
+    });
+    output_with(&*link, &mut seen, "got <rest1>");
+    status("idle");
+    link.send(ClientMsg::Input(b"work\r".to_vec())).unwrap();
+    status("working");
+    assert_eq!(host.list().unwrap(), std::slice::from_ref(&pane));
+    assert_eq!(fake.labels().len(), 1);
+}
+
+// A create whose answer is lost on the way does not leave a second session behind.
+#[test]
+fn a_create_whose_answer_is_lost_makes_one_session() {
+    if rex_flow::in_a_pane() {
+        return;
+    }
+    let fake = FakeRex::start();
+    let server = on(&fake);
+    let w = world();
+    let host = Home::new(&server, &w, "lost");
+    host.start().unwrap();
+    fake.lose_reply_to("session.create");
+    let pane = host.create(&w.lane, &pane_vars(), None).unwrap();
+    assert_eq!(fake.labels().len(), 1, "{:?}", fake.labels());
+    assert_eq!(host.list().unwrap(), std::slice::from_ref(&pane));
+    host.send_text(&pane, "echo kept").unwrap();
 }
 
 // A server that goes away: the host says so, a call fails as down, and the next start finds

@@ -44,6 +44,12 @@ struct FakeState {
     /// No server answers.
     down: bool,
     connects: u32,
+    /// The next create is carried out and its answer lost with the connection.
+    lose_create: bool,
+    /// The answer of each create, by its idempotency key.
+    keyed: HashMap<String, Value>,
+    /// How long a write takes to be answered.
+    write_wait: Duration,
 }
 
 /// A rex server in memory: sessions with one terminal each, and a connection that must attach
@@ -177,6 +183,11 @@ impl RexApi for Fake {
                 return Ok(json!({"sessions": all}));
             }
             "session.create" => {
+                let key = payload["idempotency_key"].as_str().unwrap().to_owned();
+                assert!(key.len() <= 128, "{key}");
+                if let Some(earlier) = st.keyed.get(&key) {
+                    return Ok(earlier.clone());
+                }
                 st.next += 1;
                 let (id, block) = (session_id(st.next), block_id(st.next));
                 let options = payload
@@ -197,8 +208,13 @@ impl RexApi for Fake {
                     written: Vec::new(),
                     content: String::new(),
                 });
-                return Ok(json!({"session_id": id,
-                    "initial_windows": [{"window_id": "w", "block_ids": [block], "revision": 1}]}));
+                let made = json!({"session_id": id,
+                    "initial_windows": [{"window_id": "w", "block_ids": [block], "revision": 1}]});
+                st.keyed.insert(key, made.clone());
+                if std::mem::take(&mut st.lose_create) {
+                    return Err(ControlError::Closed);
+                }
+                return Ok(made);
             }
             _ => {}
         }
@@ -233,6 +249,7 @@ impl RexApi for Fake {
             }
             _ => {}
         }
+        let write_wait = st.write_wait;
         let s = &mut st.sessions[at];
         if s.block.as_deref() != payload["block_id"].as_str() {
             return Err(api_error("block_not_found"));
@@ -240,6 +257,7 @@ impl RexApi for Fake {
         let args = &payload["args"];
         Ok(match method.strip_prefix(TERMINAL).unwrap() {
             "write" => {
+                std::thread::sleep(write_wait);
                 let data = args["data"].as_str().unwrap();
                 s.written.push(data.to_owned());
                 json!({"bytes_written": data.len()})
@@ -939,6 +957,71 @@ fn an_enter_keeps_its_distance_from_the_text_before_it() {
     let start = Instant::now();
     host.send_keys(&pane, PaneKey::Enter).unwrap();
     assert!(start.elapsed() < gap);
+}
+
+/// The gap is one between two writes at the server: it starts when the text's write is
+/// answered, however long that took.
+#[test]
+fn an_enters_distance_is_counted_from_the_texts_answer() {
+    let (fake, w) = (Arc::new(Fake::default()), world());
+    let gap = Duration::from_millis(150);
+    let tuning = RexTuning {
+        enter_gap: gap,
+        ..quick()
+    };
+    let host = RexHost::with_api(fake.clone(), spec(&w, "t1"), None, tuning).unwrap();
+    let pane = host.create(&w.lane, &pane_vars(), None).unwrap();
+    lock(&fake.st).write_wait = Duration::from_millis(120);
+    host.send_text(&pane, "hello").unwrap();
+    let answered = Instant::now();
+    lock(&fake.st).write_wait = Duration::ZERO;
+    host.send_keys(&pane, PaneKey::Enter).unwrap();
+    assert!(answered.elapsed() >= gap, "{:?}", answered.elapsed());
+    assert_eq!(fake.with(&pane, |s| s.written.clone()), ["hello", "\r"]);
+}
+
+/// A create whose answer was lost is sent again with the same key, so the session the server
+/// made the first time is the one the pane gets and no second one is made.
+#[test]
+fn a_create_whose_answer_was_lost_makes_one_session() {
+    let (fake, w) = (Arc::new(Fake::default()), world());
+    let host = host(&fake, &w);
+    lock(&fake.st).lose_create = true;
+    let pane = host.create(&w.lane, &pane_vars(), None).unwrap();
+    assert_eq!(fake.labels(), ["keitora/t1/alpha"]);
+    let creates = fake
+        .calls()
+        .iter()
+        .filter(|c| *c == "session.create")
+        .count();
+    assert_eq!(creates, 2);
+    host.send_text(&pane, "hello").unwrap();
+    assert_eq!(fake.with(&pane, |s| s.written.clone()), ["hello"]);
+    // Each create has a key of its own: a second pane is a second session.
+    let keys = lock(&fake.st).keyed.len();
+    host.create(&w.lane, &pane_vars(), None).unwrap();
+    assert_eq!(lock(&fake.st).keyed.len(), keys + 1);
+    assert_eq!(fake.labels().len(), 2);
+}
+
+/// A connection the server continued is still attached to its sessions: nothing is attached
+/// again, and what was missed meanwhile is read again.
+#[test]
+fn a_continued_connection_keeps_its_attachments_and_reads_again() {
+    let (fake, w) = (Fake::hearing(), world());
+    let host = host(&fake, &w);
+    let pane = host.create(&w.lane, &pane_vars(), None).unwrap();
+    host.send_text(&pane, "one").unwrap();
+    assert!(fake.take_calls().iter().any(|c| c == "session.attach"));
+    let before = lock(&host.state).changed_all;
+    fake.send(ClientEvent::Resumed);
+    wait_until("the continued connection is heard", WAIT, TICK, || {
+        lock(&host.state).changed_all > before
+    });
+    host.send_text(&pane, "two").unwrap();
+    let calls = fake.take_calls();
+    assert!(!calls.iter().any(|c| c == "session.attach"), "{calls:?}");
+    assert_eq!(fake.with(&pane, |s| s.written.clone()), ["one", "two"]);
 }
 
 #[test]

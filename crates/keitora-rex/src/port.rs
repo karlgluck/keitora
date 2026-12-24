@@ -26,7 +26,10 @@ use keitora_term::stream::{
     StreamPort, TrySend, WireEndReason,
 };
 
-use crate::control::{close, upgrade_error, Control, ControlError, HANDSHAKE_WAIT};
+use crate::control::{
+    close, ping_ticker, upgrade_error, Control, ControlError, LinkPolicy, Reconnecting,
+    HANDSHAKE_WAIT, RESUME_RETRY,
+};
 use crate::data::{self, Geometry, Piece, Reject, Reply, RexMessage, Scanner, Splitter};
 use crate::endpoint::{Endpoint, WebSocket};
 use crate::lock;
@@ -49,6 +52,9 @@ const REQUEST_OVERHEAD: usize = 4096;
 /// The WebSocket status of a block that closed for good.
 const BLOCK_CLOSED: u16 = 4000;
 const STREAM_ENDED: u16 = 1000;
+/// The status of a data connection the server gave up on for want of pongs: its stream waits
+/// for a resume.
+const GOING_AWAY: u16 = 1001;
 
 /// One terminal on a rex server: its session and its block. As text, and so in a [`PaneId`],
 /// it is `session:<uuid> block:<uuid>`.
@@ -169,21 +175,14 @@ impl Runtime {
 
 /// What a port's links share.
 struct Shared {
-    endpoint: Endpoint,
     /// The one control connection, opened by the first link and again after it drops.
-    control: tokio::sync::Mutex<Option<Arc<Control>>>,
+    connection: Reconnecting,
     diagnostics: Diagnostics,
 }
 
 impl Shared {
     async fn control(&self, alive: &Alive) -> Result<Arc<Control>, ControlError> {
-        let mut slot = self.control.lock().await;
-        if let Some(control) = slot.as_ref().filter(|c| !c.is_closed()) {
-            return Ok(control.clone());
-        }
-        let control = Arc::new(Control::connect_guarded(&self.endpoint, alive.clone()).await?);
-        *slot = Some(control.clone());
-        Ok(control)
+        self.connection.get(alive.clone(), |_| {}).await
     }
 }
 
@@ -196,14 +195,26 @@ pub struct RexPort {
 
 impl RexPort {
     pub fn new(endpoint: Endpoint) -> RexPort {
+        RexPort::with_policy(endpoint, LinkPolicy::LOCAL)
+    }
+
+    /// A port whose links keep their connections up the way `policy` says.
+    pub fn with_policy(endpoint: Endpoint, policy: LinkPolicy) -> RexPort {
         RexPort {
             shared: Arc::new(Shared {
-                endpoint,
-                control: tokio::sync::Mutex::new(None),
+                connection: Reconnecting::new(endpoint, policy),
                 diagnostics: Diagnostics::default(),
             }),
             runtime: Mutex::new(None),
         }
+    }
+
+    /// Breaks the control connection and every link's data connection without a close frame,
+    /// as a network that drops does. The server keeps the client and its streams for a
+    /// while, and the links take them up again. For tests of that path.
+    #[doc(hidden)]
+    pub fn drop_connections(&self) {
+        self.shared.connection.sever();
     }
 
     pub fn diagnostics(&self) -> RexDiagnostics {
@@ -242,15 +253,23 @@ impl StreamPort for RexPort {
         let alive = rt.alive.clone();
         rt.handle.spawn(async move {
             match connect(&shared, &alive, &pane).await {
-                Ok((control, ws, nonce)) => {
+                Ok((control, ws, welcome)) => {
                     let _ = opened_tx.send(Ok(()));
                     let task = LinkTask {
-                        control: &control,
+                        shared: &shared,
+                        alive: &alive,
+                        control,
                         pane: &pane,
                         diagnostics: &shared.diagnostics,
                         outbox: Outbox::new(out),
+                        stream: Resumable {
+                            token: welcome.token,
+                            nonce: welcome.nonce,
+                            window: Duration::from_millis(u64::from(welcome.resume_window_ms)),
+                            received: 0,
+                        },
                     };
-                    task.run(ws, nonce, size, commands, cancelled).await;
+                    task.run(ws, size, commands, cancelled).await;
                 }
                 Err(e) => {
                     let _ = opened_tx.send(Err(e));
@@ -274,7 +293,7 @@ async fn connect(
     shared: &Shared,
     alive: &Alive,
     pane: &RexPane,
-) -> Result<(Arc<Control>, WebSocket, u64), LinkError> {
+) -> Result<(Arc<Control>, WebSocket, data::Welcome), LinkError> {
     let control = shared.control(alive).await?;
     // Only an attached connection gets tickets. Attaching again changes nothing.
     control
@@ -292,40 +311,59 @@ async fn connect(
         .and_then(data::decode_ticket)
         .ok_or_else(|| LinkError::Incompatible("the server's ticket is malformed".to_owned()))?;
 
-    let late = |_| LinkError::Io("the data connection's handshake timed out".to_owned());
-    let mut ws = timeout(
-        HANDSHAKE_WAIT,
-        shared.endpoint.websocket(data::PATH, data::PROTOCOL),
-    )
-    .await
-    .map_err(late)?
-    .map_err(upgrade_error)?;
-    let nonce = timeout(HANDSHAKE_WAIT, handshake(&mut ws, &ticket))
+    let (ws, answer) = data_connection(shared.connection.endpoint(), data::encode_hello(&ticket))
         .await
-        .map_err(late)??;
-    Ok((control, ws, nonce))
+        .map_err(|e| match e {
+            Unopened::Unreachable(e) => e,
+            Unopened::Unanswered(text) => LinkError::Io(text),
+        })?;
+    match answer {
+        Reply::Welcome(welcome) => Ok((control, ws, welcome)),
+        Reply::Reject(reject) => Err(refusal(reject)),
+    }
 }
 
-async fn handshake(ws: &mut WebSocket, ticket: &[u8; 16]) -> Result<u64, LinkError> {
-    let io = |e: tokio_tungstenite::tungstenite::Error| LinkError::Io(e.to_string());
-    ws.send(Message::binary(data::encode_hello(ticket)))
+/// Why a data connection got no answer to its first message.
+enum Unopened {
+    /// No WebSocket could be opened at the endpoint.
+    Unreachable(LinkError),
+    /// The connection was made and then failed, or brought something else than an answer.
+    Unanswered(String),
+}
+
+/// Opens a data connection and sends `first`, a HELLO or a RESUME: the connection and the
+/// server's answer to it.
+async fn data_connection(
+    endpoint: &Endpoint,
+    first: Vec<u8>,
+) -> Result<(WebSocket, Reply), Unopened> {
+    let late = || "the data connection's handshake timed out".to_owned();
+    let mut ws = timeout(
+        HANDSHAKE_WAIT,
+        endpoint.websocket(data::PATH, data::PROTOCOL),
+    )
+    .await
+    .map_err(|_| Unopened::Unreachable(LinkError::Io(late())))?
+    .map_err(|e| Unopened::Unreachable(upgrade_error(e).into()))?;
+    let answer = timeout(HANDSHAKE_WAIT, handshake(&mut ws, first))
         .await
-        .map_err(io)?;
+        .map_err(|_| Unopened::Unanswered(late()))?
+        .map_err(Unopened::Unanswered)?;
+    Ok((ws, answer))
+}
+
+async fn handshake(ws: &mut WebSocket, first: Vec<u8>) -> Result<Reply, String> {
+    let io = |e: tokio_tungstenite::tungstenite::Error| e.to_string();
+    ws.send(Message::binary(first)).await.map_err(io)?;
     loop {
         match ws.next().await {
             Some(Ok(Message::Binary(msg))) => {
-                return match data::decode_reply(&msg) {
-                    Some(Reply::Welcome(welcome)) => Ok(welcome.nonce),
-                    Some(Reply::Reject(reject)) => Err(refusal(reject)),
-                    None => Err(LinkError::Incompatible(
-                        "unknown answer to the data connection's hello".to_owned(),
-                    )),
-                };
+                return data::decode_reply(&msg).ok_or_else(|| {
+                    "unknown answer to the data connection's first message".to_owned()
+                });
             }
             Some(Ok(Message::Close(_))) | None => {
-                return Err(LinkError::Io(
-                    "the server closed the data connection during its handshake".to_owned(),
-                ))
+                return Err("the server closed the data connection during its handshake".into())
             }
             Some(Ok(_)) => {}
             Some(Err(e)) => return Err(io(e)),
@@ -338,6 +376,28 @@ fn refusal(reject: Reject) -> LinkError {
         Reject::UnknownTicket | Reject::Unavailable => LinkError::NotFound,
         other => LinkError::Refused(other.describe()),
     }
+}
+
+/// What resumes a stream whose connection dropped.
+struct Resumable {
+    /// The token of the latest welcome.
+    token: [u8; 16],
+    /// Marks rex's messages in the stream; a resumed stream keeps it.
+    nonce: u64,
+    /// How long the server keeps the stream after its connection drops.
+    window: Duration,
+    /// Every stream byte taken off any of its connections, the count a resume must name
+    /// exactly.
+    received: u64,
+}
+
+/// What a try to resume came to.
+enum Resumed {
+    Yes(Box<WebSocket>),
+    /// The server could not be reached: worth another try while patience lasts.
+    Unreachable,
+    /// The server refused, or the stream it offers is not this one: only a new stream will do.
+    No,
 }
 
 /// The caller's end of one link.
@@ -554,10 +614,15 @@ type Job<'a> = Pin<Box<dyn Future<Output = Done> + Send + 'a>>;
 
 /// One link's task.
 struct LinkTask<'a> {
-    control: &'a Control,
+    shared: &'a Shared,
+    alive: &'a Alive,
+    /// The control connection the link's calls go through: replaced when it drops and the
+    /// server continues this client on a new one.
+    control: Arc<Control>,
     pane: &'a RexPane,
     diagnostics: &'a Diagnostics,
     outbox: Outbox,
+    stream: Resumable,
 }
 
 impl<'a> LinkTask<'a> {
@@ -565,12 +630,11 @@ impl<'a> LinkTask<'a> {
     async fn run(
         mut self,
         mut ws: WebSocket,
-        nonce: u64,
         size: Size,
         commands: mpsc::UnboundedReceiver<ClientMsg>,
         cancelled: oneshot::Receiver<()>,
     ) {
-        if let Some(reason) = self.drive(&mut ws, nonce, size, commands, cancelled).await {
+        if let Some(reason) = self.drive(&mut ws, size, commands, cancelled).await {
             self.outbox.end(reason);
         }
         // Wakes a blocked `recv` before the close handshake, not after.
@@ -579,17 +643,77 @@ impl<'a> LinkTask<'a> {
         close(&mut ws).await;
     }
 
+    /// Goes on with the stream on a new data connection, from the first byte not yet
+    /// received. `false` when only a new stream will do: the server refused, or could not be
+    /// reached for as long as the link's patience and the server's own window last.
+    async fn resume(&mut self, ws: &mut WebSocket) -> bool {
+        let patience = (self.shared.connection.policy().resume_patience).min(self.stream.window);
+        let started = Instant::now();
+        loop {
+            match self.try_resume().await {
+                Resumed::Yes(new) => {
+                    // The old connection goes without a close frame: one would end the stream.
+                    *ws = *new;
+                    return true;
+                }
+                Resumed::No => return false,
+                Resumed::Unreachable => {}
+            }
+            if started.elapsed() + RESUME_RETRY > patience {
+                return false;
+            }
+            tokio::time::sleep(RESUME_RETRY).await;
+        }
+    }
+
+    async fn try_resume(&mut self) -> Resumed {
+        let first = data::encode_resume(&self.stream.token, self.stream.received);
+        match data_connection(self.shared.connection.endpoint(), first).await {
+            Ok((ws, Reply::Welcome(welcome))) if welcome.nonce == self.stream.nonce => {
+                self.stream.token = welcome.token;
+                self.stream.window = Duration::from_millis(u64::from(welcome.resume_window_ms));
+                Resumed::Yes(Box::new(ws))
+            }
+            Ok(_) | Err(Unopened::Unanswered(_)) => Resumed::No,
+            Err(Unopened::Unreachable(_)) => Resumed::Unreachable,
+        }
+    }
+
+    /// Takes up the control connection again after it dropped. `false` unless the server
+    /// continued this client on the new one: a new client's streams are new ones too.
+    async fn regain(&mut self) -> bool {
+        let patience = self.shared.connection.policy().resume_patience;
+        let started = Instant::now();
+        loop {
+            match self.shared.control(self.alive).await {
+                Ok(control) => {
+                    let resumed = control.resumed();
+                    self.control = control;
+                    return resumed;
+                }
+                Err(_) if started.elapsed() + RESUME_RETRY <= patience => {
+                    tokio::time::sleep(RESUME_RETRY).await;
+                }
+                Err(_) => return false,
+            }
+        }
+    }
+
     /// Returns why the server ended the stream; `None` if the link dropped or was closed here.
     async fn drive(
         &mut self,
         ws: &mut WebSocket,
-        nonce: u64,
         size: Size,
         mut commands: mpsc::UnboundedReceiver<ClientMsg>,
         mut cancelled: oneshot::Receiver<()>,
     ) -> Option<WireEndReason> {
-        let control = self.control;
-        let mut splitter = Splitter::new(nonce);
+        let policy = self.shared.connection.policy();
+        let mut ticker = ping_ticker(policy);
+        // When the data connection last brought anything, and whether it has dropped.
+        let mut heard = Instant::now();
+        let mut broken = false;
+        let mut severed = self.shared.connection.severed();
+        let mut splitter = Splitter::new(self.stream.nonce);
         let (size_tx, size_rx) = watch::channel(None::<Geometry>);
         let mut epoch = 0;
         let mut reseed = Reseed::default();
@@ -607,25 +731,65 @@ impl<'a> LinkTask<'a> {
             if ending.is_some() && seeding.is_none() && !(exited && owed.is_some()) {
                 return ending;
             }
+            if self.control.is_closed() {
+                let regained = tokio::select! {
+                    _ = &mut cancelled => return None,
+                    regained = self.regain() => regained,
+                };
+                if !regained {
+                    return None;
+                }
+            }
+            if broken {
+                let resumed = tokio::select! {
+                    _ = &mut cancelled => return None,
+                    resumed = self.resume(ws) => resumed,
+                };
+                if !resumed {
+                    return None;
+                }
+                broken = false;
+                heard = Instant::now();
+            }
+            let control = self.control.clone();
             let ready = size_tx.borrow().is_some();
             let reseed_at = owed.filter(|_| !exited).unwrap_or_else(Instant::now);
+            // A connection nobody reads brings nothing: its silence says nothing.
+            let reading = ending.is_none() && !self.outbox.is_full();
+            if !reading {
+                heard = Instant::now();
+            }
             tokio::select! {
                 _ = &mut cancelled => return None,
-                () = control.closed() => return None,
+                () = control.closed() => {}
+                Ok(()) = severed.changed() => broken = true,
                 () = &mut no_size, if !ready => return None,
-                msg = ws.next(), if ending.is_none() && !self.outbox.is_full() => {
+                _ = ticker.tick(), if reading => {
+                    let silent = heard.elapsed() > policy.silence_limit;
+                    broken = silent || ws.send(Message::Ping(Vec::new().into())).await.is_err();
+                }
+                msg = ws.next(), if reading => {
+                    heard = Instant::now();
                     let pieces = match msg {
-                        Some(Ok(Message::Binary(bytes))) => splitter.push(&bytes),
+                        Some(Ok(Message::Binary(bytes))) => {
+                            self.stream.received += bytes.len() as u64;
+                            splitter.push(&bytes)
+                        }
                         Some(Ok(Message::Close(frame))) => {
                             match frame.map(|f| u16::from(f.code)) {
                                 Some(BLOCK_CLOSED) => ending = Some(WireEndReason::PaneNotFound),
                                 Some(STREAM_ENDED) => ending = Some(WireEndReason::Detached),
+                                // Refused when the server is the one that ended the stream.
+                                Some(GOING_AWAY) => broken = true,
                                 _ => return None,
                             }
                             continue;
                         }
                         Some(Ok(_)) => continue,
-                        Some(Err(_)) | None => return None,
+                        Some(Err(_)) | None => {
+                            broken = true;
+                            continue;
+                        }
                     };
                     for piece in pieces {
                         match piece {
@@ -734,13 +898,13 @@ impl<'a> LinkTask<'a> {
         reason: SnapshotReason,
         epoch: u32,
     ) -> Job<'a> {
-        let (control, pane) = (self.control, self.pane);
+        let (control, pane) = (self.control.clone(), self.pane);
         Box::pin(async move {
             let mut tries = 0;
             let (rendering, geometry) = loop {
                 tries += 1;
                 let before = *sizes.borrow();
-                let rendering = match seed::fetch(control, pane).await {
+                let rendering = match seed::fetch(&control, pane).await {
                     Ok(rendering) => rendering,
                     Err(e) => return Done::Seeded(Err(e)),
                 };
@@ -783,7 +947,7 @@ impl<'a> LinkTask<'a> {
     /// Calls the terminal method `name` once for each of `calls`, in order. A failure is
     /// counted and stops the rest.
     fn call(&self, name: &'static str, calls: Vec<Value>) -> Job<'a> {
-        let (control, pane, diagnostics) = (self.control, self.pane, self.diagnostics);
+        let (control, pane, diagnostics) = (self.control.clone(), self.pane, self.diagnostics);
         Box::pin(async move {
             for args in calls {
                 if let Err(e) = control.call_terminal(pane, name, args).await {

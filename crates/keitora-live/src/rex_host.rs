@@ -148,6 +148,11 @@ fn unreachable(e: &ControlError) -> bool {
     matches!(e, ControlError::Io(_) | ControlError::Closed)
 }
 
+/// Whether the server may have carried the call out though no answer to it came.
+fn maybe_done(e: &ControlError) -> bool {
+    matches!(e, ControlError::Closed | ControlError::TimedOut)
+}
+
 fn host_error(what: &str, e: ControlError) -> HostError {
     let text = format!("{what}: {e}");
     match e {
@@ -318,7 +323,9 @@ impl State {
                 self.doubt_all();
                 return true;
             }
-            ClientEvent::Missed => {
+            // The server kept this client through the drop, attachments and all; only what
+            // it sent meanwhile was not heard.
+            ClientEvent::Resumed | ClientEvent::Missed => {
                 self.doubt_all();
                 return true;
             }
@@ -1146,12 +1153,17 @@ impl SessionHost for RexHost {
         let label = session_label(&self.prefix, cwd);
         let payload = json!({
             "label": label,
+            "idempotency_key": self.launch_key(),
             "initial_windows": [{"layout": {"block": {"flavor": SHELL_FLAVOR, "options": options}}}],
         });
-        let reply = self
-            .api
-            .call("session.create", payload)
-            .map_err(|e| host_error("create a rex session", e))?;
+        let reply = match self.api.call("session.create", payload.clone()) {
+            // The answer was lost, and the server may have made the session all the same.
+            // Sent again with its key, the call makes nothing new and brings the answer the
+            // first one had; a server that never got the first makes the session now.
+            Err(e) if maybe_done(&e) => self.api.call("session.create", payload),
+            other => other,
+        }
+        .map_err(|e| host_error("create a rex session", e))?;
         let session = reply["session_id"].as_str().unwrap_or_default();
         let block = reply
             .pointer("/initial_windows/0/block_ids/0")
@@ -1395,6 +1407,16 @@ impl SessionHost for RexHost {
 }
 
 impl RexHost {
+    /// A key no other create of any home has: the server takes a repeat of a create for the
+    /// same create by it.
+    fn launch_key(&self) -> String {
+        static CREATES: AtomicU64 = AtomicU64::new(0);
+        let n = CREATES.fetch_add(1, Ordering::Relaxed);
+        let now = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH);
+        let nanos = now.map_or(0, |d| d.as_nanos());
+        format!("{}{}-{nanos}-{n}", self.prefix, std::process::id())
+    }
+
     fn server_pid(&self) -> Option<u32> {
         let status = self.api.call("server.status", json!({})).ok()?;
         pid_of(&status)
@@ -1417,6 +1439,9 @@ impl PaneIo for RexHost {
         let rex = self.owned(pane)?;
         self.terminal(&rex, "write", json!({"data": text}))
             .map_err(|e| host_error("type into the pane", e))?;
+        // Counted from the server's answer, not from when the text was sent: the gap an
+        // Enter keeps is then one between two writes at the server, however long the way
+        // there is.
         if let Some(t) = lock(&self.state).panes.get_mut(&pane.pane_id) {
             t.typed = Some(Instant::now());
         }

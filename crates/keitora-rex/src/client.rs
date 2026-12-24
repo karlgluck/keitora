@@ -12,7 +12,7 @@ use serde_json::Value;
 
 use tokio::sync::broadcast::error::RecvError;
 
-use crate::control::{Control, ControlError, ControlEvent};
+use crate::control::{Control, ControlError, ControlEvent, LinkPolicy, Reconnecting};
 use crate::endpoint::Endpoint;
 use crate::lock;
 use crate::port::{Alive, RexPane, Runtime};
@@ -23,6 +23,10 @@ pub enum ClientEvent {
     /// A connection was made, the first or one after a drop. A new connection is attached to
     /// no session, and whatever the server sent between the two connections was not heard.
     Connected,
+    /// A connection was made after a drop and the server continued this client on it: it is
+    /// still attached to the sessions it was attached to. Whatever the server sent between
+    /// the two connections was not heard.
+    Resumed,
     /// An event the server sent.
     Event(ControlEvent),
     /// The server sent events faster than they were read and some were dropped.
@@ -30,38 +34,36 @@ pub enum ClientEvent {
 }
 
 struct Shared {
-    endpoint: Endpoint,
-    control: tokio::sync::Mutex<Option<Arc<Control>>>,
+    connection: Reconnecting,
     listeners: Mutex<Vec<std_mpsc::Sender<ClientEvent>>>,
 }
 
 impl Shared {
     async fn control(self: &Arc<Self>, alive: &Alive) -> Result<Arc<Control>, ControlError> {
-        let mut slot = self.control.lock().await;
-        if let Some(control) = slot.as_ref().filter(|c| !c.is_closed()) {
-            return Ok(control.clone());
-        }
-        let control = Arc::new(Control::connect_guarded(&self.endpoint, alive.clone()).await?);
-        *slot = Some(control.clone());
-        // Subscribed before anyone can call through the connection, so no event it brings
-        // is lost.
-        let mut events = control.events();
-        self.tell(ClientEvent::Connected);
-        let shared = Arc::downgrade(self);
-        tokio::spawn(async move {
-            loop {
-                let heard = match events.recv().await {
-                    Ok(event) => ClientEvent::Event(event),
-                    Err(RecvError::Lagged(_)) => ClientEvent::Missed,
-                    Err(RecvError::Closed) => return,
-                };
-                match shared.upgrade() {
-                    Some(shared) => shared.tell(heard),
-                    None => return,
+        let opened = |control: &Arc<Control>| {
+            // Subscribed before anyone can call through the connection, so no event it
+            // brings is lost.
+            let mut events = control.events();
+            self.tell(match control.resumed() {
+                true => ClientEvent::Resumed,
+                false => ClientEvent::Connected,
+            });
+            let shared = Arc::downgrade(self);
+            tokio::spawn(async move {
+                loop {
+                    let heard = match events.recv().await {
+                        Ok(event) => ClientEvent::Event(event),
+                        Err(RecvError::Lagged(_)) => ClientEvent::Missed,
+                        Err(RecvError::Closed) => return,
+                    };
+                    match shared.upgrade() {
+                        Some(shared) => shared.tell(heard),
+                        None => return,
+                    }
                 }
-            }
-        });
-        Ok(control)
+            });
+        };
+        self.connection.get(alive.clone(), opened).await
     }
 
     /// Hand `event` to every listener still there.
@@ -79,10 +81,14 @@ pub struct RexClient {
 
 impl RexClient {
     pub fn new(endpoint: Endpoint) -> RexClient {
+        RexClient::with_policy(endpoint, LinkPolicy::LOCAL)
+    }
+
+    /// A client that keeps its connection up the way `policy` says.
+    pub fn with_policy(endpoint: Endpoint, policy: LinkPolicy) -> RexClient {
         RexClient {
             shared: Arc::new(Shared {
-                endpoint,
-                control: tokio::sync::Mutex::new(None),
+                connection: Reconnecting::new(endpoint, policy),
                 listeners: Mutex::new(Vec::new()),
             }),
             runtime: Mutex::new(None),
@@ -90,7 +96,7 @@ impl RexClient {
     }
 
     pub fn endpoint(&self) -> &Endpoint {
-        &self.shared.endpoint
+        self.shared.connection.endpoint()
     }
 
     fn runtime(&self) -> io::Result<Arc<Runtime>> {
@@ -180,6 +186,13 @@ impl RexClient {
         })
     }
 
+    /// Breaks the connection without a close frame, as a network that drops does. The server
+    /// keeps the client for a while, and the next call continues it. For tests of that path.
+    #[doc(hidden)]
+    pub fn drop_connection(&self) {
+        self.shared.connection.sever();
+    }
+
     /// Waits at most `wait` for the connection to end. `true` when it has ended, or when none
     /// was ever opened; never opens one.
     pub fn closed_within(&self, wait: Duration) -> bool {
@@ -189,8 +202,7 @@ impl RexClient {
         let (done, result) = std_mpsc::sync_channel(1);
         let shared = self.shared.clone();
         let task = rt.handle.spawn(async move {
-            let control = shared.control.lock().await.clone();
-            if let Some(control) = control {
+            if let Some(control) = shared.connection.last().await {
                 control.closed().await;
             }
             let _ = done.send(());

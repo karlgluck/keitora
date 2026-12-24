@@ -10,7 +10,7 @@ use serde_json::{json, Value};
 use keitora_term::stream::{ClientMsg, Link, LinkMsg, Size, StreamPort, WireEndReason};
 
 use super::*;
-use crate::{ClientEvent, ControlError, RexClient, RexPane, RexPort};
+use crate::{ClientEvent, ControlError, LinkPolicy, RexClient, RexPane, RexPort};
 
 const CALL: Duration = Duration::from_secs(20);
 const PATIENCE: Duration = Duration::from_secs(30);
@@ -504,6 +504,289 @@ fn programs_end_with_their_terminal_and_sessions_outlive_a_hang_up() {
 }
 
 /// Whether the process `pid` still runs.
+/// A policy that notices a silent server in a fraction of a second.
+fn quick(patience: Duration) -> LinkPolicy {
+    LinkPolicy {
+        ping_every: Duration::from_millis(40),
+        silence_limit: Duration::from_millis(200),
+        resume_patience: patience,
+    }
+}
+
+fn attach(client: &RexClient, pane: &RexPane) {
+    let attach = json!({"session_id": pane.session()});
+    call(client, "session.attach", attach).unwrap();
+}
+
+/// The next thing heard that says a connection was made.
+fn next_connection(heard: &std_mpsc::Receiver<ClientEvent>) -> ClientEvent {
+    loop {
+        match heard.recv_timeout(PATIENCE) {
+            Ok(ClientEvent::Event(_) | ClientEvent::Missed) => {}
+            Ok(made) => return made,
+            Err(_) => panic!("no connection was made"),
+        }
+    }
+}
+
+/// Follows a link's output and checks it is one stream: every byte once, in order.
+struct Follower {
+    /// The offset the next bytes must have.
+    next: Option<u64>,
+    seen: String,
+    snapshots: u32,
+}
+
+impl Follower {
+    /// Opens a link and takes its first Snapshot.
+    fn open(port: &RexPort, pane: &RexPane) -> (Box<dyn Link>, Follower) {
+        let link = port.open(&pane.pane_id(), Size::new(100, 30), 500).unwrap();
+        let Ok(LinkMsg::Snapshot(first)) = link.recv() else {
+            panic!("a Snapshot comes first");
+        };
+        let follower = Follower {
+            next: Some(first.offset),
+            seen: String::new(),
+            snapshots: 1,
+        };
+        (link, follower)
+    }
+
+    /// Receives until the output holds `text`.
+    fn until(&mut self, link: &dyn Link, text: &str) {
+        while !self.seen.contains(text) {
+            match link.recv() {
+                Ok(LinkMsg::Bytes { offset, bytes }) => {
+                    assert_eq!(
+                        Some(offset),
+                        self.next,
+                        "a gap or a repeat: {:?}",
+                        self.seen
+                    );
+                    self.next = Some(offset + bytes.len() as u64);
+                    self.seen.push_str(&String::from_utf8_lossy(&bytes));
+                }
+                Ok(LinkMsg::Snapshot(_)) => self.snapshots += 1,
+                Ok(LinkMsg::Ended(why)) => panic!("ended ({why:?}) before `{text}`"),
+                Ok(_) => {}
+                Err(e) => panic!("{e:?} before `{text}`: {:?}", self.seen),
+            }
+        }
+    }
+}
+
+// A client whose connection drops without a goodbye is the same client on its next
+// connection: still attached, and told so.
+#[test]
+fn a_dropped_client_is_continued_by_its_token() {
+    let server = FakeRex::start();
+    let client = RexClient::new(server.endpoint().clone());
+    let heard = client.events();
+    let pane = session(&client, "proj");
+    attach(&client, &pane);
+    assert_eq!(next_connection(&heard), ClientEvent::Connected);
+
+    server.drop_links();
+    assert!(client.closed_within(PATIENCE));
+    // Only an attached connection may call a terminal: no attach was sent again.
+    assert!(screen(&client, &pane).contains(PROMPT.trim()));
+    assert_eq!(next_connection(&heard), ClientEvent::Resumed);
+    assert_eq!(server.clients(), 1);
+
+    // And again, with the token the second welcome brought.
+    server.drop_links();
+    assert!(client.closed_within(PATIENCE));
+    assert!(screen(&client, &pane).contains(PROMPT.trim()));
+    assert_eq!(next_connection(&heard), ClientEvent::Resumed);
+}
+
+// Past the server's window, or on a server that came back without its clients, the token
+// gets a new client, attached to nothing.
+#[test]
+fn a_client_away_too_long_starts_anew() {
+    let server = FakeRex::start();
+    let client = RexClient::new(server.endpoint().clone());
+    let heard = client.events();
+    let pane = session(&client, "proj");
+    attach(&client, &pane);
+    assert_eq!(next_connection(&heard), ClientEvent::Connected);
+
+    server.set_resume_window(Duration::ZERO);
+    server.drop_links();
+    assert!(client.closed_within(PATIENCE));
+    let args = json!({"format": "text"});
+    let unattached = client.call_terminal(&pane, "format", args.clone(), CALL);
+    assert_eq!(code(unattached), "conflict");
+    assert_eq!(next_connection(&heard), ClientEvent::Connected);
+
+    server.set_resume_window(Duration::from_secs(60));
+    attach(&client, &pane);
+    server.hang_up();
+    assert!(client.closed_within(PATIENCE));
+    assert_eq!(
+        code(client.call_terminal(&pane, "format", args, CALL)),
+        "conflict"
+    );
+    assert_eq!(next_connection(&heard), ClientEvent::Connected);
+}
+
+// A data connection that drops in the middle of the output is taken up again where it
+// stopped: nothing twice, nothing missing, no new Snapshot.
+#[test]
+fn a_dropped_stream_goes_on_where_it_stopped() {
+    let server = FakeRex::start();
+    let client = RexClient::new(server.endpoint().clone());
+    let pane = session(&client, "proj");
+    attach(&client, &pane);
+    let port = RexPort::new(server.endpoint().clone());
+    let (link, mut follower) = Follower::open(&port, &pane);
+    let type_line = |text: &str| {
+        let wrote = client.call_terminal(&pane, "write", json!({"data": text}), CALL);
+        wrote.unwrap();
+    };
+
+    type_line("echo one\r");
+    follower.until(&*link, "\r\none\r\n");
+    // Only the data connection: the output made while it is away waits on the server.
+    server.drop_data_links();
+    type_line("echo two\r");
+    follower.until(&*link, "\r\ntwo\r\n");
+
+    // Both connections: the link takes up its control connection again as well, and what
+    // is typed through it afterwards arrives.
+    server.drop_links();
+    assert!(client.closed_within(PATIENCE));
+    type_line("echo three\r");
+    follower.until(&*link, "\r\nthree\r\n");
+    link.send(ClientMsg::Input(b"echo four\r".to_vec()))
+        .unwrap();
+    follower.until(&*link, "\r\nfour\r\n");
+
+    assert_eq!(follower.snapshots, 1, "no stream was started over");
+    for word in ["one", "two", "three", "four"] {
+        let shown = format!("\r\n{word}\r\n");
+        assert_eq!(follower.seen.matches(&shown).count(), 1, "{word}");
+    }
+}
+
+// A stream the server no longer keeps cannot be resumed: the link ends, and a new one
+// starts with a Snapshot of everything, as it did before streams were resumed.
+#[test]
+fn a_stream_kept_no_longer_is_opened_afresh() {
+    let server = FakeRex::start();
+    let client = RexClient::new(server.endpoint().clone());
+    let pane = session(&client, "proj");
+    attach(&client, &pane);
+    let port = RexPort::new(server.endpoint().clone());
+    let (link, mut follower) = Follower::open(&port, &pane);
+    let wrote = client.call_terminal(&pane, "write", json!({"data": "echo one\r"}), CALL);
+    wrote.unwrap();
+    follower.until(&*link, "\r\none\r\n");
+
+    server.set_resume_window(Duration::ZERO);
+    server.drop_data_links();
+    let ended = wait_for("the link's end", || match link.recv() {
+        Ok(LinkMsg::Ended(why)) => Some(format!("{why:?}")),
+        Ok(_) => None,
+        Err(e) => Some(format!("{e:?}")),
+    });
+    assert!(!ended.is_empty());
+    drop(link);
+
+    let again = port.open(&pane.pane_id(), Size::new(100, 30), 500).unwrap();
+    let Ok(LinkMsg::Snapshot(whole)) = again.recv() else {
+        panic!("a Snapshot comes first");
+    };
+    assert!(String::from_utf8_lossy(whole.ansi()).contains("one"));
+}
+
+// A server that stops answering is noticed by the client's own pings within the policy's
+// bounds, not after the minutes its side would take, and the client is continued once the
+// server answers again.
+#[test]
+fn a_silent_server_is_noticed_in_time() {
+    let server = FakeRex::start();
+    let policy = quick(Duration::ZERO);
+    let client = RexClient::with_policy(server.endpoint().clone(), policy);
+    let heard = client.events();
+    let pane = session(&client, "proj");
+    attach(&client, &pane);
+    assert_eq!(next_connection(&heard), ClientEvent::Connected);
+    // A healthy connection outlives many silence limits: the pongs keep it.
+    assert!(!client.closed_within(policy.silence_limit * 4));
+
+    let silent = Instant::now();
+    server.set_silent(true);
+    assert!(client.closed_within(PATIENCE));
+    let took = silent.elapsed();
+    // Counted from the last pong, which came at most one ping before the silence.
+    assert!(took + policy.ping_every >= policy.silence_limit, "{took:?}");
+    assert!(took < Duration::from_secs(5), "{took:?}");
+
+    server.set_silent(false);
+    let shown = wait_for("the server answering again", || {
+        let args = json!({"format": "text", "trim": true});
+        client.call_terminal(&pane, "format", args, CALL).ok()
+    });
+    assert!(shown["content"].as_str().unwrap().contains(PROMPT.trim()));
+    assert_eq!(next_connection(&heard), ClientEvent::Resumed);
+}
+
+// A link with patience outlasts a silence: both its connections are found dead, tried again
+// until the server answers, and the stream goes on without a gap.
+#[test]
+fn a_patient_link_outlasts_a_silence() {
+    let server = FakeRex::start();
+    let client = RexClient::new(server.endpoint().clone());
+    let pane = session(&client, "proj");
+    attach(&client, &pane);
+    let policy = quick(Duration::from_secs(20));
+    let port = RexPort::with_policy(server.endpoint().clone(), policy);
+    let (link, mut follower) = Follower::open(&port, &pane);
+    link.send(ClientMsg::Input(b"echo one\r".to_vec())).unwrap();
+    follower.until(&*link, "\r\none\r\n");
+
+    server.set_silent(true);
+    std::thread::sleep(policy.silence_limit * 3);
+    server.set_silent(false);
+    // Typed by a client of its own, whose connection the silence broke as well.
+    wait_for("the server answering again", || {
+        let wrote = client.call_terminal(&pane, "write", json!({"data": "echo two\r"}), CALL);
+        wrote.ok()
+    });
+    follower.until(&*link, "\r\ntwo\r\n");
+    link.send(ClientMsg::Input(b"echo three\r".to_vec()))
+        .unwrap();
+    follower.until(&*link, "\r\nthree\r\n");
+    assert_eq!(follower.snapshots, 1, "no stream was started over");
+}
+
+// A request whose reply was lost may have been carried out. Sent again with the same
+// idempotency key it creates nothing and gets the answer the first one would have had.
+#[test]
+fn a_create_sent_again_with_its_key_makes_one_session() {
+    let server = FakeRex::start();
+    let client = RexClient::new(server.endpoint().clone());
+    let layout =
+        json!({"block": {"flavor": SHELL_FLAVOR, "options": {"shell": "/bin/fake-shell"}}});
+    let payload = json!({"label": "proj", "idempotency_key": "key-1",
+        "initial_windows": [{"layout": layout}]});
+    server.lose_reply_to("session.create");
+    let lost = call(&client, "session.create", payload.clone());
+    assert_eq!(lost, Err(ControlError::Closed));
+    assert_eq!(server.labels(), ["proj"], "it was carried out all the same");
+
+    let again = call(&client, "session.create", payload.clone()).unwrap();
+    assert_eq!(server.labels(), ["proj"]);
+    let listed = call(&client, "session.list", json!({})).unwrap();
+    assert_eq!(listed["sessions"][0]["session_id"], again["session_id"]);
+    // Another key is another session.
+    let mut other = payload;
+    other["idempotency_key"] = json!("key-2");
+    call(&client, "session.create", other).unwrap();
+    assert_eq!(server.labels(), ["proj", "proj"]);
+}
+
 #[cfg(windows)]
 fn alive(pid: u32) -> bool {
     let filter = format!("PID eq {pid}");

@@ -12,7 +12,7 @@ use futures_util::{SinkExt, StreamExt};
 use serde::Deserialize;
 use serde_json::{json, Value};
 use tokio::sync::{broadcast, mpsc, oneshot, watch};
-use tokio::time::timeout;
+use tokio::time::{timeout, Instant, MissedTickBehavior};
 use tokio_tungstenite::tungstenite::protocol::frame::coding::CloseCode;
 use tokio_tungstenite::tungstenite::protocol::CloseFrame;
 use tokio_tungstenite::tungstenite::{Error as WsError, Message};
@@ -40,6 +40,45 @@ const CALL_WAIT: Duration = Duration::from_secs(15);
 const CLOSE_WAIT: Duration = Duration::from_millis(500);
 /// Events kept for a subscriber that has fallen behind.
 const EVENT_BACKLOG: usize = 256;
+
+/// How often each connection pings the server.
+pub(crate) const PING_EVERY: Duration = Duration::from_secs(5);
+/// How long a connection may bring nothing at all, pongs included, before it counts as down.
+pub(crate) const SILENCE_LIMIT: Duration = Duration::from_secs(15);
+/// How long to wait between tries to resume a link while its patience lasts.
+pub(crate) const RESUME_RETRY: Duration = Duration::from_millis(500);
+
+/// How a client keeps its connections up.
+///
+/// The server pings rarely (every two minutes), so each connection pings it as well: a link
+/// that died without a word, as one over a network does, is then noticed in seconds. A
+/// connection found dead is left without a close frame, which is what lets the server keep
+/// its client and its streams for a resume.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct LinkPolicy {
+    /// How often a connection pings the server.
+    pub ping_every: Duration,
+    /// How long a connection may stay silent before it counts as down.
+    pub silence_limit: Duration,
+    /// How long a terminal's link keeps trying to resume after its server could not be
+    /// reached. Zero for a local server: one that cannot be connected to is gone.
+    pub resume_patience: Duration,
+}
+
+impl LinkPolicy {
+    /// For a server on this machine.
+    pub const LOCAL: LinkPolicy = LinkPolicy {
+        ping_every: PING_EVERY,
+        silence_limit: SILENCE_LIMIT,
+        resume_patience: Duration::ZERO,
+    };
+}
+
+impl Default for LinkPolicy {
+    fn default() -> LinkPolicy {
+        LinkPolicy::LOCAL
+    }
+}
 
 /// Why the server refused a call.
 #[derive(Debug, Clone, PartialEq, Eq, Deserialize)]
@@ -167,13 +206,14 @@ fn parse_incoming(text: &str) -> Incoming {
     }
 }
 
-/// The hello, which must stay under 512 bytes.
-fn hello() -> String {
+/// The hello, which must stay under 512 bytes. With `token`, the reconnect token of an
+/// earlier welcome, it asks to continue that client.
+fn hello(token: Option<&str>) -> String {
     let platform = match std::env::consts::OS {
         os @ ("windows" | "macos" | "linux" | "freebsd") => os,
         _ => "other",
     };
-    json!({
+    let mut hello = json!({
         "type": "hello",
         "api_revision": API_REVISION,
         "client": {
@@ -182,17 +222,23 @@ fn hello() -> String {
             "name": "keitora",
             "version": env!("CARGO_PKG_VERSION"),
         },
-    })
-    .to_string()
+    });
+    if let Some(token) = token {
+        hello["reconnect_token"] = json!(token);
+    }
+    hello.to_string()
 }
 
-/// Checks the welcome and returns the largest message the server takes.
 /// What a welcome says that this client keeps.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq)]
 struct Welcome {
     max_message: usize,
     /// The newest revision of the control API the server speaks; 0 when it does not say.
     server_revision: u32,
+    /// What continues this client on a later connection. `None` from a server that cannot.
+    token: Option<String>,
+    /// This connection continued an earlier client: it is still attached to its sessions.
+    resumed: bool,
 }
 
 fn parse_welcome(text: &str) -> Result<Welcome, ControlError> {
@@ -215,6 +261,8 @@ fn parse_welcome(text: &str) -> Result<Welcome, ControlError> {
     Ok(Welcome {
         max_message: limit.max(MIN_MESSAGE_LIMIT),
         server_revision,
+        token: msg["client"]["reconnect_token"].as_str().map(str::to_owned),
+        resumed: msg["client"]["resumed"] == true,
     })
 }
 
@@ -263,25 +311,44 @@ pub struct Control {
     next_id: AtomicU64,
     max_message: usize,
     server_revision: u32,
+    token: Option<String>,
+    resumed: bool,
 }
 
 impl Control {
     /// Connects and shakes hands. Must run in a tokio runtime with I/O and time enabled, which
     /// then drives the connection.
     pub async fn connect(endpoint: &Endpoint) -> Result<Control, ControlError> {
-        Control::connect_guarded(endpoint, ()).await
+        Control::connect_guarded(endpoint, (), None, LinkPolicy::LOCAL).await
     }
 
-    /// [`Control::connect`]; `guard` is dropped once the connection has fully closed.
+    /// [`Control::connect`]; `guard` is dropped once the connection has fully closed. With
+    /// `token`, the reconnect token of an earlier connection, it asks the server to continue
+    /// that client; [`Control::resumed`] says whether it did.
     pub(crate) async fn connect_guarded(
         endpoint: &Endpoint,
         guard: impl Send + 'static,
+        token: Option<&str>,
+        policy: LinkPolicy,
+    ) -> Result<Control, ControlError> {
+        let (_never, severed) = watch::channel(0);
+        Control::connect_severable(endpoint, guard, token, policy, severed).await
+    }
+
+    /// [`Control::connect_guarded`]; a change of `severed` breaks the connection without a
+    /// close frame.
+    async fn connect_severable(
+        endpoint: &Endpoint,
+        guard: impl Send + 'static,
+        token: Option<&str>,
+        policy: LinkPolicy,
+        mut severed: watch::Receiver<u64>,
     ) -> Result<Control, ControlError> {
         let mut ws = timeout(HANDSHAKE_WAIT, endpoint.websocket(PATH, PROTOCOL))
             .await
             .map_err(|_| ControlError::TimedOut)?
             .map_err(upgrade_error)?;
-        ws.send(Message::text(hello()))
+        ws.send(Message::text(hello(token)))
             .await
             .map_err(|e| ControlError::Io(e.to_string()))?;
         let welcome = timeout(HANDSHAKE_WAIT, read_welcome(&mut ws))
@@ -293,7 +360,14 @@ impl Control {
         let (closed_tx, closed) = watch::channel(false);
         let event_tx = events.clone();
         tokio::spawn(async move {
-            run(ws, call_rx, event_tx, &closed_tx).await;
+            severed.mark_unchanged();
+            tokio::select! {
+                () = run(ws, call_rx, event_tx, &closed_tx, policy) => {}
+                // Dropped as it is: no close frame, and its calls fail as closed.
+                Ok(()) = severed.changed() => {
+                    closed_tx.send_replace(true);
+                }
+            }
             drop(guard);
         });
         Ok(Control {
@@ -303,6 +377,8 @@ impl Control {
             next_id: AtomicU64::new(1),
             max_message: welcome.max_message,
             server_revision: welcome.server_revision,
+            token: welcome.token,
+            resumed: welcome.resumed,
         })
     }
 
@@ -356,6 +432,17 @@ impl Control {
         self.server_revision
     }
 
+    /// Whether this connection continued an earlier client, which stayed attached to its
+    /// sessions. The events between the two connections were not heard either way.
+    pub fn resumed(&self) -> bool {
+        self.resumed
+    }
+
+    /// What continues this client on a later connection. Never logged.
+    pub(crate) fn reconnect_token(&self) -> Option<&str> {
+        self.token.as_deref()
+    }
+
     pub fn is_closed(&self) -> bool {
         *self.closed.borrow()
     }
@@ -364,6 +451,85 @@ impl Control {
     pub async fn closed(&self) {
         // An error means its task is gone, which ends the connection as well.
         let _ = self.closed.clone().wait_for(|closed| *closed).await;
+    }
+}
+
+/// One client's control connection over time: opened when first asked for and again after it
+/// drops. A later connection sends the reconnect token of the one before, so a server that
+/// kept the client continues it, still attached to its sessions; a server that did not (it
+/// restarted, or the client was away too long) starts a new one.
+pub(crate) struct Reconnecting {
+    endpoint: Endpoint,
+    policy: LinkPolicy,
+    slot: tokio::sync::Mutex<Slot>,
+    /// Counts the times the connections were broken on purpose ([`Reconnecting::sever`]).
+    severed: watch::Sender<u64>,
+}
+
+#[derive(Default)]
+struct Slot {
+    control: Option<Arc<Control>>,
+    /// The newest token any welcome brought. Kept when a connection fails before its
+    /// welcome: the one already held is still the one to send.
+    token: Option<String>,
+}
+
+impl Reconnecting {
+    pub(crate) fn new(endpoint: Endpoint, policy: LinkPolicy) -> Reconnecting {
+        Reconnecting {
+            endpoint,
+            policy,
+            slot: tokio::sync::Mutex::default(),
+            severed: watch::channel(0).0,
+        }
+    }
+
+    /// Breaks the control connection, and whatever else follows [`Reconnecting::severed`],
+    /// without a close frame: what a network that drops does to them.
+    pub(crate) fn sever(&self) {
+        self.severed.send_modify(|n| *n += 1);
+    }
+
+    /// Changes each time the connections are broken on purpose.
+    pub(crate) fn severed(&self) -> watch::Receiver<u64> {
+        self.severed.subscribe()
+    }
+
+    pub(crate) fn endpoint(&self) -> &Endpoint {
+        &self.endpoint
+    }
+
+    pub(crate) fn policy(&self) -> LinkPolicy {
+        self.policy
+    }
+
+    /// The connection, made first when there is none that is open. `opened` runs for a
+    /// connection made here, before anyone else can call through it.
+    pub(crate) async fn get(
+        &self,
+        guard: impl Send + 'static,
+        opened: impl FnOnce(&Arc<Control>),
+    ) -> Result<Arc<Control>, ControlError> {
+        let mut slot = self.slot.lock().await;
+        if let Some(control) = slot.control.as_ref().filter(|c| !c.is_closed()) {
+            return Ok(control.clone());
+        }
+        let token = slot.token.as_deref();
+        let severed = self.severed.subscribe();
+        let control =
+            Control::connect_severable(&self.endpoint, guard, token, self.policy, severed).await?;
+        let control = Arc::new(control);
+        if let Some(token) = control.reconnect_token() {
+            slot.token = Some(token.to_owned());
+        }
+        slot.control = Some(control.clone());
+        opened(&control);
+        Ok(control)
+    }
+
+    /// The connection last made, open or not; never makes one.
+    pub(crate) async fn last(&self) -> Option<Arc<Control>> {
+        self.slot.lock().await.control.clone()
     }
 }
 
@@ -391,13 +557,15 @@ async fn run(
     calls: mpsc::UnboundedReceiver<Call>,
     events: broadcast::Sender<ControlEvent>,
     closed: &watch::Sender<bool>,
+    policy: LinkPolicy,
 ) {
     let pending = Arc::new(Mutex::new(Pending::default()));
+    let heard = Heard::now();
     let (mut sink, mut stream) = ws.split();
     // Reads and writes run side by side, so a large write never keeps responses waiting.
     let ours = tokio::select! {
-        () = read_loop(&mut stream, &pending, &events) => false,
-        ours = write_loop(&mut sink, calls, &pending) => ours,
+        () = read_loop(&mut stream, &pending, &events, &heard) => false,
+        ours = write_loop(&mut sink, calls, &pending, &heard, policy) => ours,
     };
     closed.send_replace(true);
     lock(&pending).0.clear();
@@ -425,13 +593,41 @@ pub(crate) async fn close(ws: &mut WebSocket) {
     .await;
 }
 
+/// When a connection last brought anything, a pong included.
+pub(crate) struct Heard(Mutex<Instant>);
+
+impl Heard {
+    pub(crate) fn now() -> Heard {
+        Heard(Mutex::new(Instant::now()))
+    }
+
+    pub(crate) fn mark(&self) {
+        *lock(&self.0) = Instant::now();
+    }
+
+    /// Whether the connection has been silent for longer than `policy` allows.
+    pub(crate) fn silent(&self, policy: LinkPolicy) -> bool {
+        lock(&self.0).elapsed() > policy.silence_limit
+    }
+}
+
+/// A ticker for a connection's own pings. The first tick comes one interval from now.
+pub(crate) fn ping_ticker(policy: LinkPolicy) -> tokio::time::Interval {
+    let every = policy.ping_every.max(Duration::from_millis(1));
+    let mut ticker = tokio::time::interval_at(Instant::now() + every, every);
+    ticker.set_missed_tick_behavior(MissedTickBehavior::Delay);
+    ticker
+}
+
 /// Returns when the connection ends. Reading on also answers the server's pings.
 async fn read_loop(
     stream: &mut SplitStream<WebSocket>,
     pending: &Mutex<Pending>,
     events: &broadcast::Sender<ControlEvent>,
+    heard: &Heard,
 ) {
     while let Some(Ok(msg)) = stream.next().await {
+        heard.mark();
         let Message::Text(text) = msg else {
             continue;
         };
@@ -446,19 +642,36 @@ async fn read_loop(
     }
 }
 
-/// Sends calls until the [`Control`] is dropped (`true`) or a write fails (`false`).
+/// Sends calls, and a ping now and then, until the [`Control`] is dropped (`true`), or a write
+/// fails or the server has gone silent (`false`).
 async fn write_loop(
     sink: &mut SplitSink<WebSocket, Message>,
     mut calls: mpsc::UnboundedReceiver<Call>,
     pending: &Mutex<Pending>,
+    heard: &Heard,
+    policy: LinkPolicy,
 ) -> bool {
-    while let Some(call) = calls.recv().await {
-        lock(pending).0.insert(call.id, call.reply);
-        if sink.send(Message::text(call.text)).await.is_err() {
+    let mut ticker = ping_ticker(policy);
+    loop {
+        let message = tokio::select! {
+            call = calls.recv() => match call {
+                Some(call) => {
+                    lock(pending).0.insert(call.id, call.reply);
+                    Message::text(call.text)
+                }
+                None => return true,
+            },
+            _ = ticker.tick() => {
+                if heard.silent(policy) {
+                    return false;
+                }
+                Message::Ping(Vec::new().into())
+            }
+        };
+        if sink.send(message).await.is_err() {
             return false;
         }
     }
-    true
 }
 
 #[cfg(test)]
@@ -560,6 +773,7 @@ mod tests {
             (welcome.max_message, welcome.server_revision),
             (1_048_576, 0)
         );
+        assert_eq!((welcome.token, welcome.resumed), (None, false));
         let revised = r#"{"type":"welcome","protocol":"rex.control.v1","limits":{"max_message_bytes":1},"api_server_revision":31}"#;
         let welcome = parse_welcome(revised).unwrap();
         assert_eq!((welcome.max_message, welcome.server_revision), (65_536, 31));
@@ -577,11 +791,54 @@ mod tests {
 
     #[test]
     fn the_hello_is_small_and_names_the_revision() {
-        let text = hello();
+        let text = hello(None);
         assert!(text.len() < 512);
+        assert!(!text.contains("reconnect_token"));
         let msg: Value = serde_json::from_str(&text).unwrap();
         assert_eq!(msg["type"], "hello");
         assert_eq!(msg["api_revision"], 31);
         assert_eq!(msg["client"]["name"], "keitora");
+    }
+
+    // A hello that continues a client carries its token and still fits.
+    #[test]
+    fn a_hello_can_ask_to_continue_a_client() {
+        let token = "AAAAAAAAAAAAAAAAAAAAAA";
+        let text = hello(Some(token));
+        assert!(text.len() < 512);
+        let msg: Value = serde_json::from_str(&text).unwrap();
+        assert_eq!(msg["reconnect_token"], token);
+    }
+
+    // A new client's welcome leaves `resumed` out; a continued one says so.
+    #[test]
+    fn the_welcome_says_whether_the_client_was_continued() {
+        let fresh = r#"{"type":"welcome","protocol":"rex.control.v1","limits":{"max_message_bytes":65536},"client":{"id":"client:a","reconnect_token":"tok-1"}}"#;
+        let welcome = parse_welcome(fresh).unwrap();
+        assert_eq!(
+            (welcome.token.as_deref(), welcome.resumed),
+            (Some("tok-1"), false)
+        );
+        let resumed = r#"{"type":"welcome","protocol":"rex.control.v1","limits":{"max_message_bytes":65536},"client":{"id":"client:a","reconnect_token":"tok-2","resumed":true}}"#;
+        let welcome = parse_welcome(resumed).unwrap();
+        assert_eq!(
+            (welcome.token.as_deref(), welcome.resumed),
+            (Some("tok-2"), true)
+        );
+    }
+
+    #[test]
+    fn a_connection_is_silent_only_past_the_limit() {
+        let policy = LinkPolicy {
+            ping_every: Duration::from_millis(5),
+            silence_limit: Duration::from_millis(40),
+            resume_patience: Duration::ZERO,
+        };
+        let heard = Heard::now();
+        assert!(!heard.silent(policy));
+        std::thread::sleep(Duration::from_millis(60));
+        assert!(heard.silent(policy));
+        heard.mark();
+        assert!(!heard.silent(policy));
     }
 }

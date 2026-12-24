@@ -11,6 +11,7 @@ pub(crate) const PROTOCOL: &str = "rex.data.terminal.v1";
 pub(crate) const DATA_REF: &str = "terminal";
 
 const HELLO: u8 = 0x01;
+const RESUME: u8 = 0x02;
 const WELCOME: u8 = 0x81;
 const REJECT: u8 = 0x82;
 
@@ -25,9 +26,20 @@ pub(crate) fn encode_hello(ticket: &[u8; 16]) -> Vec<u8> {
     hello
 }
 
-/// The server's acceptance. Its reconnect token is left out: a dropped link is opened afresh.
+/// Asks to go on with a stream whose connection dropped: the token of its latest welcome, and
+/// how many of the stream's bytes were received, counted over all its connections.
+pub(crate) fn encode_resume(token: &[u8; 16], received: u64) -> Vec<u8> {
+    let mut resume = vec![RESUME];
+    resume.extend_from_slice(token);
+    resume.extend_from_slice(&received.to_le_bytes());
+    resume
+}
+
+/// The server's acceptance.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) struct Welcome {
+    /// What resumes the stream on a later connection. Each welcome brings a new one.
+    pub token: [u8; 16],
     /// How long the server keeps a dropped stream.
     pub resume_window_ms: u32,
     /// Marks rex's own messages in the stream, so a program cannot forge them.
@@ -91,6 +103,7 @@ pub(crate) fn decode_reply(msg: &[u8]) -> Option<Reply> {
             let resume_window_ms = u32::from_le_bytes(msg[20..24].try_into().ok()?);
             let nonce = u64::from_le_bytes(msg[24..].try_into().ok()?);
             (nonce != 0).then_some(Reply::Welcome(Welcome {
+                token: msg[1..17].try_into().ok()?,
                 resume_window_ms,
                 nonce,
             }))
@@ -516,6 +529,14 @@ mod tests {
     }
 
     #[test]
+    fn the_resume_is_the_tag_the_token_and_the_count() {
+        let resume = encode_resume(&[7; 16], 0x0102_0304);
+        assert_eq!(resume.len(), 25);
+        assert_eq!((resume[0], &resume[1..17]), (0x02, &[7u8; 16][..]));
+        assert_eq!(&resume[17..], &[4, 3, 2, 1, 0, 0, 0, 0]);
+    }
+
+    #[test]
     fn a_bad_ticket_is_refused() {
         for bad in [
             "",
@@ -542,6 +563,7 @@ mod tests {
         assert_eq!(
             decode_reply(&welcome(0x0102_0304_0506_0708)),
             Some(Reply::Welcome(Welcome {
+                token: [9; 16],
                 resume_window_ms: 60_000,
                 nonce: 0x0102_0304_0506_0708,
             }))

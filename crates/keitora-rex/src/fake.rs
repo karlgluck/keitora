@@ -8,7 +8,14 @@
 //! `not_found`, `conflict` for a call on a session the connection is not attached to,
 //! `method_not_found`, `bad_request`), one-time data tickets, the opaque snapshot that opens a
 //! data stream, rex's own messages tagged with the connection's nonce, and status records
-//! made from the OSC 7501 reports a program writes.
+//! made from the OSC 7501 reports a program writes. It answers pings. A control client whose
+//! connection drops without a close frame is kept for a window and continued by a hello that
+//! carries its reconnect token (also while its old connection still looks open, which the
+//! token then replaces); a client attached to nothing ends at once. A data stream whose
+//! connection drops is kept the same way and goes on after a RESUME that counts exactly the
+//! bytes sent; any other count is refused with reason `0x03` and ends the stream. A
+//! `session.create` that repeats an `idempotency_key` creates nothing and gets the earlier
+//! response, even when that session is gone by then.
 //!
 //! Where it is simpler than the real server, the spot says so. The large ones:
 //!
@@ -19,6 +26,8 @@
 //! - The screen is the output so far, not a rendered grid ([`plain`]).
 //! - Only sessions of one terminal block are made, and only the methods named in [`answer`]
 //!   and [`terminal_call`] exist.
+//! - It never pings a client, where the real server does every two minutes, and it keeps a
+//!   dropped stream's output without limit.
 
 use std::collections::{HashMap, HashSet};
 use std::future::Future;
@@ -27,13 +36,14 @@ use std::process::{Child, Command, Stdio};
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::{mpsc as std_mpsc, Arc, Mutex};
 use std::thread;
+use std::time::{Duration, Instant};
 
 use base64::engine::general_purpose::{STANDARD, URL_SAFE_NO_PAD};
 use base64::Engine as _;
 use futures_util::{SinkExt, StreamExt};
 use serde_json::{json, Value};
 use tokio::io::{AsyncRead, AsyncWrite};
-use tokio::sync::{mpsc, oneshot};
+use tokio::sync::{mpsc, oneshot, watch};
 use tokio_tungstenite::tungstenite::handshake::server::{ErrorResponse, Request, Response};
 use tokio_tungstenite::tungstenite::protocol::CloseFrame;
 use tokio_tungstenite::tungstenite::Message;
@@ -261,11 +271,39 @@ enum Out {
 }
 
 struct Client {
-    out: mpsc::UnboundedSender<Out>,
+    /// The client's connection; `None` while it has none and is kept for a reconnect.
+    out: Option<mpsc::UnboundedSender<Out>>,
+    /// Which of the client's connections `out` is: one that ended later changes nothing.
+    connection: u64,
     /// The events sent on this connection so far.
     seq: u64,
     attached: HashSet<String>,
+    /// What continues the client on its next connection.
+    token: String,
+    /// When its connection dropped.
+    dropped: Option<Instant>,
 }
+
+/// A data stream whose connection dropped, kept for a RESUME.
+struct Parked {
+    feed: mpsc::UnboundedReceiver<Feed>,
+    nonce: u64,
+    /// The stream bytes written to its connections so far: the count a RESUME must name.
+    sent: u64,
+    at: Instant,
+}
+
+/// Whether the server has gone silent: every connection stays open and brings nothing.
+struct Silence(watch::Sender<bool>);
+
+impl Default for Silence {
+    fn default() -> Silence {
+        Silence(watch::channel(false).0)
+    }
+}
+
+/// How long a dropped client or stream is kept unless a test says otherwise.
+const RESUME_WINDOW: Duration = Duration::from_secs(60);
 
 /// What goes out on a data connection, in order.
 enum Feed {
@@ -334,6 +372,17 @@ struct State {
     /// Unused data tickets: the session and block each is for.
     tickets: HashMap<[u8; 16], (String, String)>,
     blobs: Vec<(u64, String)>,
+    /// How long a dropped client or stream is kept; `None` is [`RESUME_WINDOW`].
+    resume_window: Option<Duration>,
+    /// Each open data connection by its stream's token: a message breaks the connection
+    /// without a close frame.
+    live: HashMap<[u8; 16], mpsc::UnboundedSender<()>>,
+    parked: HashMap<[u8; 16], Parked>,
+    silence: Silence,
+    /// A method whose next call is carried out and then answered with a broken connection.
+    lose_reply: Option<String>,
+    /// The response of each `session.create` that carried an idempotency key.
+    keyed: HashMap<String, Value>,
 }
 
 type Shared = Arc<Mutex<State>>;
@@ -344,6 +393,19 @@ fn uuid(n: u64) -> String {
 }
 
 impl State {
+    fn window(&self) -> Duration {
+        self.resume_window.unwrap_or(RESUME_WINDOW)
+    }
+
+    /// A token nobody was given before.
+    fn token(&mut self) -> [u8; 16] {
+        let n = self.next();
+        let mut token = [0u8; 16];
+        token[..8].copy_from_slice(&n.to_le_bytes());
+        token[8..].copy_from_slice(&n.wrapping_mul(0x9e37_79b9_7f4a_7c15).to_le_bytes());
+        token
+    }
+
     fn next(&mut self) -> u64 {
         self.ids += 1;
         self.ids
@@ -363,10 +425,14 @@ impl State {
             if !client.attached.contains(session) {
                 continue;
             }
+            // A client without a connection misses what happens meanwhile.
+            let Some(out) = &client.out else {
+                continue;
+            };
             client.seq += 1;
             let event = json!({"type": "event", "seq": client.seq,
                 "payload": {"type": kind, "payload": payload}});
-            let _ = client.out.send(Out::Text(event.to_string()));
+            let _ = out.send(Out::Text(event.to_string()));
         }
     }
 
@@ -642,7 +708,17 @@ fn answer(
                 .collect();
             return Ok(json!({"sessions": all}));
         }
-        "session.create" => return create(st, payload),
+        "session.create" => {
+            let key = payload["idempotency_key"].as_str();
+            if let Some(earlier) = key.and_then(|k| st.keyed.get(k)) {
+                return Ok(earlier.clone());
+            }
+            let made = create(st, payload)?;
+            if let Some(key) = key {
+                st.keyed.insert(key.to_owned(), made.clone());
+            }
+            return Ok(made);
+        }
         _ => {}
     }
     let session = payload["session_id"]
@@ -705,10 +781,7 @@ fn answer(
             if payload["data_ref_id"] != "terminal" {
                 return Err(NO_BLOCK);
             }
-            let n = st.next();
-            let mut ticket = [0u8; 16];
-            ticket[..8].copy_from_slice(&n.to_le_bytes());
-            ticket[8..].copy_from_slice(&n.wrapping_mul(0x9e37_79b9_7f4a_7c15).to_le_bytes());
+            let ticket = st.token();
             st.tickets.insert(ticket, (session, block));
             Ok(json!({"ticket": URL_SAFE_NO_PAD.encode(ticket), "expires_in_ms": 60_000}))
         }
@@ -1113,6 +1186,18 @@ fn output(shared: &Shared, session: &str, run: u64, bytes: &[u8]) {
     }
 }
 
+/// Returns once the server has gone silent.
+async fn silence_began(silence: &mut watch::Receiver<bool>) {
+    let _ = silence.wait_for(|silent| *silent).await;
+}
+
+/// Sits out a silence. Awaited in place of a connection's reads and writes, it keeps the
+/// connection from being read or written, pongs included; after it the connection counts as
+/// dropped.
+async fn silence_ended(silence: &mut watch::Receiver<bool>) {
+    let _ = silence.wait_for(|silent| !*silent).await;
+}
+
 async fn control(mut ws: Ws, shared: Shared) {
     let Some(Ok(Message::Text(hello))) = ws.next().await else {
         return;
@@ -1121,43 +1206,88 @@ async fn control(mut ws: Ws, shared: Shared) {
     if hello["type"] != "hello" {
         return;
     }
-    let welcome = json!({"type": "welcome", "protocol": "rex.control.v1",
-        "api_server_revision": REVISION, "limits": {"max_message_bytes": MAX_MESSAGE}});
-    if ws.send(Message::text(welcome.to_string())).await.is_err() {
-        return;
-    }
     let (tx, mut out) = mpsc::unbounded_channel();
-    let id = {
+    let (id, connection, token, resumed, mut silence) = {
         let mut st = lock(&shared);
-        let id = st.next();
-        st.clients.insert(
-            id,
-            Client {
-                out: tx,
-                seq: 0,
-                attached: HashSet::new(),
-            },
-        );
-        id
+        let window = st.window();
+        // A token continues its client while the client is kept, and also takes over from a
+        // connection that still looks open here.
+        let known = hello["reconnect_token"].as_str().and_then(|token| {
+            let found = st.clients.iter().find(|(_, c)| c.token == token);
+            found
+                .filter(|(_, c)| c.dropped.is_none_or(|at| at.elapsed() <= window))
+                .map(|(id, _)| *id)
+        });
+        let connection = st.next();
+        let token = URL_SAFE_NO_PAD.encode(st.token());
+        let id = known.unwrap_or_else(|| st.next());
+        let client = st.clients.entry(id).or_insert_with(|| Client {
+            out: None,
+            connection,
+            seq: 0,
+            attached: HashSet::new(),
+            token: String::new(),
+            dropped: None,
+        });
+        if let Some(old) = client.out.replace(tx) {
+            let _ = old.send(Out::HangUp);
+        }
+        client.connection = connection;
+        client.seq = 0;
+        client.token.clone_from(&token);
+        client.dropped = None;
+        let silence = st.silence.0.subscribe();
+        (id, connection, token, known.is_some(), silence)
     };
-    loop {
-        tokio::select! {
-            queued = out.recv() => match queued {
-                Some(Out::Text(text)) => {
-                    if ws.send(Message::text(text)).await.is_err() {
+    let mut welcome = json!({"type": "welcome", "protocol": "rex.control.v1",
+        "api_server_revision": REVISION, "limits": {"max_message_bytes": MAX_MESSAGE},
+        "client": {"id": format!("client:{}", uuid(id)), "reconnect_token": token}});
+    if resumed {
+        welcome["client"]["resumed"] = json!(true);
+    }
+    // Whether the client said goodbye: one that did ends at once.
+    let mut left = false;
+    if ws.send(Message::text(welcome.to_string())).await.is_ok() {
+        loop {
+            tokio::select! {
+                queued = out.recv() => match queued {
+                    Some(Out::Text(text)) => {
+                        if ws.send(Message::text(text)).await.is_err() {
+                            break;
+                        }
+                    }
+                    Some(Out::HangUp) | None => break,
+                },
+                msg = ws.next() => match msg {
+                    Some(Ok(Message::Text(text))) => request(&shared, id, &text),
+                    Some(Ok(Message::Close(_))) => {
+                        left = true;
                         break;
                     }
+                    Some(Err(_)) | None => break,
+                    Some(Ok(_)) => {}
+                },
+                () = silence_began(&mut silence) => {
+                    silence_ended(&mut silence).await;
+                    break;
                 }
-                Some(Out::HangUp) | None => break,
-            },
-            msg = ws.next() => match msg {
-                Some(Ok(Message::Text(text))) => request(&shared, id, &text),
-                Some(Ok(Message::Close(_)) | Err(_)) | None => break,
-                Some(Ok(_)) => {}
-            },
+            }
         }
     }
-    lock(&shared).clients.remove(&id);
+    let mut st = lock(&shared);
+    let Some(client) = st.clients.get_mut(&id) else {
+        return;
+    };
+    if client.connection != connection {
+        return;
+    }
+    // The server has nothing to keep for a client attached to no session.
+    if left || client.attached.is_empty() {
+        st.clients.remove(&id);
+    } else {
+        client.out = None;
+        client.dropped = Some(Instant::now());
+    }
 }
 
 /// Answers one request. The response joins the connection's queue behind the events already
@@ -1179,68 +1309,110 @@ fn request(shared: &Shared, client: u64, text: &str) {
             response["error"] = json!({"code": f.code, "message": f.message, "status": f.status});
         }
     }
-    if let Some(client) = st.clients.get(&client) {
-        let _ = client.out.send(Out::Text(response.to_string()));
+    let lost = st.lose_reply.as_deref() == Some(method);
+    if lost {
+        st.lose_reply = None;
+    }
+    if let Some(out) = st.clients.get(&client).and_then(|c| c.out.as_ref()) {
+        let _ = out.send(match lost {
+            true => Out::HangUp,
+            false => Out::Text(response.to_string()),
+        });
     }
 }
 
+/// The stream a data connection carries on, or the reason a REJECT gives.
+type Opened = Result<(mpsc::UnboundedReceiver<Feed>, u64, u64, Option<(u16, u16)>), u8>;
+
+/// Opens the stream a HELLO's ticket is for: a new one, which starts with the terminal's size.
+fn open_stream(st: &mut State, ticket: [u8; 16]) -> Opened {
+    let nonce = 1000 + st.next();
+    // Unknown, or used before.
+    let (session, _) = st.tickets.remove(&ticket).ok_or(0x01)?;
+    // The stream is not available.
+    let t = st.terminal(&session).ok_or(0x03)?;
+    let (tx, feed) = mpsc::unbounded_channel();
+    t.streams.push(tx);
+    Ok((feed, nonce, 0, Some((t.cols, t.rows))))
+}
+
+/// Takes up the kept stream a RESUME names; `None` while its old connection is still open
+/// here and has to be broken first.
+fn resume_stream(st: &mut State, token: [u8; 16], count: u64) -> Option<Opened> {
+    let Some(parked) = st.parked.remove(&token) else {
+        return match st.live.get(&token) {
+            Some(kick) => {
+                let _ = kick.send(());
+                None
+            }
+            None => Some(Err(0x01)),
+        };
+    };
+    Some(if parked.at.elapsed() > st.window() {
+        Err(0x01)
+    } else if count != parked.sent {
+        // Either way the real server answers "not available", and the stream is over.
+        Err(0x03)
+    } else {
+        Ok((parked.feed, parked.nonce, parked.sent, None))
+    })
+}
+
 async fn data(mut ws: Ws, shared: Shared) {
-    let Some(Ok(hello)) = ws.next().await else {
+    let Some(Ok(first)) = ws.next().await else {
         return;
     };
-    let hello = hello.into_data();
-    let ticket: Option<[u8; 16]> = match hello.first() {
-        Some(0x01) => <[u8; 16]>::try_from(&hello[1..]).ok(),
-        _ => None,
-    };
-    let Some(ticket) = ticket else {
-        // Malformed.
-        let _ = ws.send(Message::binary(vec![0x82, 0x05])).await;
-        return;
-    };
-    let opened = {
-        let mut st = lock(&shared);
-        let nonce = 1000 + st.next();
-        match st.tickets.remove(&ticket) {
-            // Unknown, or used before.
-            None => Err(0x01),
-            Some((session, _)) => match st.terminal(&session) {
-                // The stream is not available.
-                None => Err(0x03),
-                Some(t) => {
-                    let (tx, feed) = mpsc::unbounded_channel();
-                    t.streams.push(tx);
-                    Ok((feed, nonce, (t.cols, t.rows)))
+    let first = first.into_data();
+    let token = first.get(1..17).and_then(|t| <[u8; 16]>::try_from(t).ok());
+    let opened = match (first.first(), token) {
+        (Some(0x01), Some(ticket)) if first.len() == 17 => open_stream(&mut lock(&shared), ticket),
+        (Some(0x02), Some(token)) if first.len() >= 25 => {
+            let count = u64::from_le_bytes(first[17..25].try_into().unwrap_or_default());
+            loop {
+                if let Some(opened) = resume_stream(&mut lock(&shared), token, count) {
+                    break opened;
                 }
-            },
+                tokio::time::sleep(Duration::from_millis(5)).await;
+            }
         }
+        // Malformed.
+        _ => Err(0x05),
     };
-    let (mut feed, nonce, (cols, rows)) = match opened {
+    let (mut feed, nonce, mut sent, size) = match opened {
         Ok(opened) => opened,
         Err(reason) => {
             let _ = ws.send(Message::binary(vec![0x82, reason])).await;
             return;
         }
     };
+    let (kick, mut kicked) = mpsc::unbounded_channel();
+    let (token, mut silence) = {
+        let mut st = lock(&shared);
+        let token = st.token();
+        st.live.insert(token, kick);
+        (token, st.silence.0.subscribe())
+    };
     // WELCOME: the tag, a reconnect token, three zero bytes, the resume window and the nonce.
     let mut welcome = vec![0x81];
-    welcome.extend([7; 16]);
+    welcome.extend(token);
     welcome.extend([0; 3]);
     welcome.extend(60_000u32.to_le_bytes());
     welcome.extend(nonce.to_le_bytes());
-    // The stream opens with a snapshot only rex's own emulator reads, up to the first of
-    // rex's messages. The fake's is filler: a client must skip it, whatever is in it.
-    let snapshot = [
-        &b"GHOSTSNP\x00\x01\x02"[..],
-        &apc(nonce, &resized(cols, rows)),
-    ]
-    .concat();
-    for first in [welcome, snapshot] {
-        if ws.send(Message::binary(first)).await.is_err() {
-            return;
-        }
+    let mut alive = ws.send(Message::binary(welcome)).await.is_ok();
+    if let (true, Some((cols, rows))) = (alive, size) {
+        // A new stream opens with a snapshot only rex's own emulator reads, up to the first
+        // of rex's messages. The fake's is filler: a client must skip it, whatever is in it.
+        let snapshot = [
+            &b"GHOSTSNP\x00\x01\x02"[..],
+            &apc(nonce, &resized(cols, rows)),
+        ]
+        .concat();
+        sent += snapshot.len() as u64;
+        alive = ws.send(Message::binary(snapshot)).await.is_ok();
     }
-    loop {
+    // Whether the stream is over, and not merely its connection.
+    let mut over = false;
+    while alive {
         tokio::select! {
             fed = feed.recv() => {
                 let bytes = match fed {
@@ -1250,18 +1422,42 @@ async fn data(mut ws: Ws, shared: Shared) {
                     None => {
                         let frame = CloseFrame { code: 4000.into(), reason: "".into() };
                         let _ = ws.close(Some(frame)).await;
-                        return;
+                        over = true;
+                        break;
                     }
                 };
-                if ws.send(Message::binary(bytes)).await.is_err() {
-                    return;
-                }
+                sent += bytes.len() as u64;
+                alive = ws.send(Message::binary(bytes)).await.is_ok();
             }
             msg = ws.next() => match msg {
-                Some(Ok(Message::Close(_)) | Err(_)) | None => return,
+                // A client that closes its connection ends its stream.
+                Some(Ok(Message::Close(_))) => {
+                    over = true;
+                    break;
+                }
+                Some(Err(_)) | None => break,
                 Some(Ok(_)) => {}
             },
+            _ = kicked.recv() => break,
+            () = silence_began(&mut silence) => {
+                silence_ended(&mut silence).await;
+                break;
+            }
         }
+    }
+    let mut st = lock(&shared);
+    st.live.remove(&token);
+    if !over {
+        let at = Instant::now();
+        st.parked.insert(
+            token,
+            Parked {
+                feed,
+                nonce,
+                sent,
+                at,
+            },
+        );
     }
 }
 
@@ -1292,6 +1488,13 @@ impl FakeRex {
         let serving = serve(endpoint.clone(), move |socket| {
             let shared = shared.clone();
             async move {
+                let mut silence = lock(&shared).silence.0.subscribe();
+                if *silence.borrow() {
+                    // A connection made into the silence gets no answer, and is gone by the
+                    // time the silence ends.
+                    let _ = silence.wait_for(|silent| !*silent).await;
+                    return;
+                }
                 match upgrade(socket).await {
                     Some((path, ws)) if path == "/api/control" => control(ws, shared).await,
                     Some((_, ws)) => data(ws, shared).await,
@@ -1324,12 +1527,57 @@ impl FakeRex {
         st.sessions.iter().map(|s| s.label.clone()).collect()
     }
 
-    /// Breaks every control connection without a close frame, as a server that went away
-    /// does. The sessions stay.
+    /// Breaks every control connection without a close frame and forgets its client, as a
+    /// server that went away and came back does. The sessions stay.
     pub fn hang_up(&self) {
-        for client in lock(&self.state).clients.values() {
-            let _ = client.out.send(Out::HangUp);
+        for (_, client) in lock(&self.state).clients.drain() {
+            if let Some(out) = client.out {
+                let _ = out.send(Out::HangUp);
+            }
         }
+    }
+
+    /// Breaks every control and data connection without a close frame, as a network that
+    /// dropped does. The clients attached to a session and the streams are kept for a
+    /// reconnect.
+    pub fn drop_links(&self) {
+        let st = lock(&self.state);
+        for out in st.clients.values().filter_map(|c| c.out.as_ref()) {
+            let _ = out.send(Out::HangUp);
+        }
+        for kick in st.live.values() {
+            let _ = kick.send(());
+        }
+    }
+
+    /// Breaks every data connection without a close frame; the control connections stay.
+    pub fn drop_data_links(&self) {
+        for kick in lock(&self.state).live.values() {
+            let _ = kick.send(());
+        }
+    }
+
+    /// How long a dropped client or stream is kept for a reconnect: a minute unless set.
+    pub fn set_resume_window(&self, window: Duration) {
+        lock(&self.state).resume_window = Some(window);
+    }
+
+    /// Goes silent, or ends the silence. While silent, every connection stays open and
+    /// brings nothing, pongs included, and a new one gets no answer: a network that swallows
+    /// everything. When the silence ends those connections count as dropped.
+    pub fn set_silent(&self, silent: bool) {
+        lock(&self.state).silence.0.send_replace(silent);
+    }
+
+    /// Carries out the next call of `method`, then breaks the caller's connection instead of
+    /// answering: a reply lost on the way.
+    pub fn lose_reply_to(&self, method: &str) {
+        lock(&self.state).lose_reply = Some(method.to_owned());
+    }
+
+    /// How many control clients the server has, kept ones included.
+    pub fn clients(&self) -> usize {
+        lock(&self.state).clients.len()
     }
 }
 

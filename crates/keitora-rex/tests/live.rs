@@ -7,7 +7,7 @@ use std::process::Command;
 use std::sync::{mpsc, Arc};
 use std::time::{Duration, Instant};
 
-use keitora_rex::{Endpoint, RexPane, RexPort};
+use keitora_rex::{ClientEvent, Endpoint, RexClient, RexPane, RexPort};
 use keitora_term::buffer_text::buffer_row_text;
 use keitora_term::model::TermModel;
 use keitora_term::stream::{ByteStream, EndReason, Out, Pump, Size};
@@ -215,6 +215,86 @@ fn shows_and_drives_a_terminal() {
         matches!(end, Some(EndReason::PaneGone | EndReason::PaneExited)),
         "{end:?}"
     );
+}
+
+// A client whose connection drops without a word is continued on its next one: still attached
+// to its session, with no attach sent again, and told that it was continued.
+#[test]
+#[ignore = "needs a running rex server"]
+fn a_dropped_client_is_continued() {
+    let session = Session::new("token");
+    let client = RexClient::new(Endpoint::local().expect("a running rex server"));
+    let heard = client.events();
+    let wait = Duration::from_secs(15);
+    let attach = serde_json::json!({"session_id": session.0.session()});
+    client.call("session.attach", attach, wait).unwrap();
+    assert_eq!(heard.recv_timeout(wait), Ok(ClientEvent::Connected));
+    for _ in 0..2 {
+        client.drop_connection();
+        assert!(client.closed_within(wait));
+        // Only a connection attached to the session may call its terminal.
+        let args = serde_json::json!({"format": "text"});
+        let shown = client.call_terminal(&session.0, "format", args, wait);
+        assert!(shown.unwrap()["content"].is_string());
+        let made = std::iter::repeat_with(|| heard.recv_timeout(wait))
+            .find(|heard| !matches!(heard, Ok(ClientEvent::Event(_))));
+        assert_eq!(made, Some(Ok(ClientEvent::Resumed)));
+    }
+}
+
+// Both of a pane's connections drop without a word. The server kept the client and the
+// stream, so the same link goes on: the output made meanwhile arrives once, typing works, and
+// the stream was never opened again.
+#[test]
+#[ignore = "needs a running rex server"]
+fn goes_on_after_its_connections_drop() {
+    let session = Session::new("resume");
+    let port = port();
+    let mut shown = Shown::open(&port, &session, Size::new(100, 30));
+    shown.pump_until("a prompt", |m| !m.row_text(0).is_empty());
+    shown.type_text("echo be\"\"fore\r");
+    shown.pump_until("the first output", |m| rests_after(m, "before"));
+
+    for round in ["first", "second"] {
+        port.drop_connections();
+        // Typed by another client while the pane's own connections are away.
+        let typed = format!("echo {round}-a\"\"way\r");
+        let args = serde_json::json!({
+            "session_id": session.0.session(),
+            "block_id": session.0.block(),
+            "args": {"data": typed},
+        });
+        rex(&[
+            "api",
+            "call",
+            "com.superlogical.terminal.write",
+            &args.to_string(),
+        ]);
+        let away = format!("{round}-away");
+        shown.pump_until("the output made meanwhile", |m| rests_after(m, &away));
+        // The pane's own typing goes through its new control connection.
+        let typed = format!("echo {round}-ba\"\"ck\r");
+        shown.type_text(&typed);
+        let back = format!("{round}-back");
+        shown.pump_until("output after the drop", |m| rests_after(m, &back));
+    }
+    assert_eq!(shown.stream.diagnostics().reconnects, 0);
+    assert_eq!(port.diagnostics(), Default::default());
+    let rows = all_rows(&shown.model);
+    for text in [
+        "before",
+        "first-away",
+        "first-back",
+        "second-away",
+        "second-back",
+    ] {
+        assert_eq!(
+            rows.iter().filter(|row| *row == text).count(),
+            1,
+            "{text}: {rows:?}"
+        );
+    }
+    assert_eq!(rows, session.text(), "the model is the server's terminal");
 }
 
 // A scrollback too long to seed whole is seeded from its end: every row kept is whole and in
