@@ -221,23 +221,6 @@ impl Host {
         host
     }
 
-    /// The front window's host when it has one, else the oldest window's: where a dialog
-    /// no view asked for (the migration's question) opens. `None` before any window made one.
-    /// Only the macOS migration asks one.
-    #[cfg_attr(not(target_os = "macos"), allow(dead_code))]
-    pub fn active_or_any(cx: &App) -> Option<Host> {
-        let hosts = &cx.try_global::<Hosts>()?.0;
-        cx.active_window()
-            .and_then(|w| hosts.get(&w.window_id()))
-            .or_else(|| {
-                hosts
-                    .iter()
-                    .min_by_key(|(id, _)| id.as_u64())
-                    .map(|(_, h)| h)
-            })
-            .cloned()
-    }
-
     /// Whether one of the app's dialogs is open (or about to open) in `window`.
     pub fn is_open_in(window: &Window, cx: &App) -> bool {
         let id = window.window_handle().window_id();
