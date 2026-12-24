@@ -91,6 +91,7 @@ fn backend(sb: &TestHome, local: &FakeRex) -> (Live, Arc<RexHost>, PathBuf) {
         rules,
         tag: format!("ktest-{}-remote-surface", std::process::id()),
         earlier_tags: Vec::new(),
+        server_mark: None,
         shell: match cfg!(windows) {
             true => rules.shell(vars).unwrap(),
             false => PathBuf::from("/bin/bash"),

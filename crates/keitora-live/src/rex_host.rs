@@ -114,6 +114,10 @@ impl RexApi for RexClient {
 /// The file in a home's data folder that keeps its tag.
 const HOME_ID_FILE: &str = "home-id";
 
+/// The file in a home's data folder that names the run of the rex server the home last
+/// connected to: the `instance_id` of its `server.status`.
+pub const SERVER_MARK_FILE: &str = "rex-server";
+
 /// The tag of the home whose data folder is `data_dir`: made at random the first time and
 /// kept in the folder, so no two homes share one, whatever machines and folders they are on.
 /// A home whose folder cannot keep it falls back to the tag its folder's text gives
@@ -275,6 +279,11 @@ pub struct RexSpec {
     pub pane_vars: Vec<(String, OsString)>,
     /// The managed `keitora` CLI's folder, first on a pane's `PATH`.
     pub cli_dir: Option<CliDir>,
+    /// Where the host notes which run of the server it last connected to
+    /// ([`SERVER_MARK_FILE`] in the home's data folder), so a server that started again is
+    /// told from one that kept running. `None` notes nothing and every server found with
+    /// this home's sessions counts as the one that made them.
+    pub server_mark: Option<PathBuf>,
 }
 
 /// The waits of a host; tests shorten them.
@@ -1150,9 +1159,22 @@ impl SessionHost for RexHost {
             )),
             false => HostError::Failed(format!("connect to the rex server: {e}")),
         })?;
-        let ours = self
+        let mut ours = self
             .sessions()
             .map_err(|e| host_error("list the rex sessions", e))?;
+        if self.server_ran_anew() {
+            // A rex server that starts again restores its sessions under the ids they had,
+            // each as a new shell in the old folder with no program in it. Kept, they would
+            // pass for panes whose agents still run and nothing would resume. They are
+            // ended here, so the start reads as a new server's and every lane resumes in a
+            // pane of its own: one agent a conversation, whatever the server brought back.
+            for session in &ours {
+                self.destroy(session).map_err(|e| {
+                    host_error("end a session the restarted rex server restored", e)
+                })?;
+            }
+            ours.clear();
+        }
         {
             let mut st = lock(&self.state);
             st.attached.clear();
@@ -1539,6 +1561,7 @@ impl RexHost {
             rules: crate::sessions::rules::platform::current(),
             tag: tag.to_owned(),
             earlier_tags: Vec::new(),
+            server_mark: None,
             shell: PathBuf::new(),
             utf8: false,
             allowed: Vec::new(),
@@ -1679,6 +1702,39 @@ impl RexHost {
         let now = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH);
         let nanos = now.map_or(0, |d| d.as_nanos());
         format!("{}{}-{nanos}-{n}", self.prefix, std::process::id())
+    }
+
+    /// Whether the server is another run than the one this home last connected to, by the
+    /// note in [`RexSpec::server_mark`]; the note then names this run. A home with no note
+    /// yet, a server that names no run and a note that cannot be read or written all say no:
+    /// the sessions found are then taken as they are.
+    fn server_ran_anew(&self) -> bool {
+        let Some(file) = &self.spec.server_mark else {
+            return false;
+        };
+        let Some(now) = self
+            .api
+            .call("server.status", json!({}))
+            .ok()
+            .and_then(|status| status["instance_id"].as_str().map(str::to_owned))
+            .filter(|id| !id.is_empty())
+        else {
+            return false;
+        };
+        let before = std::fs::read_to_string(file)
+            .ok()
+            .map(|text| text.trim().to_owned())
+            .filter(|text| !text.is_empty());
+        if before.as_deref() == Some(now.as_str()) {
+            return false;
+        }
+        let tmp = file.with_extension("tmp");
+        let noted = std::fs::write(&tmp, &now).and_then(|()| std::fs::rename(&tmp, file));
+        if let Err(e) = noted {
+            eprintln!("keitora-app: could not note the rex server's run: {e}");
+            return false;
+        }
+        before.is_some()
     }
 
     fn server_pid(&self) -> Option<u32> {
@@ -1856,6 +1912,7 @@ pub(crate) fn rex_home_spec(
         rules,
         tag: home_tag(&homes.data_dir),
         earlier_tags: vec![path_tag(&homes.data_dir)],
+        server_mark: Some(homes.data_dir.join(SERVER_MARK_FILE)),
         shell,
         utf8: crate::sessions::rules::agent::says_utf8(vars),
         allowed: lanes.lanes.iter().map(|l| l.dir.clone()).collect(),

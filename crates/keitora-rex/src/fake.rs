@@ -517,6 +517,9 @@ struct State {
     keyed: HashMap<String, Value>,
     /// What `server.status` gives as `host_id`.
     host_id: String,
+    /// How many times this server has started: `server.status` names each run by its own
+    /// `instance_id`, as the real server does.
+    runs: u64,
     /// What `hosts.list` gives.
     hosts: Vec<Value>,
     /// The programs a bare word typed at the shell runs, as ones on a machine's `PATH` are:
@@ -855,6 +858,7 @@ fn answer(
     match method {
         "server.status" => {
             return Ok(json!({"pid": std::process::id(), "host_id": st.host_id,
+                "instance_id": format!("{}-run-{}", st.host_id, st.runs),
                 "session_count": st.sessions.len()}))
         }
         "hosts.list" => return Ok(json!({"hosts": st.hosts})),
@@ -1785,6 +1789,42 @@ impl FakeRex {
     /// server that went away and came back does. The sessions stay.
     pub fn hang_up(&self) {
         for (_, client) in lock(&self.state).clients.drain() {
+            if let Some(out) = client.out {
+                let _ = out.send(Out::HangUp);
+            }
+        }
+    }
+
+    /// Stops the server and starts it again on its saved sessions, as the real one does after
+    /// `rex server stop` or a kill (seen on rex 1.0.1): every session and block is back under
+    /// its id, with a new shell in the old folder, an empty screen, no program and no status
+    /// report; the clients and streams are gone, and `server.status` names another run.
+    pub fn start_again(&self) {
+        let mut st = lock(&self.state);
+        st.runs += 1;
+        st.tickets.clear();
+        st.live.clear();
+        st.parked.clear();
+        st.keyed.clear();
+        let ids: Vec<String> = st.sessions.iter().map(|s| s.id.clone()).collect();
+        for session in &mut st.sessions {
+            if let Some(t) = &mut session.terminal {
+                if let Some(program) = t.program.take() {
+                    program.kill();
+                }
+                t.streams.clear();
+                t.output.clear();
+                t.typed.clear();
+                t.status = None;
+                t.last_exit = None;
+                t.after_cr = false;
+                t.reports = Reports::default();
+            }
+        }
+        for id in ids {
+            st.prompt(&id);
+        }
+        for (_, client) in st.clients.drain() {
             if let Some(out) = client.out {
                 let _ = out.send(Out::HangUp);
             }

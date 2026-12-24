@@ -172,12 +172,18 @@ pub struct Home(pub Arc<RexHost>);
 
 impl Home {
     pub fn new(server: &Server, w: &World, name: &str) -> Home {
+        Home::noting(server, w, name, None)
+    }
+
+    /// [`Home::new`] for a home that notes the server's run in `mark`, as a real home does.
+    pub fn noting(server: &Server, w: &World, name: &str, mark: Option<PathBuf>) -> Home {
         let vars: Vec<(OsString, OsString)> = std::env::vars_os().collect();
         let rules = keitora_live::sessions::rules::platform::current();
         let spec = RexSpec {
             rules,
             tag: format!("ktest-{}-{name}", std::process::id()),
             earlier_tags: Vec::new(),
+            server_mark: mark,
             // A server in this process runs no shell: off Windows, where the panes' shell is
             // the user's own, any the rules take will do.
             shell: match (server.wiring, cfg!(windows)) {

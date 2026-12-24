@@ -5,7 +5,10 @@
 //! to, so they do nothing unless `KEITORA_TEST_REAL_AGENTS` is set: `launch` starts each
 //! agent and ends it again, `prompt` also sends it one short prompt, and `continue` starts
 //! each on the newest conversation it kept for the test's folder (so after a `prompt` run
-//! under the same `KEITORA_TEST_SCRATCH`), sending it nothing. An agent that asks
+//! under the same `KEITORA_TEST_SCRATCH`), sending it nothing. `permission` sends one prompt
+//! that makes the agent ask before it writes a file, says yes with a key and watches the lane
+//! read blocked, then at work, then done. `adopted` sends its one prompt through a second
+//! host that took the pane back, as an app that started again does. An agent that asks
 //! whether to trust the test's folder is told yes, which that agent records in its own
 //! configuration. A test whose agent is not installed passes without doing anything.
 //!
@@ -32,6 +35,9 @@ const SCRATCH: &str = "KEITORA_TEST_SCRATCH";
 /// How long an agent gets to start, and to answer.
 const PATIENCE: Duration = Duration::from_secs(60);
 const PROMPT: &str = "Reply with the single word ok.";
+/// A prompt an agent in its usual mode asks about before it acts: it writes a file.
+const ASKING_PROMPT: &str =
+    "Create a file named ktest-note.txt containing the word ok, then reply with the single word ok.";
 /// The wait between a typed line and its Enter, as the flows that type into a lane use.
 const SUBMIT_DELAY: Duration = Duration::from_millis(60);
 /// What both agents ask of a folder they have not seen.
@@ -44,6 +50,10 @@ enum Mode {
     Prompt,
     /// Start on the folder's newest conversation, with the words a lane's resume uses.
     Continue,
+    /// One prompt the agent must ask about before it acts on it.
+    Permission,
+    /// One prompt, sent and watched by another host that adopted the pane.
+    Adopted,
 }
 
 fn mode() -> Option<Mode> {
@@ -51,6 +61,8 @@ fn mode() -> Option<Mode> {
         "launch" => Some(Mode::Launch),
         "prompt" => Some(Mode::Prompt),
         "continue" => Some(Mode::Continue),
+        "permission" => Some(Mode::Permission),
+        "adopted" => Some(Mode::Adopted),
         _ => None,
     }
 }
@@ -153,6 +165,7 @@ impl Home {
             rules,
             tag: format!("ktest-{}-{name}", std::process::id()),
             earlier_tags: Vec::new(),
+            server_mark: None,
             shell: rules.shell(&vars).unwrap(),
             utf8: true,
             allowed: vec![w.lane.clone()],
@@ -312,9 +325,18 @@ fn run_agent(cli: CliKind, ready: &str, start_hook: bool, trust_keys: &'static [
     let pane = host.create(&world.lane, &[], Some(&exe)).unwrap();
     let decision = match mode {
         Mode::Continue => ResumeDecision::Continue,
-        Mode::Launch | Mode::Prompt => ResumeDecision::Fresh,
+        Mode::Launch | Mode::Prompt | Mode::Permission | Mode::Adopted => ResumeDecision::Fresh,
     };
-    let args = AgentArgs::launch(cli, &decision, false, &[]);
+    // An account set up to act without asking never shows the question this mode is for, so
+    // the line asks for the agent's own asking mode. Nothing is saved: it is this run's flag.
+    let asking: &[&str] = match (mode, cli) {
+        (Mode::Permission, CliKind::Claude) => &["--permission-mode", "default"],
+        // Codex has no flag that makes it ask before a write inside its own folder: it
+        // runs as the account has it, and says so when no question came.
+        _ => &[],
+    };
+    let extra: Vec<String> = asking.iter().map(|w| (*w).to_owned()).collect();
+    let args = AgentArgs::launch(cli, &decision, false, &extra);
     eprintln!("the line's words: {:?}", args.words());
     host.run_agent(&pane, &exe, args).unwrap();
     let mut run = Run {
@@ -371,9 +393,94 @@ fn run_agent(cli: CliKind, ready: &str, start_hook: bool, trust_keys: &'static [
         run.note(&format!("rex's resume records: {}", resume_records(&pane)));
     }
 
+    if mode == Mode::Permission {
+        run.seen.clear();
+        host.send_text(&pane, ASKING_PROMPT).unwrap();
+        std::thread::sleep(SUBMIT_DELAY);
+        host.send_keys(&pane, PaneKey::Enter).unwrap();
+        // An agent set up to write without asking goes straight to done: that is said, not
+        // failed, since the setting is the user's own.
+        let first = run.until("the agent blocked on its question, or done", |info, _| {
+            info.agent_status == "blocked"
+                || (matches!(info.agent_status.as_str(), "idle" | "done")
+                    && info.completion_seq.is_some())
+        });
+        if first.agent_status == "blocked" {
+            run.note(&format!(
+                "blocked; the screen's last lines:\n{}",
+                tail(&run.screen(), 12)
+            ));
+            assert_eq!(first.completion_seq, None, "a question is not a turn's end");
+            // The question takes keys a moment after it is drawn; its first choice is yes.
+            std::thread::sleep(Duration::from_millis(1500));
+            host.send_keys(&pane, PaneKey::Enter).unwrap();
+            run.until("the agent at work again after the answer", |info, _| {
+                info.agent_status != "blocked"
+            });
+            let done = run.until("the agent done", |info, _| {
+                matches!(info.agent_status.as_str(), "idle" | "done")
+                    && info.completion_seq.is_some()
+            });
+            assert_eq!(done.agent.as_deref(), Some(name));
+        } else {
+            run.note("the agent did not ask: it is set up to write without a question");
+        }
+        run.note(&format!("statuses after the prompt: {:?}", run.seen));
+    }
+
+    if mode == Mode::Adopted {
+        // Another run of the app on the same home: it finds the session, takes the pane
+        // back and has heard none of what the first host heard.
+        let again = Home::new(&world, name);
+        let second = &again.0;
+        second.start().unwrap();
+        assert_eq!(
+            second.adopt(std::slice::from_ref(&pane)).unwrap(),
+            std::slice::from_ref(&pane)
+        );
+        let mut later = Run {
+            host: second,
+            world: &world,
+            pane: pane.clone(),
+            start: Instant::now(),
+            last: None,
+            seen: Vec::new(),
+            trust_keys,
+        };
+        let taken = later.until("the adopted pane's agent at rest", |info, _| {
+            info.agent.as_deref() == Some(name) && info.agent_status == "idle"
+        });
+        assert_eq!(
+            taken.completion_seq, None,
+            "an adopted pane's rest is not a turn's end"
+        );
+        later.seen.clear();
+        second.send_text(&pane, PROMPT).unwrap();
+        std::thread::sleep(SUBMIT_DELAY);
+        second.send_keys(&pane, PaneKey::Enter).unwrap();
+        later.until("the adopted agent at work", |info, _| {
+            info.agent_status == "working"
+        });
+        later.until("the adopted agent done", |info, _| {
+            matches!(info.agent_status.as_str(), "idle" | "done") && info.completion_seq.is_some()
+        });
+        later.note(&format!("statuses on the adopted pane: {:?}", later.seen));
+        second.close(&pane).unwrap();
+        // The second home's end must not stop what the first still lists.
+        std::mem::forget(again);
+        assert_eq!(host.list().unwrap(), []);
+        return;
+    }
+
     host.close(&pane).unwrap();
     assert_eq!(host.list().unwrap(), []);
     run.note("closed");
+}
+
+/// The last `n` lines of `screen` that hold anything.
+fn tail(screen: &str, n: usize) -> String {
+    let lines: Vec<&str> = screen.lines().filter(|l| !l.trim().is_empty()).collect();
+    lines[lines.len().saturating_sub(n)..].join("\n")
 }
 
 #[test]

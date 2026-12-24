@@ -50,6 +50,8 @@ struct FakeState {
     keyed: HashMap<String, Value>,
     /// How long a write takes to be answered.
     write_wait: Duration,
+    /// What `server.status` names as this run of the server, when it names one.
+    instance: Option<String>,
 }
 
 /// A rex server in memory: sessions with one terminal each, and a connection that must attach
@@ -169,7 +171,12 @@ impl RexApi for Fake {
         }
         st.calls.push(method.to_owned());
         match method {
-            "server.status" => return Ok(json!({"pid": 4242})),
+            "server.status" => {
+                return Ok(match &st.instance {
+                    Some(id) => json!({"pid": 4242, "instance_id": id}),
+                    None => json!({"pid": 4242}),
+                })
+            }
             "session.list" => {
                 let all: Vec<Value> = st
                     .sessions
@@ -344,6 +351,7 @@ fn spec(w: &World, tag: &str) -> RexSpec {
         rules: crate::sessions::rules::platform::current(),
         tag: tag.to_owned(),
         earlier_tags: Vec::new(),
+        server_mark: None,
         shell: PathBuf::from(if cfg!(windows) {
             r"C:\Windows\System32\cmd.exe"
         } else {
@@ -1335,6 +1343,10 @@ fn a_test_homes_spec_carries_its_own_tag_lanes_and_environment() {
     let homes = settings.homes.clone().unwrap();
     assert_eq!(spec.tag, home_tag(&homes.data_dir));
     assert_eq!(spec.earlier_tags, [path_tag(&homes.data_dir)]);
+    assert_eq!(
+        spec.server_mark,
+        Some(homes.data_dir.join(SERVER_MARK_FILE))
+    );
     assert!(!spec.allowed.is_empty());
     assert_eq!(spec.allowed.len(), lanes.lanes.len());
     assert_eq!(spec.pane_vars.len(), lanes.pane_vars.len());
@@ -1571,4 +1583,90 @@ fn a_pane_made_since_the_last_look_is_read_without_an_event() {
     assert_eq!(status_of(&host, &new), "working");
     let calls = fake.take_calls();
     assert_eq!(calls[calls.len() - 2..], READ_BOTH, "{calls:?}");
+}
+
+/// The fake's server is the run named `id`.
+fn runs_as(fake: &Fake, id: &str) {
+    lock(&fake.st).instance = Some(id.to_owned());
+}
+
+// A rex server that starts again brings its sessions back under their ids, each a new shell
+// with nothing running in it. A home that connected to the earlier run ends them and reads the
+// server as newly started, so its lanes resume and none passes for a pane with an agent.
+#[test]
+fn sessions_a_restarted_server_restored_are_ended_and_the_start_reads_as_new() {
+    let dir = tempfile::tempdir().unwrap();
+    let mark = dir.path().join(SERVER_MARK_FILE);
+    let (fake, w) = (Arc::new(Fake::default()), world());
+    runs_as(&fake, "run-1");
+    let ours = fake.add("keitora/t1/alpha");
+    fake.add("keitora/other/alpha");
+    fake.add("work");
+    let spec = || {
+        let mut spec = spec(&w, "t1");
+        spec.server_mark = Some(mark.clone());
+        spec
+    };
+
+    // The first connect notes the run and takes the sessions as they are.
+    let host = host_of(&fake, spec());
+    assert_eq!(host.start().unwrap().how, HostStart::Adopted);
+    assert_eq!(std::fs::read_to_string(&mark).unwrap(), "run-1");
+    // The same run again, in this process or a later one: still the panes it made.
+    assert_eq!(host.start().unwrap().how, HostStart::Adopted);
+    let again = host_of(&fake, spec());
+    assert_eq!(again.start().unwrap().how, HostStart::Adopted);
+    assert_eq!(
+        again.adopt(std::slice::from_ref(&ours)).unwrap(),
+        std::slice::from_ref(&ours)
+    );
+
+    // Another run with the same sessions: ours are ended, the others left.
+    runs_as(&fake, "run-2");
+    let later = host_of(&fake, spec());
+    assert_eq!(later.start().unwrap().how, HostStart::Started);
+    assert_eq!(fake.labels(), ["keitora/other/alpha", "work"]);
+    assert_eq!(later.adopt(std::slice::from_ref(&ours)).unwrap(), []);
+    assert_eq!(std::fs::read_to_string(&mark).unwrap(), "run-2");
+    // What the home makes on this run is adopted on the next start.
+    fake.add("keitora/t1/alpha");
+    assert_eq!(later.start().unwrap().how, HostStart::Adopted);
+}
+
+// With nowhere to note the run, or a server that names none, the sessions found are kept.
+#[test]
+fn a_host_that_cannot_tell_the_servers_run_keeps_the_sessions_it_finds() {
+    let dir = tempfile::tempdir().unwrap();
+    let mark = dir.path().join(SERVER_MARK_FILE);
+    let (fake, w) = (Arc::new(Fake::default()), world());
+    fake.add("keitora/t1/alpha");
+
+    // A server that names no run: nothing is noted.
+    let marked = || {
+        let mut spec = spec(&w, "t1");
+        spec.server_mark = Some(mark.clone());
+        spec
+    };
+    assert_eq!(
+        host_of(&fake, marked()).start().unwrap().how,
+        HostStart::Adopted
+    );
+    assert!(!mark.exists());
+
+    // No note kept: a changed run is not seen.
+    runs_as(&fake, "run-1");
+    let plain = host_of(&fake, spec(&w, "t1"));
+    assert_eq!(plain.start().unwrap().how, HostStart::Adopted);
+    runs_as(&fake, "run-2");
+    assert_eq!(plain.start().unwrap().how, HostStart::Adopted);
+    assert!(!mark.exists());
+
+    // An empty note counts as none.
+    std::fs::write(&mark, "  \n").unwrap();
+    assert_eq!(
+        host_of(&fake, marked()).start().unwrap().how,
+        HostStart::Adopted
+    );
+    assert_eq!(std::fs::read_to_string(&mark).unwrap(), "run-2");
+    assert_eq!(fake.labels(), ["keitora/t1/alpha"]);
 }

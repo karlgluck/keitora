@@ -258,3 +258,43 @@ fn no_server_at_the_endpoint_is_down_at_once() {
     );
     assert!(matches!(host.list(), Err(HostError::Down(_))));
 }
+
+// What rex 1.0.1 does when its server stops and starts again, and what the host makes of it:
+// the session is back under its id as an empty shell, and the home ends it and reads the
+// server as new, so the lane's agent is started once more in a pane of its own.
+#[test]
+fn a_server_that_started_again_has_no_agent_and_its_restored_session_is_ended() {
+    if rex_flow::in_a_pane() {
+        return;
+    }
+    let fake = FakeRex::start();
+    let server = on(&fake);
+    let w = rex_flow::world();
+    let mark = w.lane.parent().unwrap().join("rex-server");
+    let pane = {
+        let first = rex_flow::Home::noting(&server, &w, "again", Some(mark.clone()));
+        assert_eq!(first.start().unwrap().how, HostStart::Started);
+        let pane = first.create(&w.lane, &rex_flow::pane_vars(), None).unwrap();
+        first.send_text(&pane, "echo before").unwrap();
+        first.send_keys(&pane, PaneKey::Enter).unwrap();
+        rex_flow::screen_with(&first, &pane, "before");
+        // The app goes without ending its sessions, as a quit that keeps them does.
+        std::mem::forget(first);
+        pane
+    };
+    assert_eq!(fake.labels().len(), 1);
+
+    fake.start_again();
+    // The server has the session back, with nothing of the old screen.
+    assert_eq!(fake.labels().len(), 1);
+
+    let second = rex_flow::Home::noting(&server, &w, "again", Some(mark));
+    assert_eq!(second.start().unwrap().how, HostStart::Started);
+    assert_eq!(fake.labels(), Vec::<String>::new());
+    assert_eq!(second.adopt(std::slice::from_ref(&pane)).unwrap(), []);
+    let fresh = second
+        .create(&w.lane, &rex_flow::pane_vars(), None)
+        .unwrap();
+    assert_ne!(fresh, pane);
+    assert_eq!(fake.labels().len(), 1);
+}
