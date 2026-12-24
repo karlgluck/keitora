@@ -218,8 +218,17 @@ execution through rex. That is stage 7 and wants its own proposal.
   requests for rex's authors.
 - **Trust model.** rex trusts a caller by how it connects; fuller authentication is planned by its
   authors. Never use an anonymous listener.
-- **Two resumers.** If rex's own resume is not switched off for Keitora's sessions, a conversation
-  would be started twice.
+- **Two resumers.** rex has no per-terminal switch for its own resume. In a live check with the
+  real Claude Code and Codex, `program_resume_records` stayed empty for both, at their start-up
+  dialogs, at the prompt and after a finished turn, so rex recorded nothing to resume. What rex
+  does after its server restarts is still untested.
+- **Two reporters.** Claude Code and Codex report their own status to rex (both showed `blocked`
+  at their folder-trust dialogs before any Keitora hook had run), under the same app names
+  Keitora's hooks use. The two agree so far; a disagreement would show as a flickering lane
+  state.
+- **Typing speed.** Codex takes an Enter that follows typed text too closely as part of a paste.
+  The host holds an Enter until 300 ms after the last typed text; a large or multi-line prompt
+  may need more and is untested.
 
 ## Decisions and open questions
 
