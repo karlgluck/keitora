@@ -180,8 +180,8 @@ decide which (`keitora_core::run`). There are no sign-offs and no switches in Se
   keep running across a restart, and the next start adopts it only once it passes every
   ownership check. `keitora-app --stop-managed-server` stops it; the installer runs that only when the bundled build changed.
 - **What the app does on a home.** Everything the app offers works the same on any home: agents
-  launch on lanes, projects, worktrees and settings can be edited, tasks change, and dispatch and
-  drive requests are served. Requests are served only while no other Keitora app holds the home's
+  launch on lanes, projects, worktrees and settings can be edited, tasks change, and dispatch
+  requests are served. Requests are served only while no other Keitora app holds the home's
   `status.db`; while one does, they stay pending for it.
 - **If it can't start** (a data folder that overlaps a project, no worktree on disk), the app opens
   on the demo data instead, so Settings stays reachable. A terminal server that can't start shows
