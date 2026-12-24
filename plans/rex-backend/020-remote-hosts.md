@@ -561,14 +561,20 @@ second test server on the same machine over loopback TLS.
   remove, accept a changed identity, new lane) and refuses everything that needs the host's
   disk with one line saying why.
 
+Since then: a harness run (`remote-lane-smoke`) drives the app window against the two test
+servers through add host, create lane, typing, the refusals, restart and adoption, unreachable
+and a changed identity. A remote lane no longer draws the folder, shell and diff buttons; an
+unreachable host's lane is greyed; a lane in a folder the host does not have is refused, by
+asking the host's terminal (`list_dir`).
+
 Known gaps:
 
-- Nothing has run against a second machine, a real Tailscale certificate or a Windows host's
+- Nothing has run against a second machine, a real Tailscale certificate or another machine's
   shell. The host list's item fields come from the API schema; this machine's list is empty.
-- No test drives the app window against the two test servers; the wrapped Surfaces, the feed,
-  the pane source and the router are tested beneath it.
-- Folder, shell and diff buttons are still drawn on a remote lane and refuse on click. A lane on
-  an unreachable host is not visibly greyed, and that host's subtitle is cut at its start.
-- The drawer's project settings still show the last local project while a host group is active.
-- The agent is started by its bare command name, with no arguments.
-
+- The window run never sees a "working" status, and does not check what a lane reads as after a
+  new identity is accepted.
+- An unreachable host took about 66 s to show as unreachable in the window run.
+- The drawer's "Active project" select lists a host group as if it were a project.
+- Sessions under a lost random home tag belong to no home; nothing ends them.
+- The agent is started by its bare command name, with no arguments, so it must be on the
+  host's `PATH`.
