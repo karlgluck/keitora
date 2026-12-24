@@ -1,4 +1,5 @@
-//! The file work of the move, behind a trait so a test can make any of it fail.
+//! Private, whole-file writes.
+#![allow(dead_code)]
 
 use std::io::{self, Write as _};
 use std::path::{Path, PathBuf};

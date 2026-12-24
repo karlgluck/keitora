@@ -51,8 +51,9 @@ pub struct SavedPane {
     pub via_shim: bool,
 }
 
-/// How a session brought over from the old app comes back. One without a saved launch comes
-/// back as any other session does.
+/// How an earlier version said a session brought over from the old desktop app comes back.
+/// It is kept so a flags file that holds one still loads; nothing acts on it, and a
+/// session's next launch clears it.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum SavedLaunch {
@@ -73,7 +74,7 @@ pub struct FlagEntry {
     /// The pane it runs in while live; `None` in a first-format file, and once it isn't.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub pane: Option<SavedPane>,
-    /// How it comes back, until it once has.
+    /// A launch an earlier version saved for it ([`SavedLaunch`]), until it next launches.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub launch: Option<SavedLaunch>,
 }
@@ -277,11 +278,10 @@ impl Epoch {
     }
 }
 
-/// One lane's flag, saved launch and intent epoch, read in one hold of the flag lock.
+/// One lane's flag and intent epoch, read in one hold of the flag lock.
 #[derive(Clone, Debug)]
 pub(crate) struct LaneRead {
     pub flag: Flag,
-    pub launch: Option<SavedLaunch>,
     pub epoch: Epoch,
 }
 
@@ -384,12 +384,11 @@ impl FlagStore {
         lock(&self.inner).flags.get(key, wt)
     }
 
-    /// Under the flag lock: the lane's flag, saved launch and intent epoch (creating the
+    /// Under the flag lock: the lane's flag and intent epoch (creating the
     /// lane's intent entry at 0 if it has none).
     pub(crate) fn read_lane(&self, key: &str, wt: &str) -> LaneRead {
         let mut inner = lock(&self.inner);
         let flag = inner.flags.get(key, wt);
-        let launch = inner.flags.launch(key, wt).cloned();
         let cell = inner
             .lanes
             .entry((key.to_string(), wt.to_string()))
@@ -398,7 +397,6 @@ impl FlagStore {
         let seen = cell.epoch.load(Ordering::SeqCst);
         LaneRead {
             flag,
-            launch,
             epoch: Epoch { cell, seen },
         }
     }
@@ -799,19 +797,13 @@ mod tests {
     }
 
     #[test]
-    fn read_lane_returns_the_flag_and_launch_and_a_fresh_epoch() {
+    fn read_lane_returns_the_flag_and_a_fresh_epoch() {
         let dir = tempfile::tempdir().unwrap();
         let (store, _) = FlagStore::open(dir.path());
-        store
-            .update(|f| {
-                f.set("proj", "alpha", live());
-                f.set_launch("proj", "alpha", Some(SavedLaunch::Shell));
-            })
-            .unwrap();
+        store.update(|f| f.set("proj", "alpha", live())).unwrap();
         assert!(!has_lane(&store, "proj", "alpha"), "no entry until read");
         let first = store.read_lane("proj", "alpha");
         assert_eq!(first.flag, live());
-        assert_eq!(first.launch, Some(SavedLaunch::Shell));
         assert_eq!(first.epoch.seen, 0);
         assert_eq!(first.epoch.stale(), None);
         let again = store.read_lane("proj", "alpha");
@@ -823,7 +815,6 @@ mod tests {
         // A lane with no flags reads as none set, and still gets an epoch.
         let unknown = store.read_lane("proj", "bravo");
         assert_eq!(unknown.flag, Flag::default());
-        assert_eq!(unknown.launch, None);
         assert_eq!(unknown.epoch.stale(), None);
     }
 
@@ -1258,7 +1249,6 @@ mod tests {
                                     terminated: false,
                                 },
                             );
-                            f.set_launch("proj", "alpha", odd.then_some(SavedLaunch::Shell));
                         })
                         .unwrap();
                 }
@@ -1269,11 +1259,6 @@ mod tests {
             let read = store.read_lane("proj", "alpha");
             let odd = read.epoch.seen % 2 == 1;
             assert_eq!(read.flag.live, odd, "flag and epoch from one write");
-            assert_eq!(
-                read.launch.is_some(),
-                odd,
-                "launch and epoch from one write"
-            );
             if done {
                 break;
             }

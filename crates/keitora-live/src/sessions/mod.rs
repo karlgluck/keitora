@@ -103,12 +103,10 @@ use crate::registry_view::RegistryView;
 
 pub(crate) mod dock;
 pub mod flags;
-pub mod hold;
 pub mod host;
 mod launch_error;
 pub mod launcher;
 pub mod map;
-pub mod moved;
 pub(crate) mod overlay;
 pub mod pane_io;
 pub(crate) mod park;
@@ -138,7 +136,6 @@ pub use host::{AgentArgs, HostError, HostPane, HostStart, HostStatus, SessionHos
 use launcher::{LiveAgentLauncher, Unlaunchable};
 pub use map::{Binding, SessionMap};
 use map::{Claim, Holder, Lost};
-use moved::{LaunchHow, MovedResult};
 use overlay::SessionOverlay;
 use pane_io::{unlisted, Seen, Watch, EARLY_EXIT_WINDOW, LOST_CLAIM_WAIT, SEEN_CAP, SEEN_POLL};
 pub use pane_io::{HostParts, PaneIo, PaneKey, PaneProcesses, ProcessImage};
@@ -180,9 +177,6 @@ pub struct SessionPaths {
     /// Antigravity's per-conversation `brain` folder, whose `<id>` folders tell a resumable
     /// conversation; `None`: an Antigravity agent always starts fresh.
     pub agy_brain: Option<PathBuf>,
-    /// The registry's pinned herdr (`[pty].herdr_bin`), which the live gate's read-only
-    /// client runs as; `None`: not pinned, discovered.
-    pub herdr_pin: Option<PathBuf>,
 }
 
 /// One of the home's shell lanes: its registry key, worktree and folder.
@@ -300,7 +294,7 @@ impl LaneHold {
         }
     }
 
-    /// Whether a resume holds the lane (not a user or brought-over launch).
+    /// Whether a resume holds the lane (not a user launch).
     fn resume(&self) -> bool {
         matches!(self.claim.holder(), Holder::Resume { .. })
     }
@@ -420,11 +414,6 @@ pub(crate) struct Sessions {
     /// Each live lane's last agent launch, for the health checks (in memory: a restart
     /// forgets them).
     launches: Mutex<HashMap<SessionKey, LaunchRecord>>,
-    /// What became of the sessions brought over from the old app, by registry key and
-    /// worktree (in memory: a restart tries the rest again).
-    moved: Mutex<HashMap<(String, String), MovedResult>>,
-    /// Whether everything waits for the old app's sessions to be moved.
-    hold: Mutex<hold::Hold>,
     /// How long a resume that lost its lane's claim waits for it to settle
     /// ([`SessionTuning::lost_claim_wait`]).
     lost_claim_wait: std::time::Duration,
@@ -518,8 +507,6 @@ impl Sessions {
                 live: Arc::new(LivePaths::default),
             },
             launches: Mutex::default(),
-            moved: Mutex::default(),
-            hold: Mutex::default(),
             lost_claim_wait: LOST_CLAIM_WAIT,
             dock: Mutex::default(),
             gauge: Mutex::default(),
@@ -606,23 +593,14 @@ impl Sessions {
         self.recovery.get()
     }
 
-    /// The gate view recovery last published (healthy without recovery; paused while held).
+    /// The gate view recovery last published (healthy without recovery).
     pub(crate) fn gate_view(&self) -> GateView {
-        if self.held() {
-            return GateView {
-                phase: Phase::Paused,
-                ..GateView::default()
-            };
-        }
         self.recovery()
             .map_or_else(GateView::default, Recovery::view)
     }
 
     /// The phase of [`Sessions::gate_view`], without copying the view.
     pub(crate) fn gate_phase(&self) -> Phase {
-        if self.held() {
-            return Phase::Paused;
-        }
         self.recovery().map_or(Phase::Healthy, Recovery::phase)
     }
 
@@ -722,9 +700,6 @@ impl Sessions {
         self.map.clear();
         let generation = self.bump_generation();
         let live = started.as_ref().ok().copied();
-        if self.hold_boot(live) {
-            return started.map(drop);
-        }
         if let Some(r) = self.recovery() {
             keitora_probe_counters::stamps::stamp("recovery_boot");
             r.handle.boot_recovery(generation, live, true, 0);
@@ -944,7 +919,7 @@ impl Sessions {
         generation: Generation,
         mode: ResumeMode,
     ) -> Option<ResumeReport> {
-        if self.held() || generation != self.generation() {
+        if generation != self.generation() {
             return None;
         }
         self.resume_current(s, key, generation, mode)
@@ -991,7 +966,7 @@ impl Sessions {
         };
         let lane = key.to_string();
         keitora_probe_counters::stamps::stamp_keyed("resume_one_start", &lane);
-        let launched = self.resume_launch(s, &t, wt, mode, read.launch, hold);
+        let launched = self.resume_launch(s, &t, wt, mode, hold);
         keitora_probe_counters::stamps::stamp_keyed("resume_one_done", &lane);
         launched
     }
@@ -1008,23 +983,17 @@ impl Sessions {
         }
     }
 
-    /// A resume's launch of `key` once it holds the lane: its brought-over launch when the
-    /// lane keeps one (and the resume isn't fresh), else the ordinary launch path.
+    /// A resume's launch of `key` once it holds the lane, through the ordinary launch path.
     fn resume_launch(
         &self,
         s: &State,
         t: &Target,
         wt: &str,
         mode: ResumeMode,
-        saved: Option<SavedLaunch>,
         hold: LaneHold,
     ) -> Option<ResumeReport> {
         let fresh = mode == ResumeMode::Fresh;
-        if let (false, Some(saved)) = (fresh, saved) {
-            return report(self.resume_moved(s, t, wt, saved, hold), false);
-        }
-        let how = LaunchHow::Usual;
-        match self.launch_target(s, t, wt, false, fresh, how, Some(hold)) {
+        match self.launch_target(s, t, wt, false, fresh, Some(hold)) {
             // A launch that fell back to a weaker decision came up: a missing
             // transcript is not evidence of load, so the cap stays.
             Ok(l) => report(l.outcome.into(), false),
@@ -1120,9 +1089,6 @@ impl Sessions {
         self.run_hook(|h| &h.gone_cleared);
         s.send(Event::DaemonStatus(self.daemon_info()));
         s.send(Event::SessionsChanged);
-        if self.hold_gone() {
-            return;
-        }
         if let Some(r) = self.recovery() {
             let uptime = started_at.map_or(0, |t| now_secs().saturating_sub(t));
             r.handle.death(
@@ -1368,14 +1334,12 @@ impl Sessions {
         restart: bool,
         fresh: bool,
     ) -> Result<u64, BackendError> {
-        self.refuse_held()?;
         let t = self.target(s, resolved, wt)?;
         if !restart && s.holds.held(&session_key(&t, wt)) {
             self.map.settled(&t.key, wt);
             return Err(BackendError::Unavailable(held_text(wt)));
         }
-        let how = LaunchHow::Usual;
-        let launched = self.launch_target(s, &t, wt, restart, fresh, how, None);
+        let launched = self.launch_target(s, &t, wt, restart, fresh, None);
         if launched.is_err() {
             self.map.settled(&t.key, wt);
         }
@@ -1383,16 +1347,14 @@ impl Sessions {
     }
 
     /// [`Sessions::launch`] on a resolved target (the only place that checks the server
-    /// is up, once per launch). `how` is [`LaunchHow::Usual`] for every launch but a
-    /// brought-over session's. `hold` is the caller's hold on the lane (a resume's, a
-    /// brought-over session's choice); `None` claims the lane here, right after the server
+    /// is up, once per launch). `hold` is the caller's hold on the lane (a resume's);
+    /// `None` claims the lane here, right after the server
     /// check, and a claim lost to another launch is refused having changed nothing. All
     /// the launch reads (its flag, its conversation, its hooks) come after the claim. A
     /// committed launch that isn't a resume tells recovery it took the lane
     /// ([`Sessions::tell_took`]). An error while the hold is stale (a step that failed
     /// because an action stopped the lane, or a resume's run went under it, such as a
     /// shutdown's server gone mid-create) is that stop, not a failure.
-    #[allow(clippy::too_many_arguments)]
     fn launch_target(
         &self,
         s: &State,
@@ -1400,7 +1362,6 @@ impl Sessions {
         wt: &str,
         restart: bool,
         fresh: bool,
-        how: LaunchHow,
         hold: Option<LaneHold>,
     ) -> Result<LaunchResult, LaunchFail> {
         if let Err(e) = self.require_up() {
@@ -1422,7 +1383,7 @@ impl Sessions {
                 (hold, read.flag)
             }
         };
-        let plan = (restart, fresh, how);
+        let plan = (restart, fresh);
         let launched = self
             .launch_held(s, t, wt, plan, flag, &mut hold)
             .map_err(|f| self.stop_or(Some(&hold), f));
@@ -1458,14 +1419,14 @@ impl Sessions {
     }
 
     /// The body of [`Sessions::launch_target`] once it holds the lane and read its `flag`:
-    /// the agent chosen as `(restart, fresh, how)` say, then the launch's
+    /// the agent chosen as `(restart, fresh)` say, then the launch's
     /// steps. Gives the launch and, for a plain shell no agent starts in, why.
     fn launch_held(
         &self,
         s: &State,
         t: &Target,
         wt: &str,
-        (restart, fresh, how): (bool, bool, LaunchHow),
+        (restart, fresh): (bool, bool),
         flag: Flag,
         hold: &mut LaneHold,
     ) -> Result<(LaunchResult, Option<String>), LaunchFail> {
@@ -1476,25 +1437,14 @@ impl Sessions {
             )
             .into());
         }
-        let exact = matches!(how, LaunchHow::Exact { .. });
-        let wants_agent = match how {
-            LaunchHow::Shell => false,
-            LaunchHow::Exact { .. } => true,
-            LaunchHow::Usual => self.live_agent_launch(restart),
-        };
+        let wants_agent = self.live_agent_launch(restart);
         // A shell no agent starts in: the worktree opens plain, its conversation untouched.
         let plain = wants_agent.then(|| self.host.no_agent_shell()).flatten();
         let agent = match &plain {
-            Some(why) if exact => {
-                return Err(BackendError::Unavailable(why.clone()).into());
-            }
-            None if wants_agent => Some(match how {
-                LaunchHow::Exact { cli, id } => self.exact_agent(s, t, cli, id, wt)?,
-                _ => self.agent_for(s, t, wt, fresh)?,
-            }),
+            None if wants_agent => Some(self.agent_for(s, t, wt, fresh)?),
             _ => None,
         };
-        let launched = self.launch_steps(s, t, wt, flag, agent, exact, hold)?;
+        let launched = self.launch_steps(s, t, wt, flag, agent, hold)?;
         Ok((launched, plain))
     }
 
@@ -1804,13 +1754,12 @@ impl Sessions {
     }
 
     /// The launch's steps once it holds the lane (`hold`): its first flag write (a user
-    /// or brought-over launch's, checked against the lane's intent epoch; a resume
+    /// launch's, checked against the lane's intent epoch; a resume
     /// has none to make), each pane, its agent, the bind and the watch, then the commit
     /// through the checked write, which also settles the claim. Between steps the hold is
     /// checked ([`LaneHold::stale`]): before each create, before the old pane is closed, on
     /// every seen and watch tick, right after the bind, and at the commit; a stop takes
     /// [`Sessions::abort`] at once.
-    #[allow(clippy::too_many_arguments)]
     fn launch_steps(
         &self,
         s: &State,
@@ -1818,7 +1767,6 @@ impl Sessions {
         wt: &str,
         flag: Flag,
         agent: Option<Agent>,
-        exact: bool,
         hold: &mut LaneHold,
     ) -> Result<LaunchResult, LaunchFail> {
         #[cfg(test)]
@@ -1942,12 +1890,8 @@ impl Sessions {
                     return Err(e.into());
                 }
             }
-            // The agent exited at once. An exact launch never becomes another conversation.
-            let next = match exact {
-                true => None,
-                false => keitora_core::resume::next_fallback(&decision),
-            };
-            let Some(next) = next else {
+            // The agent exited at once.
+            let Some(next) = keitora_core::resume::next_fallback(&decision) else {
                 let reason = format!("{} exited at once", exe.display());
                 let why = (reason.as_str(), launch_error::START_EXITED_AT_ONCE);
                 return Err(self.gave_up(&pane, &key, cli, why, &tried).into());
@@ -1997,7 +1941,7 @@ impl Sessions {
                         },
                     );
                     f.set_pane(&t.key, wt, saved);
-                    // It runs: what it was brought over with is done.
+                    // It runs: a launch saved for it by an earlier version is done.
                     f.set_launch(&t.key, wt, None);
                 },
                 || claim.settle(),
@@ -2107,7 +2051,7 @@ impl Sessions {
     /// pending, and its flag write bumps the lane's intent epoch, so a resume that claims
     /// the lane once it is unbound goes stale or reads it not live.
     pub(crate) fn check_quit(self: &Arc<Self>, s: &Arc<State>) {
-        if !self.connected() || self.held() {
+        if !self.connected() {
             return;
         }
         let epoch = lock(&self.server).epoch;
@@ -2318,13 +2262,7 @@ impl Sessions {
 
     /// Close every pane this server runs for the sessions, and clear every live flag: no
     /// live lane is then left for the user to relaunch, and the banner's line goes.
-    ///
-    /// While held no pane is bound and the flags are the move's to add to: nothing changes
-    /// (and quitting isn't refused).
     pub(crate) fn stop_all(&self, s: &State) -> Result<(), BackendError> {
-        if self.held() {
-            return Ok(());
-        }
         // Written first, every lane bumped with it: a launch mid-flight goes stale and closes
         // its own pane, and one that committed before is bound when the closes look.
         let cleared = self
@@ -2358,7 +2296,6 @@ impl Sessions {
     /// flag write), so a launch mid-flight stops at its next step.
     pub(crate) fn shutdown(&self, s: &State) -> Result<(), BackendError> {
         self.require_up()?;
-        self.hold_stopped();
         self.store.bump_all(Why::Shutdown);
         self.bump_generation();
         if let Some(r) = self.recovery() {
@@ -2381,11 +2318,7 @@ impl Sessions {
     /// server, stopping every resume it had: see [`recovery::GpuiExecutor`]), and
     /// recovery drops a request that finds it already restarting or resuming, whose resumes
     /// must then still run. Called on the caller's thread, never the session worker's.
-    /// Does nothing while held.
     pub(crate) fn user_restart(&self) -> Generation {
-        if self.held() {
-            return self.generation();
-        }
         let generation = self.issue_generation();
         if let Some(r) = self.recovery() {
             r.handle.user_restart(generation);

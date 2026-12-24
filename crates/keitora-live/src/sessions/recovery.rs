@@ -64,8 +64,6 @@ pub struct SessionTuning {
     /// Where a live launch's hook fill finds the live binaries and the global Antigravity
     /// files, looked up per launch: the real ones by default (a test gives its own).
     pub(crate) hook_live: HookLive,
-    /// Whether the sessions start held ([`super::hold`]); not by default.
-    pub(crate) hold: bool,
     /// How long a resume that lost its lane's claim waits for it to settle:
     /// [`super::pane_io::LOST_CLAIM_WAIT`] by default (a test may shorten it).
     pub(crate) lost_claim_wait: std::time::Duration,
@@ -91,7 +89,6 @@ impl SessionTuning {
             headroom: Arc::new(SystemHeadroom),
             live_launcher: Arc::new(Unlaunchable),
             hook_live: crate::hooks::LivePaths::lookup(host),
-            hold: false,
             lost_claim_wait: super::pane_io::LOST_CLAIM_WAIT,
             dispatch: ResumeDispatch::Threads,
         }

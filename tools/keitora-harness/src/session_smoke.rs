@@ -1599,7 +1599,6 @@ mod tests {
             lanes: Vec::new(),
             pane_vars: Vec::new(),
             herdr_home: th.herdr_home(),
-            herdr_pin: None,
             login_tools: None,
         };
         let place = SmokePlace::on(th.root(), &lanes).unwrap();

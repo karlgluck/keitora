@@ -1,7 +1,7 @@
 //! Typing into, reading and inspecting the home's session panes.
 //!
-//! - [`PaneIo`] is the server's pane verbs ([`crate::LiveHost`] implements it over the server's
-//!   own ownership-checked calls; tests use the fake host).
+//! - [`PaneIo`] is the server's pane verbs ([`crate::RexHost`] implements it over the server's
+//!   calls, each checked for ownership; tests use the fake host).
 //! - [`SessionPanes`] is the worktree panes as the flows see them ([`PaneControl`]): the
 //!   only place a worktree session is typed into. A line is typed only into a live binding
 //!   (a pane this backend's own server created; the server refuses any other) whose pane

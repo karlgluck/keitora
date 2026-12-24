@@ -12,7 +12,7 @@ use std::path::Path;
 use std::time::Duration;
 
 use super::process::{c_path, my_uid};
-use crate::migrate::files::{private_dir_builder, replace_private};
+use crate::server::files::{private_dir_builder, replace_private};
 use crate::server::isolation::{EndpointProbe, Peer};
 
 /// How often a refused socket is tried.

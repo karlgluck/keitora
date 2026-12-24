@@ -124,8 +124,7 @@ pub(crate) fn mirror_for_panes(dir: &Path, bundled: &Path) -> Option<PathBuf> {
 }
 
 /// [`mirror_for_panes`] for this build: in a build that ships its CLI (see [`managed_dir`]
-/// under `base`); `None` without one, so the panes' `PATH` is unchanged. Windows only, as is
-/// the home host that calls it.
+/// under `base`); `None` without one, so the panes' `PATH` is unchanged. Windows only.
 #[cfg(windows)]
 pub fn pane_cli_dir(base: Option<PathBuf>) -> Option<PathBuf> {
     let dir = managed_dir(cfg!(windows), base)?;

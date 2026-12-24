@@ -209,17 +209,6 @@ impl HerdrEnv {
         Ok(self.build(args, None))
     }
 
-    /// The move's call to the old app's server ([`crate::migrate::client`]), the only one
-    /// that may stop it: its environment only `vars` (none of this process's own) with this
-    /// env's changes.
-    pub(crate) fn migration_command(
-        &self,
-        call: &crate::migrate::client::MigrationCall,
-        vars: &[(OsString, OsString)],
-    ) -> Command {
-        self.build(call.argv(), Some(vars))
-    }
-
     /// The one place a herdr command is built: `exe` with `args`, the inherited
     /// environment (or with `from`, only those variables) with this env's changes.
     fn build<S: AsRef<OsStr>>(&self, args: &[S], from: Option<&[(OsString, OsString)]>) -> Command {

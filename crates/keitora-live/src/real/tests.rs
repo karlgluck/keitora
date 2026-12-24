@@ -29,17 +29,10 @@ pub(crate) fn test_state(world: &World) -> (keitora_test_home::TempHome, Arc<Sta
 }
 
 /// The app builds the home's terminal server from its lanes: every registered worktree on
-/// disk, what each pane carries, the sessions' own flag folder and the registry's pinned
-/// herdr.
+/// disk, what each pane carries and the sessions' own flag folder.
 #[test]
-fn a_home_hands_the_app_its_server_lanes_and_the_registry_s_pin() {
+fn a_home_hands_the_app_its_server_lanes() {
     let th = keitora_test_home::TestHome::temp(&World::standard());
-    let pin = th
-        .root()
-        .join("pinned")
-        .join(keitora_test_home::exe_name("herdr"));
-    #[allow(clippy::disallowed_methods)] // the Test home's own registry
-    keitora_tasks::UserConfig::set_herdr_bin_at(&th.registry(), Some(pin.clone())).unwrap();
     let home = Home::new(
         &th.run_settings()
             .unwrap()
@@ -50,7 +43,6 @@ fn a_home_hands_the_app_its_server_lanes_and_the_registry_s_pin() {
     assert!(!server.lanes.is_empty());
     assert!(server.lanes.iter().all(|l| l.dir.is_dir()));
     assert_eq!(server.herdr_home, th.herdr_home());
-    assert_eq!(server.herdr_pin, Some(pin));
     let get = |k: &str| {
         server
             .pane_vars

@@ -187,8 +187,6 @@ pub struct ServerLanes {
     pub pane_vars: Vec<(&'static str, OsString)>,
     /// The sessions' flag folder (the backend's own).
     pub herdr_home: PathBuf,
-    /// The registry's pinned herdr, which the live gate's read-only client runs as.
-    pub herdr_pin: Option<PathBuf>,
     /// The home's tools when they ask the login shell ([`HostEnv::login_tools`]): a Mac
     /// server takes its `PATH` from their one answer instead of asking the shell again.
     pub login_tools: Option<keitora_core::run::ToolEnv>,
@@ -228,9 +226,6 @@ impl Home {
         let dirs = LiveDirs::from_settings(homes, &host);
         let mut home = Home::on_dirs(homes.registry(), dirs, &homes.data_dir, host)?;
         home.scan_processes = homes.scan_processes;
-        // The deps settings judge a stock herdr; the app's own build is `server_bin`.
-        home.tools.herdr_bin =
-            crate::settings::stock_herdr(homes.herdr.stock_bin.clone(), settings.spawn_env.pairs());
         home.tools.server_bin = keitora_core::herdr_bundle::bundled_or_pinned(
             homes.herdr.bin.clone(),
             std::env::current_exe().ok().as_deref(),
@@ -298,7 +293,6 @@ impl Home {
                 .filter(|l| l.dir.is_dir())
                 .collect();
         let panes = real_pane_vars(&user, &dirs, &roots);
-        let herdr_pin = user.pty.herdr_bin.clone();
         let data = DataLayout::new(data_dir);
         let claude_projects = live_claude_projects(&dirs);
         let agy_brain = live_agy_brain(&dirs);
@@ -335,19 +329,12 @@ impl Home {
                 lanes,
                 claude_projects,
                 agy_brain,
-                herdr_pin,
             }),
             live_status_db: dirs.status_db,
             status_owner: Default::default(),
             host,
             data,
         })
-    }
-
-    /// The run's data folder.
-    #[cfg(target_os = "macos")]
-    pub(crate) fn data_dir(&self) -> Option<&Path> {
-        self.data.root.parent()
     }
 
     /// Where this home's settings find the agent CLIs and the user's home.
@@ -369,7 +356,6 @@ impl Home {
             lanes: s.lanes.clone(),
             pane_vars: s.shell_env.clone(),
             herdr_home: s.herdr_home.clone(),
-            herdr_pin: s.herdr_pin.clone(),
             login_tools: self.host.login_tools().cloned(),
         })
     }
@@ -1089,11 +1075,6 @@ impl State {
         })
     }
 
-    /// Refuses while the sessions are held ([`crate::sessions::hold`]).
-    pub(crate) fn refuse_held(&self) -> Result<(), BackendError> {
-        self.sessions.as_ref().map_or(Ok(()), |se| se.refuse_held())
-    }
-
     /// The running sessions whose worktree runs `cli`, keyed by resolved name;
     /// none with no sessions.
     pub(crate) fn live_sessions(&self, cli: keitora_tasks::CliKind) -> Vec<SessionKey> {
@@ -1468,10 +1449,6 @@ pub(crate) fn recovery_settled(se: &Sessions) -> bool {
     if r.closed() {
         return idle;
     }
-    // Held sessions start nothing, nor do those whose server was stopped while held.
-    if se.hold_quiet() {
-        return true;
-    }
     r.seq() >= 1
         && matches!(
             r.phase(),
@@ -1735,16 +1712,6 @@ impl Live {
     /// session action answers `Unavailable` with no host call. The server starts as the
     /// session worker's first job.
     pub fn open(home: Home, opener: Arc<dyn Opener>, host: Option<HostParts>) -> Live {
-        Self::open_with(home, opener, host, false)
-    }
-
-    /// [`Live::open`] with the sessions held: the server starts and nothing is resumed until
-    /// [`Exec::move_hold`]'s hold is dropped, which the caller must see to.
-    pub fn open_held(home: Home, opener: Arc<dyn Opener>, host: Option<HostParts>) -> Live {
-        Self::open_with(home, opener, host, true)
-    }
-
-    fn open_with(home: Home, opener: Arc<dyn Opener>, host: Option<HostParts>, hold: bool) -> Live {
         #[cfg(unix)]
         set_spawn_path(&home.host, keitora_tasks::unix_spawn_path_slot());
         let mut parts = SettingsParts::production(&home.host);
@@ -1756,7 +1723,6 @@ impl Live {
         let flavor = host.as_ref().map(|h| h.host.rules().flavor());
         let tuning = SessionTuning {
             live_launcher: live_launcher(&home, flavor),
-            hold,
             ..SessionTuning::for_host(&home.host)
         };
         let hooks = Some(HookParts::production(&home.host));

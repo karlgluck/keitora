@@ -6,9 +6,8 @@
 //! - Probes read `PATH` and run `--version` on tools; update checks fetch the latest
 //!   release over the app's own HTTP client.
 //! - The dependency service runs on every home with a Keitora home: herdr is the registry's
-//!   pin (any path) or the Run settings' herdr, an install downloads into the Keitora home
-//!   over the app's own HTTP client ([`crate::deps_net`]), and its file reads never write
-//!   ([`ReadOnlyFs`]).
+//!   pin (any path) or the Run settings' herdr, nothing is ever installed, and its file
+//!   reads never write ([`ReadOnlyFs`]).
 //! - Settings writes (a skip, the check interval, the herdr pin) go to the home's own
 //!   registry, through the registry funnel.
 //! - An agent update runs on real projects (the user's own CLI, by an absolute vetted
@@ -402,20 +401,6 @@ fn http_fetch(url: &str) -> Option<String> {
 
 // ── Dependencies ─────────────────────────────────────────────────────────────
 
-/// The user's own stock herdr, as the deps settings show it when no herdr is pinned:
-/// `KEITORA_HERDR_BIN` as the Run settings read it (`stock_bin`), else what the live gate's
-/// discovery finds over `vars` (`KEITORA_HERDR_BIN`, `herdr` on `PATH`, the newest standalone
-/// release). Never the app's bundled keitora-herdr, which the stock floor would call too old.
-pub(crate) fn stock_herdr(
-    stock_bin: Option<PathBuf>,
-    vars: &[(std::ffi::OsString, std::ffi::OsString)],
-) -> Option<PathBuf> {
-    use crate::server::herdr::{discover_exe, DiscoveryInputs};
-    stock_bin
-        .filter(|p| p.is_file())
-        .or_else(|| discover_exe(&DiscoveryInputs::from_process(vars)))
-}
-
 /// The pin in the home's registry, and herdr found as the pin (any path) or as the herdr
 /// the Run settings name.
 struct HomeHerdrConfig {
@@ -622,15 +607,12 @@ pub(crate) struct SettingsParts {
 }
 
 impl SettingsParts {
-    /// The real probes, network and installer, the check schedule on.
+    /// The real probes and network, the check schedule on. Nothing is installed: Keitora
+    /// ships and downloads no terminal server.
     pub(crate) fn production(host: &crate::real::HostEnv) -> SettingsParts {
         SettingsParts {
             probe_proc: Box::new(StrippedProc::over(RealProc, &host.spawn)),
-            installer: Some(Installer {
-                net: Box::new(crate::deps_net::HttpNet::new()),
-                proc_: Box::new(StrippedProc::over(RealProc, &host.spawn)),
-                fs: Box::new(RealFs),
-            }),
+            installer: None,
             fetch: Arc::new(http_fetch),
             versions: Arc::new(MachineVersions::new(host.tools.clone())),
             platform: Platform::current(),
@@ -1056,31 +1038,6 @@ mod tests {
     }
 
     use super::*;
-
-    /// With nothing named or on PATH, the newest standalone release under the profile is
-    /// found; a named stock herdr comes first.
-    #[test]
-    fn the_stock_herdr_is_found_in_the_standalone_releases() {
-        let tmp = tempfile::tempdir().unwrap();
-        let profile = tmp.path().join("u");
-        let releases = keitora_core::deps::releases::herdr_releases_dir_with_home(&profile);
-        let name = if cfg!(windows) { "herdr.exe" } else { "herdr" };
-        let release = releases.join("0.9.5-x86_64-pc-windows-msvc");
-        std::fs::create_dir_all(&release).unwrap();
-        std::fs::write(release.join(name), "").unwrap();
-        let var = if cfg!(windows) { "USERPROFILE" } else { "HOME" };
-        let vars = [
-            (var.into(), profile.clone().into_os_string()),
-            ("PATH".into(), tmp.path().join("empty").into_os_string()),
-        ];
-        assert_eq!(stock_herdr(None, &vars), Some(release.join(name)));
-        let named = tmp.path().join(name);
-        std::fs::write(&named, "").unwrap();
-        assert_eq!(stock_herdr(Some(named.clone()), &vars), Some(named));
-        let gone = tmp.path().join("gone").join(name);
-        assert_eq!(stock_herdr(Some(gone), &vars), Some(release.join(name)));
-        assert_eq!(stock_herdr(None, &[]), None);
-    }
 
     /// The app's own server build beside it is herdr enough: no "not installed" card while
     /// no stock herdr is pinned or found.

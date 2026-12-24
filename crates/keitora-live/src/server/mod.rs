@@ -20,6 +20,7 @@
 //! - [`live_shell`]: where the live shell lanes' server and panes keep their files.
 
 pub mod agent;
+pub(crate) mod files;
 pub mod gate;
 pub mod herdr;
 pub mod installed;

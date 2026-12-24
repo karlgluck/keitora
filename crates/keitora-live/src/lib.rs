@@ -10,8 +10,8 @@
 //! - [`flows`]: the flows that run agent CLIs, and the guard holding their children's
 //!   env and paths to the home.
 //! - [`opener`]: how a folder is handed to the OS (recorded in tests).
-//! - [`sessions`]: sessions on the home's herdr server, through a [`SessionHost`] (the
-//!   home's own is [`LiveHost`]); without one every session action is refused.
+//! - [`sessions`]: sessions on the home's terminal server, through a [`SessionHost`] (the
+//!   home's own is [`RexHost`]); without one every session action is refused.
 //! - `settings`: the settings drawer's dependency setup and agent update tracking, which
 //!   write the home's registry.
 //!
@@ -21,20 +21,14 @@
 //! No GPUI dependency.
 
 pub mod cli_notice;
-mod deps_net;
 pub mod diff;
 mod drawer;
 pub mod first_run;
 pub mod flows;
 mod health;
-// It launches agents, which start on Windows only for now.
-#[cfg(all(test, any(windows, target_os = "macos")))]
-mod home_dispatch_gated;
 pub mod hooks;
-pub mod host;
 pub use keitora_core::run::login_env;
 mod managed_cli;
-pub mod migrate;
 pub mod opener;
 mod poll;
 pub mod real;
@@ -52,7 +46,6 @@ mod test_util;
 
 pub use keitora_tasks::allow_live_paths;
 
-pub use host::LiveHost;
 pub use opener::{Opener, OsOpener, RecordingOpener};
 pub use real::{Home, HostEnv, Live, ServerLanes};
 pub use rex_host::RexHost;

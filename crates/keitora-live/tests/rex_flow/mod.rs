@@ -24,6 +24,11 @@ pub const PATIENCE: Duration = Duration::from_secs(60);
 /// plays the agent.
 const STAND_IN: &str = "KEITORA_TEST_STAND_IN_AGENT";
 
+/// The variable (and its value) that makes this binary, started in a pane, the stand-in agent.
+pub fn stand_in_var(wiring: Wiring) -> (String, String) {
+    (STAND_IN.to_owned(), wiring.word().to_owned())
+}
+
 pub fn wait_for<T>(what: &str, mut ready: impl FnMut() -> Option<T>) -> T {
     let start = Instant::now();
     loop {

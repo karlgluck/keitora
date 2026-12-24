@@ -1,4 +1,4 @@
-//! A [`SessionHost`] and [`PaneIo`] for tests (one object, as [`crate::LiveHost`] is):
+//! A [`SessionHost`] and [`PaneIo`] for tests (one object, as [`crate::RexHost`] is):
 //! it records every call that reached it, and can play a server that isn't the home's
 //! (its ownership check refuses before anything runs). Each start reports a new server pid
 //! (the first [`PID`]).

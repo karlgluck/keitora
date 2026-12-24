@@ -1,8 +1,8 @@
 //! The seam between the session actions and the server they run on.
 //!
-//! The home's server implements it ([`crate::LiveHost`]); tests use the fake host. Every mutating call runs the server's own ownership check inside
-//! it, so a caller can't skip it: a server that isn't the home's answers
-//! [`HostError::Refused`] and nothing reaches herdr.
+//! The home's server implements it ([`crate::RexHost`]); tests use the fake host. Every
+//! mutating call runs the host's own ownership check inside it, so a caller can't skip it: a
+//! pane that isn't the home's answers [`HostError::Refused`] and nothing reaches the server.
 
 use std::ffi::OsString;
 use std::path::Path;

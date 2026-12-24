@@ -641,6 +641,7 @@ impl ServerHome {
 
     /// The folder an update pane opens in, and whether panes get a managed CLI folder.
     #[cfg(all(test, target_os = "macos"))]
+    #[allow(dead_code)]
     pub(crate) fn extras(&self) -> (Option<&Path>, bool) {
         (
             self.scope.agents.update_home.as_deref(),
@@ -2684,7 +2685,7 @@ pub use real::RealServerOps;
 #[cfg(windows)]
 mod real {
     use super::*;
-    use crate::migrate::files::replace_private;
+    use crate::server::files::replace_private;
     use crate::server::herdr::run_bounded;
     use crate::server::isolation::{pipe_server_pid, ExitWaiter, IsolationOs, Peer, RealOs};
 
@@ -2804,9 +2805,11 @@ mod real {
 // Windows only. `mac_tests` holds the twins with a Mac's rules over POSIX fixtures and a fake
 // system: they run on every Unix, Linux included.
 #[cfg(all(test, windows))]
+#[allow(dead_code)] // helpers the removed host's tests used
 pub(crate) mod tests;
 
 #[cfg(all(test, unix))]
+#[allow(dead_code)] // helpers the removed host's tests used
 pub(crate) mod mac_tests;
 
 #[cfg(test)]

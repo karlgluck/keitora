@@ -1550,7 +1550,15 @@ pub(crate) fn rex_home_spec(
             crate::managed_cli::pane_cli_dir(base.clone())
         }))
     };
-    #[cfg(not(windows))]
+    // On a Mac the folder is the run's own, whose `keitora` links to the shipped CLI.
+    #[cfg(target_os = "macos")]
+    let cli_dir = {
+        let data_dir = homes.data_dir.clone();
+        Some(CliDir::new(move || {
+            crate::managed_cli::pane_cli_dir_for_data(&data_dir)
+        }))
+    };
+    #[cfg(not(any(windows, target_os = "macos")))]
     let cli_dir = None;
     Ok(RexSpec {
         rules,

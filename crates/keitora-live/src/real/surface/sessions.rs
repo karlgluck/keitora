@@ -132,7 +132,7 @@ impl keitora_surfaces::Sessions for Exec {
     /// Recovery skips its remaining waits and checks for this episode ("Resume now");
     /// nothing waits to resume without a server.
     fn recovery_resume_now(&self) -> BackendFuture<()> {
-        if let Some(r) = self.recovery_unheld() {
+        if let Some(r) = self.recovery() {
             r.handle.resume_now();
         }
         future::ready(Ok(())).boxed()
@@ -140,7 +140,7 @@ impl keitora_surfaces::Sessions for Exec {
 
     /// Recovery resumes this session ahead of the rest (its pane was brought into view).
     fn recovery_focus(&self, project: &str, worktree: &str) -> BackendFuture<()> {
-        if let Some(r) = self.recovery_unheld() {
+        if let Some(r) = self.recovery() {
             r.handle.focus(&SessionKey {
                 project: project.to_string(),
                 worktree: worktree.to_string(),
@@ -152,7 +152,7 @@ impl keitora_surfaces::Sessions for Exec {
     /// Recovery starts this session fresh ahead of the rest; `false` when it holds no entry
     /// for it that is not already resuming (the caller then restarts it fresh itself).
     fn recovery_start_fresh(&self, project: &str, worktree: &str) -> BackendFuture<bool> {
-        let started = self.recovery_unheld().is_some_and(|r| {
+        let started = self.recovery().is_some_and(|r| {
             r.handle.start_fresh(&SessionKey {
                 project: project.to_string(),
                 worktree: worktree.to_string(),
@@ -260,9 +260,6 @@ impl Exec {
         if self.state.home().host().terminal == keitora_core::run::TerminalBackend::Rex {
             let why = crate::rex_deps::NOT_MANAGED.to_string();
             return future::ready(Err(BackendError::Unavailable(why))).boxed();
-        }
-        if let Err(e) = se.refuse_held() {
-            return future::ready(Err(e)).boxed();
         }
         let se = Arc::clone(se);
         on_thread(move || {
