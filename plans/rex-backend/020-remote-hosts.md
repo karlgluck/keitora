@@ -571,10 +571,9 @@ Known gaps:
 
 - Nothing has run against a second machine, a real Tailscale certificate or another machine's
   shell. The host list's item fields come from the API schema; this machine's list is empty.
-- The window run never sees a "working" status, and does not check what a lane reads as after a
-  new identity is accepted.
-- An unreachable host took about 66 s to show as unreachable in the window run.
-- The drawer's "Active project" select lists a host group as if it were a project.
+- A refused connection now reads as unreachable at once (about 6 s in the window run on
+  Windows) and a silent link as reconnecting within 4 s; that 4 s wait is untested on a slow
+  real link, where it could make a host flap.
 - Sessions under a lost random home tag belong to no home; nothing ends them.
 - The agent is started by its bare command name, with no arguments, so it must be on the
   host's `PATH`.
