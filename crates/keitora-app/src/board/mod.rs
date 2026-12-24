@@ -832,7 +832,8 @@ impl BoardView {
             .upgrade()
             .map(|m| {
                 let store = m.read(cx).store();
-                let keys: Vec<String> = store.keys().map(str::to_string).collect();
+                // A host's group keeps no tasks: a task goes to a project.
+                let keys = keitora_surfaces::rules::project_keys(store.keys());
                 (keys, store.active_key())
             })
             .unwrap_or_default();

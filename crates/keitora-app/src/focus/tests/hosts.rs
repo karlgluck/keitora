@@ -342,3 +342,27 @@ fn a_folder_the_host_does_not_have_is_said_in_the_dialog_and_opens_nothing(
     assert!(r.exists(cx, ids::REMOTE_LANE_OK), "the dialog stays open");
     assert_eq!(r.host("host-a").lanes, 1, "no lane was added");
 }
+
+// A host's group is no project: the drawer's Active project select does not offer it, a new
+// task cannot be given to it, and its menu does not remove it as a project.
+#[gpui::test]
+fn a_hosts_group_is_offered_nowhere_a_project_is_picked(cx: &mut TestAppContext) {
+    let r = open_section(cx);
+    let rail: Vec<String> = cx.read(|cx| {
+        let store = r.model.read(cx).store();
+        store.keys().map(str::to_string).collect()
+    });
+    assert!(rail.iter().any(|k| k == GROUP), "{rail:?}");
+    let drawer = r.drawer(cx).expect("the drawer is open");
+    let offered = cx.read(|cx| drawer.read(cx).form().read(cx).active_choices());
+    assert!(!offered.is_empty());
+    assert!(offered.iter().all(|k| !k.starts_with('@')), "{offered:?}");
+    assert_eq!(
+        keitora_surfaces::rules::project_keys(rail.iter().map(String::as_str)),
+        offered
+    );
+    assert_eq!(
+        keitora_surfaces::rules::remove_project_refusal(GROUP, Some("my-game")).as_deref(),
+        Some(keitora_surfaces::rules::REMOVE_HOST_GROUP)
+    );
+}
