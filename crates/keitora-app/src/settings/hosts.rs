@@ -214,6 +214,47 @@ impl HostsSection {
         .detach();
     }
 
+    /// The rows as last read, once the list has come.
+    #[cfg(any(test, feature = "perf"))]
+    pub fn rows(&self) -> Option<&[HostRow]> {
+        self.rows.as_deref()
+    }
+
+    /// The refusal the section shows, if its last action was refused.
+    #[cfg(any(test, feature = "perf"))]
+    pub fn error(&self) -> Option<&str> {
+        self.error.as_deref()
+    }
+
+    /// Press `action` on the row of host `label`, as its button does: refused when the row
+    /// does not offer it now. (A scripted run presses through here.)
+    #[cfg(any(test, feature = "perf"))]
+    pub fn press(
+        &mut self,
+        label: &str,
+        action: RowAction,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> Result<(), String> {
+        let row = (self.rows.iter().flatten())
+            .find(|h| h.label == label)
+            .cloned()
+            .ok_or_else(|| format!("no host {label} is listed"))?;
+        if self.busy || !row_actions(&row).contains(&action) {
+            return Err(format!(
+                "{label} ({}) does not offer {action:?} now",
+                row_detail(&row)
+            ));
+        }
+        match action {
+            RowAction::Add => self.add(&row, window, cx),
+            RowAction::NewLane => self.new_lane(&row, window, cx),
+            RowAction::Accept => self.accept(&row, window, cx),
+            RowAction::Remove => self.remove(&row, cx),
+        }
+        Ok(())
+    }
+
     fn set_busy(&mut self, busy: bool, cx: &mut Context<Self>) {
         self.busy = busy;
         cx.notify();

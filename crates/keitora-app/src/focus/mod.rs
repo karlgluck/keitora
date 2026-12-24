@@ -2102,7 +2102,7 @@ impl FocusShell {
     }
 
     /// The settings drawer, while open.
-    #[cfg(any(test, feature = "screenshot"))]
+    #[cfg(any(test, feature = "screenshot", feature = "perf"))]
     pub fn settings_drawer(&self) -> Option<&Entity<SettingsDrawer>> {
         self.overlays.settings.as_ref().map(|(d, _)| d)
     }

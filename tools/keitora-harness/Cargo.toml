@@ -15,7 +15,7 @@ path = "src/main.rs"
 # the screenshot feature (which brings GPUI's test support).
 [features]
 default = []
-perf = ["keitora-app/perf", "dep:keitora-test-home"]
+perf = ["keitora-app/perf", "dep:keitora-test-home", "dep:keitora-rex"]
 screenshot = ["keitora-app/screenshot", "dep:image"]
 # The opt-in Tracy build (see tools/keitora-perf/README.md, Profiling companions).
 tracy = ["keitora-app/tracy"]
@@ -46,6 +46,9 @@ gpui-kit = "=0.11.0"
 futures = "0.3"
 # The screenshot's PNG.
 image = { version = "0.25", default-features = false, features = ["png"], optional = true }
+# The remote-lane smoke's own client to the host's test server, and the call that trusts
+# that server's certificate (the perf feature; the app's release build has neither).
+keitora-rex = { path = "../../crates/keitora-rex", features = ["test-support"], optional = true }
 # The session smoke's Test home (the perf feature).
 keitora-test-home = { path = "../keitora-test-home", optional = true }
 

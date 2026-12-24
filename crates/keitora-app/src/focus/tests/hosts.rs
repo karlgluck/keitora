@@ -210,6 +210,39 @@ fn a_remote_lane_says_what_it_is_and_opens_no_diff(cx: &mut TestAppContext) {
 }
 
 #[gpui::test]
+fn the_section_presses_only_what_a_row_offers(cx: &mut TestAppContext) {
+    use crate::settings::hosts::RowAction;
+    let r = open_section(cx);
+    let section = cx.read(|cx| {
+        let drawer = r.shell.read(cx).settings_drawer().expect("the drawer");
+        drawer.read(cx).hosts().clone()
+    });
+    let press = |cx: &mut TestAppContext, label: &'static str, action| {
+        let section = section.clone();
+        let mut out = Ok(());
+        r.act(cx, |w, cx| {
+            out = section.update(cx, |s, cx| s.press(label, action, w, cx));
+        });
+        r.settle(cx);
+        out
+    };
+    // What the row does not offer is refused, and nothing opens.
+    assert!(press(cx, "host-b", RowAction::NewLane).is_err());
+    assert!(press(cx, "host-a", RowAction::Remove).is_err());
+    assert!(press(cx, "host-z", RowAction::Add).is_err());
+    assert!(!r.exists(cx, ids::CONFIRM_OK));
+    // What it offers goes the button's way: the confirm first.
+    assert_eq!(press(cx, "host-d", RowAction::Add), Ok(()));
+    assert!(r.says(cx, ADD_HOST_WARNING));
+    assert!(!r.host("host-d").used, "not before the confirm");
+    r.click(cx, ids::CONFIRM_OK);
+    r.settle(cx);
+    assert!(r.host("host-d").used);
+    assert!(cx.read(|cx| section.read(cx).rows().is_some_and(|rows| rows.len() >= 4)));
+    assert!(cx.read(|cx| section.read(cx).error().is_none()));
+}
+
+#[gpui::test]
 fn a_folder_the_host_does_not_have_is_said_in_the_dialog_and_opens_nothing(
     cx: &mut TestAppContext,
 ) {

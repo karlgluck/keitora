@@ -63,6 +63,8 @@ pub fn ask(
             let keys = Keys::new();
             let k = keys.clone();
             let form = cx.new(|cx| Form::new(hosts, host_id, reply, ctl.clone(), k, window, cx));
+            #[cfg(feature = "perf")]
+            scripted::opened(form.downgrade());
             let focus = form.read(cx).input.read(cx).focus_handle(cx);
             let title = title(&label);
             keys.open_dialog(window, cx, move |dialog, _, cx| {
@@ -262,5 +264,53 @@ impl Render for Form {
                     .on_click(on(&this, |f, cx| f.submit(cx))),
                 ])),
             )
+    }
+}
+
+/// A scripted run's hold on the open dialog: it fills the folder field and runs the Open
+/// button's own submit. Only a `perf` build has it.
+#[cfg(feature = "perf")]
+pub mod scripted {
+    use std::cell::RefCell;
+
+    use gpui_kit::{App, WeakEntity, Window};
+    use keitora_surfaces::CliKind;
+
+    use super::Form;
+
+    thread_local! {
+        static OPEN: RefCell<Option<WeakEntity<Form>>> = const { RefCell::new(None) };
+    }
+
+    pub(super) fn opened(form: WeakEntity<Form>) {
+        OPEN.with(|o| *o.borrow_mut() = Some(form));
+    }
+
+    fn form() -> Option<gpui_kit::Entity<Form>> {
+        OPEN.with(|o| o.borrow().as_ref().and_then(WeakEntity::upgrade))
+    }
+
+    /// Whether the dialog is open and still the window's current one.
+    pub fn is_open(cx: &App) -> bool {
+        form().is_some_and(|f| f.read(cx).ctl.is_current())
+    }
+
+    /// Type `folder`, pick `cli` and press Open. `false` when no dialog is open.
+    pub fn open_lane(folder: &str, cli: CliKind, window: &mut Window, cx: &mut App) -> bool {
+        let Some(form) = form().filter(|f| f.read(cx).ctl.is_current()) else {
+            return false;
+        };
+        let input = form.read(cx).input.clone();
+        input.update(cx, |i, cx| i.set_value(folder.to_owned(), window, cx));
+        form.update(cx, |f, cx| {
+            f.pick(cli, cx);
+            f.submit(cx);
+        });
+        true
+    }
+
+    /// The refusal the dialog shows, if its last Open was refused.
+    pub fn error(cx: &App) -> Option<String> {
+        form().and_then(|f| f.read(cx).error.as_ref().map(ToString::to_string))
     }
 }

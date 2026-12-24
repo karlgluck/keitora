@@ -29,6 +29,12 @@ pub mod demo {
 /// The dialogs a screenshot opens.
 pub mod dialog {
     pub use crate::dialog::{confirm, quit, Host};
+    /// The open confirm and the open new-lane dialog, for a scripted run.
+    #[cfg(feature = "perf")]
+    pub mod scripted {
+        pub use crate::dialog::confirm::scripted::{open_title, press_confirm};
+        pub use crate::dialog::remote_lane::scripted::{error as lane_error, is_open, open_lane};
+    }
     pub mod path_picker {
         pub use crate::dialog::path_picker::PathPicker;
     }
@@ -115,6 +121,8 @@ pub mod rail {
 
 /// The settings drawer's scroll targets.
 pub mod settings {
+    #[cfg(feature = "perf")]
+    pub use crate::settings::hosts::{HostsSection, RowAction};
     pub use crate::settings::SettingsScroll;
 }
 

@@ -29,6 +29,8 @@ mod perf;
 #[cfg(feature = "perf")]
 mod platform_frames;
 #[cfg(feature = "perf")]
+mod remote_smoke;
+#[cfg(feature = "perf")]
 mod resume_perf;
 #[cfg(feature = "perf")]
 mod scale_perf;

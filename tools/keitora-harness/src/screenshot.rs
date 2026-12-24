@@ -271,6 +271,8 @@ pub struct ScreenshotRun {
     pub marquee_pose: Option<f32>,
     /// The lane (`group/lane`) the held marquee shows as hovered.
     pub marquee_lane: Option<(String, String)>,
+    /// The lane (`group/lane`) selected before the shot.
+    pub lane: Option<(String, String)>,
 }
 
 impl ScreenshotRun {
@@ -340,7 +342,30 @@ impl Scenario for ScreenshotRun {
             backend: ctx.demo,
         };
         let (handle, rail) = (ctx.window, ctx.rail);
-        AppModel::when_settled(&ctx.model, cx, move |cx| capture(handle, rail, shot, cx));
+        let (model, lane) = (ctx.model.clone(), run.lane);
+        AppModel::when_settled(&ctx.model, cx, move |cx| {
+            // The selection re-reads the new active group: the shot waits for that too.
+            let Some((group, lane)) = lane else {
+                return capture(handle, rail, shot, cx);
+            };
+            // Selecting a lane shows the focus view: the view asked for is put back once
+            // the selection has landed.
+            let shell = shot.shell.clone();
+            let view = shell.as_ref().map(|s| s.read(cx).view(cx));
+            model.update(cx, |m, cx| m.select_lane(&group, &lane, cx));
+            cx.spawn(async move |cx| {
+                let wait = std::time::Duration::from_millis(400);
+                cx.background_executor().timer(wait).await;
+                if let (Some(shell), Some(view)) = (shell, view) {
+                    let _ = handle.update(cx, |_, window, cx| {
+                        shell.update(cx, |s, cx| s.set_view(view, window, cx));
+                    });
+                }
+                cx.background_executor().timer(wait).await;
+                cx.update(|cx| capture(handle, rail, shot, cx));
+            })
+            .detach();
+        });
     }
 
     fn exit_code(&self) -> i32 {

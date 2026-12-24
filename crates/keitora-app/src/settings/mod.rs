@@ -352,6 +352,12 @@ impl SettingsDrawer {
         (f.load().clone(), f.seeded_key().map(str::to_string))
     }
 
+    /// The Hosts section.
+    #[cfg(any(test, feature = "perf"))]
+    pub fn hosts(&self) -> &Entity<HostsSection> {
+        &self.hosts
+    }
+
     #[cfg(test)]
     pub fn form(&self) -> &Entity<SettingsForm> {
         &self.form

@@ -83,6 +83,12 @@ pub fn confirm(host: &Host, opts: ConfirmOptions, cx: &mut App) -> impl Future<O
 fn open(opts: ConfirmOptions, reply: Reply<Choice>, ctl: Ctl, window: &mut Window, cx: &mut App) {
     reply.release_with(&ctl);
     let opts = Rc::new(opts);
+    #[cfg(feature = "perf")]
+    scripted::opened(
+        opts.title.to_string(),
+        ctl.clone(),
+        Box::new(reply.answer(&ctl, Choice::Confirm)),
+    );
     let keys = Keys::new();
     let k = keys.clone();
     keys.open_dialog(window, cx, move |dialog, _, cx| {
@@ -114,4 +120,45 @@ fn open(opts: ConfirmOptions, reply: Reply<Choice>, ctl: Ctl, window: &mut Windo
                 false
             })
     });
+}
+
+/// A scripted run's hold on the open confirm: it presses the confirm button's own handler,
+/// as a click on the button would. Only a `perf` build has it.
+#[cfg(feature = "perf")]
+pub mod scripted {
+    use std::cell::RefCell;
+
+    use gpui_kit::{App, Window};
+
+    use super::Ctl;
+
+    type Press = Box<dyn Fn(&mut Window, &mut App)>;
+
+    thread_local! {
+        static OPEN: RefCell<Option<(String, Ctl, Press)>> = const { RefCell::new(None) };
+    }
+
+    pub(super) fn opened(title: String, ctl: Ctl, press: Press) {
+        OPEN.with(|o| *o.borrow_mut() = Some((title, ctl, press)));
+    }
+
+    /// The title of the confirm that is open now.
+    pub fn open_title() -> Option<String> {
+        OPEN.with(|o| {
+            (o.borrow().as_ref())
+                .filter(|(_, ctl, _)| ctl.is_current())
+                .map(|(title, _, _)| title.clone())
+        })
+    }
+
+    /// Press the open confirm's confirm button; gives its title, or `None` when no confirm
+    /// is open.
+    pub fn press_confirm(window: &mut Window, cx: &mut App) -> Option<String> {
+        let (title, ctl, press) = OPEN.with(|o| o.borrow_mut().take())?;
+        if !ctl.is_current() {
+            return None;
+        }
+        press(window, cx);
+        Some(title)
+    }
 }

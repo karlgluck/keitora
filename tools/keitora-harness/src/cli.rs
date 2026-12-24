@@ -19,6 +19,8 @@
 //! keitora-harness perf resize [--steps 30] [--load-panes 3] [--terminals mock] [LOOK]
 //! keitora-harness smoke [--terminals mock] [--perf-out f.json]
 //! keitora-harness session-smoke --home DIR [--lane group/lane] [--perf-out f.json]
+//! keitora-harness remote-lane-smoke --home DIR --phase open|return --remote-cert FILE
+//!              [--host LABEL] [--remote-pid PID] [--fake-rex PATH] [--perf-out f.json]
 //! keitora-harness perf session-start --home DIR [--launches 5] [--lane group/lane]
 //!              [--perf-out f.json]
 //! keitora-harness perf resume --home DIR --phase seed|boot|hold|adopt [--sessions 12] [--perf-out f.json]
@@ -352,6 +354,43 @@ pub enum Run {
     Smoke,
     /// The scripted session run on a home (`focus::session_smoke`).
     SessionSmoke,
+    /// The scripted run of a lane on another machine's rex server (`remote_smoke`).
+    RemoteLaneSmoke,
+}
+
+/// Which of the two runs this is.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, clap::ValueEnum)]
+pub enum RemotePhase {
+    /// Add the host, open the lane, type, read the refusals, and quit with the lane running.
+    Open,
+    /// Take the lane back, then the host going away and another answering in its place.
+    Return,
+}
+
+/// What the run is given besides the home.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct RemoteSmokeArgs {
+    pub phase: RemotePhase,
+    /// The label this machine's rex lists the host under.
+    pub host: String,
+    /// The host server's certificate (DER), which this process trusts.
+    pub cert: PathBuf,
+    /// The host server's process, which the second phase ends.
+    pub remote_pid: Option<u32>,
+    /// The `fake-rex` binary, which the second phase starts at the host's address.
+    pub fake_rex: Option<PathBuf>,
+}
+
+/// What the second phase needs that the launcher must give it.
+pub fn remote_smoke_rules(args: &RemoteSmokeArgs) -> Result<(), String> {
+    if args.phase == RemotePhase::Return && (args.remote_pid.is_none() || args.fake_rex.is_none()) {
+        return Err(
+            "--phase return ends and replaces the host's server: give it \
+                    --remote-pid PID and --fake-rex PATH"
+                .into(),
+        );
+    }
+    Ok(())
 }
 
 /// A `perf` run.
@@ -440,6 +479,8 @@ pub struct Options {
     pub marquee_pose: Option<f32>,
     /// The lane (`group/lane`, by registry key and name) `--marquee-pose` shows as hovered.
     pub marquee_lane: Option<(String, String)>,
+    /// The lane (`group/lane`) a screenshot selects before it is taken.
+    pub shot_lane: Option<(String, String)>,
     /// Open exactly these groups (registry keys; empty for none) instead of the stored
     /// ones.
     pub expanded: Option<Vec<String>>,
@@ -476,6 +517,8 @@ pub struct Options {
     /// The lane the session run drives, as `(registry key, worktree)`; `None` takes the
     /// active project's first available worktree.
     pub smoke_lane: Option<(String, String)>,
+    /// What `remote-lane-smoke` is given.
+    pub remote: Option<RemoteSmokeArgs>,
     /// The self-updater; `None` picks by the run (`updates::pick`).
     pub updater: Option<UpdaterChoice>,
     /// Read the release manifest here instead of the channel's.
@@ -519,6 +562,7 @@ impl Default for Options {
             pulse_pose: None,
             marquee_pose: None,
             marquee_lane: None,
+            shot_lane: None,
             expanded: None,
             hints: false,
             drag_demo: false,
@@ -538,6 +582,7 @@ impl Default for Options {
             runs: None,
             injector: None,
             smoke_lane: None,
+            remote: None,
             updater: None,
             update_url: None,
             update_dry_run: false,
@@ -609,7 +654,7 @@ impl Options {
     /// other perf runs (a `--home` is ignored) and the smoke always show the demo data.
     pub fn takes_home(&self) -> bool {
         match self.run {
-            Run::SessionSmoke => true,
+            Run::SessionSmoke | Run::RemoteLaneSmoke => true,
             Run::Screenshot(_) => self.home.home_root.is_some(),
             Run::Measure(m) => {
                 self.home.home_root.is_some()
@@ -631,6 +676,7 @@ impl Options {
             Run::Measure(_) => ("perf", "perf", cfg!(feature = "perf")),
             Run::Smoke => ("smoke", "perf", cfg!(feature = "perf")),
             Run::SessionSmoke => ("session-smoke", "perf", cfg!(feature = "perf")),
+            Run::RemoteLaneSmoke => ("remote-lane-smoke", "perf", cfg!(feature = "perf")),
         };
         (!built).then_some((command, feature))
     }
@@ -657,7 +703,10 @@ impl Options {
     /// the smoke. Their windows must not be throttled when they lose focus.
     #[cfg(test)]
     pub fn measures(&self) -> bool {
-        matches!(self.run, Run::Measure(_) | Run::Smoke | Run::SessionSmoke)
+        matches!(
+            self.run,
+            Run::Measure(_) | Run::Smoke | Run::SessionSmoke | Run::RemoteLaneSmoke
+        )
     }
 
     /// A scripted run of the focus view: the typing latency run or the smoke.
@@ -746,6 +795,7 @@ impl Options {
                 pulse_pose: self.pulse_pose,
                 marquee_pose: self.marquee_pose,
                 marquee_lane: self.marquee_lane.clone(),
+                lane: self.shot_lane.clone(),
             })),
             #[cfg(feature = "perf")]
             Run::Measure(m) => Some(self.measured(*m)),
@@ -757,6 +807,14 @@ impl Options {
                 self.smoke_lane.clone(),
                 self.perf_out.clone(),
             ))),
+            #[cfg(feature = "perf")]
+            Run::RemoteLaneSmoke => self.remote.clone().map(|args| {
+                Box::new(crate::remote_smoke::RemoteLaneSmoke::new(
+                    self.home.home_root.clone().unwrap_or_default(),
+                    args,
+                    self.perf_out.clone(),
+                )) as Box<dyn keitora_app::boot::Scenario>
+            }),
             #[allow(unreachable_patterns)]
             _ => None,
         }
@@ -953,6 +1011,9 @@ enum Command {
     Smoke(SmokeArgs),
     /// The scripted session run on the home `--home` names, on its own server.
     SessionSmoke(SessionSmokeArgs),
+    /// The scripted run of a lane on another machine's rex server, on the home `--home`
+    /// names, with two test rex servers (see `remote_smoke`).
+    RemoteLaneSmoke(RemoteLaneSmokeArgs),
 }
 
 #[derive(clap::Subcommand, Debug)]
@@ -1162,6 +1223,9 @@ struct ScreenshotArgs {
     /// The lane (group/lane) --marquee-pose shows as hovered.
     #[arg(long, value_parser = group_lane, requires = "marquee_pose")]
     marquee_lane: Option<(String, String)>,
+    /// Select this lane (group/lane) before the shot: its group becomes the active one.
+    #[arg(long, value_parser = group_lane)]
+    lane: Option<(String, String)>,
     #[command(flatten)]
     look: LookArgs,
     #[command(flatten)]
@@ -1339,6 +1403,28 @@ struct SessionSmokeArgs {
     driven: DrivenArgs,
 }
 
+/// It runs on the home `--home` names, whose rex server lists the host.
+#[derive(clap::Args, Debug)]
+struct RemoteLaneSmokeArgs {
+    /// Which of the two runs this is.
+    #[arg(long, value_enum)]
+    phase: RemotePhase,
+    /// The label this machine's rex lists the host under.
+    #[arg(long, default_value = "host-a")]
+    host: String,
+    /// The host server's certificate (DER), as `fake-rex --cert-out` wrote it.
+    #[arg(long, value_name = "FILE")]
+    remote_cert: PathBuf,
+    /// The host server's process id, which `--phase return` ends.
+    #[arg(long, value_name = "PID")]
+    remote_pid: Option<u32>,
+    /// The `fake-rex` binary, which `--phase return` starts at the host's address.
+    #[arg(long, value_name = "PATH")]
+    fake_rex: Option<PathBuf>,
+    #[command(flatten)]
+    driven: DrivenArgs,
+}
+
 impl Cli {
     /// The options this command line makes, before the rules between flags.
     fn into_options(self) -> Result<Options, String> {
@@ -1377,6 +1463,7 @@ impl Cli {
                 o.pulse_pose = a.pulse_pose;
                 o.marquee_pose = a.marquee_pose;
                 o.marquee_lane = a.marquee_lane;
+                o.shot_lane = a.lane;
                 a.look.apply(&mut o);
                 a.term.apply(&mut o);
             }
@@ -1480,6 +1567,18 @@ impl Cli {
                 o.smoke_lane = a.lane;
                 a.driven.apply(&mut o);
             }
+            Some(Command::RemoteLaneSmoke(a)) => {
+                o.run = Run::RemoteLaneSmoke;
+                o.terminals = TerminalsChoice::Managed;
+                o.remote = Some(RemoteSmokeArgs {
+                    phase: a.phase,
+                    host: a.host,
+                    cert: a.remote_cert,
+                    remote_pid: a.remote_pid,
+                    fake_rex: a.fake_rex,
+                });
+                a.driven.apply(&mut o);
+            }
         }
         Ok(o)
     }
@@ -1577,6 +1676,14 @@ fn home_rules(o: &Options) -> Result<(), String> {
     }
     if o.session_smoke() && o.home.home_root.is_none() {
         return Err("session-smoke runs on a home: give it --home DIR".into());
+    }
+    if o.run == Run::RemoteLaneSmoke {
+        if o.home.home_root.is_none() {
+            return Err("remote-lane-smoke runs on a home: give it --home DIR".into());
+        }
+        if let Some(args) = &o.remote {
+            remote_smoke_rules(args)?;
+        }
     }
     match o.measure() {
         Some(Measure::SessionStart) if o.home.home_root.is_none() => {
@@ -1723,6 +1830,15 @@ mod tests {
             .contains("the demo data"));
         assert!(parse(&["demo", "--home", "D:/th"]).is_err());
         assert!(takes(&["session-smoke", "--home", "D:/th"]));
+        assert!(takes(&[
+            "remote-lane-smoke",
+            "--home",
+            "D:/th",
+            "--phase",
+            "open",
+            "--remote-cert",
+            "h.der"
+        ]));
         assert!(takes(&["screenshot", "a.png", "--home", "D:/th"]));
         assert!(!takes(&["screenshot", "a.png"]));
         assert!(!takes(&["smoke", "--home", "D:/th"]));
@@ -2999,6 +3115,18 @@ mod tests {
             (&["perf", "typing"], "perf"),
             (&["smoke"], "smoke"),
             (&["session-smoke", "--home", "D:/th"], "session-smoke"),
+            (
+                &[
+                    "remote-lane-smoke",
+                    "--home",
+                    "D:/th",
+                    "--phase",
+                    "open",
+                    "--remote-cert",
+                    "h.der",
+                ],
+                "remote-lane-smoke",
+            ),
         ] {
             let o = parse(a).unwrap();
             let want = (!perf).then_some((command, "perf"));
@@ -3208,5 +3336,109 @@ mod tests {
             let o = parse(line).unwrap_or_else(|e| panic!("{flag}: {e}"));
             assert!(o.measures(), "{flag}");
         }
+    }
+
+    #[test]
+    fn the_remote_lane_smoke_runs_on_a_named_home_in_two_phases() {
+        let base = [
+            "remote-lane-smoke",
+            "--home",
+            "D:/scratch/th",
+            "--remote-cert",
+            "D:/scratch/host.der",
+        ];
+        let with = |extra: &[&str]| {
+            let mut v: Vec<&str> = base.to_vec();
+            v.extend_from_slice(extra);
+            parse(&v)
+        };
+        let o = with(&["--phase", "open"]).unwrap();
+        assert_eq!(o.run, Run::RemoteLaneSmoke);
+        assert!(o.measures() && o.takes_home() && !o.persists());
+        assert_eq!(o.terminals, TerminalsChoice::Managed);
+        assert_eq!(
+            o.remote,
+            Some(RemoteSmokeArgs {
+                phase: RemotePhase::Open,
+                host: "host-a".into(),
+                cert: PathBuf::from("D:/scratch/host.der"),
+                remote_pid: None,
+                fake_rex: None,
+            })
+        );
+        let o = with(&[
+            "--phase",
+            "return",
+            "--host",
+            "host-b",
+            "--remote-pid",
+            "4242",
+            "--fake-rex",
+            "D:/scratch/fake-rex.exe",
+        ])
+        .unwrap();
+        let args = o.remote.unwrap();
+        assert_eq!(
+            (args.phase, args.host.as_str()),
+            (RemotePhase::Return, "host-b")
+        );
+        assert_eq!(args.remote_pid, Some(4242));
+        assert_eq!(
+            args.fake_rex,
+            Some(PathBuf::from("D:/scratch/fake-rex.exe"))
+        );
+        // Refused: no phase, a return that cannot end or replace the host's server, no
+        // home, no certificate to trust.
+        assert!(with(&[]).is_err());
+        for extra in [
+            &["--phase", "return"][..],
+            &["--phase", "return", "--remote-pid", "4242"],
+            &["--phase", "return", "--fake-rex", "D:/scratch/fake-rex.exe"],
+        ] {
+            let e = with(extra).unwrap_err();
+            assert!(
+                e.contains("--remote-pid") && e.contains("--fake-rex"),
+                "{e}"
+            );
+        }
+        let e = parse(&[
+            "remote-lane-smoke",
+            "--phase",
+            "open",
+            "--remote-cert",
+            "h.der",
+        ])
+        .unwrap_err();
+        assert!(e.contains("--home"), "{e}");
+        assert!(parse(&["remote-lane-smoke", "--home", "D:/th", "--phase", "open"]).is_err());
+    }
+
+    #[test]
+    fn only_the_return_phase_needs_the_hosts_process_and_a_server_to_start() {
+        let args = |phase, remote_pid, fake_rex: Option<&str>| RemoteSmokeArgs {
+            phase,
+            host: "host-a".into(),
+            cert: PathBuf::from("h.der"),
+            remote_pid,
+            fake_rex: fake_rex.map(PathBuf::from),
+        };
+        assert_eq!(
+            remote_smoke_rules(&args(RemotePhase::Open, None, None)),
+            Ok(())
+        );
+        assert!(remote_smoke_rules(&args(RemotePhase::Return, Some(1), None)).is_err());
+        assert!(remote_smoke_rules(&args(RemotePhase::Return, None, Some("f"))).is_err());
+        assert_eq!(
+            remote_smoke_rules(&args(RemotePhase::Return, Some(1), Some("f"))),
+            Ok(())
+        );
+    }
+
+    #[test]
+    fn a_screenshot_can_select_a_lane_first() {
+        let o = parse(&["screenshot", "a.png", "--lane", "@host-a/proj-3fa9"]).unwrap();
+        assert_eq!(o.shot_lane, Some(("@host-a".into(), "proj-3fa9".into())));
+        assert_eq!(parse(&["screenshot", "a.png"]).unwrap().shot_lane, None);
+        assert!(parse(&["screenshot", "a.png", "--lane", "nolane"]).is_err());
     }
 }

@@ -145,6 +145,25 @@ impl LocalListener {
     }
 }
 
+/// Every certificate a TLS listener of this process was given, oldest first.
+fn made_certificates() -> &'static Mutex<Vec<Vec<u8>>> {
+    static MADE: std::sync::OnceLock<Mutex<Vec<Vec<u8>>>> = std::sync::OnceLock::new();
+    MADE.get_or_init(Mutex::default)
+}
+
+/// The certificates (DER) of the TLS servers this process started, oldest first: what
+/// another process's clients must trust ([`trust_certificate`]) to reach them.
+pub fn certificates() -> Vec<Vec<u8>> {
+    lock(made_certificates()).clone()
+}
+
+/// Trusts the certificate `der` for every connection this process makes from now on: a fake
+/// server another test process started. Like the fake itself, this exists only under the
+/// test-support feature; a release build has no way to add a root.
+pub fn trust_certificate(der: Vec<u8>) {
+    crate::tls::trust_for_tests(rustls::pki_types::CertificateDer::from(der));
+}
+
 /// The certificate and key a TLS listener answers with.
 #[derive(Clone)]
 pub(crate) struct TlsIdentity(Arc<rustls::ServerConfig>);
@@ -163,8 +182,9 @@ impl TlsIdentity {
             .with_safe_default_protocol_versions()
             .map_err(io::Error::other)?
             .with_no_client_auth()
-            .with_single_cert(vec![cert], key)
+            .with_single_cert(vec![cert.clone()], key)
             .map_err(io::Error::other)?;
+        lock(made_certificates()).push(cert.to_vec());
         Ok(TlsIdentity(Arc::new(config)))
     }
 }

@@ -1099,7 +1099,7 @@ fn dump_text(step: &str, server: Result<String, String>, screen: &[String]) -> S
 }
 
 /// Wait (bounded by `timeout`) until `done` holds, looking every [`POLL_EVERY`].
-async fn poll_for(
+pub(crate) async fn poll_for(
     cx: &mut AsyncApp,
     timeout: Duration,
     mut done: impl FnMut(&mut AsyncApp) -> bool,
@@ -1118,7 +1118,7 @@ async fn poll_for(
 }
 
 /// `key`/`worktree`'s session row in the rail's overview, as the rail last read it.
-fn rail_row(
+pub(crate) fn rail_row(
     shell: &Entity<FocusShell>,
     cx: &mut AsyncApp,
     key: &str,

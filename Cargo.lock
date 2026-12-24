@@ -4555,6 +4555,7 @@ dependencies = [
  "keitora-live",
  "keitora-probe",
  "keitora-probe-counters",
+ "keitora-rex",
  "keitora-surfaces",
  "keitora-tasks",
  "keitora-term",
