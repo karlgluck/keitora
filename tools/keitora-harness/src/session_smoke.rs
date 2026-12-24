@@ -729,6 +729,85 @@ impl<'a> AppDriver<'a> {
 }
 
 impl AppDriver<'_> {
+    /// The lane's pane runs, shows `marker` on a row of its own and sits at a prompt: a
+    /// session taken back as an earlier run left it.
+    pub(crate) async fn shows(&mut self, marker: &str) -> Result<(), String> {
+        let lane = self.lane_key();
+        let shell = self.shell.clone();
+        let done = wait_for(self.cx, &self.wake, STEP_TIMEOUT, |cx| {
+            shown(&shell, cx).is_some_and(|p| {
+                p.read_with(cx, |p, _| p.lane() == lane && p.status() == Status::Running)
+                    && has_row(&p, cx, marker)
+                    && at_prompt(&p, cx)
+            })
+        })
+        .await;
+        if done {
+            Ok(())
+        } else {
+            Err(format!(
+                "the pane of {lane} never showed {marker} at a prompt"
+            ))
+        }
+    }
+
+    /// The lane's pane shows that its program ended by itself.
+    pub(crate) async fn exited(&mut self) -> Result<(), String> {
+        let lane = self.lane_key();
+        let shell = self.shell.clone();
+        let status = |cx: &mut AsyncApp| {
+            shown(&shell, cx)
+                .and_then(|p| p.read_with(cx, |p, _| (p.lane() == lane).then(|| p.status())))
+        };
+        let done = wait_for(self.cx, &self.wake, STEP_TIMEOUT, |cx| {
+            status(cx) == Some(Status::Ended)
+        })
+        .await;
+        if done {
+            Ok(())
+        } else {
+            Err(format!(
+                "the pane never showed its program ended (it shows {:?})",
+                status(self.cx)
+            ))
+        }
+    }
+
+    /// Type `line` and Enter into the lane's pane.
+    pub(crate) fn type_line(&mut self, line: &str) -> Result<(), String> {
+        let pane = self.pane().ok_or("the lane's pane is not shown")?;
+        if pane.update(self.cx, |p, cx| p.send_text(&format!("{line}\r"), cx)) {
+            Ok(())
+        } else {
+            Err("the pane took no input".into())
+        }
+    }
+
+    /// Wait until the rail shows the lane's agent present and idle (`true`), or no agent
+    /// on it (`false`).
+    pub(crate) async fn rail_shows(&mut self, present: bool) -> Result<(), String> {
+        let shell = self.shell.clone();
+        let (key, wt) = (self.lane.key.clone(), self.lane.worktree.clone());
+        let seen = poll_for(self.cx, STEP_TIMEOUT, |cx| {
+            let row = rail_row(&shell, cx, &key, &wt);
+            if present {
+                row.is_some_and(|r| {
+                    r.agent == Some(AgentPresence::Present) && r.state == SessionState::Idle
+                })
+            } else {
+                row.is_none_or(|r| r.agent != Some(AgentPresence::Present))
+            }
+        })
+        .await;
+        if seen {
+            Ok(())
+        } else if present {
+            Err(format!("the rail never showed {key}/{wt} idle"))
+        } else {
+            Err(format!("the rail kept showing an agent on {key}/{wt}"))
+        }
+    }
+
     fn lane_key(&self) -> String {
         format!("{}/{}", self.lane.key, self.lane.worktree)
     }

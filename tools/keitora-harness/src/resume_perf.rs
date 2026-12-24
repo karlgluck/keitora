@@ -16,6 +16,15 @@
 //!   awaited, then its session is terminated). Then every session stops and the server stops,
 //!   as `session-start` ends.
 //!
+//! - `--phase hold`: `seed`, then the run stays up until it is killed (a crash with its
+//!   sessions live).
+//! - `--phase adopt`: for a server that outlives the app (a detached one, or one that is
+//!   not the home's own). The app starts again and takes the seeded sessions back as they
+//!   are: each lane has its pane again with the line its seed typed still on screen, takes a
+//!   new line, and shows idle in the rail, and nothing was resumed. Then the first lane's
+//!   agent is told to exit: its pane ends, the rail shows no agent there and its binding is
+//!   gone. It ends like `boot`: every session stops.
+//!
 //! [`resume_numbers`] derives the report's numbers from the stamps, without the app.
 
 use std::cell::RefCell;
@@ -116,6 +125,29 @@ fn available(overview: &[ProjectOverview]) -> impl Iterator<Item = Lane> + '_ {
                 worktree: w.name.clone(),
             })
     })
+}
+
+/// The lanes with a session already (`bound`), in rail order: what an adopting boot took
+/// back. `n` of them are wanted, no more and no fewer.
+pub fn adopted_lanes(
+    overview: &[ProjectOverview],
+    n: usize,
+    bound: impl Fn(&Lane) -> bool,
+) -> Result<Vec<Lane>, String> {
+    let lanes: Vec<Lane> = available(overview).filter(|l| bound(l)).collect();
+    if lanes.len() == n {
+        Ok(lanes)
+    } else {
+        Err(format!(
+            "{} lanes have a session after the start, the run seeded {n}",
+            lanes.len()
+        ))
+    }
+}
+
+/// The line a seed types into `lane`'s pane, for an adopting boot to find still on screen.
+pub fn seed_mark(lane: &Lane) -> String {
+    format!("seeded-{}-{}", lane.key, lane.worktree)
 }
 
 /// What the stamps of one boot say.
@@ -377,6 +409,10 @@ fn start(
 ) {
     cx.spawn(async move |cx| {
         let lanes = match run.keitora.projects.projects_overview().await {
+            // An adopting boot finds its lanes itself, once the sessions are taken back.
+            Ok(o) if phase == ResumePhase::Adopt => {
+                spare_lane(&o, &[]).map(|spare| (spare, Vec::new()))
+            }
             Ok(o) => seed_lanes(&o, n).and_then(|s| Ok((spare_lane(&o, &s)?, s))),
             Err(e) => Err(backend_error(e)),
         };
@@ -384,10 +420,14 @@ fn start(
             Ok((spare, seeded)) => {
                 let wake = Wake::new(&shell, cx);
                 match phase {
-                    ResumePhase::Seed => {
+                    ResumePhase::Seed | ResumePhase::Hold => {
                         let first = seeded[0].clone();
                         let mut d = AppDriver::new(cx, shell.clone(), wake, &run, first);
-                        seed(&mut d, &seeded).await
+                        seed(&mut d, &run, &seeded).await
+                    }
+                    ResumePhase::Adopt => {
+                        let mut d = AppDriver::new(cx, shell.clone(), wake, &run, spare.clone());
+                        adopt(&mut d, &run, n).await
                     }
                     ResumePhase::Boot => {
                         let mut d = AppDriver::new(cx, shell.clone(), wake, &run, spare.clone());
@@ -401,6 +441,10 @@ fn start(
             session_smoke::fail();
         }
         session_smoke::write_report(&run, &report);
+        if phase == ResumePhase::Hold && report["ok"] == json!(true) {
+            // Stay up with the sessions live: the run ends when it is killed.
+            return;
+        }
         shell.update(cx, |s, cx| s.shutdown(cx));
         cx.update(|cx| cx.quit());
     })
@@ -411,8 +455,111 @@ fn lane_name(l: &Lane) -> String {
     format!("{}/{}", l.key, l.worktree)
 }
 
-/// Launch every seeded lane and wait for its pane's first Snapshot; stop nothing.
-async fn seed(d: &mut AppDriver<'_>, seeded: &[Lane]) -> Value {
+/// The pane each of `lanes` is bound to, by lane name.
+fn panes_json(run: &SessionSmokeRun, lanes: &[Lane]) -> Value {
+    let map = run.live.session_map();
+    let panes: serde_json::Map<String, Value> = lanes
+        .iter()
+        .filter_map(|l| {
+            let b = map.as_ref()?.get(&l.key, &l.worktree)?;
+            Some((lane_name(l), json!(b.pane_id)))
+        })
+        .collect();
+    Value::Object(panes)
+}
+
+/// Take back the `n` sessions an earlier run left running, check each as it was left, then
+/// have the first lane's agent exit by itself; stop everything.
+async fn adopt(d: &mut AppDriver<'_>, run: &SessionSmokeRun, n: usize) -> Value {
+    let mut lanes: Vec<Lane> = Vec::new();
+    let mut panes = json!({});
+    let checked: Result<(), String> = async {
+        run.live.wait_for_sessions().await.map_err(backend_error)?;
+        let overview = run
+            .keitora
+            .projects
+            .projects_overview()
+            .await
+            .map_err(backend_error)?;
+        let map = run.live.session_map();
+        lanes = adopted_lanes(&overview, n, |l| {
+            map.as_ref()
+                .is_some_and(|m| m.get(&l.key, &l.worktree).is_some())
+        })?;
+        panes = panes_json(run, &lanes);
+        for lane in &lanes {
+            d.set_lane(lane.clone());
+            async {
+                d.show().await?;
+                d.shows(&seed_mark(lane)).await?;
+                d.echo(&format!("adopted-{}", lane.worktree)).await?;
+                d.rail_shows(true).await
+            }
+            .await
+            .map_err(|e| format!("{}: {e}", lane_name(lane)))?;
+        }
+        // Nothing was resumed: every session is the one the seed left.
+        let resumed: Vec<String> = recorded_keyed()
+            .into_iter()
+            .filter(|(name, ..)| *name == "resume_one_start")
+            .map(|(_, key, _)| key)
+            .collect();
+        if !resumed.is_empty() {
+            return Err(format!(
+                "sessions were resumed, not taken back: {resumed:?}"
+            ));
+        }
+        // An agent that exits by itself ends its pane, and the lane has no agent.
+        let first = lanes[0].clone();
+        d.set_lane(first.clone());
+        async {
+            d.show().await?;
+            d.type_line("exit")?;
+            d.exited().await?;
+            d.rail_shows(false).await?;
+            let end = Instant::now() + session_smoke::STEP_TIMEOUT;
+            loop {
+                let bound = run
+                    .live
+                    .session_map()
+                    .is_some_and(|m| m.get(&first.key, &first.worktree).is_some());
+                if !bound {
+                    return Ok(());
+                }
+                if Instant::now() >= end {
+                    return Err("its session stayed bound after its agent exited".to_string());
+                }
+                d.cx().background_executor().timer(PHASE_POLL).await;
+            }
+        }
+        .await
+        .map_err(|e| format!("{} after its agent exited: {e}", lane_name(&first)))
+    }
+    .await;
+    let spare = lanes.first().map(lane_name).unwrap_or_default();
+    let mut report = session_smoke::run(d, &spare, "", &BOOT_PLAN).await;
+    let ok = report["ok"] == json!(true) && checked.is_ok();
+    report["run"] = json!("resume");
+    if let Some(obj) = report.as_object_mut() {
+        obj.insert("scenario".into(), json!("home"));
+        obj.insert("phase".into(), json!("adopt"));
+        obj.insert("sessions".into(), json!(n));
+        obj.insert(
+            "lanes".into(),
+            json!(lanes.iter().map(lane_name).collect::<Vec<_>>()),
+        );
+        obj.insert("panes".into(), panes);
+        if let Err(e) = &checked {
+            obj.insert("error".into(), json!(e));
+        }
+        obj.insert("ok".into(), json!(ok));
+    }
+    report
+}
+
+/// Launch every seeded lane, wait for its pane's first Snapshot and type its
+/// [`seed_mark`]; stop nothing.
+async fn seed(d: &mut AppDriver<'_>, run: &SessionSmokeRun, seeded: &[Lane]) -> Value {
     let mut done: Vec<String> = Vec::new();
     let mut outcome = d.ready().await;
     for lane in seeded {
@@ -423,7 +570,8 @@ async fn seed(d: &mut AppDriver<'_>, seeded: &[Lane]) -> Value {
         outcome = async {
             d.show().await?;
             let gen = d.launch().await?;
-            d.attached(gen).await
+            d.attached(gen).await?;
+            d.echo(&seed_mark(lane)).await.map(|_| ())
         }
         .await
         .map_err(|e| format!("{}: {e}", lane_name(lane)));
@@ -437,6 +585,7 @@ async fn seed(d: &mut AppDriver<'_>, seeded: &[Lane]) -> Value {
         "phase": "seed",
         "sessions": seeded.len(),
         "lanes": done,
+        "panes": panes_json(run, seeded),
         "error": outcome.as_ref().err(),
         "ok": outcome.is_ok(),
     })
@@ -568,6 +717,8 @@ async fn boot(
         .collect();
     let numbers = resume_numbers(&stamps, &keyed, admitted);
     facts.final_cap = keitora_app::harness::counters::snapshot().gauge("recovery_final_cap");
+    // The seeded lanes' panes, before the stop unbinds them.
+    let panes = panes_json(run, seeded);
     // The servers and the stop, as the session runs report them.
     let mut report = session_smoke::run(d, &lane_name(spare), "", &BOOT_PLAN).await;
     let ok = report["ok"] == json!(true) && measured.is_ok();
@@ -575,6 +726,7 @@ async fn boot(
     if let Some(obj) = report.as_object_mut() {
         obj.insert("scenario".into(), json!("home"));
         obj.insert("phase".into(), json!("boot"));
+        obj.insert("panes".into(), panes);
         obj.insert("resume".into(), resume_json(&numbers, &facts));
         if let Err(e) = &measured {
             obj.insert("error".into(), json!(e));
@@ -878,5 +1030,34 @@ mod tests {
         assert!(seed_lanes(&o, 5).is_err());
         let all = seed_lanes(&o, 4).unwrap();
         assert!(spare_lane(&o, &all).is_err());
+    }
+
+    #[test]
+    fn an_adopting_boot_wants_exactly_the_seeded_lanes_bound() {
+        use WorktreeStatus::{Available, Missing};
+        let o = [
+            overview("proj", &[("proj", Available), ("alpha", Available)]),
+            overview("other-proj", &[("gone", Missing), ("bravo", Available)]),
+        ];
+        let bound =
+            |names: &'static [&'static str]| move |l: &Lane| names.contains(&lane_name(l).as_str());
+        let two = adopted_lanes(&o, 2, bound(&["proj/alpha", "other-proj/bravo"])).unwrap();
+        assert_eq!(
+            two.iter().map(lane_name).collect::<Vec<_>>(),
+            ["proj/alpha", "other-proj/bravo"]
+        );
+        // A session lost on the way, or one too many, fails the run; a missing worktree's
+        // binding is not counted.
+        let lost = adopted_lanes(&o, 2, bound(&["proj/alpha"])).unwrap_err();
+        assert!(lost.starts_with("1 lanes have a session"), "{lost}");
+        assert!(adopted_lanes(&o, 1, bound(&["proj/proj", "proj/alpha"])).is_err());
+        assert!(adopted_lanes(&o, 1, bound(&["other-proj/gone"])).is_err());
+    }
+
+    #[test]
+    fn a_seed_mark_names_its_lane() {
+        let o = [overview("proj", &[("alpha", WorktreeStatus::Available)])];
+        let lane = seed_lanes(&o, 1).unwrap().remove(0);
+        assert_eq!(seed_mark(&lane), "seeded-proj-alpha");
     }
 }

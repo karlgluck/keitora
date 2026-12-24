@@ -3,7 +3,9 @@
 //!
 //! These tests start the agent CLIs found on `PATH` under the account they are signed in
 //! to, so they do nothing unless `KEITORA_TEST_REAL_AGENTS` is set: `launch` starts each
-//! agent and ends it again, `prompt` also sends it one short prompt. An agent that asks
+//! agent and ends it again, `prompt` also sends it one short prompt, and `continue` starts
+//! each on the newest conversation it kept for the test's folder (so after a `prompt` run
+//! under the same `KEITORA_TEST_SCRATCH`), sending it nothing. An agent that asks
 //! whether to trust the test's folder is told yes, which that agent records in its own
 //! configuration. A test whose agent is not installed passes without doing anything.
 //!
@@ -40,12 +42,15 @@ const TRUST_QUESTION: &str = "Trust this folder?";
 enum Mode {
     Launch,
     Prompt,
+    /// Start on the folder's newest conversation, with the words a lane's resume uses.
+    Continue,
 }
 
 fn mode() -> Option<Mode> {
     match std::env::var(MODE).ok()?.as_str() {
         "launch" => Some(Mode::Launch),
         "prompt" => Some(Mode::Prompt),
+        "continue" => Some(Mode::Continue),
         _ => None,
     }
 }
@@ -304,7 +309,11 @@ fn run_agent(cli: CliKind, ready: &str, start_hook: bool, trust_keys: &'static [
     let host = &home.0;
     host.start().unwrap();
     let pane = host.create(&world.lane, &[], Some(&exe)).unwrap();
-    let args = AgentArgs::launch(cli, &ResumeDecision::Fresh, false, &[]);
+    let decision = match mode {
+        Mode::Continue => ResumeDecision::Continue,
+        Mode::Launch | Mode::Prompt => ResumeDecision::Fresh,
+    };
+    let args = AgentArgs::launch(cli, &decision, false, &[]);
     eprintln!("the line's words: {:?}", args.words());
     host.run_agent(&pane, &exe, args).unwrap();
     let mut run = Run {
