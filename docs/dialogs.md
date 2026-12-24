@@ -13,7 +13,6 @@ settings page, accessibility). The code is `crates/keitora-app/src/dialog/`.
 | Add project, with the worktree picker | `add_project.rs`, `worktree_picker.rs` | The rail's +; the settings drawer's `Add project…` |
 | The worktree picker on its own (`worktree_picker::open`) | `worktree_picker.rs` | The settings drawer's `Re-discover worktrees` |
 | Task form (New / Edit task) | `task_form.rs` | The board's "+ New"; the task inspector's Edit |
-| Replace existing herdr? (the confirm's second choice) | `confirm.rs` (`ConfirmOptions::alt`) | An install started with no dialog open (the drawer's Install, the deps line) |
 | Agent CLI update, with its stop-first question and the interrupt confirm as steps | `agent_update.rs` | The agent update banner's `update` (through the shell) |
 
 All of them sit on gpui-component's `Dialog`, which brings the focus trap, focus moved into
@@ -168,7 +167,7 @@ The focus and rail rigs drive dialogs like any element: `click(id)`, `press("esc
 `press("enter")`, `input("text")`, `exists(id)`, and `test_support::texts` for the copy
 (the frame marks its title, description and buttons). Set reduced motion in the test, so a
 closing dialog leaves in one frame. `PathPicker::set` answers the path prompts (the
-add-project folder and the herdr program). `dialog/tests.rs` covers the host on a bare window.
+add-project folder). `dialog/tests.rs` covers the host on a bare window.
 
 ## Screenshots
 

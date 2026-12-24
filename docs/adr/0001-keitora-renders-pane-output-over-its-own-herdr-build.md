@@ -1,5 +1,5 @@
 ---
-status: accepted (direction); the build is named keitora-herdr; the client parser engine is still open
+status: superseded in part. Keitora still renders Pane output itself from a byte stream, but the stream now comes from the user's rex server (`crates/keitora-rex`); the keitora-herdr build is no longer built, bundled or run. See docs/architecture.md.
 ---
 
 # Keitora renders Pane output itself, over its own build of herdr

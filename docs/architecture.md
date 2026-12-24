@@ -271,8 +271,7 @@ There is one identity: app id `com.keitora.dispatch`, named "Keitora", installed
 the uninstall key carry over.
 
 - `yarn release` bumps `crates/keitora-app/Cargo.toml`, commits, tags `v<version>` and pushes.
-- The tag runs `.github/workflows/release.yml` on Windows and on Mac (Apple silicon). It builds
-  keitora-herdr from the pinned fork for each (`sidecar`, `sidecar-macos`), bundles with
+- The tag runs `.github/workflows/release.yml` on Windows and on Mac (Apple silicon). It bundles with
   `keitora-bundle` and signs (`windows-release`, `macos-release`; the Mac app is also notarized).
   It publishes five files: `Keitora_<v>_x64-setup.exe` and its `.sig`, `Keitora_<v>_aarch64.dmg`,
   and `Keitora.app.tar.gz` and its `.sig`. It publishes only when both platforms built.
@@ -284,14 +283,23 @@ the uninstall key carry over.
   in `tools/keitora-bundle/tests/tauri_updater.rs` (ADR 0002).
 - Linux CI compiles and runs the unit tests; there is no Linux release.
 
-`pwsh scripts/bundle.ps1 -SidecarDir <sidecar>` builds the installer locally (into
-`target/keitora-bundle/<version>/`; on Windows it is refused without the sidecar or `-NoSidecar`);
+`pwsh scripts/bundle.ps1` builds the installer locally (into `target/keitora-bundle/<version>/`);
 [packaging/README.md](../packaging/README.md) has the details.
+
+A bundle carries a marker file, `installed-build` (beside the exe on Windows, in
+`Contents/Resources` in the Mac app). A release build with the marker is the **installed build**
+(`keitora_core::run::installed_build`), the only one that defaults to the real homes; any other
+build refuses to start until it is given a home. The updater refuses a Mac update without the
+marker. No bundle ships a terminal server. The Windows installer deals with an install from before
+Keitora ran on rex: it asks that install's app to stop its own terminal server
+(`--stop-managed-server`, which the current app accepts and ignores) and removes its `herdr`
+folder before it replaces any file.
 
 ## 9. Decisions
 
 - [0001](adr/0001-keitora-renders-pane-output-over-its-own-herdr-build.md): Keitora renders Pane
-  output itself, over its own herdr build.
+  output itself, over its own herdr build (superseded in part: the rendering stays, the server is
+  now rex).
 - [0002](adr/0002-gpui-preview-identity-and-update-channel.md): identity and update channel
   (amended: one identity, the cutover path is the release path).
 - [0003](adr/0003-vendored-patch-sets-for-upstream-deps.md): upstream changes as vendored patch

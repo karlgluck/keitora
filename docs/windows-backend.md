@@ -8,7 +8,9 @@
 > **historical**: Keitora no longer opens PTYs itself, herdr does. §2b–§4
 > (PATH/binary/config) remain accurate and were implemented as part of that port.
 > The Tauri desktop app it describes has been removed (architecture sweep); Windows specifics
-> for the GPUI app are in packaging/README.md and docs/architecture.md.
+> for the GPUI app are in packaging/README.md and docs/architecture.md. herdr itself has since
+> been replaced: sessions run on the user's rex server, and every mention of herdr below is
+> history.
 
 ## Windows build & install (#0088)
 
