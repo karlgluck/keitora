@@ -303,3 +303,33 @@ Open (user):
 2. Autostart: never, or a "Start rex" button on the rex row.
 3. macOS: gate the deletion on a verified Mac run, withhold the Mac build, or ship it untested.
 4. Whether a later release offers to delete the leftover herdr folders.
+
+## Status
+
+Built on `llm/karl/keitora/rex-only`, not pushed. Every stage above is committed, with the
+proposed decisions taken as decided. What differs from the plan, and what is still open:
+
+- **Gates.** The fake rex server exists and the host-level flow runs in the ordinary test suite;
+  the windowed session smoke cannot run on Linux CI. The macOS compile job is in `ci.yml` and has
+  never run. Nothing has run on a Mac or on Linux beyond cross-target lint of the crates that
+  need no C compiler. The deletion must not merge before a push shows CI green and someone has
+  run the session smoke on a Mac.
+- **Installed builds.** A bundle now carries an `installed-build` marker file; the old `herdr`
+  folder no longer marks an install.
+- **Windows upgrade.** The installer keeps one block for an older install: when `herdr\` exists
+  it runs the old exe's `--stop-managed-server` before files are replaced, then removes the
+  folder. Read from the script, not run. A real upgrade from a herdr build needs doing once.
+- **macOS upgrade is blocked.** The old app's updater requires a `herdr` folder in the new
+  bundle, so an old Mac install cannot update itself onto this release, and a manual install
+  leaves the old server running. Open (user): ship one bridging Mac release, or tell Mac users
+  to quit the old app and stop its server by hand.
+- **The older Tauri app.** An install of it ran a stock herdr under the Keitora home and has no
+  `herdr\` folder beside the exe. Nothing stops that server on upgrade. Not examined further.
+- **Perf baselines.** The scale-home suites run on the fake rex server and have no baselines
+  until someone captures them.
+- **Kept on purpose.** Stored names with "herdr" in them, the `HERDR_*` stripping rules and the
+  `.herdr` guard entries (they still protect against a real herdr on the machine),
+  `KEITORA_SERVER_LIFE`, and the app's `--stop-managed-server` as a no-op.
+- **Still open (user).** A "Start rex" button; whether a later release offers to delete leftover
+  herdr folders.
+
