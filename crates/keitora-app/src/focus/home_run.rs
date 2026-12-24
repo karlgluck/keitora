@@ -17,7 +17,7 @@ use keitora_live::{RexHost, SessionHost as _};
 use keitora_surfaces::PaneSource;
 use serde_json::json;
 
-use super::isolated::{Exited, ServerHandle, ServerReport, ServerRun};
+use super::served::{Exited, ServerHandle, ServerReport, ServerRun};
 use super::Terminals;
 
 /// How long the app's end waits for a home's rex sessions to end. Nothing else ends them

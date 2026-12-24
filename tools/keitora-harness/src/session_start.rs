@@ -2,9 +2,9 @@
 //! launch takes, from the click to the pane's first painted frame, and where the time goes.
 //!
 //! `keitora-harness perf session-start --home DIR [--launches N] [--lane group/lane]` runs a
-//! plan for [`session_smoke::run`] over the app's [`AppDriver`]: the home's server comes up,
+//! plan for [`session_smoke::run`] over the app's [`AppDriver`]: the home's sessions are ready,
 //! then N times the lane is launched, its pane's first Snapshot shows, a frame is painted, and
-//! the session is terminated and its pane ends; then every session stops and the server stops.
+//! the session is terminated and its pane ends; then every session of the home stops.
 //! The agents are the home's fakes. Launch 1 is the cold one, 2..N are warm.
 //!
 //! Each launch is split by named stamps ([`STAMPS`]), taken through the probe counters'
@@ -13,8 +13,8 @@
 //! session's binding, the pane stream's open, the first Snapshot on screen and the painted
 //! frame. The stamps are unkeyed, so this run must never overlap a recovery: concurrent
 //! resumes stamp their own moments by lane (see `resume_perf`), and those would interleave
-//! with a launch's. The herdr CLI calls a launch makes are the `herdr_spawns` counter's delta across
-//! it. [`session_start_json`] derives the report's numbers from those, without the app.
+//! with a launch's. [`session_start_json`] derives the report's numbers from those, without
+//! the app.
 
 use std::borrow::Cow;
 use std::cell::RefCell;
@@ -37,25 +37,23 @@ use crate::stats::{max, min, p50, round3};
 use keitora_probe::duration_ms;
 
 /// A session launch's stamps, in the order they happen.
-pub const STAMPS: [&str; 8] = [
+pub const STAMPS: [&str; 7] = [
     "session_launch",
     "host_create",
     "run_agent",
     "wait_seen",
     "bind_as",
-    "pipe_open",
     "first_snapshot",
     "first_painted",
 ];
 
 /// The stages between consecutive stamps, as the report names them.
-pub const STAGES: [(&str, &str, &str); 7] = [
+pub const STAGES: [(&str, &str, &str); 6] = [
     ("launch_to_create", "session_launch", "host_create"),
     ("create_to_run_agent", "host_create", "run_agent"),
     ("run_agent_to_seen", "run_agent", "wait_seen"),
     ("seen_to_bound", "wait_seen", "bind_as"),
-    ("bound_to_pipe_open", "bind_as", "pipe_open"),
-    ("pipe_open_to_snapshot", "pipe_open", "first_snapshot"),
+    ("bound_to_snapshot", "bind_as", "first_snapshot"),
     ("snapshot_to_painted", "first_snapshot", "first_painted"),
 ];
 
@@ -107,22 +105,11 @@ pub fn recorded_keyed() -> Vec<(&'static str, String, Instant)> {
     RECORDED_KEYED.lock().map(|r| r.clone()).unwrap_or_default()
 }
 
-/// The `herdr_spawns` counter now (0 in a build without the counters).
-pub fn herdr_spawns() -> u64 {
-    keitora_app::harness::counters::snapshot()
-        .counter("herdr_spawns")
-        .unwrap_or(0)
-}
-
-/// The timed launches of a run: each one's stamps (as offsets from the log's start) and
-/// its herdr calls.
+/// The timed launches of a run: each one's stamps, as offsets from the log's start.
 #[derive(Clone, Debug)]
 pub struct LaunchLog {
     origin: Instant,
-    /// The counter as the launch in progress began.
-    herdr_at_begin: u64,
     pub launches: Vec<Vec<(&'static str, Duration)>>,
-    pub herdr_calls: Vec<u64>,
 }
 
 impl Default for LaunchLog {
@@ -135,21 +122,12 @@ impl LaunchLog {
     pub fn new() -> Self {
         LaunchLog {
             origin: Instant::now(),
-            herdr_at_begin: 0,
             launches: Vec::new(),
-            herdr_calls: Vec::new(),
         }
     }
 
-    /// A launch begins with the herdr counter at `herdr_now` (the caller empties the stamp
-    /// sink and reads [`herdr_spawns`]).
-    pub fn begin(&mut self, herdr_now: u64) {
-        self.herdr_at_begin = herdr_now;
-    }
-
-    /// The launch's frame is painted: its `stamps` (from [`recorded`]) and its herdr calls
-    /// up to the counter at `herdr_now` are kept.
-    pub fn end(&mut self, stamps: Vec<(&'static str, Instant)>, herdr_now: u64) {
+    /// The launch's frame is painted: its `stamps` (from [`recorded`]) are kept.
+    pub fn end(&mut self, stamps: Vec<(&'static str, Instant)>) {
         let origin = self.origin;
         self.launches.push(
             stamps
@@ -157,8 +135,6 @@ impl LaunchLog {
                 .map(|(n, at)| (n, at.saturating_duration_since(origin)))
                 .collect(),
         );
-        self.herdr_calls
-            .push(herdr_now.saturating_sub(self.herdr_at_begin));
     }
 }
 
@@ -194,12 +170,11 @@ fn at(launch: &[(&str, Duration)], name: &str) -> Option<f64> {
         .map(|(_, d)| duration_ms(*d))
 }
 
-/// The report's numbers from each launch's stamps and herdr calls: `launch_ms` (the launch
+/// The report's numbers from each launch's stamps: `launch_ms` (the launch
 /// call to the painted frame, per launch; `null` when either stamp is missing),
 /// `cold_total_ms` (launch 1), `warm_total_ms` (launches 2..N), the `stages` between
-/// consecutive stamps over the warm launches, `herdr_calls`, and the stamps each launch
-/// missed.
-pub fn session_start_json(launches: &[Vec<(&str, Duration)>], herdr: &[u64]) -> Value {
+/// consecutive stamps over the warm launches, and the stamps each launch missed.
+pub fn session_start_json(launches: &[Vec<(&str, Duration)>]) -> Value {
     let total = |l: &[(&str, Duration)]| -> Option<f64> {
         Some(round3(at(l, "first_painted")? - at(l, "session_launch")?))
     };
@@ -217,7 +192,6 @@ pub fn session_start_json(launches: &[Vec<(&str, Duration)>], herdr: &[u64]) -> 
             json!({ "p50_ms": p50(&deltas).map(round3), "max_ms": max(&deltas) }),
         );
     }
-    let calls: Vec<f64> = herdr.iter().map(|&c| c as f64).collect();
     let missing: Vec<Vec<&str>> = launches
         .iter()
         .map(|l| {
@@ -236,7 +210,6 @@ pub fn session_start_json(launches: &[Vec<(&str, Duration)>], herdr: &[u64]) -> 
             "min": min(&warm),
         },
         "stages": stages,
-        "herdr_calls": { "per_launch": herdr, "p50": p50(&calls) },
         "missing_stamps": missing,
     })
 }
@@ -250,7 +223,7 @@ pub fn finish_report(report: &mut Value, launches: usize, log: &LaunchLog) {
     };
     obj.insert("scenario".into(), json!("home"));
     obj.insert("launches".into(), json!(launches));
-    if let Value::Object(numbers) = session_start_json(&log.launches, &log.herdr_calls) {
+    if let Value::Object(numbers) = session_start_json(&log.launches) {
         obj.extend(numbers);
     }
 }
@@ -290,10 +263,10 @@ impl Scenario for SessionStart {
     }
 
     /// It runs on a Test home only, checked before anything starts.
-    fn prepare(&self, lanes: Option<&ServerLanes>, settings: &RunSettings) -> Result<(), String> {
+    fn prepare(&self, lanes: Option<&ServerLanes>, _: &RunSettings) -> Result<(), String> {
         if let Some(lanes) = lanes {
-            let place = SmokePlace::on(&self.root, lanes, settings.spawn_env.pairs())
-                .map_err(|e| format!("session start: {e}"))?;
+            let place =
+                SmokePlace::on(&self.root, lanes).map_err(|e| format!("session start: {e}"))?;
             *self.place.borrow_mut() = Some(place);
         }
         Ok(())
@@ -361,7 +334,7 @@ fn start(shell: Entity<FocusShell>, run: SessionSmokeRun, launches: usize, cx: &
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::session_smoke::{Driver, ServerId, StopFacts};
+    use crate::session_smoke::{Driver, StopFacts};
     use futures::executor::block_on;
 
     fn ms_d(ms: u64) -> Duration {
@@ -369,7 +342,7 @@ mod tests {
     }
 
     /// One launch whose stamps start at `t0` ms and step by the given gaps.
-    fn launch(t0: u64, gaps: [u64; 7]) -> Vec<(&'static str, Duration)> {
+    fn launch(t0: u64, gaps: [u64; 6]) -> Vec<(&'static str, Duration)> {
         let mut t = t0;
         let mut v = vec![(STAMPS[0], ms_d(t))];
         for (i, g) in gaps.iter().enumerate() {
@@ -382,11 +355,11 @@ mod tests {
     #[test]
     fn session_start_stage_deltas_from_known_stamps() {
         let launches = vec![
-            launch(0, [100, 100, 100, 100, 100, 100, 100]),
-            launch(1_000, [10, 20, 30, 40, 50, 60, 70]),
-            launch(2_000, [30, 40, 50, 60, 70, 80, 90]),
+            launch(0, [100, 100, 100, 100, 100, 100]),
+            launch(1_000, [10, 20, 30, 40, 50, 60]),
+            launch(2_000, [30, 40, 50, 60, 70, 80]),
         ];
-        let v = session_start_json(&launches, &[9, 4, 4]);
+        let v = session_start_json(&launches);
         // Stages are over the warm launches only (2 and 3).
         assert_eq!(
             v["stages"]["launch_to_create"],
@@ -395,47 +368,46 @@ mod tests {
         assert_eq!(v["stages"]["create_to_run_agent"]["p50_ms"], json!(30.0));
         assert_eq!(v["stages"]["run_agent_to_seen"]["max_ms"], json!(50.0));
         assert_eq!(v["stages"]["seen_to_bound"]["p50_ms"], json!(50.0));
-        assert_eq!(v["stages"]["bound_to_pipe_open"]["p50_ms"], json!(60.0));
-        assert_eq!(v["stages"]["pipe_open_to_snapshot"]["p50_ms"], json!(70.0));
+        assert_eq!(v["stages"]["bound_to_snapshot"]["p50_ms"], json!(60.0));
         assert_eq!(
             v["stages"]["snapshot_to_painted"],
-            json!({ "p50_ms": 80.0, "max_ms": 90.0 })
+            json!({ "p50_ms": 70.0, "max_ms": 80.0 })
         );
         assert_eq!(v["stages"].as_object().unwrap().len(), STAGES.len());
-        assert_eq!(v["launch_ms"], json!([700.0, 280.0, 420.0]));
+        assert_eq!(v["launch_ms"], json!([600.0, 210.0, 330.0]));
         assert_eq!(v["missing_stamps"], json!([[], [], []]));
         // A launch that missed a stamp says so, and its stage is left out.
         let mut short = launches.clone();
-        short[2].retain(|(n, _)| *n != "pipe_open");
-        let v = session_start_json(&short, &[9, 4, 4]);
-        assert_eq!(v["missing_stamps"][2], json!(["pipe_open"]));
+        short[2].retain(|(n, _)| *n != "first_snapshot");
+        let v = session_start_json(&short);
+        assert_eq!(v["missing_stamps"][2], json!(["first_snapshot"]));
         assert_eq!(
-            v["stages"]["bound_to_pipe_open"],
+            v["stages"]["bound_to_snapshot"],
             json!({ "p50_ms": 50.0, "max_ms": 50.0 })
         );
         // No painted frame: no total for that launch.
         short[1].retain(|(n, _)| *n != "first_painted");
-        let v = session_start_json(&short, &[9, 4, 4]);
+        let v = session_start_json(&short);
         assert_eq!(v["launch_ms"][1], Value::Null);
     }
 
     #[test]
     fn cold_and_warm_split() {
         let launches = vec![
-            launch(0, [200; 7]),
-            launch(5_000, [10; 7]),
-            launch(6_000, [20; 7]),
-            launch(7_000, [30; 7]),
+            launch(0, [200; 6]),
+            launch(5_000, [10; 6]),
+            launch(6_000, [20; 6]),
+            launch(7_000, [30; 6]),
         ];
-        let v = session_start_json(&launches, &[1, 1, 1, 1]);
-        assert_eq!(v["cold_total_ms"], json!(1_400.0));
+        let v = session_start_json(&launches);
+        assert_eq!(v["cold_total_ms"], json!(1_200.0));
         assert_eq!(
             v["warm_total_ms"],
-            json!({ "p50": 140.0, "max": 210.0, "min": 70.0 })
+            json!({ "p50": 120.0, "max": 180.0, "min": 60.0 })
         );
         // One launch: cold only, no warm numbers.
-        let v = session_start_json(&launches[..1], &[1]);
-        assert_eq!(v["cold_total_ms"], json!(1_400.0));
+        let v = session_start_json(&launches[..1]);
+        assert_eq!(v["cold_total_ms"], json!(1_200.0));
         assert_eq!(
             v["warm_total_ms"],
             json!({ "p50": null, "max": null, "min": null })
@@ -444,30 +416,18 @@ mod tests {
     }
 
     #[test]
-    fn herdr_calls_per_launch_from_counter_deltas() {
+    fn a_launch_s_stamps_are_kept_as_offsets_from_the_log_s_start() {
         let mut log = LaunchLog::new();
         let t = log.origin;
-        for (before, after) in [(10, 17), (17, 21), (21, 25)] {
-            log.begin(before);
-            log.end(
-                vec![("session_launch", t), ("first_painted", t + ms_d(50))],
-                after,
-            );
-        }
-        assert_eq!(log.herdr_calls, vec![7, 4, 4]);
+        log.end(vec![("session_launch", t), ("first_painted", t + ms_d(50))]);
+        log.end(Vec::new());
         assert_eq!(
-            log.launches[0],
-            vec![("session_launch", ms_d(0)), ("first_painted", ms_d(50))]
+            log.launches,
+            vec![
+                vec![("session_launch", ms_d(0)), ("first_painted", ms_d(50))],
+                Vec::new()
+            ]
         );
-        let v = session_start_json(&log.launches, &log.herdr_calls);
-        assert_eq!(
-            v["herdr_calls"],
-            json!({ "per_launch": [7, 4, 4], "p50": 4.0 })
-        );
-        // A counter that went backwards (a reset) is no calls, never an underflow.
-        log.begin(30);
-        log.end(Vec::new(), 2);
-        assert_eq!(log.herdr_calls.last(), Some(&0));
     }
 
     #[test]
@@ -521,15 +481,9 @@ mod tests {
     }
 
     impl Driver for Fake {
-        async fn live_server(&mut self) -> Result<Option<ServerId>, String> {
-            Ok(None)
-        }
         async fn ready(&mut self) -> Result<(), String> {
             self.calls.push("ready".into());
             Ok(())
-        }
-        fn home_server(&self) -> Option<ServerId> {
-            None
         }
         async fn launch(&mut self) -> Result<u64, String> {
             self.gen += 1;

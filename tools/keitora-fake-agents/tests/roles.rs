@@ -218,17 +218,14 @@ fn exec_resume_writes_a_summary_inside_the_test_home_only() {
     assert!(!outside.exists());
 }
 
-/// A pane's env on the Test home: its launch env (the server gets the same profile and
-/// Keitora homes, and its panes inherit it), plus the Test home herdr's own paths and the
-/// XDG dirs it hands its panes. Nothing of the host's but the system keys.
+/// A pane's env on the Test home: its launch env (the terminal server is started in the same
+/// one, and its panes inherit it), plus the XDG dirs a pane is handed. Nothing of the host's
+/// but the system keys.
 fn pane_env(root: &Path) -> Vec<(String, OsString)> {
-    let app = root.join("herdr").join("config").join("keitora-herdr");
     let user = root.join("user");
     let mut env = launch_env(root);
     env.extend(
         [
-            ("HERDR_SOCKET_PATH", app.join("herdr.sock")),
-            ("HERDR_CONFIG_PATH", app.join("config.toml")),
             ("XDG_CONFIG_HOME", user.join(".config")),
             ("XDG_STATE_HOME", user.join(".local").join("state")),
         ]
@@ -865,26 +862,14 @@ fn the_record_catches_what_must_never_reach_a_flow_spawn() {
     }
 }
 
-/// A pane launch records the Test home herdr's own paths it was handed, and still no value
-/// beyond the listed paths (a token's value is never written).
+/// A pane launch records its `PATH` beside the listed homes, and still no value beyond
+/// them (a token's value is never written).
 #[test]
-fn a_pane_launch_records_its_herdr_paths_and_no_other_value() {
+fn a_pane_launch_records_its_path_and_no_other_value() {
     let tmp = tempfile::TempDir::new().unwrap();
     let root = test_home(tmp.path());
-    let app = root.join("herdr").join("config").join("keitora-herdr");
     let mut env = pane_env(&root);
-    env.retain(|(k, _)| {
-        let up = k.to_ascii_uppercase();
-        !up.starts_with("HERDR_") && up != "ANTHROPIC_API_KEY"
-    });
-    env.push((
-        "HERDR_SOCKET_PATH".into(),
-        app.join("herdr.sock").into_os_string(),
-    ));
-    env.push((
-        "HERDR_CONFIG_PATH".into(),
-        app.join("config.toml").into_os_string(),
-    ));
+    env.retain(|(k, _)| !k.eq_ignore_ascii_case("ANTHROPIC_API_KEY"));
     env.push(("ANTHROPIC_API_KEY".into(), "placeholder-token-value".into()));
     let out = run(&root.join("bin/claude.exe"), &[], &env, "exit\n");
     assert!(out.status.success(), "{out:?}");
@@ -892,8 +877,10 @@ fn a_pane_launch_records_its_herdr_paths_and_no_other_value() {
     assert_eq!(recs.len(), 1, "{recs:?}");
     let values = recs[0]["values"].as_object().unwrap();
     let get = |k: &str| values.get(k).and_then(|v| v.as_str()).map(PathBuf::from);
-    assert_eq!(get("HERDR_SOCKET_PATH"), Some(app.join("herdr.sock")));
-    assert_eq!(get("HERDR_CONFIG_PATH"), Some(app.join("config.toml")));
+    assert!(
+        values.keys().any(|k| k.eq_ignore_ascii_case("PATH")),
+        "{values:?}"
+    );
     assert_eq!(get("KEITORA_HOME"), Some(root.join("home")));
     let text = std::fs::read_to_string(root.join("bin/claude.record")).unwrap();
     assert!(!text.contains("placeholder-token-value"), "{text}");

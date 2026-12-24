@@ -1,4 +1,4 @@
-//! The smoke's selection, search and link steps on a real pane, with the frame
+//! The smoke's selection, search and link steps on the shown pane, with the frame
 //! times they cost:
 //!
 //! - **Select and copy:** a drag over printed rows through the pane's pointer path,
@@ -7,8 +7,6 @@
 //! - **Search:** two markers printed apart, searched for; the jump must land in
 //!   history (the view's offset above 0) with the hit selected, timed to the highlight;
 //!   then older and newer; closing returns to the live tail.
-//! - **Modes:** whether `?1049h` and `?1000h` written by a program reach the model,
-//!   and whether an OSC 8 hyperlink survives herdr's re-rendered Frames.
 //! - **Links:** a printed URL is hovered (never clicked).
 
 use std::cell::RefCell;
@@ -36,8 +34,6 @@ const JUMP_TIMEOUT: Duration = Duration::from_secs(5);
 const QUIET: Duration = Duration::from_millis(400);
 /// How long a command's output may take.
 const OUTPUT_TIMEOUT: Duration = Duration::from_secs(10);
-/// How long a PowerShell one-liner may take to start and print.
-const PWSH_TIMEOUT: Duration = Duration::from_secs(15);
 /// What the search looks for (the markers' output; the echoed commands spell it
 /// with a caret, so they never match).
 const FIND: &str = "SMOKE_FIND_";
@@ -101,16 +97,6 @@ fn gaps(paints: &[Instant]) -> Vec<Duration> {
 
 fn type_line(pane: &Entity<TerminalPane>, cx: &mut AsyncApp, line: &str) {
     pane.update(cx, |p, cx| p.send_text(&format!("{line}\r"), cx));
-}
-
-/// A PowerShell one-liner writing `esc_seq` (with `ESC` for the escape byte) to the
-/// console, then echoing `done` so the caller knows it ran.
-fn pwsh_write(esc_seq: &str, done: &str) -> String {
-    let parts: Vec<String> = esc_seq.split("ESC").map(|p| format!("'{p}'")).collect();
-    let expr = parts.join("+[char]27+");
-    format!(
-        "powershell -NoProfile -NonInteractive -Command \"[Console]::WriteLine({expr}); Write-Output {done}\""
-    )
 }
 
 fn press(at: Point<Pixels>) -> MouseDownEvent {
@@ -359,71 +345,6 @@ async fn search(
     })
 }
 
-/// Run a one-liner that writes `seq`, wait for its `done` marker, and report what
-/// the model then says.
-async fn mode_step(
-    pane: &Entity<TerminalPane>,
-    wake: &Wake,
-    cx: &mut AsyncApp,
-    seq: &str,
-    done: &str,
-) -> (bool, bool, bool) {
-    type_line(pane, cx, &pwsh_write(seq, done));
-    let ran = wait_for(cx, wake, PWSH_TIMEOUT, |cx| shows(pane, cx, done)).await;
-    let (alt, owns) = pane.read_with(cx, |p, _| {
-        (p.model().alt_screen(), p.model().app_owns_scroll())
-    });
-    (ran, alt, owns)
-}
-
-async fn modes(pane: &Entity<TerminalPane>, wake: &Wake, cx: &mut AsyncApp) -> Value {
-    let (ran_alt, alt_on, _) = mode_step(pane, wake, cx, "ESC[?1049h", "SMOKE_ALT_ON").await;
-    let (ran_alt_off, alt_still, _) =
-        mode_step(pane, wake, cx, "ESC[?1049l", "SMOKE_ALT_OFF").await;
-    let (ran_mouse, mouse_alt, mouse_owns) =
-        mode_step(pane, wake, cx, "ESC[?1000h", "SMOKE_MOUSE_ON").await;
-    let (ran_mouse_off, _, mouse_still) =
-        mode_step(pane, wake, cx, "ESC[?1000l", "SMOKE_MOUSE_OFF").await;
-    // An OSC 8 hyperlink: does the cell carry its URI after herdr's re-render?
-    let osc = mode_step(
-        pane,
-        wake,
-        cx,
-        "ESC]8;;https://example.com/osc8ESC\\osc8-linkESC]8;;ESC\\",
-        "SMOKE_OSC_DONE",
-    )
-    .await;
-    let osc8 = pane.read_with(cx, |p, _| {
-        let m = p.model();
-        (0..usize::from(m.size().1)).find_map(|r| {
-            let text = m.row_text(r);
-            // The echoed command line spells the text too.
-            if text.contains("Console") {
-                return None;
-            }
-            let col = text.find("osc8-link")?;
-            Some(m.hyperlink_at(r, col).map(|(uri, _, _)| uri))
-        })
-    });
-    json!({
-        "alt_screen": {
-            "ran": ran_alt && ran_alt_off,
-            "reached_model": alt_on,
-            "left_again": !alt_still,
-        },
-        "mouse_1000": {
-            "ran": ran_mouse && ran_mouse_off,
-            "reached_model": mouse_owns && !mouse_alt,
-            "left_again": !mouse_still,
-        },
-        "osc8": {
-            "ran": osc.0,
-            "text_shown": osc8.is_some(),
-            "uri_on_cell": osc8.flatten(),
-        },
-    })
-}
-
 /// Print a URL and hover it (never click).
 async fn hover_link(pane: &Entity<TerminalPane>, wake: &Wake, cx: &mut AsyncApp) -> Value {
     type_line(pane, cx, &format!("echo link {SMOKE_URL}"));
@@ -456,11 +377,9 @@ async fn hover_link(pane: &Entity<TerminalPane>, wake: &Wake, cx: &mut AsyncApp)
     })
 }
 
-/// The steps, on the shown pane at a bare prompt. The mode checks need a real
-/// shell (`real`); the mock has no PowerShell.
+/// The steps, on the shown pane at a bare prompt.
 pub async fn run(
     handle: AnyWindowHandle,
-    real: bool,
     pane: &Entity<TerminalPane>,
     wake: &Wake,
     cx: &mut AsyncApp,
@@ -491,11 +410,6 @@ pub async fn run(
     } else {
         json!({ "ok": false, "why": "the markers never printed" })
     };
-    let modes = if real {
-        modes(pane, wake, cx).await
-    } else {
-        json!("skipped on the mock")
-    };
     let link = hover_link(pane, wake, cx).await;
     pane.update(cx, |p, _| p.unobserve(&observer));
     let ok = printed
@@ -506,7 +420,6 @@ pub async fn run(
         "ok": ok,
         "select_copy": select,
         "search": found,
-        "modes": modes,
         "link_hover": link,
     })
 }
@@ -514,17 +427,6 @@ pub async fn run(
 #[cfg(test)]
 mod tests {
     use super::*;
-
-    #[test]
-    fn the_one_liner_writes_the_escape_byte_and_echoes_its_marker() {
-        let c = pwsh_write("ESC[?1049h", "DONE_1");
-        assert_eq!(
-            c,
-            "powershell -NoProfile -NonInteractive -Command \"[Console]::WriteLine(''+[char]27+'[?1049h'); Write-Output DONE_1\""
-        );
-        let osc = pwsh_write("ESC]8;;uESC\\tESC]8;;ESC\\", "D");
-        assert_eq!(osc.matches("[char]27").count(), 4);
-    }
 
     #[test]
     fn stats_take_percentiles_in_ms() {

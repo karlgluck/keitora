@@ -209,10 +209,8 @@ impl Check {
 pub enum Source {
     /// The mock backend, no terminals or mock terminals: the default set.
     Mock,
-    /// A private keitora-herdr server (opt-in, the isolated server's guards).
-    IsolatedPatched,
-    /// The scale Test home on its own keitora-herdr server, in a cleared environment
-    /// (opt-in, `--live scale-home`; see `scale_home`).
+    /// The scale Test home, its sessions on a rex server, in a cleared environment (opt-in,
+    /// `--live scale-home`; see `scale_home`).
     ScaleHome,
 }
 
@@ -883,7 +881,7 @@ fn platform_checks(mut suites: Vec<Suite>) -> Vec<Suite> {
     suites
 }
 
-/// The default set: every mock suite that isn't opt-in; nothing touches herdr.
+/// The default set: every mock suite that isn't opt-in; nothing touches a terminal server.
 pub fn mock_suites() -> Vec<Suite> {
     all_mock_suites()
         .into_iter()
@@ -1236,7 +1234,6 @@ fn scale_home_live() -> Suite {
     ];
     metrics.extend(
         [
-            "herdr_spawns",
             "sqlite_opens",
             "toml_parses",
             "dir_reads",
@@ -1265,8 +1262,8 @@ fn scale_home_live() -> Suite {
     )
 }
 
-/// What a run on the home's own server ends with: it passed, and the server's stop left no
-/// process and an empty Job.
+/// What a run on a home ends with: it passed, and the stop left no session of the home on
+/// the server (the report's two stop facts, by the names it has always had).
 fn server_checks() -> [Check; 3] {
     [
         Check::Eq("ok", json!(true)),
@@ -1287,13 +1284,11 @@ fn session_start_scale_home() -> Suite {
             "create_to_run_agent",
             "run_agent_to_seen",
             "seen_to_bound",
-            "bound_to_pipe_open",
-            "pipe_open_to_snapshot",
+            "bound_to_snapshot",
             "snapshot_to_painted",
         ]
         .map(|s| info(&format!("stages.{s}.p50_ms"), Unit::Ms)),
     );
-    metrics.push(info("herdr_calls.p50", Unit::Count));
     let mut checks = vec![
         Check::Eq("run", json!("session-start")),
         Check::Eq("scenario", json!("home")),
@@ -1321,9 +1316,7 @@ fn scale_home_resume() -> Suite {
         info("resume.user_pane_running_ms", Unit::Ms),
         info("resume.headroom_wait_ms", Unit::Ms),
         info("resume.max_overlap", Unit::Count),
-        info("resume.herdr_spawns_per_s", Unit::PerSec),
         info("resume.final_cap", Unit::Count),
-        info("counters.herdr_spawns", Unit::Count),
         info("counters.hist.worker_queue_wait_us.p95", Unit::Count),
     ];
     let mut checks = vec![
@@ -1359,13 +1352,8 @@ fn scale_home_resume() -> Suite {
     .timeout(RESUME_TIMEOUT_S)
 }
 
-/// The loaded suites, in run order: `--load` selects these instead of the default set (the
-/// isolated one only with `--live isolated-patched`).
-pub const LOADED_SUITES: [&str; 3] = [
-    "focus-typing-mock-loaded",
-    "focus-typing-scale-loaded",
-    "focus-typing-isolated-redraw-loaded",
-];
+/// The loaded suites, in run order: `--load` selects these instead of the default set.
+pub const LOADED_SUITES: [&str; 2] = ["focus-typing-mock-loaded", "focus-typing-scale-loaded"];
 
 /// The loaded suites' absolute budgets on the two UI hops (estimates for `cpu:2xcores`,
 /// shown and judged for every profile, never gating).
@@ -1424,9 +1412,8 @@ fn loaded(name: &'static str, base: Suite, hops: &[&str]) -> Suite {
     }
 }
 
-/// The loaded suites `source` allows: the mock's two always, and the isolated redraw one on
-/// `--live isolated-patched` (`patched_bin` passed through to the app).
-pub fn loaded_suites(source: Source, patched_bin: Option<&str>) -> Vec<Suite> {
+/// The loaded suites: the mock's two.
+pub fn loaded_suites() -> Vec<Suite> {
     let find = |name: &str| {
         all_mock_suites()
             .into_iter()
@@ -1436,37 +1423,10 @@ pub fn loaded_suites(source: Source, patched_bin: Option<&str>) -> Vec<Suite> {
     // The harness injector's own wake lateness rides along, so a slow key can be told apart
     // from a late injector in the same report.
     let ui = ["t0_to_painted", "ui_read_to_presented", "injector_late"];
-    let mut out = vec![
+    vec![
         loaded(LOADED_SUITES[0], find("focus-typing-mock"), &ui),
         loaded(LOADED_SUITES[1], find("focus-typing-scale"), &ui),
-    ];
-    if source == Source::IsolatedPatched {
-        let mut base = typing(
-            LOADED_SUITES[2],
-            "isolated-patched",
-            "500",
-            "3",
-            Source::IsolatedPatched,
-        );
-        base.args.extend(args(&["--pane-agent", "fake-redraw"]));
-        if let Some(bin) = patched_bin {
-            base.args.push("--herdr-patched-bin".into());
-            base.args.push(bin.to_string());
-        }
-        base.checks
-            .push(Check::Eq("env.pane_agent", json!("fake-redraw")));
-        out.push(loaded(
-            LOADED_SUITES[2],
-            base,
-            &[
-                "t0_to_painted",
-                "ui_read_to_presented",
-                "injector_late",
-                "stdin_to_echo_frame",
-            ],
-        ));
-    }
-    out
+    ]
 }
 
 /// `suite` as run beside the load whose canonical profile is `profile`: `--load-label`
@@ -1479,11 +1439,10 @@ pub fn with_load_label(suite: &Suite, profile: &str) -> Suite {
     s
 }
 
-/// The live suites `source` adds: none for the mock; the typing suite on a private server
-/// (`patched_bin` passed through to the app); or the scale-home suites, the opt-in resume
-/// last. A scale-home run's home and fork binary are not in its arguments: the runner adds
-/// them with the run's environment (`scale_home`).
-pub fn live_suites(source: Source, patched_bin: Option<&str>) -> Vec<Suite> {
+/// The live suites `source` adds: none for the mock; the scale-home suites, the opt-in
+/// resume last. A scale-home run's home and rex server are not in its arguments: the runner
+/// adds them with the run's environment (`scale_home`).
+pub fn live_suites(source: Source) -> Vec<Suite> {
     match source {
         Source::Mock => Vec::new(),
         Source::ScaleHome => vec![
@@ -1493,23 +1452,6 @@ pub fn live_suites(source: Source, patched_bin: Option<&str>) -> Vec<Suite> {
             session_start_scale_home(),
             scale_home_resume(),
         ],
-        Source::IsolatedPatched => {
-            let mut s = typing(
-                "focus-typing-isolated-patched",
-                "isolated-patched",
-                "500",
-                "3",
-                source,
-            );
-            if let Some(bin) = patched_bin {
-                s.args.push("--herdr-patched-bin".into());
-                s.args.push(bin.to_string());
-            }
-            // The echo hop is the one the herdr patches cut.
-            s.metrics
-                .push(m("runs[repeat=0].hops.stdin_to_echo_frame.p50", Unit::Ms));
-            vec![s]
-        }
     }
 }
 
@@ -1603,7 +1545,6 @@ mod tests {
             assert_eq!(s.source, Source::Mock, "{}", s.name);
             let joined = s.args.join(" ");
             assert!(!joined.contains("scratch"), "{}: {joined}", s.name);
-            assert!(!joined.contains("isolated"), "{}: {joined}", s.name);
             assert!(!joined.contains("--perf-out"), "{}", s.name);
         }
     }
@@ -2032,10 +1973,7 @@ mod tests {
 
     #[test]
     fn loaded_suites_are_report_only_with_no_gated_metric() {
-        let all = loaded_suites(
-            Source::IsolatedPatched,
-            Some("D:/scratch/keitora-herdr.exe"),
-        );
+        let all = loaded_suites();
         let names: Vec<&str> = all.iter().map(|s| s.name).collect();
         assert_eq!(names, LOADED_SUITES);
         for s in &all {
@@ -2105,33 +2043,21 @@ mod tests {
         // The same app runs as the unloaded counterparts.
         assert_eq!(all[0].args, suite("focus-typing-mock").args);
         assert_eq!(all[1].args, any_suite("focus-typing-scale").args);
-        let iso = &all[2];
-        assert_eq!(
-            iso.args.join(" "),
-            "perf typing --terminals isolated-patched --keys 500 --runs 3 --pane-agent \
-             fake-redraw --herdr-patched-bin D:/scratch/keitora-herdr.exe"
-        );
-        assert!(iso
-            .checks
-            .contains(&Check::Eq("env.pane_agent", json!("fake-redraw"))));
+        // No loaded suite reports a terminal server's echo hop: both run on the mock.
         let echo = hop("stdin_to_echo_frame", "p99");
-        assert_eq!(metric(iso, &echo).budget, None);
-        assert!(!all[0].metrics.iter().any(|m| m.path == echo));
-        // The isolated one only on the private server.
-        let mock_only = loaded_suites(Source::Mock, None);
-        assert_eq!(mock_only.len(), 2);
-        assert_eq!(loaded_suites(Source::ScaleHome, None).len(), 2);
+        assert!(all
+            .iter()
+            .all(|s| s.source == Source::Mock && !s.metrics.iter().any(|m| m.path == echo)));
         // Every other suite stays gated.
         assert!(all_mock_suites().iter().all(|s| s.class == Class::Gated));
-        assert!(live_suites(Source::IsolatedPatched, None)
+        assert!(live_suites(Source::ScaleHome)
             .iter()
-            .chain(&live_suites(Source::ScaleHome, None))
             .all(|s| s.class == Class::Gated));
     }
 
     #[test]
     fn a_load_label_is_appended_and_checked() {
-        let s = &loaded_suites(Source::Mock, None)[0];
+        let s = &loaded_suites()[0];
         let l = with_load_label(s, "cpu:16");
         assert_eq!(&l.args[..s.args.len()], &s.args[..]);
         assert_eq!(&l.args[s.args.len()..], ["--load-label", "cpu:16"]);
@@ -2318,25 +2244,13 @@ mod tests {
     }
 
     #[test]
-    fn the_live_suites_exist_only_when_asked_for_and_pass_the_patched_bin() {
-        assert!(live_suites(Source::Mock, None).is_empty());
-        let mut ps = live_suites(Source::IsolatedPatched, Some("D:/scratch/herdr.exe"));
-        assert_eq!(ps.len(), 1);
-        let p = ps.remove(0);
-        assert!(p
-            .args
-            .windows(2)
-            .any(|w| w == ["--herdr-patched-bin", "D:/scratch/herdr.exe"]));
-        assert!(p
-            .metrics
-            .iter()
-            .any(|m| m.path.ends_with("stdin_to_echo_frame.p50")));
-        let bare = live_suites(Source::IsolatedPatched, None).remove(0);
-        assert!(!bare.args.contains(&"--herdr-patched-bin".to_string()));
+    fn the_live_suites_exist_only_when_asked_for() {
+        assert!(live_suites(Source::Mock).is_empty());
+        assert!(!live_suites(Source::ScaleHome).is_empty());
     }
 
     fn scale_home(name: &str) -> Suite {
-        live_suites(Source::ScaleHome, None)
+        live_suites(Source::ScaleHome)
             .into_iter()
             .find(|s| s.name == name)
             .unwrap_or_else(|| panic!("{name}"))
@@ -2360,7 +2274,7 @@ mod tests {
 
     #[test]
     fn scale_home_suite_metrics_and_checks_match_the_plan() {
-        let all = live_suites(Source::ScaleHome, Some("D:/scratch/ignored.exe"));
+        let all = live_suites(Source::ScaleHome);
         let names: Vec<&str> = all.iter().map(|s| s.name).collect();
         let mut want = SCALE_HOME_SUITES.to_vec();
         want.push(SCALE_HOME_RESUME);
@@ -2368,7 +2282,7 @@ mod tests {
         for s in &all {
             assert_eq!(s.source, Source::ScaleHome);
             // The runner adds the home and the server: never in the suite's own args.
-            for flag in ["--home", "--herdr-patched-bin", "--perf-out", "--scenario"] {
+            for flag in ["--home", "--terminals", "--perf-out", "--scenario"] {
                 assert!(!s.args.iter().any(|a| a == flag), "{} {flag}", s.name);
             }
             assert_eq!(s.opt_in, s.name == SCALE_HOME_RESUME, "{}", s.name);
@@ -2453,7 +2367,6 @@ mod tests {
         for p in [
             "live.cpu_percent_of_one_core",
             "live.group_renders_per_s",
-            "counters.herdr_spawns",
             "counters.sqlite_opens",
             "counters.toml_parses",
             "counters.dir_reads",
@@ -2511,14 +2424,17 @@ mod tests {
             "resume.paired",
             "resume.max_overlap",
             "resume.user_launch_ms",
-            "resume.herdr_spawns_per_s",
             "resume.final_cap",
         ] {
             let in_metrics = r.metrics.iter().any(|m| m.path == path);
             assert_eq!(in_metrics, path != "resume.paired", "{path}");
         }
         assert!(r.metrics.iter().all(|m| !m.path.contains("alternates")));
-        assert_eq!(metric(&r, "resume.herdr_spawns_per_s").unit, Unit::PerSec);
+        // No scale-home suite counts calls to the removed terminal server.
+        assert!(all
+            .iter()
+            .flat_map(|s| &s.metrics)
+            .all(|m| !m.path.contains("herdr")));
         assert_eq!(metric(&r, "resume.final_cap").unit, Unit::Count);
         // Opt-in, baselined, gated on the run's total and its per-lane median.
         assert!(r.opt_in && r.baselined);
@@ -2555,7 +2471,7 @@ mod tests {
 
     #[test]
     fn memory_metrics_are_os_optional() {
-        for s in live_suites(Source::ScaleHome, None) {
+        for s in live_suites(Source::ScaleHome) {
             for m in &s.metrics {
                 assert_eq!(
                     m.os_optional,

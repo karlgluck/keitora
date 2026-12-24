@@ -37,7 +37,6 @@ pub mod element;
 #[cfg(any(test, feature = "perf"))]
 pub mod frame_trace;
 pub mod home_run;
-pub mod isolated;
 pub mod launch_failure;
 pub mod links;
 pub mod metrics;
@@ -47,6 +46,7 @@ pub mod pane_overlays;
 #[cfg(any(test, feature = "perf"))]
 pub mod probe;
 pub mod rail_resize;
+pub mod served;
 pub mod topbar;
 pub mod transfer_phase;
 
@@ -109,13 +109,13 @@ use crate::toast::ToastLayer;
 use keitora_surfaces::CliKind;
 
 use app_overlays::AppOverlays;
-use isolated::ServerHandle;
 use links::LinkOpeners;
 use metrics::MetricsSource;
 #[cfg(any(test, feature = "perf"))]
 use pane::PaneObserver;
 use pane::{PaneConfig, PaneRequest, TerminalPane};
 use pane_overlays::{PaneOverlays, PaneOverlaysEvent};
+use served::ServerHandle;
 pub use topbar::View;
 use topbar::{topbar, OnView, VIEWS};
 
@@ -243,8 +243,8 @@ pub enum Terminals {
     /// A source handed in as is (tests).
     #[cfg(test)]
     Live(Arc<dyn TerminalSource>),
-    /// Panes on a keitora-herdr server the run owns: the home's own, or a scripted run's
-    /// private one (`--terminals isolated-patched`). `run` hears its exit and ends it.
+    /// Panes served from a terminal server (the home's rex run). `run` hears its exit and
+    /// ends it.
     Served {
         source: Arc<dyn TerminalSource>,
         run: ServerHandle,
@@ -1169,7 +1169,7 @@ impl FocusShell {
 
     /// Whether every pane's stream has caught up with `mock`'s shell (see
     /// [`TerminalPane::caught_up`]): the mock the panes run on, whether the shell holds it
-    /// as its mock or behind a live or isolated source.
+    /// as its mock or behind a live or served source.
     #[cfg(test)]
     pub fn streams_caught_up(&self, mock: &MockSource, cx: &gpui_kit::App) -> bool {
         self.panes.iter().all(|h| h.pane.read(cx).caught_up(mock))
@@ -1210,7 +1210,7 @@ impl FocusShell {
 
     /// The served terminals' teardown, once it has run.
     #[cfg(any(test, feature = "perf"))]
-    pub fn server_report(&self) -> Option<isolated::ServerReport> {
+    pub fn server_report(&self) -> Option<served::ServerReport> {
         self.server.as_ref().and_then(ServerHandle::report)
     }
 

@@ -15,8 +15,8 @@ use keitora_core::run::{
 use crate::rails::LiveHomes;
 use crate::TestHome;
 
-/// The flag that puts every path of a run under one root (`<root>/herdr` is the server's
-/// home, and the panes take this process's environment).
+/// The flag that puts every path of a run under one root (the sessions' records go to
+/// `<root>/herdr`, and the panes take this process's environment).
 pub const HOME_FLAG: &str = "--home";
 
 impl TestHome {

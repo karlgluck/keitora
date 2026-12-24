@@ -4553,11 +4553,9 @@ version = "0.1.0"
 dependencies = [
  "futures",
  "keitora-core",
- "keitora-live",
  "keitora-surfaces",
  "keitora-tasks",
  "keitora-term",
- "keitora-terminal",
  "keitora-test-home",
  "libc",
  "serde_json",
@@ -4588,7 +4586,6 @@ dependencies = [
  "serde",
  "serde_json",
  "tempfile",
- "windows-sys 0.61.2",
 ]
 
 [[package]]
@@ -4638,7 +4635,6 @@ name = "keitora-perf"
 version = "0.1.0"
 dependencies = [
  "clap",
- "keitora-core",
  "keitora-demo",
  "keitora-probe",
  "keitora-surfaces",
@@ -4651,8 +4647,6 @@ dependencies = [
 name = "keitora-probe"
 version = "0.1.0"
 dependencies = [
- "keitora-core",
- "keitora-live",
  "keitora-term",
  "keitora-terminal",
  "serde",

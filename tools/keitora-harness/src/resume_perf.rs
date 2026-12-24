@@ -2,19 +2,19 @@
 //! user with many live sessions. Two processes make one measured run, because the app must
 //! really start again:
 //!
-//! - `--phase seed`: the home's server comes up, and N fake-agent sessions are launched on
+//! - `--phase seed`: the home's sessions are ready, and N fake-agent sessions are launched on
 //!   the first N available lanes in rail order (each waits for its pane's first Snapshot).
-//!   The run then quits with every session live: no stop, no server stop. The server runs in
-//!   the run's kill-on-close Job, so it ends with the process and every lane's live flag
-//!   stays on disk (`sessions/fake.rs` pins that over the fake host).
+//!   The run then quits with every session live: no stop. Under
+//!   `KEITORA_SERVER_LIFE=kill-on-close` the sessions it started end with the process and
+//!   every lane's live flag stays on disk.
 //! - `--phase boot`: the app starts again on the same home, and its recovery resumes those
-//!   sessions on a new server. The run times that recovery through the stamp sink (every
+//!   sessions. The run times that recovery through the stamp sink (every
 //!   occurrence of `recovery_boot`, `recovery_resuming` and `recovery_healthy`, and the
 //!   keyed `resume_one_start`/`_done` of each lane), and from the first non-healthy recovery
 //!   snapshot tries a user launch of a spare lane every [`PROBE_EVERY`]: a refusal must be
 //!   the recovering one, and the first admitted launch ends the probe (its pane is shown and
-//!   awaited, then its session is terminated). Then every session stops and the server stops,
-//!   as `session-start` ends.
+//!   awaited, then its session is terminated). Then every session of the home stops, as
+//!   `session-start` ends.
 //!
 //! - `--phase hold`: `seed`, then the run stays up until it is killed (a crash with its
 //!   sessions live).
@@ -46,8 +46,8 @@ use crate::cli::ResumePhase;
 use crate::session_smoke::{
     self, backend_error, AppDriver, Driver, Lane, Op, SessionSmokeRun, SmokePlace,
 };
-use crate::session_start::{herdr_spawns, install_sink, recorded, recorded_keyed};
-use crate::stats::{ms_f64, p50, p95, round3};
+use crate::session_start::{install_sink, recorded, recorded_keyed};
+use crate::stats::{ms_f64, p50, p95};
 
 /// How often the user-launch probe tries a launch while recovery runs.
 pub const PROBE_EVERY: Duration = Duration::from_millis(50);
@@ -255,13 +255,6 @@ fn pair_resumes(keyed: &[(&str, &str, Duration)]) -> (Vec<f64>, bool, usize) {
     )
 }
 
-/// Herdr CLI spawns per second over a recovery: the counter's `end` minus its `start`, over
-/// `elapsed` (none when no time passed).
-pub fn spawns_per_s(start: u64, end: u64, elapsed: Duration) -> Option<f64> {
-    let secs = elapsed.as_secs_f64();
-    (secs > 0.0).then(|| round3(end.saturating_sub(start) as f64 / secs))
-}
-
 /// The probe's lane must hold no stored conversation, so its launch is fresh (and unwatched):
 /// it must not be one of the seeded lanes.
 pub fn ensure_fresh_spare(spare: &Lane, seeded: &[Lane]) -> Result<(), String> {
@@ -292,8 +285,6 @@ pub struct BootFacts {
     pub user_pane_running_ms: Option<f64>,
     /// Whether the phase was still `Resuming` when it did.
     pub user_pane_running_while_resuming: Option<bool>,
-    /// Herdr CLI spawns per second between the phase leaving and returning to `Healthy`.
-    pub herdr_spawns_per_s: Option<f64>,
     /// The largest concurrency cap a recovery finished at (one episode per boot).
     pub final_cap: Option<u64>,
 }
@@ -317,7 +308,6 @@ pub fn resume_json(n: &ResumeNumbers, f: &BootFacts) -> Value {
         "user_launch_ms": f.user_launch_ms,
         "user_pane_running_ms": f.user_pane_running_ms,
         "user_pane_running_while_resuming": f.user_pane_running_while_resuming,
-        "herdr_spawns_per_s": f.herdr_spawns_per_s,
         "final_cap": f.final_cap,
         "probe_attempts": f.probe_attempts,
         "failed": f.failed,
@@ -362,10 +352,9 @@ impl Scenario for ResumeRun {
     }
 
     /// It runs on a Test home only, checked before anything starts.
-    fn prepare(&self, lanes: Option<&ServerLanes>, settings: &RunSettings) -> Result<(), String> {
+    fn prepare(&self, lanes: Option<&ServerLanes>, _: &RunSettings) -> Result<(), String> {
         if let Some(lanes) = lanes {
-            let place = SmokePlace::on(&self.root, lanes, settings.spawn_env.pairs())
-                .map_err(|e| format!("resume: {e}"))?;
+            let place = SmokePlace::on(&self.root, lanes).map_err(|e| format!("resume: {e}"))?;
             *self.place.borrow_mut() = Some(place);
         }
         Ok(())
@@ -639,8 +628,6 @@ async fn boot(
         until_phase(d, run, START_TIMEOUT, |p| p != RecoveryPhase::Healthy)
             .await
             .map_err(|e| format!("recovery never started: {e}"))?;
-        let spawns_at_start = herdr_spawns();
-        let recovery_began = Instant::now();
         loop {
             let call_began = Instant::now();
             let tried = run
@@ -683,8 +670,6 @@ async fn boot(
         let last = until_phase(d, run, RECOVERY_TIMEOUT, |p| p == RecoveryPhase::Healthy)
             .await
             .map_err(|e| format!("recovery never finished: {e}"))?;
-        facts.herdr_spawns_per_s =
-            spawns_per_s(spawns_at_start, herdr_spawns(), recovery_began.elapsed());
         facts.failed = last.failed;
         facts.suspended = last
             .queue
@@ -898,7 +883,6 @@ mod tests {
                 user_launch_ms: Some(12.5),
                 user_pane_running_ms: Some(80.0),
                 user_pane_running_while_resuming: Some(true),
-                herdr_spawns_per_s: Some(7.5),
                 final_cap: Some(6),
             },
         );
@@ -914,7 +898,6 @@ mod tests {
         assert_eq!(v["user_launch_ms"], json!(12.5));
         assert_eq!(v["user_pane_running_ms"], json!(80.0));
         assert_eq!(v["user_pane_running_while_resuming"], json!(true));
-        assert_eq!(v["herdr_spawns_per_s"], json!(7.5));
         assert_eq!(v["final_cap"], json!(6));
         assert_eq!(v["probe_attempts"], json!(4));
         assert_eq!(
@@ -929,22 +912,11 @@ mod tests {
             "max_overlap",
             "user_launch_blocked_ms",
             "user_launch_ms",
-            "herdr_spawns_per_s",
             "final_cap",
         ] {
             assert!(empty.get(key).is_some(), "{key}");
         }
         assert_eq!(empty["paired"], json!(false));
-    }
-
-    #[test]
-    fn spawn_rate_is_the_counter_delta_over_the_elapsed_seconds() {
-        assert_eq!(spawns_per_s(10, 40, Duration::from_secs(10)), Some(3.0));
-        assert_eq!(spawns_per_s(0, 5, Duration::from_millis(500)), Some(10.0));
-        assert_eq!(spawns_per_s(7, 7, Duration::from_secs(4)), Some(0.0));
-        // A counter that went backwards (a reset) is no negative rate.
-        assert_eq!(spawns_per_s(9, 3, Duration::from_secs(2)), Some(0.0));
-        assert_eq!(spawns_per_s(0, 9, Duration::ZERO), None);
     }
 
     #[test]

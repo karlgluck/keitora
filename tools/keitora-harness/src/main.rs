@@ -13,7 +13,6 @@ use std::sync::Arc;
 use keitora_app::boot::{run_app, Launch};
 
 mod cli;
-mod patched;
 
 #[cfg(feature = "perf")]
 mod board_perf;

@@ -18,10 +18,8 @@
 //! homes (a development build given none, or the harness's demo) shows the Demo world's
 //! named scenario.
 //!
-//! A demo run's terminals are scripted mock content unless the harness asks for Scratch
-//! panes on a private keitora-herdr server it starts in its own Job and tears down on exit
-//! (`focus::isolated` is the seam); never for a screenshot. It never touches `.keitora` or
-//! the real Keitora config. A plain focus or board run is the app (`shell`): one instance,
+//! A demo run's terminals are scripted mock content. It never touches `.keitora` or the
+//! real Keitora config. A plain focus or board run is the app (`shell`): one instance,
 //! OS notifications and the taskbar badge; its only state is the open groups, the terminal
 //! font size, the board's "show done" and the window's placement in `state.json` in its
 //! own data folder (`shell::identity`), which only the app's own run reads or writes

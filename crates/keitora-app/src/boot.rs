@@ -39,10 +39,6 @@ use keitora_core::run::{self, ProcessEnv, RunArgs, RunError, RunSettings, Termin
 
 pub use crate::focus::{FocusShell, Terminals};
 
-/// The isolated-server seam a scripted run's private terminal server plugs into: a boot
-/// hands back the source and the run that owns the server, and [`isolated::start`] makes
-/// the panes' terminals from it.
-pub use crate::focus::isolated;
 pub use crate::rail::RailView;
 pub use crate::shell::identity::{APP_NAME, VERSION};
 pub use keitora_demo::Demo as DemoWorld;
@@ -86,8 +82,8 @@ pub struct ScenarioCtx {
 
 /// A scripted run of the app: the hooks the start calls, in order: [`Scenario::prepare`]
 /// once the home is open, [`Scenario::init`] once the platform exists, [`Scenario::seed`] on
-/// the Demo world, [`Scenario::terminals`] for a run with no home's server, and
-/// [`Scenario::start`] once the window is open. [`Scenario::exit_code`] is the process's.
+/// the Demo world, and [`Scenario::start`] once the window is open. [`Scenario::exit_code`]
+/// is the process's.
 pub trait Scenario {
     /// The link opener on the run's real terminals: by default one that only records (an
     /// automated run never opens a browser or a file). Mock terminals always record.
@@ -124,10 +120,6 @@ pub trait Scenario {
     /// Seed the Demo world before the views read it; an `Err` is printed and the app quits.
     fn seed(&self, _demo: &DemoWorld) -> Result<(), String> {
         Ok(())
-    }
-    /// The terminals of a run with no home's server; `None` is the scripted mock.
-    fn terminals(&self, _settings: &RunSettings) -> Option<Terminals> {
-        None
     }
     /// After the window opens.
     fn start(&self, ctx: ScenarioCtx, cx: &mut App);
@@ -729,17 +721,14 @@ pub fn run_app(
                 )
                 .map(|(handle, rail)| (handle, rail, None)),
                 view @ (ViewChoice::Focus | ViewChoice::Board | ViewChoice::Grid) => {
-                    // The home's server's terminals; else a scripted run's, else the mock.
+                    // The home's server's terminals, else the mock.
                     let (terminals, real_terminals) = match server_terminals.take() {
                         Some(t) => (t, true),
                         None if lanes_pending => {
                             (Terminals::Failed(shell::home::NO_LANES.into()), true)
                         }
                         None if managed => (Terminals::Failed("no terminal server".into()), true),
-                        None => match scenario.as_ref().and_then(|s| s.terminals(&settings)) {
-                            Some(t) => (t, true),
-                            None => (Terminals::Mock(MockSource::new()), false),
-                        },
+                        None => (Terminals::Mock(MockSource::new()), false),
                     };
                     let links = link_opener(real_terminals, scenario.as_deref());
                     let guard_sessions = Arc::clone(&keitora.sessions);

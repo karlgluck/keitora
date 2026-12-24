@@ -93,14 +93,8 @@ const RECORDED_VALUES: [&str; 10] = [
     "KEITORA_CONFIG_HOME",
 ];
 
-/// Recorded too on a pane launch: the paths the Test home's herdr server hands its panes,
-/// where herdr's own binary lives, and the pane's `PATH` (what comes first on it).
-const PANE_RECORDED_VALUES: [&str; 4] = [
-    "HERDR_SOCKET_PATH",
-    "HERDR_CONFIG_PATH",
-    "HERDR_BIN_PATH",
-    "PATH",
-];
+/// Recorded too on a pane launch: the pane's `PATH` (what comes first on it).
+const PANE_RECORDED_VALUES: [&str; 1] = ["PATH"];
 
 /// The variables a pane launch must see. Without `KEITORA_HOME` and `KEITORA_CONFIG_HOME`
 /// it still runs, writing no hook rows.
@@ -475,7 +469,7 @@ fn agent(name: &str, args: &[String], dir: &Path, root: &Path, mode: AgentMode) 
         );
     }
     let _ = stdout.flush();
-    let mut hooks = hooks::Hooks::open(root, &cwd, name, hooks::HookLog::new(dir, name));
+    let mut hooks = hooks::Hooks::open(root, &cwd, hooks::HookLog::new(dir, name));
     hooks.start();
     if mode == AgentMode::Redraw {
         agent_redraw(name, input, &mut stdout, &mut hooks);
@@ -1096,7 +1090,7 @@ mod tests {
         let vars: Vec<(String, OsString)> = [
             ("ANTHROPIC_API_KEY", "token-value"),
             ("userprofile", "C:/sb/user"),
-            ("HERDR_SOCKET_PATH", "C:/sb/herdr/herdr.sock"),
+            ("PATH", "C:/sb/bin"),
         ]
         .iter()
         .map(|(k, v)| (k.to_string(), OsString::from(v)))
@@ -1106,15 +1100,12 @@ mod tests {
         assert_eq!(rec["argv"], json!(["--version"]));
         assert_eq!(
             rec["env"],
-            json!(["ANTHROPIC_API_KEY", "HERDR_SOCKET_PATH", "userprofile"])
+            json!(["ANTHROPIC_API_KEY", "PATH", "userprofile"])
         );
         assert_eq!(rec["values"], json!({ "USERPROFILE": "C:/sb/user" }));
         assert!(!rec.to_string().contains("token-value"));
         let pane = record_of("pane", &[], &vars, &PANE_RECORDED_VALUES);
-        assert_eq!(
-            pane["values"],
-            json!({ "HERDR_SOCKET_PATH": "C:/sb/herdr/herdr.sock" })
-        );
+        assert_eq!(pane["values"], json!({ "PATH": "C:/sb/bin" }));
     }
 
     #[test]

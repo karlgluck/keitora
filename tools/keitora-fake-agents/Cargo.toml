@@ -10,11 +10,6 @@ description = "A dev tool, never bundled: the fake agent CLIs (codex, claude, ag
 name = "keitora-fake-agents"
 path = "src/main.rs"
 
-# The fake terminal server the Mac server tests start (copied into each test's folder).
-[[bin]]
-name = "keitora-fake-herdr"
-path = "src/bin/keitora-fake-herdr.rs"
-
 # Never keitora-core, so its test doubles never unify into an app build. keitora-tasks (it
 # brings rusqlite) writes a pane launch's hook rows; never with `live-path-guard`, which the
 # fake disarms only after checking its env is its own Test home's.
@@ -34,14 +29,9 @@ tempfile = "3"
 # the built fake by path).
 keitora-test-home = { path = "../keitora-test-home" }
 keitora-surfaces = { path = "../../crates/keitora-surfaces" }
-# The terminal model the real server test reads the screen through.
-keitora-terminal = { path = "../../crates/keitora-terminal" }
-# The server env and real server tests build the home's server (a test-only dependency).
-keitora-live = { path = "../../crates/keitora-live", features = ["test-support"] }
-# The real server test types through the app's own byte stream.
-keitora-term = { path = "../../crates/keitora-term", features = ["herdr"] }
-# The system variables a bare pane keeps, the update model and the data layout the tests read,
-# and a pane source's open the reconnect test waits on.
+# The paste markers the fake's own are checked against.
+keitora-term = { path = "../../crates/keitora-term" }
+# The system variables a bare console run keeps.
 keitora-core = { path = "../../crates/keitora-core" }
 futures = "0.3"
 

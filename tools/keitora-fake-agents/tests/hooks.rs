@@ -1,7 +1,7 @@
 //! A pane launch writes its worktree's session rows into its own Test home's task store, as
 //! an agent with Keitora's hooks installed does, and nothing anywhere else: run here from a
 //! cleared env on a Test home (a registered project with its own `keitora.toml`), with no
-//! herdr and no app.
+//! terminal server and no app.
 #![allow(clippy::disallowed_methods)] // tests of a crate that is its own process: they read their environment
 #![cfg(windows)]
 

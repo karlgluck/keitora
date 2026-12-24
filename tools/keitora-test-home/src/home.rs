@@ -9,7 +9,7 @@
 //!   data/                       the app data folder (data/transfer inside)
 //!   user/                       the profile: user/.claude, user/.codex, user/AppData/{Roaming,Local}
 //!   bin/                        the fake agents; the only place agents are found
-//!   herdr/                      the herdr server's home
+//!   herdr/                      the sessions' records (the resume and flag stores)
 //!   tmp/                        TEMP/TMP
 //!   ubt/Log.txt                 the UBT log its builds would write
 //!   repos/<key>/                a git repo with a committed keitora.toml
@@ -178,7 +178,8 @@ impl TestHome {
         self.root.join("bin")
     }
 
-    /// The herdr server's home.
+    /// The folder the sessions' records are kept in (the Run settings' server home, by its
+    /// stored name).
     pub fn herdr_home(&self) -> PathBuf {
         self.root.join("herdr")
     }

@@ -1,18 +1,14 @@
-//! `session-smoke`: the scripted end-to-end run of a real session on a Test home's own
-//! server, for a `--features perf` build (`session-smoke --home DIR`).
+//! `session-smoke`: the scripted end-to-end run of a real session on a Test home, on the
+//! rex server the run is given (`KEITORA_REX_ENDPOINT`), for a `--features perf` build
+//! (`session-smoke --home DIR`).
 //!
 //! On one lane (the active project's first available worktree, or `--lane`) it:
-//! waits for the home's server; launches the session and waits for the pane's first
-//! Snapshot through the session pane source and the byte stream (the fake agent's banner
-//! on screen); types `echo e2e-<random>` and times the echo; terminates (the pane ends,
-//! the flag is on disk); launches again and echoes; restarts and echoes; stops every
-//! session (none left live); and stops the server, checking its PID is gone and its Job
-//! empty. The live herdr server's PID and start time are read before and after (its
-//! markers, the process's creation time and the read-only `status`) and must not change.
-//!
-//! On a home whose sessions run on the user's rex server (`KEITORA_TERMINAL=rex`) the server
-//! is not the run's: no PID is recorded for it, and the last step checks that the stop ended
-//! every session of the home and left the server running.
+//! waits for the home's sessions to be ready; launches the session and waits for the pane's
+//! first Snapshot through the session pane source (the fake agent's banner on screen);
+//! types `echo e2e-<random>` and times the echo; terminates (the pane ends, the flag is on
+//! disk); launches again and echoes; restarts and echoes; stops every session (none left
+//! live); and stops the home's part of the server. The server is not the run's, so the last
+//! step checks that the stop ended every session of the home and left the server answering.
 //!
 //! Before stopping, it proves background attention: with OS notifications on, it launches
 //! a lane in a project that isn't the active one, waits until the rail's overview shows it
@@ -24,14 +20,12 @@
 //!
 //! After a failed step the rest are skipped, but the background clean-up, stop-all and
 //! the server's stop still run.
-//! The report (`--perf-out`) holds every step's timing, the echo latencies, the home's
-//! server's PID and start, its stop, and the live server before and after; any failure
-//! exits non-zero. The sequencing and the report are [`run`] over a [`Driver`]; the app's
+//! The report (`--perf-out`) holds every step's timing, the echo latencies and what the
+//! stop left; any failure exits non-zero. The sequencing and the report are [`run`] over a [`Driver`]; the app's
 //! driver is [`AppDriver`], which `perf session-start` and `perf resume` drive too (with a
 //! [`LaunchLog`] when the launches are timed).
 
 use std::cell::{Cell, RefCell};
-use std::ffi::OsString;
 use std::path::{Path, PathBuf};
 use std::rc::Rc;
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -62,7 +56,7 @@ use keitora_app::harness::focus::FocusShell;
 use keitora_app::harness::model::AppModel;
 use keitora_app::harness::stamps::stamp;
 use keitora_core::run::RunSettings;
-use keitora_live::{HostPane, LiveHost, PaneIo as _, RexHost, SessionHost as _};
+use keitora_live::{HostPane, PaneIo as _, RexHost, SessionHost as _};
 
 /// How long the server's start, an attach or a pane's end may take.
 pub(crate) const STEP_TIMEOUT: Duration = Duration::from_secs(30);
@@ -84,22 +78,9 @@ pub fn fail() {
     FAILED.store(true, Ordering::SeqCst);
 }
 
-/// A server as seen at one moment: its PID and its process's creation time.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub struct ServerId {
-    pub pid: u32,
-    /// A `FILETIME`, in 100 ns units.
-    pub start_time: u64,
-}
-
-impl ServerId {
-    fn json(&self) -> Value {
-        json!({ "pid": self.pid, "start_time": self.start_time })
-    }
-}
-
-/// What the home's server's stop found. On a rex server, which is the user's and keeps
-/// running, both say whether every session of the home is gone and the server still answers.
+/// What the stop of the home's sessions found. The rex server is the user's and keeps
+/// running: both say whether every session of the home is gone and the server still answers
+/// (two names for one fact, kept as the reports have always spelled them).
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct StopFacts {
     pub pid_gone: bool,
@@ -194,12 +175,8 @@ pub fn token() -> String {
 /// What a run does, step by step; the app's [`AppDriver`], or a fake in tests.
 #[allow(async_fn_in_trait)]
 pub(crate) trait Driver {
-    /// The live herdr server now; `None` when none runs.
-    async fn live_server(&mut self) -> Result<Option<ServerId>, String>;
-    /// The home's server is up (its start and resume are done).
+    /// The home's sessions are ready (their start and resume are done).
     async fn ready(&mut self) -> Result<(), String>;
-    /// The home's server as its start recorded it.
-    fn home_server(&self) -> Option<ServerId>;
     async fn launch(&mut self) -> Result<u64, String>;
     async fn restart(&mut self) -> Result<u64, String>;
     async fn terminate(&mut self) -> Result<(), String>;
@@ -283,14 +260,6 @@ impl Op {
     }
 }
 
-fn live_json(r: &Result<Option<ServerId>, String>) -> Value {
-    match r {
-        Ok(Some(id)) => id.json(),
-        Ok(None) => Value::Null,
-        Err(e) => json!({ "error": e }),
-    }
-}
-
 /// Run the plan on `d` for `lane`, echoing `token`-based texts; gives the report.
 pub(crate) async fn run<N: AsRef<str>>(
     d: &mut impl Driver,
@@ -298,12 +267,10 @@ pub(crate) async fn run<N: AsRef<str>>(
     token: &str,
     plan: &[(N, Op)],
 ) -> Value {
-    let live_before = d.live_server().await;
     let mut steps = Vec::new();
     let mut echoes = Vec::new();
     let mut failed_step: Option<&str> = None;
     let mut gen = None;
-    let mut home_server = None;
     let mut stop = None;
     for (name, op) in plan {
         let (name, op) = (name.as_ref(), *op);
@@ -312,10 +279,7 @@ pub(crate) async fn run<N: AsRef<str>>(
         }
         let at = Instant::now();
         let outcome: Result<Option<String>, String> = match op {
-            Op::Ready => d.ready().await.map(|()| {
-                home_server = d.home_server();
-                None
-            }),
+            Op::Ready => d.ready().await.map(|()| None),
             Op::Launch => d.launch().await.map(|g| {
                 gen = Some(g);
                 Some(format!("gen {g}"))
@@ -382,82 +346,39 @@ pub(crate) async fn run<N: AsRef<str>>(
         }
         steps.push(step);
     }
-    let live_after = d.live_server().await;
-    let live_unchanged = matches!((&live_before, &live_after), (Ok(a), Ok(b)) if a == b);
     let stopped = stop.is_some_and(|s| s.pid_gone && s.job_empty);
-    let ok = failed_step.is_none() && live_unchanged && stopped;
+    let ok = failed_step.is_none() && stopped;
     json!({
         "run": "session-smoke",
         "lane": lane,
         "steps": steps,
         "failed_step": failed_step,
         "echo_ms": echoes,
-        "home_server": home_server.map(|s| s.json()),
         "home_server_stop": stop.map(|s| json!({
             "pid_gone": s.pid_gone, "job_empty": s.job_empty,
         })),
-        "live_server_before": live_json(&live_before),
-        "live_server_after": live_json(&live_after),
-        "live_server_unchanged": live_unchanged,
         "ok": ok,
     })
 }
 
 // ── The app's driver ─────────────────────────────────────────────────────────
 
-/// The live herdr server, read only through the live gate: both markers name one PID, that
-/// PID is a live herdr started before its marker, the pipe is there (probed, never opened),
-/// and `status` answers for the live socket; the old herdr of the Keitora home `home`, run
-/// as `pin` (the user's Keitora's herdr) when given. `None` when no live server runs.
-#[cfg(windows)]
-fn read_live_server(
-    home: &Path,
-    pin: Option<PathBuf>,
-    vars: &[(OsString, OsString)],
-) -> Result<Option<ServerId>, String> {
-    use keitora_live::server::gate::live_server;
-    use keitora_live::server::isolation::RealLiveReads;
-    let reads = RealLiveReads::new(home, pin, vars)?;
-    Ok(live_server(&reads)?.map(|s| ServerId {
-        pid: s.pid,
-        start_time: s.start_time,
-    }))
-}
-
-#[cfg(not(windows))]
-fn read_live_server(
-    _: &Path,
-    _: Option<PathBuf>,
-    _: &[(OsString, OsString)],
-) -> Result<Option<ServerId>, String> {
-    Err("the live server is read on Windows only".into())
-}
-
 /// Where a run goes: a Test home (its root scrubbed from the report and holding the pane
-/// dumps, its task DBs taking the background step's hook write), the folder its sessions keep
-/// their flags in, and the registry's pinned herdr the live server is read through.
+/// dumps, its task DBs taking the background step's hook write) and the folder its sessions
+/// keep their flags in.
 pub struct SmokePlace {
     pub home: TestHome,
+    /// The sessions' records folder (the Run settings' server home, by its stored name).
     pub herdr_home: PathBuf,
-    pub live_pin: Option<PathBuf>,
-    /// The Run settings' child environment: the live client's.
-    pub live_vars: Vec<(OsString, OsString)>,
 }
 
 impl SmokePlace {
     /// The Test home at `root`, whose lanes are `lanes`: refused unless `root` is a Test
-    /// home, so the run never launches an agent on any other home. The live server is read
-    /// through a client on `vars`.
-    pub fn on(
-        root: &Path,
-        lanes: &ServerLanes,
-        vars: &[(OsString, OsString)],
-    ) -> Result<SmokePlace, String> {
+    /// home, so the run never launches an agent on any other home.
+    pub fn on(root: &Path, lanes: &ServerLanes) -> Result<SmokePlace, String> {
         Ok(SmokePlace {
             home: TestHome::open(root)?,
             herdr_home: lanes.herdr_home.clone(),
-            live_pin: lanes.herdr_pin.clone(),
-            live_vars: vars.to_vec(),
         })
     }
 
@@ -476,7 +397,8 @@ pub struct SessionSmokeRun {
     /// the session map).
     pub live: Arc<Live>,
     pub source: Arc<keitora_surfaces::PaneSource>,
-    pub host: SmokeHost,
+    /// The rex server the home's sessions run on.
+    pub host: Arc<RexHost>,
     pub place: SmokePlace,
     pub lane: Option<(String, String)>,
     pub out: Option<PathBuf>,
@@ -508,10 +430,10 @@ impl Scenario for SessionSmoke {
     }
 
     /// It runs on a Test home only, checked before anything starts.
-    fn prepare(&self, lanes: Option<&ServerLanes>, settings: &RunSettings) -> Result<(), String> {
+    fn prepare(&self, lanes: Option<&ServerLanes>, _: &RunSettings) -> Result<(), String> {
         if let Some(lanes) = lanes {
-            let place = SmokePlace::on(&self.root, lanes, settings.spawn_env.pairs())
-                .map_err(|e| format!("session smoke: {e}"))?;
+            let place =
+                SmokePlace::on(&self.root, lanes).map_err(|e| format!("session smoke: {e}"))?;
             *self.place.borrow_mut() = Some(place);
         }
         Ok(())
@@ -560,8 +482,7 @@ pub(crate) fn run_parts(
         rex,
         ..
     } = ctx;
-    let host = rex.map(SmokeHost::Rex);
-    match (shell, live, pane_source, host, place) {
+    match (shell, live, pane_source, rex, place) {
         (Some(shell), Some(live), Some(source), Some(host), Some(place)) => Some((
             shell,
             SessionSmokeRun {
@@ -589,7 +510,7 @@ pub(crate) struct AppDriver<'a> {
     /// The background step's notification tag and the shell's notification setting
     /// before it, once it ran.
     background: Option<(String, bool)>,
-    /// Each launch's stamps and herdr calls, when the launches are timed.
+    /// Each launch's stamps, when the launches are timed.
     log: Option<LaunchLog>,
     /// When the launches are timed: the lane's pane's own first Snapshot and paint, as they
     /// happen (the launch call returns only once its agent stayed, which may be after both).
@@ -695,7 +616,7 @@ impl<'a> AppDriver<'a> {
             .filter(|f| f.armed.get())
     }
 
-    /// Time every launch from here on: each one's stamps and herdr calls go into `log`.
+    /// Time every launch from here on: each one's stamps go into `log`.
     pub(crate) fn timing(mut self, log: LaunchLog) -> Self {
         self.log = Some(log);
         self
@@ -821,18 +742,6 @@ impl AppDriver<'_> {
 }
 
 impl Driver for AppDriver<'_> {
-    async fn live_server(&mut self) -> Result<Option<ServerId>, String> {
-        self.cx
-            .background_executor()
-            .spawn({
-                let pin = self.run.place.live_pin.clone();
-                let home = self.run.place.home.home();
-                let vars = self.run.place.live_vars.clone();
-                async move { read_live_server(&home, pin, &vars) }
-            })
-            .await
-    }
-
     async fn ready(&mut self) -> Result<(), String> {
         self.run
             .live
@@ -856,14 +765,9 @@ impl Driver for AppDriver<'_> {
         self.show().await
     }
 
-    fn home_server(&self) -> Option<ServerId> {
-        self.run.host.started()
-    }
-
     async fn launch(&mut self) -> Result<u64, String> {
-        if let Some(log) = &mut self.log {
+        if self.log.is_some() {
             session_start::clear_recorded();
-            log.begin(session_start::herdr_spawns());
         }
         if self.log.is_some() {
             self.arm_first_frames();
@@ -951,7 +855,7 @@ impl Driver for AppDriver<'_> {
                     first.disarm();
                 }
                 if let Some(log) = &mut self.log {
-                    log.end(session_start::recorded(), session_start::herdr_spawns());
+                    log.end(session_start::recorded());
                 }
                 Ok(())
             }
@@ -1022,33 +926,19 @@ impl Driver for AppDriver<'_> {
     }
 
     async fn shutdown(&mut self) -> Result<StopFacts, String> {
-        let pid = self.run.host.started().map(|s| s.pid);
         self.run
             .keitora
             .sessions
             .daemon_shutdown()
             .await
             .map_err(backend_error)?;
-        let host = match &self.run.host {
-            SmokeHost::Herdr(host) => host,
-            SmokeHost::Rex(host) => {
-                let host = Arc::clone(host);
-                let left = self
-                    .cx
-                    .background_executor()
-                    .spawn(async move { host.list().map_err(|e| e.to_string()) })
-                    .await?;
-                return Ok(rex_stop_facts(left.len()));
-            }
-        };
-        let stop = host.last_stop().ok_or("the server's stop left no record")?;
-        if pid.is_some_and(|p| p != stop.pid) {
-            return Err(format!("the stop was of {}, not {pid:?}", stop.pid));
-        }
-        Ok(StopFacts {
-            pid_gone: stop.process_gone,
-            job_empty: stop.job_empty,
-        })
+        let host = Arc::clone(&self.run.host);
+        let left = self
+            .cx
+            .background_executor()
+            .spawn(async move { host.list().map_err(|e| e.to_string()) })
+            .await?;
+        Ok(rex_stop_facts(left.len()))
     }
 
     async fn background(&mut self) -> Result<String, String> {
@@ -1138,7 +1028,7 @@ impl Driver for AppDriver<'_> {
                 let host = self.run.host.clone();
                 self.cx
                     .background_executor()
-                    .spawn(async move { host.read_pane(&b.pane_id, &b.terminal_id) })
+                    .spawn(async move { read_pane(&host, &b.pane_id, &b.terminal_id) })
                     .await
             }
             None => Err("the lane has no pane bound".into()),
@@ -1158,41 +1048,13 @@ impl Driver for AppDriver<'_> {
     }
 }
 
-/// The terminal server a home's sessions run on, as the smoke holds it.
-#[derive(Clone)]
-pub(crate) enum SmokeHost {
-    /// The home's own keitora-herdr. The app starts none now, so no run builds this.
-    #[allow(dead_code)]
-    Herdr(LiveHost),
-    /// The user's rex server.
-    Rex(Arc<RexHost>),
-}
-
-impl SmokeHost {
-    /// The home's own server as its start recorded it; a rex server is not the home's.
-    fn started(&self) -> Option<ServerId> {
-        match self {
-            SmokeHost::Herdr(host) => host.started().map(|s| ServerId {
-                pid: s.pid,
-                start_time: s.start_time,
-            }),
-            SmokeHost::Rex(_) => None,
-        }
-    }
-
-    /// The last [`DUMP_LINES`] lines of a pane, as the server has it.
-    fn read_pane(&self, pane_id: &str, terminal_id: &str) -> Result<String, String> {
-        match self {
-            SmokeHost::Herdr(host) => host.read_pane(pane_id, DUMP_LINES),
-            SmokeHost::Rex(host) => {
-                let pane = HostPane {
-                    pane_id: pane_id.to_owned(),
-                    terminal_id: terminal_id.to_owned(),
-                };
-                host.read(&pane, DUMP_LINES).map_err(|e| e.to_string())
-            }
-        }
-    }
+/// The last [`DUMP_LINES`] lines of a pane, as the rex server has it.
+fn read_pane(host: &RexHost, pane_id: &str, terminal_id: &str) -> Result<String, String> {
+    let pane = HostPane {
+        pane_id: pane_id.to_owned(),
+        terminal_id: terminal_id.to_owned(),
+    };
+    host.read(&pane, DUMP_LINES).map_err(|e| e.to_string())
 }
 
 /// What a stop on a rex server found, from how many of the home's sessions the server still
@@ -1381,14 +1243,8 @@ mod tests {
         fail: Option<&'static str>,
         calls: Vec<String>,
         gen: u64,
-        live: Vec<Result<Option<ServerId>, String>>,
         stop: StopFacts,
     }
-
-    const LIVE: ServerId = ServerId {
-        pid: 100,
-        start_time: 7,
-    };
 
     impl Fake {
         fn new() -> Self {
@@ -1396,7 +1252,6 @@ mod tests {
                 fail: None,
                 calls: Vec::new(),
                 gen: 0,
-                live: vec![Ok(Some(LIVE)), Ok(Some(LIVE))],
                 stop: StopFacts {
                     pid_gone: true,
                     job_empty: true,
@@ -1414,17 +1269,8 @@ mod tests {
     }
 
     impl Driver for Fake {
-        async fn live_server(&mut self) -> Result<Option<ServerId>, String> {
-            self.live.remove(0)
-        }
         async fn ready(&mut self) -> Result<(), String> {
             self.step("ready")
-        }
-        fn home_server(&self) -> Option<ServerId> {
-            Some(ServerId {
-                pid: 4242,
-                start_time: 9,
-            })
         }
         async fn launch(&mut self) -> Result<u64, String> {
             self.step("launch")?;
@@ -1523,17 +1369,10 @@ mod tests {
             .all(|s| s["ok"] == json!(true) && s["ms"].is_number()));
         assert_eq!(r["echo_ms"], json!([12.0, 12.0, 12.0]));
         assert_eq!(r["lane"], json!("proj/alpha"));
-        assert_eq!(r["home_server"], json!({ "pid": 4242, "start_time": 9 }));
         assert_eq!(
             r["home_server_stop"],
             json!({ "pid_gone": true, "job_empty": true })
         );
-        assert_eq!(
-            r["live_server_before"],
-            json!({ "pid": 100, "start_time": 7 })
-        );
-        assert_eq!(r["live_server_after"], r["live_server_before"]);
-        assert_eq!(r["live_server_unchanged"], json!(true));
         assert_eq!(r["steps"][1]["detail"], json!("gen 1"));
     }
 
@@ -1623,31 +1462,10 @@ mod tests {
     }
 
     #[test]
-    fn a_live_server_that_changed_or_a_stop_that_left_anything_fails_the_run() {
-        let mut d = Fake::new();
-        d.live = vec![
-            Ok(Some(LIVE)),
-            Ok(Some(ServerId {
-                pid: 100,
-                start_time: 8,
-            })),
-        ];
-        let r = block_on(run(&mut d, "proj/alpha", "e2e-abc", &PLAN));
-        assert_eq!(r["live_server_unchanged"], json!(false));
-        assert_eq!(r["ok"], json!(false));
-        // No live server before or after is unchanged.
-        let mut d = Fake::new();
-        d.live = vec![Ok(None), Ok(None)];
-        let r = block_on(run(&mut d, "proj/alpha", "e2e-abc", &PLAN));
+    fn a_stop_that_left_anything_fails_the_run() {
+        let r = block_on(run(&mut Fake::new(), "proj/alpha", "e2e-abc", &PLAN));
         assert_eq!(r["ok"], json!(true));
-        assert_eq!(r["live_server_before"], Value::Null);
-        // A live read that fails is never unchanged.
-        let mut d = Fake::new();
-        d.live = vec![Err("unreadable".into()), Ok(Some(LIVE))];
-        let r = block_on(run(&mut d, "proj/alpha", "e2e-abc", &PLAN));
-        assert_eq!(r["ok"], json!(false));
-        assert_eq!(r["live_server_before"], json!({ "error": "unreadable" }));
-        // A stop that left the PID or the Job behind fails its step.
+        // A stop that left a session of the home behind fails its step.
         let mut d = Fake::new();
         d.stop.job_empty = false;
         let r = block_on(run(&mut d, "proj/alpha", "e2e-abc", &PLAN));
@@ -1784,11 +1602,11 @@ mod tests {
             herdr_pin: None,
             login_tools: None,
         };
-        let place = SmokePlace::on(th.root(), &lanes, &[]).unwrap();
+        let place = SmokePlace::on(th.root(), &lanes).unwrap();
         assert_eq!(place.root(), th.root());
         assert_eq!(place.herdr_home, th.herdr_home());
         let elsewhere = tempfile::TempDir::new().unwrap();
-        assert!(SmokePlace::on(elsewhere.path(), &lanes, &[]).is_err());
+        assert!(SmokePlace::on(elsewhere.path(), &lanes).is_err());
         let outside = elsewhere.path().join("tasks.db");
         assert!(place
             .home
