@@ -204,6 +204,35 @@ When a `--wait` runs out first, the CLI withdraws the request and says which cas
 The app also publishes each project's pickup state (open in the window, watcher state, last pass,
 pending count) in its status DB, which is where these causes come from.
 
+## Lanes on other machines
+
+Keitora can open a lane on another machine that runs a rex server. This is a first version: it
+has only been run against a test server on the same machine, never against a real second
+machine.
+
+You make the machine reachable yourself, through rex: add it to your hosts with `rex hosts add`
+and check it with `rex hosts check`. Keitora never turns on Tailscale, never pairs a device and
+never opens a listener. It only connects to a host you already have.
+
+Then, in **Settings → Hosts**:
+
+- **Add…** a host rex lists. Adding it lets Keitora run programs on that machine, with
+  everything your account can do there, so Keitora asks first and adds nothing by itself.
+- **New lane…** on a connected host: type the folder on that machine and pick the agent.
+
+The host shows in the rail as a group of its own (`@<label>`) with its lanes. A remote lane is
+a terminal with an agent in it: you see it, type into it, see whether the agent is working or
+waiting, and end it. It is still there after you restart Keitora.
+
+What needs the other machine's disk is not available on a remote lane, and says so in one line
+when you try: worktrees, git and the branch, the diff, hook status, the task board and
+dispatch, resuming a conversation, and pasting images or dropping files.
+
+If a host stops answering, its group says so and its lanes stay as they were last seen. They
+are not shown as ended, because the agent may still be running there. If a host's address is
+answered by a different machine than the one you added, Keitora stops using it until you
+accept the new identity in Settings, where it shows the old and the new one.
+
 ## Health
 
 Keitora checks its own plumbing as it runs: whether each session's hooks report, whether the project's

@@ -87,6 +87,7 @@ acted on, in `crates/keitora-surfaces/src/surface/` (the updater's lives in `upd
 | `Settings` | the settings drawer, deps install and upgrade |
 | `AgentUpdates` | the agent CLIs' versions and update panes |
 | `Updates` | the app's own updater |
+| `Hosts` | the other machines rex lists: their state, adding and removing one, a lane on one |
 | `Perf` | the perf overlay's samples (one lease per watcher) |
 
 The **Keitora handle** (`keitora_surfaces::Keitora`, `keitora.rs`) bundles one world's Surfaces
@@ -252,8 +253,27 @@ stops answering is reconnecting, then unreachable, and its lanes keep the status
 had: only a host that answers can say a lane ended. `RemoteHosts` is what an interface calls
 (list, add, remove, accept a changed identity, open and close a lane); `HostRouter` puts this
 machine's host and the others behind the session seams, a pane's address naming its host.
-No interface calls them yet, and nothing here turns on Tailscale, pairs a device or opens a
-listener: the user does that with `rex`.
+Nothing here turns on Tailscale, pairs a device or opens a listener: the user does that with
+`rex`.
+
+The app reaches them through the `Hosts` Surface (`keitora_surfaces::hosts`): list the hosts
+rex lists with each one's state, add one, remove one, accept a changed identity, open a lane.
+The settings drawer's Hosts section calls it, and adds a host or accepts an identity only
+after a confirm that says what it means. In the rail a used host is a group of its own, keyed
+`@<label>`, whose "worktrees" are its lanes; a lane's name is its folder's last part and a few
+digits of its id. `keitora_live::remote::surface` puts that group over the home's Surfaces:
+calls for an `@` key are answered from `RemoteHosts` or refused with the one line
+`remote::unavailable` gives (worktrees, git, the diff, hooks, the task store, resuming and
+pasted files all need the host's disk), and every other call goes to the home unchanged. The
+home's session engine keeps its own rex host; `HostRouter` is only the pane source's stream
+port, so a remote lane's pane opens, streams and takes typing like any other, addressed
+`<host id>|<block>`. A thread polls the used hosts every two seconds, off the UI thread, and
+tells the app when a lane or a host's state changes. A host that stops answering keeps its
+group and its lanes, shown stale with the status and time they were last seen.
+
+All of this has been run only against a test server on the same machine (two fake rex servers
+in one process, the "remote" one on the loopback over TLS): `tests/remote_lane_fake.rs` and
+`tests/remote_surface_fake.rs` in `keitora-live`. It has not been run against another machine.
 
 What differs between systems (folder rules, the pane shell, the run line, how an agent's path
 is vetted) is a `PlatformRules` set (`sessions/rules/platform/`), and the sessions take theirs
