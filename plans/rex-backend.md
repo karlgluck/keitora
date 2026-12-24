@@ -69,23 +69,36 @@ stops bundling, patching, starting and upgrading a terminal server.
 the seams; a setting picks the backend per home. herdr is deleted only after rex has carried real
 work, in its own change.
 
-**Open (user): which leaks to fix first.** The seams still speak herdr: `HostPane { pane_id,
-terminal_id }`, `agents()` returning `herdr_agents::AgentInfo`, `rules()` returning herdr's
-`PlatformRules`. They need neutral types before `RexHost` can implement them.
+**Decision: `RexHost` implements the seams as they are; neutral types come with herdr's
+deletion.** With drive gone the seams are small enough to implement directly. `HostPane.pane_id`
+carries rex's `"<session_id> <block_id>"`; `agents()` builds `herdr_agents::AgentInfo` from
+`terminal.process` and `terminal.program_status`, whose states match herdr's; `rules()` supplies
+only the shell and the typed launch line. Renaming those types is cheaper once one backend is
+left.
+
+**Decision: how `RexHost` behaves.**
+- It connects to the user's running rex server and never starts, stops or configures it.
+- One rex session per pane, one terminal block in it, labelled
+  `keitora/<home tag>/<worktree folder>`. The label prefix is the ownership test, so two Keitora
+  homes on one machine never see each other's sessions, and the label is what an agent uses to
+  address a lane with rex's command line.
+- Stopping the host destroys Keitora's sessions and nothing else.
+- A setting picks the backend per home; herdr is the default until rex has carried real work.
 
 ## Stages
 
 1. **The rex client crate and stream port** (`plans/rex-backend/010-rex-client.md`). Additive.
-2. **Neutral seam types.** Remove the herdr-shaped types from `SessionHost` and `PaneIo`.
-3. **`RexHost`.** Create, close, list, process facts, typed input, screen read; the backend
-   setting; a "is rex present and reachable" check replacing the herdr dependency rows.
-4. **Status from rex.** Hooks report with OSC 7501 (the reporting half is additive and comes
-   first); then lane state is fed from `program_status` events instead of the 2.5 s poll.
+2. **`RexHost`.** Create, close, list, process facts, typed input, screen read; the backend
+   setting; the app's boot wiring; lane status read from `program_status` on the existing poll.
+3. **A check that rex is present and reachable,** replacing the herdr dependency rows under the
+   rex backend.
+4. **Status from rex events.** Lane state fed from `program_status` events instead of the poll.
 5. **Recovery on rex.** Keitora's recovery machine re-pointed at rex, with rex's own resume off.
-6. **Delete herdr.** Everything the inventory marks "retire with herdr".
+6. **Delete herdr.** Everything the inventory marks "retire with herdr", and neutral names for
+   the seam types.
 7. **Remote hosts.** A design of its own: see "What rex does not solve".
 
-Drive's removal precedes stage 2, because it shrinks what `PaneIo` must carry.
+Drive's removal (`plans/remove-drive.md`) is done and this branch sits on it.
 
 ## Inventory: what rerouting through rex retires
 
@@ -215,7 +228,8 @@ Decided by the user:
 2. Lane status comes from Keitora's hooks reporting to rex (B2).
 3. Keitora resumes sessions after a restart; rex's own resume stays off (B1).
 
+4. `RexHost` implements the seams as they are (above).
+
 Open:
-4. Which seam leaks to fix first. (Blocks stage 2.)
 5. Whether to take over the upstream repository or fork and rename, since releases and updates
    point at the original author's.
