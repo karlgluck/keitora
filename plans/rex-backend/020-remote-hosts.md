@@ -517,3 +517,32 @@ All of these need the user to set up the connection first. None is run without t
 | 9 | Connect two Keitora homes to one host. | That the ownership label keeps them apart. |
 | 10 | Restart the rex server on `host-b` with sessions open. | What survives: labels, status records, the agent itself. |
 | 11 | Compare `host_id` before and after a rex upgrade on `host-b`. | Whether `host_id` can be the stored identity. |
+
+## Status
+
+Built on `llm/karl/keitora/rex-only`: the "Reconnect across network loss" list above, against
+the local server and the fake one. Nothing here has run over a network.
+
+- The control client continues with `reconnect_token`; a data stream resumes with its byte
+  count; each connection pings every 5 s and counts as down after 15 s of silence;
+  `session.create` carries an `idempotency_key` and is sent once more after a lost reply.
+- The local policy makes one resume attempt, since a local server that cannot be reached is
+  gone. A network endpoint would use a policy that retries inside the server's window.
+- Enter already waited for the text write's reply before its hold; a test now proves it.
+- The label search before re-creating a session was not built: the idempotency key does that
+  job and returns the block id.
+
+Corrections to this document, from the real server (1.0.1, API revision 31):
+
+- A RESUME count that is too high or too low is refused with reason `0x03` and close 1008. The
+  API reference says `0x05` for too high.
+- Too few bytes is refused, not re-sent. The count must equal what the server believes it sent,
+  so bytes lost in flight make a resume fail and fall back to a fresh stream. How often that
+  happens over a real network is unknown.
+- A repeated `idempotency_key` returns the earlier response even after that session was
+  destroyed. Keys must be unique per create.
+- A reconnect token and a RESUME both take over from a connection that is still open.
+
+Not built, and waiting on the questions above or a second machine: the TLS endpoint, several
+servers behind a router, any interface for hosts, the helper.
+
