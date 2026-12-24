@@ -241,37 +241,7 @@ pub(crate) fn init_schema(conn: &Connection) -> rusqlite::Result<()> {
     // The agent session that wrote a hook row; an older table gains it in place.
     ensure_column(conn, "worktree_sessions", "session_id", "TEXT")?;
 
-    // Cross-worktree drive state: bindings, brokered prompts, pane requests, replies.
-    conn.execute_batch(crate::drive::DRIVE_DDL)?;
-    conn.execute_batch(crate::drive::DRIVE_TURNS_DDL)?;
-    // The id of the turn a Stop recorded, for deduping a repeated Stop.
-    ensure_column(conn, "session_replies", "last_turn_id", "TEXT")?;
-    // The agent session of that turn: a new session reuses turn ids.
-    ensure_column(conn, "session_replies", "last_session_id", "TEXT")?;
-    // A `drives` table created before deliveries carried a baseline lacks these
-    // columns; add them in place (rows and `awaiting_turn` are kept).
-    for (col, ty) in crate::drive::DRIVES_DELIVERY_COLUMNS {
-        ensure_column(conn, "drives", col, ty)?;
-    }
-    conn.execute_batch(&crate::drive::drive_requests_ddl("drive_requests"))?;
-    conn.execute_batch(crate::drive::DRIVE_REQUESTS_INDEX_DDL)?;
-    // A `drive_requests` table created before a column existed lacks it; add each in
-    // place. Before the rebuild below: it copies every listed column from the old table.
-    for (col, decl) in crate::drive::DRIVE_REQUESTS_ADDED_COLUMNS {
-        ensure_column(conn, "drive_requests", col, decl)?;
-    }
-    // One created before the `wake` kind rejects it; rebuild it with the new CHECK.
-    let drive_requests_columns = crate::drive::drive_requests_columns();
-    rebuild_for_check(
-        conn,
-        &TableRebuild {
-            table: "drive_requests",
-            marker: DRIVE_REQUESTS_MARKER,
-            ddl: crate::drive::drive_requests_ddl,
-            columns: &drive_requests_columns,
-            after: crate::drive::DRIVE_REQUESTS_INDEX_DDL,
-        },
-    )?;
+    drop_retired_tables(conn)?;
 
     // `dispatch_log` (table + index) shares one DDL source of truth with the
     // GitHub sidecar so the two schemas can never drift .
@@ -293,8 +263,27 @@ pub(crate) fn init_schema(conn: &Connection) -> rusqlite::Result<()> {
     Ok(())
 }
 
-/// Text `drive_requests`' current CREATE statement holds: its `kind` CHECK allows `wake`.
-const DRIVE_REQUESTS_MARKER: &str = "'wake'";
+/// Tables an earlier schema made for a feature that is gone. A DB that still has them is on
+/// another schema version (`crate::existing`), so [`init_schema`] drops them, rows and all.
+pub(crate) const RETIRED_TABLES: [&str; 5] = [
+    "drives",
+    "drive_prompts",
+    "drive_requests",
+    "drive_turns",
+    "session_replies",
+];
+
+/// Drop each of [`RETIRED_TABLES`] the DB still has, with its indexes. A DB without them
+/// is only read.
+fn drop_retired_tables(conn: &Connection) -> rusqlite::Result<()> {
+    for table in RETIRED_TABLES {
+        if table_exists(conn, table)? {
+            conn.execute_batch(&format!("DROP TABLE IF EXISTS {table}"))?;
+        }
+    }
+    Ok(())
+}
+
 /// Text `resume_sessions`' current CREATE statement holds: its `cli` CHECK allows Antigravity.
 const RESUME_SESSIONS_MARKER: &str = "'antigravity'";
 
@@ -303,9 +292,8 @@ const TASKS_MARKER: &str = "'ready'";
 
 /// The tables whose CHECK constraint [`init_schema`] rebuilds, with the text their current
 /// CREATE statement holds: part of a DB's schema version (`crate::existing`).
-pub(crate) const CHECK_MARKERS: [(&str, &str); 3] = [
+pub(crate) const CHECK_MARKERS: [(&str, &str); 2] = [
     ("tasks", TASKS_MARKER),
-    ("drive_requests", DRIVE_REQUESTS_MARKER),
     ("resume_sessions", RESUME_SESSIONS_MARKER),
 ];
 
@@ -1673,209 +1661,6 @@ mod tests {
         ensure_column(&a, "t", "extra", "TEXT").unwrap();
         // A real failure still surfaces.
         assert!(add_column(&a, "missing_table", "extra", "TEXT").is_err());
-    }
-
-    #[test]
-    fn init_schema_adds_confirm_column_to_an_older_drive_requests_table() {
-        let conn = Connection::open_in_memory().unwrap();
-        conn.execute_batch(
-            "CREATE TABLE drive_requests (
-               id INTEGER PRIMARY KEY AUTOINCREMENT, kind TEXT NOT NULL, worktree TEXT NOT NULL,
-               requested_by TEXT NOT NULL, payload TEXT NOT NULL DEFAULT '{}',
-               queue INTEGER NOT NULL DEFAULT 0, status TEXT NOT NULL DEFAULT 'pending',
-               reason TEXT NOT NULL DEFAULT '', result TEXT NOT NULL DEFAULT '',
-               created_at TEXT NOT NULL DEFAULT (datetime('now')), resolved_at TEXT);",
-        )
-        .unwrap();
-        conn.execute(
-            "INSERT INTO drive_requests (kind, worktree, requested_by) VALUES ('send', 'b', 'a')",
-            [],
-        )
-        .unwrap();
-        init_schema(&conn).unwrap();
-        // Idempotent on a second run.
-        init_schema(&conn).unwrap();
-        for col in [
-            "confirm_started_at",
-            "seen_at",
-            "wait_reason",
-            "wait_reason_at",
-        ] {
-            assert!(
-                column_exists(&conn, "drive_requests", col).unwrap(),
-                "{col}"
-            );
-        }
-        // The existing row reads the defaults.
-        let (seen, reason): (Option<String>, String) = conn
-            .query_row(
-                "SELECT seen_at, wait_reason FROM drive_requests WHERE id = 1",
-                [],
-                |r| Ok((r.get(0)?, r.get(1)?)),
-            )
-            .unwrap();
-        assert_eq!((seen, reason.as_str()), (None, ""));
-        // An older CLI's explicit column lists still work against the migrated table.
-        conn.execute(
-            "INSERT INTO drive_requests (kind, worktree, requested_by, payload, queue)              VALUES ('read', 'b', 'a', '{}', 0)",
-            [],
-        )
-        .unwrap();
-        let n: i64 = conn
-            .query_row(
-                "SELECT COUNT(*) FROM (SELECT id, kind, worktree, requested_by, payload, queue,                  status, reason, result, created_at, resolved_at FROM drive_requests)",
-                [],
-                |r| r.get(0),
-            )
-            .unwrap();
-        assert_eq!(n, 2);
-    }
-
-    #[test]
-    fn init_schema_keeps_wait_columns_through_the_wake_rebuild() {
-        let conn = Connection::open_in_memory().unwrap();
-        // The shape before `wake`, already carrying the wait columns with values.
-        conn.execute_batch(
-            "CREATE TABLE drive_requests (
-               id INTEGER PRIMARY KEY AUTOINCREMENT,
-               kind TEXT NOT NULL CHECK(kind IN ('send', 'read', 'reset', 'swap')),
-               worktree TEXT NOT NULL, requested_by TEXT NOT NULL,
-               payload TEXT NOT NULL DEFAULT '{}',
-               queue INTEGER NOT NULL DEFAULT 0,
-               status TEXT NOT NULL DEFAULT 'pending',
-               reason TEXT NOT NULL DEFAULT '', result TEXT NOT NULL DEFAULT '',
-               created_at TEXT NOT NULL DEFAULT (datetime('now')), resolved_at TEXT,
-               seen_at TEXT, wait_reason TEXT NOT NULL DEFAULT '');
-             INSERT INTO drive_requests (kind, worktree, requested_by, seen_at, wait_reason)
-               VALUES ('send', 'bravo', 'alpha', '2026-01-02 03:04:05', 'waiting on the wake slot');",
-        )
-        .unwrap();
-        init_schema(&conn).unwrap();
-        init_schema(&conn).unwrap();
-        let row: (String, Option<String>, String, Option<String>) = conn
-            .query_row(
-                "SELECT kind, seen_at, wait_reason, wait_reason_at FROM drive_requests",
-                [],
-                |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?)),
-            )
-            .unwrap();
-        assert_eq!(
-            row,
-            (
-                "send".to_string(),
-                Some("2026-01-02 03:04:05".to_string()),
-                "waiting on the wake slot".to_string(),
-                None
-            )
-        );
-        // Rebuilt: `wake` is accepted now.
-        conn.execute(
-            "INSERT INTO drive_requests (kind, worktree, requested_by) VALUES ('wake', 'b', 'a')",
-            [],
-        )
-        .unwrap();
-    }
-
-    #[test]
-    fn init_schema_rebuilds_an_old_drive_requests_check_to_allow_wake() {
-        let conn = Connection::open_in_memory().unwrap();
-        // The shape before `wake` (and before `confirm_started_at`), with rows.
-        conn.execute_batch(
-            "CREATE TABLE drive_requests (
-               id INTEGER PRIMARY KEY AUTOINCREMENT,
-               kind TEXT NOT NULL CHECK(kind IN ('send', 'read', 'reset', 'swap')),
-               worktree TEXT NOT NULL, requested_by TEXT NOT NULL,
-               payload TEXT NOT NULL DEFAULT '{}',
-               queue INTEGER NOT NULL DEFAULT 0 CHECK(queue IN (0, 1)),
-               status TEXT NOT NULL DEFAULT 'pending'
-                 CHECK(status IN ('pending','running','pending_confirm','applied','refused')),
-               reason TEXT NOT NULL DEFAULT '', result TEXT NOT NULL DEFAULT '',
-               created_at TEXT NOT NULL DEFAULT (datetime('now')), resolved_at TEXT);
-             CREATE INDEX idx_drive_requests_status ON drive_requests(status);
-             INSERT INTO drive_requests (kind, worktree, requested_by, payload, status, reason)
-               VALUES ('send', 'bravo', 'alpha', '{\"text\":\"hi\"}', 'applied', ''),
-                      ('reset', 'bravo', 'alpha', '{}', 'refused', 'busy'),
-                      ('swap', 'charlie', 'alpha', '{\"to\":\"codex\"}', 'pending', '');
-             DELETE FROM drive_requests WHERE id = 3;",
-        )
-        .unwrap();
-        assert!(conn
-            .execute(
-                "INSERT INTO drive_requests (kind, worktree, requested_by) VALUES ('wake', 'b', 'a')",
-                [],
-            )
-            .is_err());
-
-        init_schema(&conn).unwrap();
-        init_schema(&conn).unwrap(); // idempotent
-
-        let rows: Vec<(i64, String, String, String, String)> = conn
-            .prepare("SELECT id, kind, payload, status, reason FROM drive_requests ORDER BY id")
-            .unwrap()
-            .query_map([], |r| {
-                Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?, r.get(4)?))
-            })
-            .unwrap()
-            .collect::<Result<_, _>>()
-            .unwrap();
-        assert_eq!(
-            rows,
-            vec![
-                (
-                    1,
-                    "send".into(),
-                    r#"{"text":"hi"}"#.into(),
-                    "applied".into(),
-                    "".into()
-                ),
-                (
-                    2,
-                    "reset".into(),
-                    "{}".into(),
-                    "refused".into(),
-                    "busy".into()
-                ),
-            ]
-        );
-        // `wake` is accepted now, and the purged id 3 is not reused.
-        conn.execute(
-            "INSERT INTO drive_requests (kind, worktree, requested_by) VALUES ('wake', 'b', 'a')",
-            [],
-        )
-        .unwrap();
-        assert_eq!(conn.last_insert_rowid(), 4);
-        // Unknown kinds are still rejected, and the index and column are back.
-        assert!(conn
-            .execute(
-                "INSERT INTO drive_requests (kind, worktree, requested_by) VALUES ('nap', 'b', 'a')",
-                [],
-            )
-            .is_err());
-        let has_index: bool = conn
-            .prepare(
-                "SELECT 1 FROM sqlite_master WHERE type = 'index'                  AND name = 'idx_drive_requests_status'",
-            )
-            .unwrap()
-            .exists([])
-            .unwrap();
-        assert!(has_index);
-        for col in [
-            "confirm_started_at",
-            "seen_at",
-            "wait_reason",
-            "wait_reason_at",
-        ] {
-            assert!(
-                column_exists(&conn, "drive_requests", col).unwrap(),
-                "{col}"
-            );
-        }
-        let leftover: bool = conn
-            .prepare("SELECT 1 FROM sqlite_master WHERE name = 'drive_requests_new'")
-            .unwrap()
-            .exists([])
-            .unwrap();
-        assert!(!leftover);
     }
 
     /// A throwaway on-disk DB so multiple actors (worktrees) can share it.

@@ -91,9 +91,6 @@ use crate::server::start_record::{self, Record};
 /// the value exactly (lower case); any other value keeps its stock behaviour. A server whose
 /// settings ask for [`PaneEnv::Process`] is started with it, set after the scrub.
 pub const PANE_ENV_CARRIER: Option<(&str, &str)> = Some(("KEITORA_PANE_ENV", "process"));
-/// How long one agent prompt call may take: its text, the server's delayed Enter and a
-/// loaded server's turn.
-pub const PROMPT_DEADLINE: Duration = Duration::from_secs(20);
 /// The most text one `pane send-text` may carry, in bytes.
 pub const SEND_TEXT_MAX: usize = 8 * 1024;
 /// The most lines one `pane read` may ask for.
@@ -761,13 +758,6 @@ pub enum ServerCall<'a> {
     Run { pane: &'a str, typed: &'a str },
     /// `pane send-text <pane> <text>`
     SendText { pane: &'a str, text: &'a str },
-    /// `pane send-text <pane> <chunk>`: one chunk of a bracketed paste
-    /// ([`keitora_term::stream::herdr_paste::is_paste_chunk`]).
-    PasteChunk { pane: &'a str, chunk: &'a str },
-    /// `agent prompt <pane> --stdin --require-idle --multiline-needs-bracketed-paste`: a prompt
-    /// on stdin into the agent in a pane, all of it checked server-side before anything is
-    /// sent.
-    AgentPrompt { pane: &'a str },
     /// `pane send-keys <pane> <Enter|Escape|C-c>`
     SendKeys { pane: &'a str, key: &'a str },
     /// `pane read <pane> --source recent --format text --lines <1..=2000>`
@@ -824,14 +814,8 @@ pub fn classify_call<'a>(
         },
         ["pane", "send-text", pane, text] => match (value(pane), typed_text(text)) {
             (Some(pane), Some(text)) => Some(ServerCall::SendText { pane, text }),
-            (Some(pane), None) if keitora_term::stream::herdr_paste::is_paste_chunk(text) => {
-                Some(ServerCall::PasteChunk { pane, chunk: text })
-            }
             _ => None,
         },
-        ["agent", "prompt", pane, "--stdin", "--require-idle", "--multiline-needs-bracketed-paste"] => {
-            value(pane).map(|pane| ServerCall::AgentPrompt { pane })
-        }
         ["pane", "send-keys", pane, key] if SEND_KEYS.contains(&key) => {
             value(pane).map(|pane| ServerCall::SendKeys { pane, key })
         }
@@ -2611,62 +2595,11 @@ impl Server {
     /// into a pane this server made, with no Enter.
     pub fn send_text(&self, pane_id: &str, text: &str) -> Result<(), ServerError> {
         self.owns(pane_id)?;
-        // Checked here too: the allowlist also passes a paste chunk under this argv shape.
+        // Checked here too, before the call is built.
         if typed_text(text).is_none() {
             return Err(refused("the text can't be typed as one line"));
         }
         let out = self.call(&["pane", "send-text", pane_id, text], QUICK_DEADLINE)?;
-        interpret_json(&out).map_err(ServerError::Herdr)?;
-        Ok(())
-    }
-
-    /// Type one chunk of a bracketed paste ([`keitora_term::stream::herdr_paste::paste_chunks`]) into a pane this
-    /// server made. The call's label names the pane and the chunk's size, never its text.
-    pub fn paste_chunk(&self, pane_id: &str, chunk: &str) -> Result<(), ServerError> {
-        self.owns(pane_id)?;
-        let label = format!(
-            "pane send-text {pane_id} <paste chunk, {} bytes>",
-            chunk.len()
-        );
-        let out = self.call_labeled(
-            &["pane", "send-text", pane_id, chunk],
-            &label,
-            QUICK_DEADLINE,
-        )?;
-        interpret_json(&out).map_err(ServerError::Herdr)?;
-        Ok(())
-    }
-
-    /// Prompt the agent in a pane this server made with `text` (no control character but
-    /// `\n`, at most [`keitora_term::stream::herdr_paste::PASTE_TEXT_MAX`] bytes), through the server's own agent
-    /// prompt: refused unless the agent is idle and the pane's foreground program, bracketed
-    /// as the agent asked for, a multi-line prompt refused while bracketed paste is off,
-    /// then Enter. The text goes on the call's stdin, never its command line, and its label
-    /// names the pane and the size only.
-    pub fn agent_prompt(&self, pane_id: &str, text: &str) -> Result<(), ServerError> {
-        self.owns(pane_id)?;
-        if text.trim().is_empty()
-            || text.len() > keitora_term::stream::herdr_paste::PASTE_TEXT_MAX
-            || text.chars().any(|c| c != '\n' && c.is_control())
-        {
-            return Err(refused("the prompt can't be sent to an agent"));
-        }
-        let args = [
-            "agent",
-            "prompt",
-            pane_id,
-            "--stdin",
-            "--require-idle",
-            "--multiline-needs-bracketed-paste",
-        ];
-        let label = format!("agent prompt {pane_id} <{} bytes>", text.len());
-        let args: Vec<String> = args.iter().map(|s| s.to_string()).collect();
-        let cmd = self.home.command(&args)?;
-        self.checked()?;
-        let out = self
-            .ops
-            .run_with_input(cmd, &label, PROMPT_DEADLINE, text.as_bytes())
-            .map_err(ServerError::Herdr)?;
         interpret_json(&out).map_err(ServerError::Herdr)?;
         Ok(())
     }
@@ -2896,16 +2829,6 @@ mod real {
             deadline: Duration,
         ) -> Result<RawOutput, HerdrError> {
             run_bounded(cmd, label, deadline)
-        }
-
-        fn run_with_input(
-            &self,
-            cmd: Command,
-            label: &str,
-            deadline: Duration,
-            input: &[u8],
-        ) -> Result<RawOutput, HerdrError> {
-            crate::server::herdr::run_bounded_with_input(cmd, label, deadline, Some(input))
         }
 
         fn sleep(&self, d: Duration) {

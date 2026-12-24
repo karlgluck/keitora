@@ -33,7 +33,7 @@ fn template_key(world: &World) -> String {
     let mut h = std::collections::hash_map::DefaultHasher::new();
     // Only the git repos go in the template, and they are a pure function of the projects and the
     // per-worktree workflow files (`create_project` + `write_workflows` read nothing else). Tasks,
-    // sessions, drives and the active project are written per home, so a world that differs only in
+    // sessions and the active project are written per home, so a world that differs only in
     // those — e.g. `World::standard()` vs `World::standard().with_tasks()` — shares one seeded
     // template. `World` is `Debug` but not `Serialize`; its derived `Debug` is a faithful,
     // deterministic rendering (only `Vec`/`Option`/`bool` fields), which is all the key needs.

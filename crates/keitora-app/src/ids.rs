@@ -27,11 +27,10 @@ id_fns! {
     group_toggle(key) => "group-toggle";
     /// The header's drag grip (the header itself is the drag handle; the grip marks it).
     group_grip(key) => "group-grip";
-    /// The header's name, needs-input ring, driven count, work dot, live count, path and
+    /// The header's name, needs-input ring, work dot, live count, path and
     /// last activity: each carries its tooltip.
     group_name(key) => "group-name";
     group_wait(key) => "group-wait";
-    group_driven(key) => "group-driven";
     group_work(key) => "group-work";
     group_count(key) => "group-count";
     group_path(key) => "group-path";
@@ -48,12 +47,11 @@ id_fns! {
     lane_row(key, worktree) => "lane-row";
     /// A lane's folder button.
     lane_folder(key, worktree) => "lane-folder";
-    /// A lane's name, status block, work dot, drive chip and stage chip: each carries its
+    /// A lane's name, status block, work dot and stage chip: each carries its
     /// tooltip.
     lane_name(key, worktree) => "lane-name";
     lane_status(key, worktree) => "lane-status";
     lane_work(key, worktree) => "lane-work";
-    lane_drive(key, worktree) => "lane-drive";
     lane_stage(key, worktree) => "lane-stage";
     /// A lane's shell button.
     lane_shell(key, worktree) => "lane-shell";
@@ -130,18 +128,8 @@ id_fns! {
     pane_live(lane) => "pane-live";
     /// A button on a pane's status overlay.
     pane_button(lane, button) => "pane-btn";
-    /// The shown pane's overlays (the drive banner, the update hint, the transfer overlay).
+    /// The shown pane's overlays (the update hint, the transfer overlay).
     pane_overlays(lane) => "pane-overlays";
-    /// The drive banner over a driven pane.
-    pane_drive_banner(lane) => "pane-drive";
-    /// The drive banner's first row.
-    pane_drive_text(lane) => "pane-drive-text";
-    /// The drive banner's pending-prompt row.
-    pane_drive_pending(lane) => "pane-drive-pending";
-    /// The drive banner's took-over note.
-    pane_drive_note(lane) => "pane-drive-note";
-    /// A drive banner button (`take-over`, `resume`, `release`).
-    pane_drive_button(lane, action) => "pane-drive-btn";
     /// The agent update hint over the shown pane.
     pane_update_hint(lane) => "pane-hint";
     /// A hint button (`update`, `restart`, `dismiss`).

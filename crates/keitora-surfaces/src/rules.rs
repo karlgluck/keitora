@@ -63,10 +63,6 @@ pub const TRANSFER_IN_PROGRESS: &str =
 pub const WORKFLOW_OFF_AUTO: &str = "one-click Dispatch is part of the fork's dispatch \
      workflow, which is off in Settings; drop the card on a worktree instead";
 
-/// Why a swap report fails for a swap nothing waits for any more (it timed out, or was
-/// answered).
-pub const SWAP_NOT_WAITING: &str = "the swap is no longer waiting for Keitora";
-
 /// How onboarding refuses a folder with no `.git`, before the folder's path.
 pub const NOT_A_GIT_REPO: &str = "Path is not a git repository (no .git): ";
 

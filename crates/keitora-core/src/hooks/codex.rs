@@ -51,13 +51,12 @@ use serde_json::{json, Value};
 /// distinct `StopFailure` analog (Claude's second idle trigger), and `SubagentStop`
 /// is deliberately omitted — it fires mid-turn and would wrongly flip to idle.
 ///
-/// `PermissionRequest` runs the gate (which itself writes `waiting` when nothing
-/// brokers the prompt) and `Stop` captures the reply for a driver before idle.
+/// `Stop` passes `--stdin`, which carries the session id with the idle state.
 pub const CODEX_HOOK_MAP: [(&str, CodexCmd); 5] = [
     ("SessionStart", CodexCmd::State("idle")),
     ("UserPromptSubmit", CodexCmd::State("busy")),
     ("Stop", CodexCmd::Stop),
-    ("PermissionRequest", CodexCmd::Gate),
+    ("PermissionRequest", CodexCmd::State("waiting")),
     ("SessionEnd", CodexCmd::State("offline")),
 ];
 
@@ -66,9 +65,7 @@ pub const CODEX_HOOK_MAP: [(&str, CodexCmd); 5] = [
 pub enum CodexCmd {
     /// `session <state>`, all streams silenced.
     State(&'static str),
-    /// Permission gate; stdout reaches Codex, only stderr is discarded.
-    Gate,
-    /// Turn end: capture the reply from stdin, then record idle.
+    /// Turn end: record idle with the payload's session id.
     Stop,
 }
 
@@ -102,9 +99,8 @@ fn hook_command(task_bin: &str, cmd: CodexCmd) -> String {
 /// Platform-independent builder behind [`hook_command`], so both shapes are testable
 /// on any OS.
 ///
-/// The gate and `--stdin` forms discard only stderr (`2>$null` / `2>/dev/null`) so
-/// stdout reaches Codex; each falls back to a plain silenced call (`session waiting` /
-/// `session idle`) when the installed CLI predates the new flags. On Windows a trailing
+/// The primary form of each command discards only stderr (`2>$null` / `2>/dev/null`);
+/// each falls back to a plain silenced call when the installed CLI predates its flag. On Windows a trailing
 /// `exit 0` stops an old CLI's non-zero clap exit from reading as a block.
 pub fn build_command(bin: &str, cmd: CodexCmd, windows: bool) -> String {
     let m = CODEX_HOOK_MARKER;
@@ -117,9 +113,6 @@ pub fn build_command(bin: &str, cmd: CodexCmd, windows: bool) -> String {
             CodexCmd::State(state) => format!(
                 "if (Test-Path -LiteralPath \"{bin}\") {{ & \"{bin}\" session {state} --payload-session 2>$null; if ($LASTEXITCODE -ne 0) {{ & \"{bin}\" session {state} *> $null }} }}; exit 0 # {m}"
             ),
-            CodexCmd::Gate => format!(
-                "if (Test-Path -LiteralPath \"{bin}\") {{ & \"{bin}\" session gate --provider codex 2>$null; if ($LASTEXITCODE -ne 0) {{ & \"{bin}\" session waiting *> $null }} }}; exit 0 # {m}"
-            ),
             CodexCmd::Stop => format!(
                 "if (Test-Path -LiteralPath \"{bin}\") {{ & \"{bin}\" session idle --stdin 2>$null; if ($LASTEXITCODE -ne 0) {{ & \"{bin}\" session idle *> $null }} }}; exit 0 # {m}"
             ),
@@ -129,7 +122,6 @@ pub fn build_command(bin: &str, cmd: CodexCmd, windows: bool) -> String {
             CodexCmd::State(state) => {
                 posix_fallback_command(bin, &format!("{state} --payload-session"), state, m)
             }
-            CodexCmd::Gate => posix_fallback_command(bin, "gate --provider codex", "waiting", m),
             CodexCmd::Stop => posix_fallback_command(bin, "idle --stdin", "idle", m),
         }
     }
@@ -172,10 +164,7 @@ pub fn merged_codex_hooks(existing: Value, task_bin: &str) -> Value {
     let hooks = hooks.as_object_mut().unwrap();
 
     for (event, cmd) in CODEX_HOOK_MAP {
-        let mut hook = json!({ "type": "command", "command": hook_command(task_bin, cmd) });
-        if cmd == CodexCmd::Gate {
-            hook["timeout"] = json!(keitora_tasks::DRIVE_HOOK_TIMEOUT_S);
-        }
+        let hook = json!({ "type": "command", "command": hook_command(task_bin, cmd) });
         let entry = json!({ "hooks": [ hook ] });
         let arr = hooks.entry(event.to_string()).or_insert_with(|| json!([]));
         if !arr.is_array() {
@@ -185,13 +174,26 @@ pub fn merged_codex_hooks(existing: Value, task_bin: &str) -> Value {
         arr.retain(|e| !is_ours(e)); // drop our prior entries → idempotent + path-change safe
         arr.push(entry);
     }
+    super::claude::drop_retired(hooks, is_ours);
     root
 }
 
 /// Whether a `.codex/hooks.json` value carries one of our entries on every event we
-/// register (read-only; for the hook diagnostics).
+/// register, none of them the retired gate (read-only; for the hook diagnostics).
 pub fn hooks_installed(v: &Value) -> bool {
-    super::claude::every_event_has(v, CODEX_HOOK_MAP.iter().map(|(e, _)| *e), CODEX_HOOK_MARKER)
+    let retired = v["hooks"].as_object().is_some_and(|hooks| {
+        hooks
+            .values()
+            .filter_map(Value::as_array)
+            .flatten()
+            .any(|e| super::claude::is_retired(e, is_ours))
+    });
+    !retired
+        && super::claude::every_event_has(
+            v,
+            CODEX_HOOK_MAP.iter().map(|(e, _)| *e),
+            CODEX_HOOK_MARKER,
+        )
 }
 
 /// Install/refresh the Codex session hooks for a single worktree at `wt_path`.
@@ -240,7 +242,10 @@ mod tests {
         assert_eq!(map.get("SessionStart"), Some(&CodexCmd::State("idle")));
         assert_eq!(map.get("UserPromptSubmit"), Some(&CodexCmd::State("busy")));
         assert_eq!(map.get("Stop"), Some(&CodexCmd::Stop));
-        assert_eq!(map.get("PermissionRequest"), Some(&CodexCmd::Gate));
+        assert_eq!(
+            map.get("PermissionRequest"),
+            Some(&CodexCmd::State("waiting"))
+        );
         assert_eq!(map.get("SessionEnd"), Some(&CodexCmd::State("offline")));
         assert_eq!(map.len(), 5, "no unexpected events");
         // `SubagentStop` must never be mapped (fires mid-turn → false idle).
@@ -280,8 +285,8 @@ mod tests {
             "[ -x \"/abs/keitora\" ] && { \"/abs/keitora\" session busy --payload-session 2>/dev/null || \"/abs/keitora\" session busy >/dev/null 2>&1; } || true # keitora:codex-session-hook"
         );
         assert_eq!(
-            build_command(b, CodexCmd::Gate, false),
-            "[ -x \"/abs/keitora\" ] && { \"/abs/keitora\" session gate --provider codex 2>/dev/null || \"/abs/keitora\" session waiting >/dev/null 2>&1; } || true # keitora:codex-session-hook"
+            build_command(b, CodexCmd::State("waiting"), false),
+            "[ -x \"/abs/keitora\" ] && { \"/abs/keitora\" session waiting --payload-session 2>/dev/null || \"/abs/keitora\" session waiting >/dev/null 2>&1; } || true # keitora:codex-session-hook"
         );
         assert_eq!(
             build_command(b, CodexCmd::Stop, false),
@@ -297,8 +302,8 @@ mod tests {
             "if (Test-Path -LiteralPath \"C:\\bin\\keitora.exe\") { & \"C:\\bin\\keitora.exe\" session busy --payload-session 2>$null; if ($LASTEXITCODE -ne 0) { & \"C:\\bin\\keitora.exe\" session busy *> $null } }; exit 0 # keitora:codex-session-hook"
         );
         assert_eq!(
-            build_command(b, CodexCmd::Gate, true),
-            "if (Test-Path -LiteralPath \"C:\\bin\\keitora.exe\") { & \"C:\\bin\\keitora.exe\" session gate --provider codex 2>$null; if ($LASTEXITCODE -ne 0) { & \"C:\\bin\\keitora.exe\" session waiting *> $null } }; exit 0 # keitora:codex-session-hook"
+            build_command(b, CodexCmd::State("waiting"), true),
+            "if (Test-Path -LiteralPath \"C:\\bin\\keitora.exe\") { & \"C:\\bin\\keitora.exe\" session waiting --payload-session 2>$null; if ($LASTEXITCODE -ne 0) { & \"C:\\bin\\keitora.exe\" session waiting *> $null } }; exit 0 # keitora:codex-session-hook"
         );
         assert_eq!(
             build_command(b, CodexCmd::Stop, true),
@@ -307,12 +312,10 @@ mod tests {
     }
 
     #[test]
-    fn gate_and_stop_keep_stdout_unredirected() {
+    fn every_primary_command_discards_stderr_only() {
         for windows in [false, true] {
-            for cmd in [CodexCmd::Gate, CodexCmd::Stop] {
+            for (_event, cmd) in CODEX_HOOK_MAP {
                 let c = build_command("/abs/keitora", cmd, windows);
-                assert!(c.contains("session gate") || c.contains("--stdin"), "{c}");
-                // the primary invocation discards stderr only
                 assert!(
                     c.contains("2>$null;") || c.contains("2>/dev/null ||"),
                     "{c}"
@@ -322,29 +325,53 @@ mod tests {
     }
 
     #[test]
-    fn timeout_only_on_permission_request() {
+    fn no_entry_carries_a_timeout_or_runs_the_gate() {
         let out = merged_codex_hooks(json!({}), "/abs/keitora");
-        assert_eq!(
-            out["hooks"]["PermissionRequest"][0]["hooks"][0]["timeout"],
-            600
-        );
         for (event, _cmd) in CODEX_HOOK_MAP {
-            if event != "PermissionRequest" {
-                assert!(
-                    out["hooks"][event][0]["hooks"][0].get("timeout").is_none(),
-                    "{event}"
-                );
-            }
+            let hook = &out["hooks"][event][0]["hooks"][0];
+            assert!(hook.get("timeout").is_none(), "{event}");
+            assert!(!hook["command"].as_str().unwrap().contains("session gate"));
         }
+    }
+
+    /// The gate entry older versions installed on `PermissionRequest`, in both shells.
+    fn old_gate_entry(windows: bool) -> Value {
+        let command = if windows {
+            "if (Test-Path -LiteralPath \"C:\\bin\\keitora.exe\") { & \"C:\\bin\\keitora.exe\" session gate --provider codex 2>$null; if ($LASTEXITCODE -ne 0) { & \"C:\\bin\\keitora.exe\" session waiting *> $null } }; exit 0 # keitora:codex-session-hook"
+        } else {
+            "[ -x \"/abs/keitora\" ] && { \"/abs/keitora\" session gate --provider codex 2>/dev/null || \"/abs/keitora\" session waiting >/dev/null 2>&1; } || true # keitora:codex-session-hook"
+        };
+        json!({ "hooks": [ { "type": "command", "command": command, "timeout": 600 } ] })
     }
 
     #[test]
     fn is_ours_matches_every_command_shape() {
         for windows in [false, true] {
-            for cmd in [CodexCmd::State("idle"), CodexCmd::Gate, CodexCmd::Stop] {
+            for cmd in [
+                CodexCmd::State("idle"),
+                CodexCmd::State("waiting"),
+                CodexCmd::Stop,
+            ] {
                 let entry = json!({ "hooks": [ { "type": "command", "command": build_command("/abs/keitora", cmd, windows) } ] });
                 assert!(is_ours(&entry), "{cmd:?} windows={windows}");
+                assert!(!crate::hooks::claude::is_retired(&entry, is_ours));
             }
+            assert!(crate::hooks::claude::is_retired(
+                &old_gate_entry(windows),
+                is_ours
+            ));
+        }
+    }
+
+    #[test]
+    fn a_merge_replaces_an_old_gate_entry_with_the_waiting_report() {
+        for windows in [false, true] {
+            let existing = json!({ "hooks": { "PermissionRequest": [ old_gate_entry(windows) ] } });
+            let out = merged_codex_hooks(existing, "/abs/keitora");
+            assert_eq!(
+                commands_for(&out, "PermissionRequest"),
+                vec![hook_command("/abs/keitora", CodexCmd::State("waiting"))]
+            );
         }
     }
 
@@ -358,7 +385,7 @@ mod tests {
             commands_for(&out, "PermissionRequest"),
             vec![
                 "/usr/bin/mine.sh".to_string(),
-                hook_command("/abs/keitora", CodexCmd::Gate)
+                hook_command("/abs/keitora", CodexCmd::State("waiting"))
             ]
         );
     }
@@ -369,7 +396,8 @@ mod tests {
         install_codex_hooks_for(tmp.path(), "/abs/keitora");
         let file = tmp.path().join(".codex/hooks.json");
         let first = std::fs::read_to_string(&file).unwrap();
-        assert!(first.contains("session gate --provider codex"));
+        assert!(first.contains("session waiting --payload-session"));
+        assert!(!first.contains("session gate"));
         install_codex_hooks_for(tmp.path(), "/abs/keitora");
         assert_eq!(first, std::fs::read_to_string(&file).unwrap());
     }

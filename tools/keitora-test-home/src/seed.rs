@@ -1,5 +1,5 @@
 //! Seeding a Test home from a [`World`]: its layout, a git repo per project with a
-//! committed `keitora.toml`, the registry, the task stores, hook rows and drives; and the
+//! committed `keitora.toml`, the registry, the task stores and hook rows; and the
 //! seeders a test calls afterwards, as a hook or a `keitora` run in the Test home would.
 
 use std::path::{Path, PathBuf};
@@ -60,10 +60,6 @@ impl TestHome {
             registry.register(&project.key, repo);
             th.write_tasks(&project.key, world)?;
             th.write_sessions(&project.key, world)?;
-        }
-        // The drives go after the registry: a bind only needs the task DB.
-        for d in &world.drives {
-            th.bind_drive(&d.key, &d.driver, &d.driven, d.pending)?;
         }
         registry.set_project_order(world.keys());
         registry.active.clone_from(&world.active);
@@ -308,52 +304,6 @@ impl TestHome {
     /// `key`'s task DB opened for writing, as a hook or a CLI opens it: the Test home's own.
     fn local_store(&self, key: &str) -> Result<keitora_tasks::LocalStore, String> {
         keitora_tasks::LocalStore::open(&self.task_db(key).to_string_lossy())
-            .map_err(|e| e.to_string())
-    }
-
-    /// Bind `driver` to drive `driven` in `key`'s task DB, as a CLI `keitora drive` would,
-    /// then file `pending` permission prompts to run a command, as the driven agent's hook
-    /// would.
-    pub fn bind_drive(
-        &self,
-        key: &str,
-        driver: &str,
-        driven: &str,
-        pending: u32,
-    ) -> Result<(), String> {
-        let local = self.local_store(key)?;
-        local
-            .drive_bind(driver, driven, None, false)
-            .map_err(|e| e.to_string())?;
-        for _ in 0..pending {
-            local
-                .drive_prompt_insert(&keitora_tasks::NewDrivePrompt {
-                    driven: driven.into(),
-                    provider: "claude".into(),
-                    kind: "permission".into(),
-                    tool_name: "Bash".into(),
-                    tool_input: "{}".into(),
-                    summary: "run a command".into(),
-                    hook_pid: None,
-                })
-                .map_err(|e| e.to_string())?;
-        }
-        Ok(())
-    }
-
-    /// File a drive request in `key`'s task DB as the driver's CLI would (the drive must be
-    /// bound to `requested_by`); the row's id.
-    pub fn file_request(
-        &self,
-        key: &str,
-        kind: &str,
-        worktree: &str,
-        requested_by: &str,
-        payload: &serde_json::Value,
-    ) -> Result<i64, String> {
-        self.local_store(key)?
-            .drive_request_add(kind, worktree, requested_by, payload, false)
-            .map(|r| r.id)
             .map_err(|e| e.to_string())
     }
 

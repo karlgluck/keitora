@@ -13,8 +13,6 @@ pub mod config_edit;
 pub mod digest;
 mod discovery;
 pub mod dispatch;
-mod drive;
-mod drive_store;
 pub mod existing;
 mod factory;
 pub mod git;
@@ -42,7 +40,6 @@ pub mod sticky_notes;
 #[cfg(any(test, feature = "live-path-guard"))]
 #[allow(clippy::disallowed_methods)] // a test-only helper that sets and restores variables
 pub mod test_env;
-pub mod transcript;
 
 #[cfg(test)]
 pub(crate) mod backend_tests;
@@ -79,23 +76,9 @@ pub use discovery::{
     create_registered_worktree, create_worktree, discover_worktrees, repair_project_worktree_paths,
     set_project_worktrees_at, set_registered_worktrees_at,
 };
-pub use drive::{
-    qualify_worktree, split_qualified, truncate_bytes, truncate_chars, Baseline, Delivery, Drive,
-    DriveBind, DrivePrompt, DriveReleased, DriveRequest, DriveTurn, NewDrivePrompt, NewDriveTurn,
-    PromptDecision, SessionReply, DRIVE_CONFIRM_MAX_AGE_SECS, DRIVE_DDL,
-    DRIVE_DEFAULT_ESCALATE_AFTER_S, DRIVE_ESCALATE_AFTER_MAX_S, DRIVE_ESCALATE_AFTER_MIN_S,
-    DRIVE_HOOK_TIMEOUT_S, DRIVE_PERMISSION_INPUT_MAX, DRIVE_PROMPT_KINDS,
-    DRIVE_PROMPT_STALE_SLACK_S, DRIVE_PROMPT_STATUSES, DRIVE_QUESTION_INPUT_MAX,
-    DRIVE_READ_LINES_DEFAULT, DRIVE_READ_LINES_MAX, DRIVE_READ_RESULT_MAX, DRIVE_REQUEST_KINDS,
-    DRIVE_REQUEST_MAX_AGE_SECS, DRIVE_REQUEST_OUTCOMES, DRIVE_REQUEST_STATUSES,
-    DRIVE_RETENTION_SECS, DRIVE_SEND_TEXT_MAX, DRIVE_STALL_NO_ACTIVITY_S, DRIVE_SUMMARY_MAX,
-    DRIVE_TURNS_DDL, DRIVE_TURNS_KEEP_PER_WORKTREE, DRIVE_TURNS_RETENTION_DAYS, DRIVE_TURN_CLAUSES,
-    DRIVE_TURN_KINDS, DRIVE_TURN_OUTCOMES, DRIVE_TURN_REPLY_SOURCES, DRIVE_TURN_SIGNALS,
-    SESSION_REPLY_MAX,
-};
 pub use factory::open_backend;
 pub use home::{is_blank, unusable_reason, usable_override, KEITORA_HOME_ENV};
-pub use hook_event::{HookEvent, HookReply};
+pub use hook_event::HookEvent;
 pub use hook_log::{HookLogLevel, HookLogLine};
 pub use live_guard::{
     allow_live_paths, enforce as enforce_override, guard_armed, live_homes, os_profile,

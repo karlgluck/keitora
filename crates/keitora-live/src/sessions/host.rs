@@ -146,7 +146,7 @@ pub trait SessionHost: Send + Sync {
     /// The panes this host created that still run.
     fn list(&self) -> Result<Vec<HostPane>, HostError>;
     /// The agents herdr reports on this host's panes (`agent list`), with their status and
-    /// state seqs; refused by a host that can't read them (turns are then not tracked).
+    /// state seqs; refused by a host that can't read them (no lane view is then derived).
     fn agents(&self) -> Result<Vec<keitora_core::herdr_agents::AgentInfo>, HostError> {
         Err(HostError::Refused("this host can't list its agents".into()))
     }

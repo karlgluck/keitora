@@ -46,7 +46,7 @@ pub enum DemoSurface {
     Perf,
     /// The keybinding help.
     Help,
-    /// The shown pane's overlays (drive banner, update hint, transfer overlay).
+    /// The shown pane's overlays (update hint, transfer overlay).
     Overlay,
     /// A keyboard stop with the keyboard on it, its focus ring showing.
     Keys,
@@ -79,14 +79,6 @@ pub enum DemoVariant {
     Open,
     /// The overlay with a project collapsed and a worktree and Other expanded.
     Expanded,
-    /// A driven pane with nothing pending.
-    Drive,
-    /// A driven pane whose driver is deciding two prompts.
-    DriveDeciding,
-    /// A paused drive that took over from another driver.
-    DrivePaused,
-    /// A prompt the driver escalated to the human.
-    DriveEscalated,
     /// The launched CLI sits on its update screen.
     UpdatePrompt,
     /// The CLI was updated while the pane was away.
@@ -105,7 +97,7 @@ pub enum DemoVariant {
 
 impl Demo {
     /// Every demo, in the order the screenshots are listed.
-    pub const ALL: [Demo; 27] = [
+    pub const ALL: [Demo; 22] = [
         Demo::of(DemoSurface::Banner, DemoVariant::Update),
         Demo::of(DemoSurface::Banner, DemoVariant::UpdateBusy),
         Demo::of(DemoSurface::Banner, DemoVariant::UpdateError),
@@ -119,16 +111,11 @@ impl Demo {
         Demo::of(DemoSurface::Perf, DemoVariant::Open),
         Demo::of(DemoSurface::Perf, DemoVariant::Expanded),
         Demo::of(DemoSurface::Help, DemoVariant::Open),
-        Demo::of(DemoSurface::Overlay, DemoVariant::Drive),
-        Demo::of(DemoSurface::Overlay, DemoVariant::DriveDeciding),
-        Demo::of(DemoSurface::Overlay, DemoVariant::DrivePaused),
-        Demo::of(DemoSurface::Overlay, DemoVariant::DriveEscalated),
         Demo::of(DemoSurface::Overlay, DemoVariant::UpdatePrompt),
         Demo::of(DemoSurface::Overlay, DemoVariant::UpdateRestart),
         Demo::of(DemoSurface::Overlay, DemoVariant::Transfer),
         Demo::of(DemoSurface::Overlay, DemoVariant::TransferRestarting),
         Demo::of(DemoSurface::Overlay, DemoVariant::Switching),
-        Demo::of(DemoSurface::Overlay, DemoVariant::Stack),
         Demo::of(DemoSurface::Keys, DemoVariant::Rail),
         Demo::of(DemoSurface::Keys, DemoVariant::Transfer),
         Demo::of(DemoSurface::Keys, DemoVariant::Update),
@@ -234,31 +221,7 @@ const HELD_STEPS: u32 = 3;
 /// The pane overlay demos' mock hooks.
 fn seed_overlay(demo: Demo, mock: &DemoWorld) {
     use DemoVariant::*;
-    let ok = |r: Result<(), keitora_surfaces::BackendError>| {
-        if let Err(e) = r {
-            eprintln!("keitora-app: a demo seed failed: {e}");
-        }
-    };
     match demo.variant {
-        Drive => ok(mock.update_drive("my-game", "alpha", |v| v.pending.clear())),
-        DrivePaused => {
-            ok(futures::executor::block_on(mock.keitora().sessions.drive(
-                "my-game",
-                "alpha",
-                keitora_surfaces::drive::DriveAction::Pause { paused: true },
-            ))
-            .map(drop));
-            ok(mock.update_drive("my-game", "alpha", |v| {
-                v.pending.clear();
-                v.forced_from = Some("charlie".into());
-            }));
-        }
-        DriveEscalated => ok(mock.set_drive_session(
-            "my-game",
-            "alpha",
-            false,
-            Some("needs prod credentials".into()),
-        )),
         UpdatePrompt => mock.agent_update_prompt("my-game", "main", CliKind::Claude),
         UpdateRestart => {
             if let Err(e) = futures::executor::block_on(
@@ -285,23 +248,19 @@ fn seed_overlay(demo: Demo, mock: &DemoWorld) {
             end: None,
             end_wait: 1,
         }),
-        Stack => mock.agent_update_prompt("my-game", "alpha", CliKind::Codex),
         _ => {}
     }
 }
 
-/// The pane overlay demos' acts: show the lane, re-read activity, start the transfer.
+/// The pane overlay demos' acts: show the lane, start the transfer.
 fn act_overlay(demo: Demo, shell: &Entity<FocusShell>, cx: &mut App) {
     use DemoVariant::*;
     let model = shell.read(cx).model().clone();
     let lane = match demo.variant {
-        Drive | DriveDeciding | DrivePaused | DriveEscalated | Stack => Some("alpha"),
         UpdateRestart => Some("bravo"),
         _ => None,
     };
     model.update(cx, |m, cx| {
-        // The paused flag lives on the activity row, which only the poll reads.
-        m.read_activity(cx);
         if let Some(lane) = lane {
             m.select_lane("my-game", lane, cx);
         }

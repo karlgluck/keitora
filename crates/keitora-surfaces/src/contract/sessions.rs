@@ -1,5 +1,5 @@
 //! The Sessions contract: the lanes' sessions, the server and its crash recovery, the
-//! hooks, and the transfer, handoff and drive flows.
+//! hooks, and the transfer and handoff flows.
 
 use super::*;
 
@@ -596,26 +596,6 @@ pub fn the_overview_and_sessions_list_agree_on_the_active_project(make: Make) {
     assert_eq!(shape(overview), shape(listed));
 }
 
-/// A drive swap answer for a request nothing waits for is refused as no longer waiting, and
-/// an app may say it confirms swaps at any time.
-pub fn a_swap_report_nothing_waits_for_is_unavailable(make: Make) {
-    use crate::drive::SwapReport;
-    let s = make(&World::standard());
-    let b = &s.keitora;
-    block_on(b.sessions.drive_swaps_confirmed_here()).unwrap();
-    for report in [
-        SwapReport::Accepted,
-        SwapReport::Applied("done".into()),
-        SwapReport::Refused("no".into()),
-    ] {
-        let e = block_on(b.sessions.drive_swap_report("proj", 4242, report.clone())).unwrap_err();
-        assert!(
-            matches!(&e, BackendError::Unavailable(m) if m == crate::SWAP_NOT_WAITING),
-            "{report:?}: {e:?}"
-        );
-    }
-}
-
 /// Claude to Codex walks its phases in order and resolves with the imported thread; the
 /// worktree runs Codex after.
 pub fn a_transfer_walks_its_phases_then_imports(make: Make) {
@@ -849,135 +829,6 @@ pub fn transfer_diagnostics_are_none_without_a_trail(make: Make) {
     );
 }
 
-/// The banner reads the binding: its driver, its driven worktree, not paused, and each
-/// pending prompt.
-pub fn drives_list_has_the_binding_and_its_prompts(make: Make) {
-    let s = make(&World::standard());
-    let p = seeded(&s, 2);
-    let drives = block_on(s.keitora.sessions.drives_list(&p)).unwrap();
-    assert_eq!(drives.len(), 1, "{drives:?}");
-    let d = &drives[0];
-    assert_eq!((d.driver.as_str(), d.driven.as_str()), (MAIN, DRIVEN));
-    assert!(!d.paused);
-    assert_eq!(d.pending.len(), 2);
-}
-
-/// Taking over hands the pending prompts to the human (their count) and keeps the binding.
-pub fn take_over_keeps_the_binding_and_counts_the_pending(make: Make) {
-    let s = make(&World::standard());
-    let p = seeded(&s, 3);
-    assert_eq!(
-        block_on(
-            s.keitora
-                .sessions
-                .drive(&p, DRIVEN, crate::drive::DriveAction::TakeOver)
-        )
-        .unwrap(),
-        3
-    );
-    let drives = block_on(s.keitora.sessions.drives_list(&p)).unwrap();
-    assert_eq!(drives.len(), 1, "the binding stays: {drives:?}");
-    assert!(drives[0].pending.is_empty());
-}
-
-/// Nothing drives the worktree: nothing to take over.
-pub fn take_over_of_an_undriven_worktree_is_zero(make: Make) {
-    let s = make(&World::standard());
-    let p = resolved(&s.keitora);
-    assert_eq!(
-        block_on(
-            s.keitora
-                .sessions
-                .drive(&p, DRIVEN, crate::drive::DriveAction::TakeOver)
-        )
-        .unwrap(),
-        0
-    );
-}
-
-/// Pause, then resume: the flag follows.
-pub fn pause_then_resume_flips_the_flag(make: Make) {
-    let s = make(&World::standard());
-    let p = seeded(&s, 0);
-    let b = &s.keitora;
-    block_on(b.sessions.drive(
-        &p,
-        DRIVEN,
-        crate::drive::DriveAction::Pause { paused: true },
-    ))
-    .unwrap();
-    assert!(block_on(b.sessions.drives_list(&p)).unwrap()[0].paused);
-    block_on(b.sessions.drive(
-        &p,
-        DRIVEN,
-        crate::drive::DriveAction::Pause { paused: false },
-    ))
-    .unwrap();
-    assert!(!block_on(b.sessions.drives_list(&p)).unwrap()[0].paused);
-}
-
-/// Releasing ends the binding and tells the rail.
-pub fn release_removes_the_binding_and_tells(make: Make) {
-    let s = make(&World::standard());
-    let p = seeded(&s, 1);
-    let mut rx = s.keitora.subscribe();
-    block_on(
-        s.keitora
-            .sessions
-            .drive(&p, DRIVEN, crate::drive::DriveAction::Release),
-    )
-    .unwrap();
-    assert!(block_on(s.keitora.sessions.drives_list(&p))
-        .unwrap()
-        .is_empty());
-    wait_for(&mut rx, |e| {
-        *e == Event::DrivesChanged { project: p.clone() }
-    });
-}
-
-/// Releasing or pausing a worktree nothing drives fails in the task store's words.
-pub fn release_or_pause_of_an_undriven_worktree_fails_with_the_store_text(make: Make) {
-    let s = make(&World::standard());
-    let b = &s.keitora;
-    let p = resolved(b);
-    let want = format!("@{DRIVEN} isn't driven");
-    let released = block_on(
-        b.sessions
-            .drive(&p, DRIVEN, crate::drive::DriveAction::Release),
-    )
-    .unwrap_err();
-    assert!(matches!(released, BackendError::Failed(_)), "{released:?}");
-    assert_eq!(released.message(), want);
-    let paused = block_on(b.sessions.drive(
-        &p,
-        DRIVEN,
-        crate::drive::DriveAction::Pause { paused: true },
-    ))
-    .unwrap_err();
-    assert!(matches!(paused, BackendError::Failed(_)), "{paused:?}");
-    assert_eq!(paused.message(), want);
-}
-
-/// A take over tells the banner (`DrivesChanged` for the project) and the lanes
-/// (`SessionsChanged`).
-pub fn a_drive_change_tells_the_rail(make: Make) {
-    let s = make(&World::standard());
-    let p = seeded(&s, 0);
-    let mut rx = s.keitora.subscribe();
-    block_on(
-        s.keitora
-            .sessions
-            .drive(&p, DRIVEN, crate::drive::DriveAction::TakeOver),
-    )
-    .unwrap();
-    let mut seen = wait_for(&mut rx, |e| {
-        *e == Event::DrivesChanged { project: p.clone() }
-    });
-    if !seen.contains(&Event::SessionsChanged) {
-        seen.extend(wait_for(&mut rx, |e| *e == Event::SessionsChanged));
-    }
-}
-
 /// One `#[test]` per sessions contract, over the subjects `$make` (`fn(&World) -> Subject`)
 /// builds.
 ///
@@ -985,8 +836,8 @@ pub fn a_drive_change_tells_the_rail(make: Make) {
 /// over the world's sessions (with the real backend, over `FakeHost` on every OS); give a
 /// `#[cfg(..)]` for a world that can run them only on some.
 ///
-/// `fakes:` marks the cases that drive the world's fakes (an import, the update pane, the
-/// drives a CLI binds, an installer): `#[cfg(any())]` leaves them out for a world built
+/// `fakes:` marks the cases that drive the world's fakes (an import, the update pane,
+/// an installer): `#[cfg(any())]` leaves them out for a world built
 /// without them.
 #[macro_export]
 macro_rules! sessions_contract {
@@ -1097,10 +948,6 @@ macro_rules! sessions_contract {
                 c::sessions::the_overview_and_sessions_list_agree_on_the_active_project(&make);
             }
             #[test]
-            fn a_swap_report_nothing_waits_for_is_unavailable() {
-                c::sessions::a_swap_report_nothing_waits_for_is_unavailable(&make);
-            }
-            #[test]
             $(#[$launch])?
             $(#[$fakes])?
             fn a_transfer_walks_its_phases_then_imports() {
@@ -1168,41 +1015,6 @@ macro_rules! sessions_contract {
             #[test]
             fn transfer_diagnostics_are_none_without_a_trail() {
                 c::sessions::transfer_diagnostics_are_none_without_a_trail(&make);
-            }
-            #[test]
-            $(#[$fakes])?
-            fn drives_list_has_the_binding_and_its_prompts() {
-                c::sessions::drives_list_has_the_binding_and_its_prompts(&make);
-            }
-            #[test]
-            $(#[$fakes])?
-            fn take_over_keeps_the_binding_and_counts_the_pending() {
-                c::sessions::take_over_keeps_the_binding_and_counts_the_pending(&make);
-            }
-            #[test]
-            $(#[$fakes])?
-            fn take_over_of_an_undriven_worktree_is_zero() {
-                c::sessions::take_over_of_an_undriven_worktree_is_zero(&make);
-            }
-            #[test]
-            $(#[$fakes])?
-            fn pause_then_resume_flips_the_flag() {
-                c::sessions::pause_then_resume_flips_the_flag(&make);
-            }
-            #[test]
-            $(#[$fakes])?
-            fn release_removes_the_binding_and_tells() {
-                c::sessions::release_removes_the_binding_and_tells(&make);
-            }
-            #[test]
-            $(#[$fakes])?
-            fn release_or_pause_of_an_undriven_worktree_fails_with_the_store_text() {
-                c::sessions::release_or_pause_of_an_undriven_worktree_fails_with_the_store_text(&make);
-            }
-            #[test]
-            $(#[$fakes])?
-            fn a_drive_change_tells_the_rail() {
-                c::sessions::a_drive_change_tells_the_rail(&make);
             }
         }
     };

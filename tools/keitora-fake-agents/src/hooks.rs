@@ -14,8 +14,8 @@
 //!   them) must lie inside the Test home.
 //! - Each call opens the store, writes, and drops it (checking the store again), so the
 //!   file is never held. Every write goes through `LocalStore::record_hook_event`, the
-//!   recorder `keitora session` calls, so a Stop writes its reply before the state exactly
-//!   as the CLI does; the fake has no payload, so its events carry no session or turn id.
+//!   recorder `keitora session` calls; the fake has no payload, so its events carry no
+//!   session id.
 //!   Any failure is appended to `<name>.hooks` beside the fake; a hook never breaks its
 //!   agent.
 //! - Like an agent's herdr integration, it also reports its state to the terminal server
@@ -27,7 +27,7 @@ use std::path::{Path, PathBuf};
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use keitora_tasks::path_key::{disk_key, is_within};
-use keitora_tasks::{HookEvent, HookReply, LocalStore, UserConfig};
+use keitora_tasks::{HookEvent, LocalStore, UserConfig};
 
 /// Where hook failures are logged: `<name>.hooks` beside the fake.
 pub(crate) struct HookLog(PathBuf);
@@ -162,7 +162,7 @@ impl Hooks {
 
     /// The session started: `idle`, as a session-start hook records it.
     pub(crate) fn start(&mut self) {
-        self.idle(None);
+        self.idle();
         self.report("idle");
     }
 
@@ -209,27 +209,25 @@ impl Hooks {
 
     /// A prompt was submitted: `busy`.
     pub(crate) fn prompt(&mut self) {
-        self.write("busy", |local, me| record(local, me, &event("busy", None)));
+        self.write("busy", |local, me| record(local, me, &event("busy")));
         self.report("working");
     }
 
-    /// The turn ended with `reply`: the reply (one turn), then `idle`.
-    pub(crate) fn stop(&mut self, reply: &str) {
-        self.idle(Some(reply));
+    /// The turn ended: `idle`.
+    pub(crate) fn stop(&mut self) {
+        self.idle();
         self.report("idle");
     }
 
     /// The agent exited: `offline`.
     pub(crate) fn end(&mut self) {
-        self.write("offline", |local, me| {
-            record(local, me, &event("offline", None))
-        });
+        self.write("offline", |local, me| record(local, me, &event("offline")));
     }
 
-    /// `idle`, after recording `reply` when a turn ended, in another wall-clock second than
+    /// `idle`, in another wall-clock second than
     /// the last `idle` (a reader that compares the row's one-second heartbeat sees it move):
     /// within the same second, it sleeps to the next one.
-    fn idle(&mut self, reply: Option<&str>) {
+    fn idle(&mut self) {
         let now = || {
             SystemTime::now()
                 .duration_since(UNIX_EPOCH)
@@ -241,7 +239,7 @@ impl Hooks {
                 Duration::from_secs(1) - Duration::from_nanos(t.subsec_nanos().into()),
             );
         }
-        self.write("idle", |local, me| record(local, me, &event("idle", reply)));
+        self.write("idle", |local, me| record(local, me, &event("idle")));
         self.last_idle = Some(now().as_secs());
     }
 
@@ -262,16 +260,12 @@ impl Hooks {
     }
 }
 
-/// The event the fake's hook for `state` reports, ending a turn with `reply` when given.
-/// The fake reads no payload, so it never names a session or a turn.
-fn event<'a>(state: &'a str, reply: Option<&'a str>) -> HookEvent<'a> {
+/// The event the fake's hook for `state` reports. The fake reads no payload, so it never
+/// names a session.
+fn event(state: &str) -> HookEvent<'_> {
     HookEvent {
         state,
         session_id: None,
-        reply: reply.map(|message| HookReply {
-            message,
-            turn_id: None,
-        }),
     }
 }
 
@@ -279,7 +273,6 @@ fn event<'a>(state: &'a str, reply: Option<&'a str>) -> HookEvent<'a> {
 fn record(local: &LocalStore, me: &str, event: &HookEvent<'_>) -> Result<(), String> {
     local
         .record_hook_event(me, event)
-        .map(|_| ())
         .map_err(|e| e.to_string())
 }
 
@@ -366,13 +359,9 @@ mod tests {
             .contains("unset"));
     }
 
-    /// What a hook leaves for `me`, heartbeat and timestamps aside: state, active task,
-    /// session id, and the reply's turn and message.
-    type Rows = (
-        Option<(String, Option<i64>)>,
-        Option<String>,
-        Option<(i64, String)>,
-    );
+    /// What a hook leaves for `me`, heartbeat and timestamps aside: state, active task
+    /// and session id.
+    type Rows = (Option<(String, Option<i64>)>, Option<String>);
 
     fn rows(db: &Path, me: &str) -> Rows {
         let local = open_store(db).unwrap();
@@ -383,11 +372,7 @@ mod tests {
             .find(|s| s.worktree == me)
             .map(|s| (s.state, s.current_task_id));
         let sid = local.session_ids().unwrap().get(me).cloned();
-        let reply = local
-            .session_reply_get(me)
-            .unwrap()
-            .map(|r| (r.turn, r.last_message));
-        (row, sid, reply)
+        (row, sid)
     }
 
     /// A task claimed by `me` in the store at `db`.
@@ -460,11 +445,11 @@ worktrees = [\"alpha\"]
         };
         type Step = (fn(&mut Hooks), HookEvent<'static>);
         let steps: [Step; 5] = [
-            (|h| h.prompt(), event("busy", None)),
-            (|h| h.stop("hello"), event("idle", Some("hello"))),
-            (|h| h.prompt(), event("busy", None)),
-            (|h| h.stop(""), event("idle", Some(""))),
-            (|h| h.end(), event("offline", None)),
+            (|h| h.prompt(), event("busy")),
+            (|h| h.stop(), event("idle")),
+            (|h| h.prompt(), event("busy")),
+            (|h| h.stop(), event("idle")),
+            (|h| h.end(), event("offline")),
         ];
         let cli = open_store(&cli_db).unwrap();
         for (n, (hook, event)) in steps.into_iter().enumerate() {
@@ -475,7 +460,6 @@ worktrees = [\"alpha\"]
             assert_eq!(got.1, None, "step {n}: the fake names no session");
             assert_eq!(got.0.unwrap().1, Some(task), "step {n}: the active task");
         }
-        assert_eq!(rows(&fake_db, me).2, Some((2, String::new())));
         assert!(!tmp.path().join("fake.hooks").exists(), "no hook failed");
     }
 }

@@ -4,7 +4,6 @@
 //! (`font-size × line-height`, or about 1.2 × font-size for `normal`).
 
 use crate::rail::activity::show_build_bar;
-use crate::rail::drive_badge::drive_tag;
 use crate::rail::group_view::header_view;
 use crate::rail::groups::{GroupModel, LaneModel, SummaryStats};
 use keitora_surfaces::types::WorktreeStatus;
@@ -46,7 +45,7 @@ pub struct RailMetrics {
     pub lane_margin_b: f32,
     /// The name row (22px action buttons).
     pub lane_head_row: f32,
-    /// The drive tag / stage chip row (9.5px text plus chip padding and border).
+    /// The stage chip row (9.5px text plus chip padding and border).
     pub lane_meta_row: f32,
     /// The task title (11.5px × 1.35).
     pub lane_task_row: f32,
@@ -90,7 +89,7 @@ impl Default for RailMetrics {
 /// Which optional rows a lane shows, in order under its name row.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Default)]
 pub struct LaneRows {
-    /// The drive tag and/or the stage chip.
+    /// The stage chip.
     pub meta: bool,
     pub task: bool,
     pub branch: bool,
@@ -101,10 +100,8 @@ pub struct LaneRows {
 pub fn lane_rows(lane: &LaneModel) -> LaneRows {
     let ok = lane.status == WorktreeStatus::Available;
     let act = lane.activity.as_ref();
-    let tag = drive_tag(lane.drive.as_ref(), lane.session_state).is_some();
-    let stage = ok && act.is_some_and(|a| a.workflow.is_some());
     LaneRows {
-        meta: tag || stage,
+        meta: ok && act.is_some_and(|a| a.workflow.is_some()),
         task: lane.task.is_some(),
         branch: ok && act.is_some_and(|a| a.branch.is_some()),
         build: ok && show_build_bar(act),
@@ -166,9 +163,8 @@ pub fn group_height(group: &GroupModel, expanded: bool, m: &RailMetrics) -> f32 
 mod tests {
     use super::*;
     use crate::board::lane_state::DotState;
-    use crate::rail::drive_badge::LaneDrive;
     use keitora_surfaces::types::{
-        BuildProgress, BuildState, CliKind, ProjectSummary, SessionState, TaskRef, WorkflowState,
+        BuildProgress, BuildState, CliKind, ProjectSummary, TaskRef, WorkflowState,
         WorktreeActivity,
     };
 
@@ -189,7 +185,6 @@ mod tests {
             working: false,
             block_state: DotState::Idle,
             stale: false,
-            drive: None,
             emoji: None,
         }
     }
@@ -205,7 +200,6 @@ mod tests {
             overflow: 0,
             last_activity: None,
             active: false,
-            driven: 0,
         }
     }
 
@@ -402,24 +396,6 @@ mod tests {
                 ..LaneRows::default()
             }
         );
-    }
-
-    #[test]
-    fn a_drive_tag_alone_shows_the_meta_row() {
-        let driven = LaneModel {
-            session_state: Some(SessionState::Idle),
-            drive: Some(LaneDrive {
-                driven_by: Some("bravo".into()),
-                drives: Vec::new(),
-                pending_prompts: 0,
-                paused: false,
-                brokered: false,
-                escalated_reason: None,
-            }),
-            ..lane("a")
-        };
-        assert!(lane_rows(&driven).meta);
-        assert_eq!(lane_height(&driven, &M), 44.0 + 21.0);
     }
 
     #[test]

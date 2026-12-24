@@ -485,45 +485,6 @@ fn agent_update_restart_emits_the_restart_event_with_its_keys() {
     assert_eq!(restart, Some((CliKind::Claude, keys)));
 }
 
-// The drive hooks seed the escalated and took-over demos.
-#[test]
-fn the_drive_hooks_change_the_session_and_the_view() {
-    let m = mock("normal");
-    let mut rx = m.subscribe();
-    m.set_drive_session(
-        "my-game",
-        "alpha",
-        false,
-        Some("needs prod credentials".into()),
-    )
-    .unwrap();
-    m.update_drive("my-game", "alpha", |v| {
-        v.forced_from = Some("charlie".into())
-    })
-    .unwrap();
-    let s = block_on(m.projects_overview())
-        .unwrap()
-        .into_iter()
-        .find(|o| o.resolved_name == "my-game")
-        .unwrap()
-        .sessions
-        .into_iter()
-        .find(|s| s.worktree == "alpha")
-        .unwrap();
-    assert!(!s.brokered);
-    assert_eq!(
-        s.escalated_reason.as_deref(),
-        Some("needs prod credentials")
-    );
-    let v = block_on(m.drives_list("my-game")).unwrap();
-    assert_eq!(v[0].forced_from.as_deref(), Some("charlie"));
-    let events = drain(&mut rx);
-    assert!(events.contains(&Event::DrivesChanged {
-        project: "my-game".into()
-    }));
-    assert!(events.contains(&Event::SessionsChanged));
-}
-
 // The perf demo waits for the sampler, not for any script.
 #[test]
 fn perf_active_tracks_the_sampler_only() {

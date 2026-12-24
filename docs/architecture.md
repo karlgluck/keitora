@@ -78,7 +78,7 @@ acted on, in `crates/keitora-surfaces/src/surface/` (the updater's lives in `upd
 
 | Surface | What it covers |
 |---|---|
-| `Sessions` | lanes and their panes, launch/restart/terminate, drive and transfer, the server's state and recovery |
+| `Sessions` | lanes and their panes, launch/restart/terminate, transfer, the server's state and recovery |
 | `Tasks` | the board: tasks, claims, dispatch |
 | `Projects` | the registry: projects, worktrees, the active project, order |
 | `Diff` | a worktree's diff and its Diff base |
@@ -113,7 +113,7 @@ the release updater runs the updates cases.
 
 The app's shared state lives in one GPUI entity, the **App model** (`crates/keitora-app/src/model.rs`).
 It owns the Keitora handle, the plain store inside it (`RailStore`, `store.rs`: projects and their
-lanes, the selection, attention, drive, health, deps, the daemon), what the user is viewing (Board,
+lanes, the selection, attention, health, deps, the daemon), what the user is viewing (Board,
 Focus or Grid) and whether the window is focused. It holds no rules: refusals stay in the rule
 modules above.
 
@@ -121,7 +121,7 @@ Views subscribe to the model and read it; they never keep a copy. It emits four 
 
 | Event | When |
 |---|---|
-| `Changed { changes, slices }` | after a fold that changed something: the groups whose props changed, and which slices of the store did (focus, board, drive, health, deps, daemon, recovery, badge) |
+| `Changed { changes, slices }` | after a fold that changed something: the groups whose props changed, and which slices of the store did (focus, board, health, deps, daemon, recovery, badge) |
 | `Attention(news)` | worktrees newly need input; each item says whether it is suppressed (on screen in a focused window) |
 | `LaneSelected { key }` | a lane was selected in project `key` |
 | `OpenDiff { key, worktree }` | a lane's diff should open |
@@ -198,7 +198,7 @@ root that overlaps the user's real homes; they run in test code only.
 `-Launch app` or `-Launch harness`, starts that exe on it and prints its PID. Fake agents go
 through the same launch path as real ones. Only test code knows a home is a Test home. A Fake
 agent's hooks write through `LocalStore::record_hook_event`, the same operation the CLI's
-`keitora session` uses, so its session and reply rows match a real agent's.
+`keitora session` uses, so its session rows match a real agent's.
 
 ## 6. The herdr server and Sessions
 

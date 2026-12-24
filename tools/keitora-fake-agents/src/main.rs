@@ -501,7 +501,7 @@ fn agent(name: &str, args: &[String], dir: &Path, root: &Path, mode: AgentMode) 
         let _ = write!(stdout, "{}\r\n{name}>", lines.join("\r\n"));
         let _ = stdout.flush();
         if turn {
-            hooks.stop(&lines.join("\n"));
+            hooks.stop();
         }
     }
     ExitCode::SUCCESS
@@ -707,7 +707,7 @@ fn agent_redraw(
                 let _ = write!(out, "\r\n{reply}\r\n{}", frame(name, ""));
                 let _ = out.flush();
                 if turn {
-                    hooks.stop(&reply);
+                    hooks.stop();
                 }
                 typed.clear();
                 continue;

@@ -3,7 +3,6 @@
 //! for an event where there is none.
 
 use crate::agent_updates::{AgentRunEvent, AgentSessionsEvent, AgentUpdatesSnapshot};
-use crate::drive::DriveSwapAsk;
 use crate::transfer::TransferProgress;
 use crate::{
     CliKind, DaemonInfo, DaemonRecovery, DaemonStats, DepsProgressEvent, DepsStatus, HealthFinding,
@@ -41,8 +40,6 @@ pub enum Event {
     DaemonStats(DaemonStats),
     /// `daemon://recovery`.
     DaemonRecovery(DaemonRecovery),
-    /// A project's drive bindings changed; re-read `drives_list` for it (resolved name).
-    DrivesChanged { project: String },
     /// `tasks://changed`: the active project's tasks changed; re-read `board_snapshot`
     /// (and the active tasks).
     TasksChanged,
@@ -92,9 +89,6 @@ pub enum Event {
         worktree: String,
         why: String,
     },
-    /// `drive://swap`: a driver asked to swap a worktree's agent; the app confirms with the
-    /// human and answers with [`Sessions::drive_swap_report`](crate::Sessions::drive_swap_report).
-    DriveSwap(DriveSwapAsk),
 }
 
 impl Event {

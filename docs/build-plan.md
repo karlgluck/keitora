@@ -239,6 +239,9 @@ Keitora polls/watches this table (with PTY ownership as a fallback signal) and e
 > through the CLI (`keitora drive`/`release`, `send`, `wait`, `read`, `prompts`, `answer`,
 > `wake`, `reset`, `swap`), with permission prompts brokered to the driver through hooks and the
 > rail showing driver/driven badges. Design: `plans/0078-cross-worktree-driving/`.
+>
+> **Update:** driving was later removed (`plans/remove-drive.md`). `task dispatch` is the one way
+> a session reaches another worktree.
 
 The LLM is **purely advisory**; Keitora performs the mechanical injection, gated on idle state.
 

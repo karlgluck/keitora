@@ -5,14 +5,12 @@ use std::sync::Arc;
 use futures::future::{self, FutureExt};
 use keitora_core::recovery::machine::Phase;
 use keitora_core::session::SessionKey;
-use keitora_surfaces::drive::DriveAction;
 use keitora_surfaces::transfer::{TransferMode, TransferOutcome};
 use keitora_surfaces::{
     rules, BackendError, BackendFuture, CliKind, DaemonInfo, DaemonRecovery, DaemonStats,
-    DriveView, SessionHint, WorktreeActivity, WorktreeSession as ModelSession,
+    SessionHint, WorktreeActivity, WorktreeSession as ModelSession,
 };
 
-use crate::flows::drive as flow_drive;
 use crate::flows::transfer::{self as flow_transfer, Mode};
 use crate::real::{
     active_config, empty, map_rows, no_private_server, no_sessions, on_thread, Exec, PUBLISH_POLL,
@@ -30,7 +28,7 @@ impl keitora_surfaces::Sessions for Exec {
         })
     }
 
-    /// Each worktree's branch, workflow stage, build and drive state. Nothing counts as
+    /// Each worktree's branch, workflow stage, and build state. Nothing counts as
     /// busy: no herdr server confirms sessions on this backend yet.
     fn worktree_activity(&self) -> BackendFuture<Vec<WorktreeActivity>> {
         self.job(|s| Ok(map_rows(s.activity_now()?)))
@@ -197,39 +195,6 @@ impl keitora_surfaces::Sessions for Exec {
             })
         });
         future::ready(Ok(started)).boxed()
-    }
-
-    /// A read, on any home: the project's store, read-only.
-    fn drives_list(&self, project: &str) -> BackendFuture<Vec<DriveView>> {
-        let project = project.to_string();
-        self.job(move |s| flow_drive::drives(s, &project))
-    }
-
-    fn drive(&self, project: &str, driven: &str, action: DriveAction) -> BackendFuture<u32> {
-        let (flow, counts) = match action {
-            DriveAction::TakeOver => (flow_drive::Action::TakeOver, true),
-            DriveAction::Pause { paused } => (flow_drive::Action::Pause(paused), false),
-            DriveAction::Release => (flow_drive::Action::Release, false),
-        };
-        let fut = self.drive_flow(project, driven, flow);
-        async move { fut.await.map(|n| if counts { n } else { 0 }) }.boxed()
-    }
-
-    /// From now on a drive swap waits for this app's confirm instead of being refused.
-    fn drive_swaps_confirmed_here(&self) -> BackendFuture<()> {
-        self.state.drive_rt.swaps.set_confirmer();
-        future::ready(Ok(())).boxed()
-    }
-
-    /// Answered at once: handed to the swap's waiter, or refused when nothing waits.
-    fn drive_swap_report(
-        &self,
-        project: &str,
-        request_id: i64,
-        report: keitora_surfaces::drive::SwapReport,
-    ) -> BackendFuture<()> {
-        let r = crate::flows::drive_swap::report(&self.state, project, request_id, report);
-        future::ready(r).boxed()
     }
 
     /// On a home lane, on a thread of its own.

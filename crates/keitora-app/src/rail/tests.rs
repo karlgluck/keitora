@@ -1585,20 +1585,17 @@ fn the_worktree_menu_lists_each_lane_states_entries(cx: &mut TestAppContext) {
     r.press(cx, "escape");
     assert!(!r.exists(cx, ids::POPUP_MENU), "Escape closes it");
 
-    // A driven Codex lane ends with its drive entries.
+    // A Codex lane transfers to Claude and ends as every lane does.
     r.right_click(cx, ids::lane("my-game", "alpha"));
     let rows = r.menu_rows(cx);
     assert_eq!(rows[2].0, "Transfer to Claude");
-    let tail: Vec<&str> = rows[rows.len() - 6..]
+    let tail: Vec<&str> = rows[rows.len() - 3..]
         .iter()
         .map(|(l, _)| l.as_str())
         .collect();
     assert_eq!(
         tail,
         [
-            "Take over",
-            "Pause driver",
-            "Release",
             "Open folder",
             "Open terminal here",
             "✓ Accept dispatched tasks"
@@ -1820,13 +1817,10 @@ fn worktree_menu_picks_reach_the_mock(cx: &mut TestAppContext) {
     assert!(r.actions().is_empty());
     r.press(cx, "escape");
 
-    // The moves and the drive entries are recorded; drive entries never switch. A transfer
-    // to Codex reads its transcript and asks first.
+    // The moves are recorded. A transfer to Codex reads its transcript and asks first.
     r.right_click(cx, ids::lane("my-game", "main"));
     r.click(cx, crate::menu::item_id("Transfer to Codex"));
     r.click(cx, ids::CONFIRM_OK);
-    r.right_click(cx, ids::lane("my-game", "alpha"));
-    r.click(cx, crate::menu::item_id("Pause driver"));
     assert_eq!(
         r.actions(),
         [
@@ -1840,11 +1834,6 @@ fn worktree_menu_picks_reach_the_mock(cx: &mut TestAppContext) {
                 to: CliKind::Codex,
                 mode: keitora_surfaces::transfer::TransferMode::Transfer,
                 jsonl: Some(keitora_demo::default_preview().path),
-            },
-            Action::Drive {
-                project: "my-game".into(),
-                driven: "alpha".into(),
-                action: keitora_surfaces::drive::DriveAction::Pause { paused: true }
             },
         ]
     );
@@ -2094,35 +2083,19 @@ fn recovery_start_fresh_hands_a_queued_session_to_recovery(cx: &mut TestAppConte
 fn lane_menu_entries_reach_their_calls_and_show_their_notice(cx: &mut TestAppContext) {
     let r = open(cx, "normal");
     r.mock.clear_log();
-    r.right_click(cx, ids::lane("my-game", "alpha"));
-    r.click(cx, crate::menu::item_id("Pause driver"));
-    let t = notice(cx).expect("a toast");
-    assert_eq!(t.kind, ToastKind::Success);
-    r.mock.fail_next(ActionKind::Drive);
-    r.right_click(cx, ids::lane("my-game", "alpha"));
-    r.click(cx, crate::menu::item_id("Release"));
-    let t = notice(cx).expect("a toast");
-    assert!(t.kind == ToastKind::Error && t.body.contains("injected failure"));
     r.right_click(cx, ids::lane("my-game", "bravo"));
     r.click(cx, crate::menu::item_id("Terminate session"));
     r.click(cx, ids::CONFIRM_OK);
+    r.mock.fail_next(ActionKind::SessionRestart);
     r.right_click(cx, ids::lane("my-game", "main"));
     r.click(cx, crate::menu::item_id("Restart session"));
     r.click(cx, ids::CONFIRM_OK);
+    let t = notice(cx).expect("a toast");
+    assert!(t.kind == ToastKind::Error && t.body.contains("injected failure"));
     let (game, s) = ("my-game".to_string(), |v: &str| v.to_string());
     assert_eq!(
         r.actions(),
         [
-            Action::Drive {
-                project: game.clone(),
-                driven: s("alpha"),
-                action: keitora_surfaces::drive::DriveAction::Pause { paused: true }
-            },
-            Action::Drive {
-                project: game.clone(),
-                driven: s("alpha"),
-                action: keitora_surfaces::drive::DriveAction::Release
-            },
             Action::SessionTerminate {
                 project: game.clone(),
                 worktree: s("bravo")
@@ -4653,11 +4626,7 @@ fn the_group_header_and_its_lanes_carry_react_s_titles(cx: &mut TestAppContext) 
         r.tooltip_shows(cx, ids::lane_name("my-game", "alpha"), &title),
         "{title}"
     );
-    if let Some(tag) = crate::rail::drive_badge::drive_tag(lane.drive.as_ref(), lane.session_state)
-    {
-        assert!(r.tooltip_shows(cx, ids::lane_drive("my-game", "alpha"), &tag.title));
-    }
-    // The header's right end (the driven and live counts, the work dot) sits under the
+    // The header's right end (the live count, the work dot) sits under the
     // actions a hover brings up, as in React: their copy is the model's, tested there.
 }
 

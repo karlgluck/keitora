@@ -1,15 +1,14 @@
 //! The Sessions Surface: the lanes' sessions, the terminal server that runs them, crash
-//! recovery, drives and transfers.
+//! recovery and transfers.
 
-use crate::drive::{DriveAction, SwapReport};
 use crate::transfer::{TransferMode, TransferOutcome, TransferPreview};
 use crate::BackendFuture;
 use crate::{
-    CliKind, DaemonInfo, DaemonRecovery, DaemonStats, DriveView, SessionHint, WorktreeActivity,
+    CliKind, DaemonInfo, DaemonRecovery, DaemonStats, SessionHint, WorktreeActivity,
     WorktreeSession,
 };
 
-/// Session and drive calls take the project's resolved name (the server namespace).
+/// Session calls take the project's resolved name (the server namespace).
 /// Activity is polled, not pushed: the rail calls `worktree_activity` on a 2.5 s timer.
 pub trait Sessions: Send + Sync {
     /// The active project's session rows.
@@ -48,23 +47,6 @@ pub trait Sessions: Send + Sync {
     /// recovery holds no entry for it that is not already resuming; the caller then
     /// restarts it fresh the ordinary way (`session_restart(.., true)`).
     fn recovery_start_fresh(&self, project: &str, worktree: &str) -> BackendFuture<bool>;
-    /// A project's drive bindings with their pending prompts.
-    fn drives_list(&self, project: &str) -> BackendFuture<Vec<DriveView>>;
-    /// Act on a driven worktree. Returns how many pending prompts the human inherits (only
-    /// a take-over has any; pause and release answer 0).
-    fn drive(&self, project: &str, driven: &str, action: DriveAction) -> BackendFuture<u32>;
-    /// The app can confirm drive swaps (it shows `Event::DriveSwap` to the human). Until a
-    /// caller says so, a swap is refused at once rather than wait for nobody.
-    fn drive_swaps_confirmed_here(&self) -> BackendFuture<()>;
-    /// The app's answer to `Event::DriveSwap` `request_id` of `project`, then its
-    /// transfer's outcome. `Unavailable` when nothing waits for it (it timed out, or was
-    /// answered), and for an `Accepted` that is refused (the lane is transferring already).
-    fn drive_swap_report(
-        &self,
-        project: &str,
-        request_id: i64,
-        report: SwapReport,
-    ) -> BackendFuture<()>;
     /// Move `worktree` to `to`. `TransferMode::Transfer` carries the conversation over;
     /// `jsonl` is the Claude transcript the user confirmed (`None`: the newest).
     /// `TransferMode::Switch` starts `to` fresh and resolves `Switched`; it carries no

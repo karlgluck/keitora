@@ -76,7 +76,7 @@ pub struct Homes {
     pub keitora_home: PathBuf,
     /// The OS-config base; the registry is [`Homes::registry`].
     pub config_home: PathBuf,
-    /// The app's data folder (state files, `live-herdr`, `drive-claims.txt`).
+    /// The app's data folder (state files, `live-herdr`).
     pub data_dir: PathBuf,
     /// The OS local app-data base (the managed CLI copy, the first run's import
     /// sources); `None` under a `--home` root.

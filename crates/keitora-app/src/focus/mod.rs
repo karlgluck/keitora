@@ -554,7 +554,7 @@ impl FocusShell {
             },
         );
         // The model's news and navigation, then its slices in a fixed order: the badge,
-        // the stage, the drive banners, then recovery. The rail subscribed first (it is
+        // the stage, then recovery. The rail subscribed first (it is
         // built before the shell), so its groups and reveal are in place when the stage
         // reads them.
         let model_sub = cx.subscribe_in(
@@ -577,9 +577,6 @@ impl FocusShell {
                 }
                 if slices.focus {
                     this.refresh(window, cx);
-                }
-                if slices.drive {
-                    this.sync_pane_overlay(window, cx);
                 }
                 if slices.recovery {
                     this.push_recovery(cx);
@@ -1836,7 +1833,7 @@ impl FocusShell {
     }
 
     /// Compose what each shown pane draws over its terminal and mount, update or drop its
-    /// overlay view. Runs on the store's notify, the rail's drive and focus changes, a
+    /// overlay view. Runs on the store's notify, the rail's focus changes, a
     /// shown pane's status changes and view switches: never per pane batch or frame.
     fn sync_pane_overlay(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         self.hand_panes_their_launches(cx);
@@ -1973,7 +1970,6 @@ impl FocusShell {
         for lane in &lanes {
             let Some(store) = &store else { break };
             let session = self.session_of(lane, cx);
-            let drive = self.model.read(cx).store().pane_drive(lane);
             let (spec, clock) = {
                 let st = store.read(cx);
                 let transfer = st.transfer(&session).cloned();
@@ -1982,7 +1978,6 @@ impl FocusShell {
                     .and_then(|(cli, _)| st.version(cli))
                     .map(str::to_string);
                 let spec = compose(&PaneOverlayInputs {
-                    drive: drive.as_ref(),
                     transfer: transfer.as_ref(),
                     prompted: st.prompted(&session),
                     restart_mark,
@@ -2039,24 +2034,7 @@ impl FocusShell {
         let Some(lane) = self.target.lanes.iter().find(|l| l.key == lane).cloned() else {
             return;
         };
-        let resolved = self
-            .model
-            .read(cx)
-            .store()
-            .resolved_of(&lane)
-            .unwrap_or_else(|| lane.project.clone());
         match ev {
-            PaneOverlaysEvent::Drive(action) => {
-                let driver = self
-                    .model
-                    .read(cx)
-                    .store()
-                    .pane_drive(&lane)
-                    .map_or_else(|| "the driver".to_string(), |d| d.driver);
-                self.model.clone().update(cx, |m, cx| {
-                    m.drive_action(&resolved, &lane.worktree, action.menu_item(), driver, cx)
-                });
-            }
             PaneOverlaysEvent::UpdateNow(cli) => self.open_agent_update(cli, window, cx),
             PaneOverlaysEvent::DismissPrompt
             | PaneOverlaysEvent::RestartNow

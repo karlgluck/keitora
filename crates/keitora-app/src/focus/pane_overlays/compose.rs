@@ -1,11 +1,10 @@
-//! What the shown terminal pane draws over its terminal (`TerminalPane.tsx`'s drive banner,
-//! update hint and transfer overlay), decided apart from the view so every condition is
+//! What the shown terminal pane draws over its terminal (`TerminalPane.tsx`'s update hint
+//! and transfer overlay), decided apart from the view so every condition is
 //! unit-tested. Nothing here runs on the pane's output path: the app composes it only when
 //! one of its inputs changes.
 
 use crate::banners::agent_update::{pending_restart_action, PendingRestartAction};
 use crate::focus::transfer_phase::TransferEntry;
-use crate::rail::drive_badge::{drive_banner_view, DriveBannerView, PaneDrive};
 use keitora_surfaces::CliKind;
 use keitora_terminal::pane_status::Status;
 
@@ -24,7 +23,6 @@ pub enum UpdateHint {
 /// What the pane shows; [`PaneOverlaySpec::is_empty`] means nothing is mounted.
 #[derive(Clone, Debug, PartialEq, Eq, Default)]
 pub struct PaneOverlaySpec {
-    pub drive: Option<DriveBannerView>,
     pub hint: Option<UpdateHint>,
     pub transfer: Option<TransferEntry>,
     /// The pane isn't running: the transfer overlay's backdrop goes opaque.
@@ -34,14 +32,13 @@ pub struct PaneOverlaySpec {
 impl PaneOverlaySpec {
     /// Nothing to draw.
     pub fn is_empty(&self) -> bool {
-        self.drive.is_none() && self.hint.is_none() && self.transfer.is_none()
+        self.hint.is_none() && self.transfer.is_none()
     }
 }
 
 /// Everything [`compose`] reads.
 #[derive(Clone, Debug)]
 pub struct PaneOverlayInputs<'a> {
-    pub drive: Option<&'a PaneDrive>,
     pub transfer: Option<&'a TransferEntry>,
     pub prompted: Option<CliKind>,
     /// The restart mark and whether it was set before the pane mounted.
@@ -53,16 +50,14 @@ pub struct PaneOverlayInputs<'a> {
 /// What the pane shows for `i` (React's render conditions).
 pub fn compose(i: &PaneOverlayInputs) -> PaneOverlaySpec {
     let running = i.status == Status::Running;
-    // A transfer covers the pane whatever its status, and hides the banner and the hints.
+    // A transfer covers the pane whatever its status, and hides the hints.
     if let Some(t) = i.transfer {
         return PaneOverlaySpec {
-            drive: None,
             hint: None,
             transfer: Some(t.clone()),
             pane_down: !running,
         };
     }
-    let drive = i.drive.filter(|_| running).map(drive_banner_view);
     let prompt = i.prompted.filter(|_| running).map(UpdateHint::Prompt);
     let notice = i.restart_mark.and_then(|(cli, before)| {
         (pending_restart_action(true, before, i.status, false) == PendingRestartAction::Notice)
@@ -72,7 +67,6 @@ pub fn compose(i: &PaneOverlayInputs) -> PaneOverlaySpec {
             })
     });
     PaneOverlaySpec {
-        drive,
         hint: prompt.or(notice),
         transfer: None,
         pane_down: !running,
@@ -85,17 +79,6 @@ mod tests {
     use crate::focus::transfer_phase::EntryPhase;
     use keitora_surfaces::transfer::TransferMode;
     use CliKind::{Claude, Codex};
-
-    fn drive() -> PaneDrive {
-        PaneDrive {
-            driver: "bravo".into(),
-            paused: false,
-            pending_count: 0,
-            first_pending: None,
-            escalated_reason: None,
-            forced_from: None,
-        }
-    }
 
     fn transfer() -> TransferEntry {
         TransferEntry {
@@ -113,7 +96,6 @@ mod tests {
 
     fn inputs(status: Status) -> PaneOverlayInputs<'static> {
         PaneOverlayInputs {
-            drive: None,
             transfer: None,
             prompted: None,
             restart_mark: None,
@@ -130,31 +112,6 @@ mod tests {
         assert_eq!(spec, PaneOverlaySpec::default());
         // Not running alone shows nothing here: that is the pane's own status overlay.
         assert!(compose(&inputs(Status::Ended)).is_empty());
-    }
-
-    // A driven, running pane shows its banner.
-    #[test]
-    fn a_driven_running_pane_shows_the_banner() {
-        let d = drive();
-        let spec = compose(&PaneOverlayInputs {
-            drive: Some(&d),
-            ..inputs(Status::Running)
-        });
-        assert_eq!(spec.drive, Some(drive_banner_view(&d)));
-        assert!(!spec.is_empty());
-    }
-
-    // The banner hides while the pane isn't running (a recorded departure).
-    #[test]
-    fn the_banner_hides_while_the_pane_is_not_running() {
-        let d = drive();
-        for status in [Status::Attaching, Status::Ended, Status::Terminated] {
-            let spec = compose(&PaneOverlayInputs {
-                drive: Some(&d),
-                ..inputs(status)
-            });
-            assert!(spec.is_empty(), "{status:?}");
-        }
     }
 
     // The prompt hint shows only while the pane runs.
@@ -208,13 +165,12 @@ mod tests {
         assert_eq!(both.hint, Some(UpdateHint::Prompt(Codex)));
     }
 
-    // A transfer covers the pane: no banner, no hint, whatever the status.
+    // A transfer covers the pane: no hint, whatever the status.
     #[test]
-    fn a_transfer_hides_the_banner_and_both_hints() {
-        let (d, t) = (drive(), transfer());
+    fn a_transfer_hides_both_hints() {
+        let t = transfer();
         for status in [Status::Running, Status::Ended] {
             let spec = compose(&PaneOverlayInputs {
-                drive: Some(&d),
                 transfer: Some(&t),
                 prompted: Some(Codex),
                 restart_mark: Some((Claude, true)),
@@ -222,7 +178,7 @@ mod tests {
                 status,
             });
             assert_eq!(spec.transfer.as_ref(), Some(&t));
-            assert_eq!((spec.drive, spec.hint), (None, None), "{status:?}");
+            assert_eq!(spec.hint, None, "{status:?}");
             assert_eq!(spec.pane_down, status != Status::Running);
         }
     }

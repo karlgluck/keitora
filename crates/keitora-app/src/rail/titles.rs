@@ -1,7 +1,6 @@
 //! The rail's hover tooltips, word for word as React's `title`s (`src/components/rail/Lane.tsx`,
 //! `ProjectGroup.tsx`).
 
-use crate::rail::drive_badge::{drive_kind, DriveKind};
 use crate::rail::groups::LaneModel;
 use keitora_surfaces::types::{AttentionKind, WorkflowState, WorktreeStatus};
 
@@ -22,14 +21,8 @@ pub fn status_label(s: WorktreeStatus) -> &'static str {
 
 /// A lane name's tooltip (`nameTitle`): why it is as it is, or its path.
 pub fn lane_name_title(lane: &LaneModel) -> String {
-    let deciding_by = (drive_kind(lane.drive.as_ref(), lane.session_state)
-        == Some(DriveKind::Deciding))
-    .then(|| lane.drive.as_ref().and_then(|d| d.driven_by.as_deref()))
-    .flatten();
     if lane.terminated {
         format!("{} — {TERMINATED_LABEL}", lane.name)
-    } else if let Some(by) = deciding_by {
-        format!("{} — {by} deciding", lane.name)
     } else if let Some(state) = lane.session_state {
         let said = if lane.attn == Some(AttentionKind::Waiting) {
             WAITING_LABEL
@@ -67,14 +60,6 @@ pub fn switched_to(key: &str) -> String {
     format!("Switched to {key}.")
 }
 
-/// The group's driven count's tooltip.
-pub fn driven_title(n: u32) -> String {
-    format!(
-        "{n} worktree{} driven by another worktree",
-        if n == 1 { "" } else { "s" }
-    )
-}
-
 /// The group's live count's tooltip; none without a count. Its plural follows the live
 /// sessions, as React's does.
 pub fn live_count_title(count: &str, live: u32) -> Option<String> {
@@ -93,7 +78,6 @@ pub fn ago_title(ago: &str) -> &'static str {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::rail::drive_badge::LaneDrive;
     use keitora_surfaces::types::SessionState;
 
     fn lane() -> LaneModel {
@@ -113,7 +97,6 @@ mod tests {
             working: false,
             block_state: crate::board::lane_state::DotState::Idle,
             stale: false,
-            drive: None,
             emoji: None,
         }
     }
@@ -142,25 +125,10 @@ mod tests {
             ..busy.clone()
         };
         assert_eq!(lane_name_title(&terminated), "alpha — Terminated");
-        let deciding = LaneModel {
-            session_state: Some(SessionState::Waiting),
-            drive: Some(LaneDrive {
-                driven_by: Some("main".into()),
-                drives: Vec::new(),
-                pending_prompts: 1,
-                paused: false,
-                brokered: true,
-                escalated_reason: None,
-            }),
-            ..lane()
-        };
-        assert_eq!(lane_name_title(&deciding), "alpha — main deciding");
     }
 
     #[test]
     fn the_group_titles_match_react() {
-        assert_eq!(driven_title(1), "1 worktree driven by another worktree");
-        assert_eq!(driven_title(2), "2 worktrees driven by another worktree");
         assert_eq!(live_count_title("", 0), None);
         assert_eq!(live_count_title("3", 3).as_deref(), Some("3 live sessions"));
         assert_eq!(live_count_title("1", 1).as_deref(), Some("1 live session"));

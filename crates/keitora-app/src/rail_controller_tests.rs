@@ -112,25 +112,6 @@ fn a_failed_switch_forgets_what_waited_for_it() {
 #[test]
 fn lane_actions_settle_into_a_success_or_a_failure_notice() {
     let mut r = rig("normal");
-    let drive = |item, driven: &str| RailIntent::Drive {
-        item,
-        resolved: s("my-game"),
-        driven: s(driven),
-        driver: s("main"),
-    };
-    // A drive entry confirms what it did (`runDriveAction`).
-    let f = r.settle(drive(DriveMenuItem::PauseDriver, "alpha"));
-    let [(kind, body)] = toasts(&f).try_into().unwrap();
-    assert_eq!(kind, ToastKind::Success);
-    assert!(
-        body.starts_with("Paused ") && body.ends_with("'s drive of alpha."),
-        "{body}"
-    );
-    // A failed one says why, verbatim.
-    r.mock.fail_next(ActionKind::Drive);
-    let f = r.settle(drive(DriveMenuItem::Release, "alpha"));
-    let [(kind, body)] = toasts(&f).try_into().unwrap();
-    assert!(kind == ToastKind::Error && body.contains("injected failure"));
     // A failed terminate names the worktree (`TerminalPane.tsx`), and clears no pane.
     r.mock.fail_next(ActionKind::SessionTerminate);
     let f = r.settle(session_run(SessionKill::Terminate, "bravo"));
@@ -146,16 +127,6 @@ fn lane_actions_settle_into_a_success_or_a_failure_notice() {
     assert_eq!(
         r.actions(),
         [
-            Action::Drive {
-                project: s("my-game"),
-                driven: s("alpha"),
-                action: keitora_surfaces::drive::DriveAction::Pause { paused: true }
-            },
-            Action::Drive {
-                project: s("my-game"),
-                driven: s("alpha"),
-                action: keitora_surfaces::drive::DriveAction::Release
-            },
             Action::SessionTerminate {
                 project: s("my-game"),
                 worktree: s("bravo")
@@ -166,22 +137,6 @@ fn lane_actions_settle_into_a_success_or_a_failure_notice() {
                 fresh: false
             },
         ]
-    );
-}
-
-/// A take-over that found nothing to take is a note, not a confirmation.
-#[test]
-fn a_take_over_with_nothing_to_take_is_an_info_note() {
-    let mut r = rig("normal");
-    let f = r.settle(RailIntent::Drive {
-        item: DriveMenuItem::TakeOver,
-        resolved: s("my-game"),
-        driven: s("bravo"),
-        driver: s("main"),
-    });
-    assert_eq!(
-        toasts(&f),
-        [(ToastKind::Info, s("No pending prompts to take over."))]
     );
 }
 

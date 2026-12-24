@@ -214,7 +214,7 @@ impl Deref for TempHome {
     }
 }
 
-/// A world with no projects, sessions, tasks or drives.
+/// A world with no projects, sessions or tasks.
 fn empty_world() -> World {
     World {
         projects: Vec::new(),
@@ -224,7 +224,6 @@ fn empty_world() -> World {
         server: false,
         tasks: Vec::new(),
         deps: Vec::new(),
-        drives: Vec::new(),
     }
 }
 

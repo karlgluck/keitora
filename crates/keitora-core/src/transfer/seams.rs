@@ -274,24 +274,6 @@ pub trait PaneControl: Send + Sync {
     ) -> Result<(), PaneError>;
     /// Overwrite the session's stored resume row.
     fn set_resume_record(&self, key: &SessionKey, rec: ResumeRecord) -> Result<(), PaneError>;
-    /// Paste `text` (lines joined by `\n`, no other control character) as one bracketed
-    /// block, wait `submit_delay_ms`, then submit. Refused where pasting isn't supported.
-    fn paste_line(
-        &self,
-        _key: &SessionKey,
-        _text: &str,
-        _submit_delay_ms: u32,
-    ) -> Result<(), PaneError> {
-        Err(PaneError::Refused("pasting isn't supported here".into()))
-    }
-    /// The agent herdr reports in the session's pane now (`None`: none runs there): what a
-    /// delivery's baseline is read from. Refused where it can't be read.
-    fn lane_agent(
-        &self,
-        _key: &SessionKey,
-    ) -> Result<Option<crate::herdr_agents::AgentInfo>, PaneError> {
-        Err(PaneError::Refused("agents can't be read here".into()))
-    }
 }
 
 #[cfg(test)]

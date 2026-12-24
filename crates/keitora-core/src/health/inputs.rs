@@ -26,8 +26,6 @@ pub struct HookEvidence {
     pub state: String,
     /// `last_heartbeat` in unix ms; `None` when unparsable.
     pub written_ms: Option<i64>,
-    pub brokered: bool,
-    pub escalated_reason: Option<String>,
     /// The writer's session id; `None` when the column is absent or the writer sent none.
     pub session_id: Option<String>,
 }
@@ -41,46 +39,6 @@ impl HookEvidence {
             (Some(row), Some(live)) if row != live
         )
     }
-}
-
-/// Whose turn a completion was.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub enum TurnKind {
-    /// The driver's delivered prompt.
-    Driver,
-    /// Something the human typed.
-    Human,
-}
-
-impl TurnKind {
-    /// The `drive_turns.kind` spelling.
-    pub fn as_str(self) -> &'static str {
-        match self {
-            TurnKind::Driver => "driver",
-            TurnKind::Human => "human",
-        }
-    }
-}
-
-/// One recorded completion, for the health monitor.
-#[derive(Clone, Debug, PartialEq, Eq)]
-pub struct CompletionNote {
-    pub kind: TurnKind,
-    pub signal: &'static str,
-    pub reply_source: &'static str,
-    /// Why the transcript gave nothing, when it was asked and missed.
-    pub transcript_miss: Option<&'static str>,
-    pub at_ms: i64,
-}
-
-/// A worktree's turn facts for the health monitor.
-#[derive(Clone, Debug, Default, PartialEq, Eq)]
-pub struct TurnHealth {
-    /// The last ten (the engine's cap) recorded completions, oldest first.
-    pub recent: Vec<CompletionNote>,
-    /// `(delivery_id, wall ms)` of a delivery that saw no activity for
-    /// [`STALL_NO_ACTIVITY`](keitora_tasks::DRIVE_STALL_NO_ACTIVITY_S).
-    pub no_activity: Option<(i64, i64)>,
 }
 
 /// Which watcher of a project.

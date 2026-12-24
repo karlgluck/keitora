@@ -1027,8 +1027,7 @@ mod tests {
         let all = ["my-game", "shared-tools", "proj", "other-proj"].map(String::from);
         let s = store_for("normal", Some(all.to_vec()));
         let p = pulses(s.props());
-        // A waiting lane pulses (my-game's alpha is brokered, so it never does);
-        // my-game's main and bravo work.
+        // A waiting lane pulses; my-game's main and bravo work.
         assert!(p.blocks >= 1, "{p:?}");
         assert!(p.work_dots >= 2 && p.rings >= 1, "{p:?}");
         // The groups add up: counting one group at a time gives the same totals.

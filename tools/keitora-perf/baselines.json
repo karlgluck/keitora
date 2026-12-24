@@ -799,10 +799,6 @@
         "value": 350.493,
         "source": "keitora-perf 2a89d583-dirty, median of 10 runs"
       },
-      "startup.phases.read_drives": {
-        "value": 369.493,
-        "source": "keitora-perf 2a89d583-dirty, median of 10 runs"
-      },
       "startup.phases.first_rail_apply": {
         "value": 369.905,
         "source": "keitora-perf 2a89d583-dirty, median of 10 runs"
@@ -934,10 +930,6 @@
       },
       "startup.phases.read_active_tasks": {
         "value": 784.601,
-        "source": "keitora-perf 2a89d583-dirty, median of 10 runs"
-      },
-      "startup.phases.read_drives": {
-        "value": 809.727,
         "source": "keitora-perf 2a89d583-dirty, median of 10 runs"
       },
       "startup.phases.first_rail_apply": {

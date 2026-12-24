@@ -22,7 +22,7 @@
 //!   rail's active tasks are derived from the store, so every task change emits
 //!   `TasksChanged` together with `SessionsChanged`.
 
-use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
+use std::collections::{BTreeMap, BTreeSet, HashMap};
 use std::sync::{Arc, Mutex, MutexGuard, Weak};
 use std::time::Duration;
 
@@ -36,7 +36,6 @@ use keitora_surfaces::agent_updates::{
     RunOutcome, RunPlan, StoppedSession, UpdateSession,
 };
 use keitora_surfaces::diff::DiffBase;
-use keitora_surfaces::drive::{DriveSwapAsk, SwapReport};
 use keitora_surfaces::keys::activity_key;
 use keitora_surfaces::perf::{
     PerfHistory, PerfMachine, PerfProc, PerfRow, PerfRowKind, PerfSnapshot, HISTORY_LEN,
@@ -62,10 +61,9 @@ use keitora_surfaces::{
 use keitora_surfaces::{
     AgentPresence, BuildState, CliKind, DaemonInfo, DaemonRecovery, DaemonState, DaemonStats,
     DepsProgressEvent, DepsRunState, DepsStage, DepsStatus, DepsTier, DoctorAction, DoctorRow,
-    DoctorStatus, DriveView, FloorState, HealthFinding, PendingPromptView, ProjectSummary,
-    PromptKind, RecoveryItemState, RecoveryPhase, RecoveryQueueItem, RecoverySessionRef,
-    ResumeOutcome, SessionHint, SessionState, UpgradeRoute, WorktreeCandidate, WorktreeEntry,
-    WorktreeInfo, WorktreeSession, WorktreeStatus,
+    DoctorStatus, FloorState, HealthFinding, ProjectSummary, RecoveryItemState, RecoveryPhase,
+    RecoveryQueueItem, RecoverySessionRef, ResumeOutcome, SessionHint, SessionState, UpgradeRoute,
+    WorktreeCandidate, WorktreeEntry, WorktreeInfo, WorktreeSession, WorktreeStatus,
 };
 use keitora_tasks::rules::{self, validate_worktree_name};
 
@@ -75,7 +73,6 @@ use crate::mock_settings::SettingsWorld;
 use crate::scenario::{ProjectFixture, Scenario};
 use keitora_surfaces::card_state;
 use keitora_surfaces::clock::Clock;
-use keitora_surfaces::drive::DriveAction;
 use keitora_surfaces::format::format_utc;
 use keitora_surfaces::rules as seam;
 use keitora_surfaces::updates::NO_UPDATE_AVAILABLE;
@@ -156,9 +153,6 @@ pub enum ActionKind {
     CancelTransfer,
     TransferSettled,
     InjectHandoff,
-    DriveSwapsConfirmedHere,
-    DriveSwapReport,
-    Drive,
     DaemonRestart,
     StopAllSessions,
     DaemonShutdown,
@@ -271,11 +265,6 @@ pub enum Action {
     TransferDiagnostics {
         project: String,
         worktree: String,
-    },
-    Drive {
-        project: String,
-        driven: String,
-        action: DriveAction,
     },
     DaemonRestart,
     StopAllSessions,
@@ -448,12 +437,6 @@ pub enum Action {
         project: String,
         worktree: String,
     },
-    DriveSwapsConfirmedHere,
-    DriveSwapReport {
-        project: String,
-        request_id: i64,
-        report: SwapReport,
-    },
     SaveProjectSettings {
         save: ProjectSettingsSave,
     },
@@ -486,7 +469,6 @@ impl Action {
             Action::Transfer { .. } => ActionKind::Transfer,
             Action::TransferPreview { .. } => ActionKind::TransferPreview,
             Action::TransferDiagnostics { .. } => ActionKind::TransferDiagnostics,
-            Action::Drive { .. } => ActionKind::Drive,
             Action::DaemonRestart => ActionKind::DaemonRestart,
             Action::StopAllSessions => ActionKind::StopAllSessions,
             Action::DaemonShutdown => ActionKind::DaemonShutdown,
@@ -541,8 +523,6 @@ impl Action {
             Action::TransferSettled { .. } => ActionKind::TransferSettled,
             Action::InjectHandoff { .. } => ActionKind::InjectHandoff,
             Action::SessionPark { .. } => ActionKind::SessionPark,
-            Action::DriveSwapsConfirmedHere => ActionKind::DriveSwapsConfirmedHere,
-            Action::DriveSwapReport { .. } => ActionKind::DriveSwapReport,
             Action::SaveProjectSettings { .. } => ActionKind::SaveProjectSettings,
             Action::SaveUserSettings { .. } => ActionKind::SaveUserSettings,
             Action::SetSkipPermissions { .. } => ActionKind::SetSkipPermissions,
@@ -753,8 +733,6 @@ struct State {
     transfer_preview: Option<Result<TransferPreview, BackendError>>,
     /// What a transfer's diagnostics read answers ([`Demo::set_transfer_diagnostics`]).
     transfer_diagnostics: Option<String>,
-    /// Drive swaps asked and not yet answered with an outcome, by (project, request id).
-    swaps_waiting: HashSet<(String, i64)>,
     /// A script became active: the driver must stop waiting for a wake.
     wake: bool,
     /// What `get_settings` reads and the settings saves write.
@@ -820,37 +798,6 @@ fn cli_title(cli: CliKind) -> &'static str {
         CliKind::Claude => "Claude",
         CliKind::Codex => "Codex",
         CliKind::Antigravity => "Antigravity",
-    }
-}
-
-/// A missing drive, in the task store's words.
-fn undriven(e: BackendError, driven: &str) -> BackendError {
-    match e {
-        BackendError::NotFound(_) => BackendError::Failed(format!("@{driven} isn't driven")),
-        e => e,
-    }
-}
-
-/// A drive binding of `driven` by `driver` since `since`, with `pending` permission prompts
-/// to run a command (ids from 1, oldest first).
-pub(crate) fn mock_drive(driver: &str, driven: &str, pending: u32, since: &str) -> DriveView {
-    DriveView {
-        driven: driven.to_string(),
-        driver: driver.to_string(),
-        since: since.to_string(),
-        forced_from: None,
-        paused: false,
-        escalate_after_s: 600,
-        awaiting_turn: None,
-        pending: (1..=i64::from(pending))
-            .map(|id| PendingPromptView {
-                id,
-                kind: PromptKind::Permission,
-                tool_name: "Bash".into(),
-                summary: "run a command".into(),
-                created_at: since.to_string(),
-            })
-            .collect(),
     }
 }
 
@@ -979,7 +926,6 @@ impl State {
             next_script: None,
             transfer_preview: None,
             transfer_diagnostics: None,
-            swaps_waiting: HashSet::new(),
             wake: false,
             settings: SettingsWorld::seed(active.as_deref()),
             conversations: HashMap::new(),
@@ -1602,116 +1548,6 @@ impl State {
             outcome,
             fell_back,
         })
-    }
-
-    fn drive_index(&self, resolved: &str, driven: &str) -> BackendResult<(usize, usize)> {
-        let i = self.idx_by_resolved(resolved)?;
-        let d = self.projects[i]
-            .drives
-            .iter()
-            .position(|d| d.driven == driven)
-            .ok_or_else(|| BackendError::NotFound(format!("drive of {resolved}/{driven}")))?;
-        Ok((i, d))
-    }
-
-    /// End a drive binding: returns how many prompts were pending on it.
-    fn end_drive(&mut self, resolved: &str, driven: &str) -> BackendResult<u32> {
-        let (i, d) = self.drive_index(resolved, driven)?;
-        let p = &mut self.projects[i];
-        let view = p.drives.remove(d);
-        if let Some(s) = p.sessions.iter_mut().find(|s| s.worktree == driven) {
-            s.driven_by = None;
-            s.brokered = false;
-        }
-        for a in &mut p.activity {
-            if a.worktree == driven {
-                a.driven_by = None;
-                a.pending_prompts = 0;
-                a.drive_paused = false;
-            } else if a.worktree == view.driver {
-                a.drives.retain(|w| w != driven);
-            }
-        }
-        self.events.push(Event::DrivesChanged {
-            project: resolved.to_string(),
-        });
-        self.events.push(Event::SessionsChanged);
-        Ok(view.pending.len() as u32)
-    }
-
-    /// Take over a drive: the pending prompts come to the human (their count is returned
-    /// and the list emptied), the session is no longer brokered, and the binding stays.
-    /// An undriven worktree has nothing to take over: 0.
-    fn take_over_drive(&mut self, resolved: &str, driven: &str) -> BackendResult<u32> {
-        let i = self.idx_by_resolved(resolved)?;
-        let p = &mut self.projects[i];
-        let Some(view) = p.drives.iter_mut().find(|d| d.driven == driven) else {
-            return Ok(0);
-        };
-        let taken = std::mem::take(&mut view.pending).len() as u32;
-        if let Some(s) = p.sessions.iter_mut().find(|s| s.worktree == driven) {
-            s.brokered = false;
-        }
-        if let Some(a) = p.activity.iter_mut().find(|a| a.worktree == driven) {
-            a.pending_prompts = 0;
-        }
-        self.events.push(Event::DrivesChanged {
-            project: resolved.to_string(),
-        });
-        self.events.push(Event::SessionsChanged);
-        Ok(taken)
-    }
-
-    /// Bind `driver` to drive `driven` in the project registered as `key`, with
-    /// `pending` permission prompts waiting, as a CLI `keitora drive` and the driven
-    /// agent's hook would.
-    fn add_drive(
-        &mut self,
-        key: &str,
-        driver: &str,
-        driven: &str,
-        pending: u32,
-    ) -> BackendResult<()> {
-        let since = format_utc(self.now_ms);
-        let p = self
-            .projects
-            .iter_mut()
-            .find(|p| p.key == key)
-            .ok_or_else(|| BackendError::NotFound(format!("project {key}")))?;
-        if let Some(d) = p.drives.iter().find(|d| d.driven == driven) {
-            return Err(BackendError::Invalid(rules::already_driven_refusal(
-                driven, &d.driver,
-            )));
-        }
-        p.drives.push(mock_drive(driver, driven, pending, &since));
-        if let Some(s) = p.sessions.iter_mut().find(|s| s.worktree == driven) {
-            s.driven_by = Some(driver.to_string());
-        }
-        for a in &mut p.activity {
-            if a.worktree == driven {
-                a.driven_by = Some(driver.to_string());
-                a.pending_prompts = pending;
-            } else if a.worktree == driver && !a.drives.iter().any(|w| w == driven) {
-                a.drives.push(driven.to_string());
-            }
-        }
-        let project = p.resolved().to_string();
-        self.events.push(Event::DrivesChanged { project });
-        self.events.push(Event::SessionsChanged);
-        Ok(())
-    }
-
-    fn drive_pause(&mut self, resolved: &str, driven: &str, paused: bool) -> BackendResult<()> {
-        let (i, d) = self.drive_index(resolved, driven)?;
-        let p = &mut self.projects[i];
-        p.drives[d].paused = paused;
-        if let Some(a) = p.activity.iter_mut().find(|a| a.worktree == driven) {
-            a.drive_paused = paused;
-        }
-        self.events.push(Event::DrivesChanged {
-            project: resolved.to_string(),
-        });
-        Ok(())
     }
 
     fn daemon_restart(&mut self) -> BackendResult<()> {
@@ -3006,11 +2842,7 @@ impl State {
                 .sessions
                 .iter()
                 .enumerate()
-                .filter(|(_, s)| {
-                    s.state == SessionState::Idle
-                        && s.driven_by.is_none()
-                        && available.contains(&s.worktree)
-                })
+                .filter(|(_, s)| s.state == SessionState::Idle && available.contains(&s.worktree))
                 .min_by(|(_, a), (_, b)| {
                     (&a.last_heartbeat, &a.worktree).cmp(&(&b.last_heartbeat, &b.worktree))
                 })
@@ -4311,20 +4143,6 @@ impl Demo {
         });
     }
 
-    /// Bind `driver` to drive `driven` in the project registered as `key`, with `pending`
-    /// permission prompts waiting (a CLI `keitora drive` and the driven agent's hook);
-    /// tells `DrivesChanged` and `SessionsChanged`.
-    pub fn add_drive(
-        &self,
-        key: &str,
-        driver: &str,
-        driven: &str,
-        pending: u32,
-    ) -> Result<(), BackendError> {
-        self.inner
-            .mutate(|st| st.add_drive(key, driver, driven, pending))
-    }
-
     /// The next transfer or switch follows `script` (once).
     pub fn set_transfer_script(&self, script: TransferScript) {
         self.inner.lock().next_script = Some(script);
@@ -4341,37 +4159,11 @@ impl Demo {
     }
 
     /// The registry changed on disk (a project added from the CLI, say): tell
-    /// `ProjectsChanged` and `DrivesChanged` for every project, as the live poll does.
+    /// `ProjectsChanged`, as the live poll does.
     pub fn registry_changed(&self) {
         self.inner.mutate(|st| {
             st.events.push(Event::ProjectsChanged);
-            let names: Vec<String> = st
-                .projects
-                .iter()
-                .map(|p| p.resolved().to_string())
-                .collect();
-            for project in names {
-                st.events.push(Event::DrivesChanged { project });
-            }
         });
-    }
-
-    /// A driver asked to swap: wait for its answer and emit `DriveSwap`, as the real
-    /// backend does once it holds the row for the human to confirm.
-    pub fn ask_drive_swap(&self, ask: DriveSwapAsk) {
-        self.inner.mutate(|st| {
-            st.swaps_waiting
-                .insert((ask.project.clone(), ask.request_id));
-            st.events.push(Event::DriveSwap(ask));
-        });
-    }
-
-    /// Whether drive swap `request_id` of `project` still waits for an answer or outcome.
-    pub fn drive_swap_waiting(&self, project: &str, request_id: i64) -> bool {
-        self.inner
-            .lock()
-            .swaps_waiting
-            .contains(&(project.to_string(), request_id))
     }
 
     /// A launch found `cli` on its own update screen: emit `AgentUpdatePrompt`.
@@ -4398,61 +4190,6 @@ impl Demo {
     /// Whether the perf sampler is running (its lease's subscribe landed).
     pub fn perf_active(&self) -> bool {
         self.inner.lock().perf.active
-    }
-
-    /// Set a driven worktree's session as its hook would: brokered, or escalated with
-    /// `escalated_reason` (the escalated demo).
-    pub fn set_drive_session(
-        &self,
-        key: &str,
-        worktree: &str,
-        brokered: bool,
-        escalated_reason: Option<String>,
-    ) -> Result<(), BackendError> {
-        self.inner.mutate(|st| {
-            let p = st
-                .projects
-                .iter_mut()
-                .find(|p| p.key == key)
-                .ok_or_else(|| BackendError::NotFound(format!("project {key}")))?;
-            let s = p
-                .sessions
-                .iter_mut()
-                .find(|s| s.worktree == worktree)
-                .ok_or_else(|| BackendError::NotFound(format!("session {worktree}")))?;
-            s.brokered = brokered;
-            s.escalated_reason = escalated_reason;
-            let project = p.resolved().to_string();
-            st.events.push(Event::DrivesChanged { project });
-            st.events.push(Event::SessionsChanged);
-            Ok(())
-        })
-    }
-
-    /// Change `driven`'s drive binding in the project registered as `key`.
-    pub fn update_drive(
-        &self,
-        key: &str,
-        driven: &str,
-        f: impl FnOnce(&mut DriveView),
-    ) -> Result<(), BackendError> {
-        self.inner.mutate(|st| {
-            let p = st
-                .projects
-                .iter_mut()
-                .find(|p| p.key == key)
-                .ok_or_else(|| BackendError::NotFound(format!("project {key}")))?;
-            let v = p
-                .drives
-                .iter_mut()
-                .find(|v| v.driven == driven)
-                .ok_or_else(|| BackendError::NotFound(format!("drive of {driven}")))?;
-            f(v);
-            let project = p.resolved().to_string();
-            st.events.push(Event::DrivesChanged { project });
-            st.events.push(Event::SessionsChanged);
-            Ok(())
-        })
     }
 
     /// Crash the herdr server now, as if it exited: its sessions go offline and are queued
@@ -4525,14 +4262,6 @@ impl Demo {
             }
             .boxed(),
         }
-    }
-
-    fn try_read<T: Send + 'static>(
-        &self,
-        f: impl FnOnce(&State) -> BackendResult<T>,
-    ) -> BackendFuture<T> {
-        let v = f(&self.inner.lock());
-        future::ready(v).boxed()
     }
 
     /// Log `action` now; apply `apply` when the future runs, after the action's delay,

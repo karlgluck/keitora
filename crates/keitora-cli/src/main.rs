@@ -1,17 +1,18 @@
 //! Keitora CLI (`keitora`) — a thin command layer over the `keitora-tasks` library.
 //! Task tracking (`keitora task …`), session state (`keitora session …`), project
-//! configuration (`keitora config …`) and the driver verbs (`keitora drive`, `send`,
-//! `wait`, …) from the terminal.
+//! configuration (`keitora config …`) and the app's status (`keitora status`) from the
+//! terminal.
 #![allow(clippy::disallowed_methods)] // this crate is its own process: it reads its environment
 
 mod agent_cmd;
-mod drive;
+mod bounded_read;
+mod dispatch_wait;
 mod gate;
 mod hook_log;
+mod output;
 mod registry;
 mod roots;
 mod status;
-mod stop_capture;
 
 use std::error::Error;
 use std::io::IsTerminal;
@@ -19,9 +20,9 @@ use std::io::IsTerminal;
 use clap::{Parser, Subcommand};
 use keitora_tasks::{
     current_worktree, find_legacy_config, migrate_legacy, resolve, BackendError, ClaimOutcome,
-    Config, DispatchLogEntry, DispatchRequest, HookEvent, HookReply, ListFilter, LocalStore,
-    PathRoots, ProjectConfig, ResolveError, Task, TaskBackend, TaskUpdate, UserConfig,
-    WorktreeSession, PENDING, PRIORITIES, STATUSES,
+    Config, DispatchLogEntry, DispatchRequest, HookEvent, ListFilter, LocalStore, PathRoots,
+    ProjectConfig, ResolveError, Task, TaskBackend, TaskUpdate, UserConfig, WorktreeSession,
+    PENDING, PRIORITIES, STATUSES,
 };
 use serde_json::json;
 
@@ -32,7 +33,7 @@ mod hook_payload;
 #[derive(Parser)]
 #[command(
     name = "keitora",
-    about = "Keitora — task tracking, sessions, config, and driving other worktrees",
+    about = "Keitora — task tracking, sessions, config, and status",
     version
 )]
 struct Cli {
@@ -50,8 +51,8 @@ enum Cmd {
     Task(TaskCmd),
     /// Record this worktree's agent session state (used by agent hooks)
     Session {
-        /// One of: idle | busy | waiting | offline, or `gate` (the permission hook of a
-        /// driven session)
+        /// One of: idle | busy | waiting | offline, or `gate` (a permission hook older
+        /// versions installed; it decides nothing)
         state: String,
         /// Read the hook's JSON payload from stdin and take the worktree from its
         /// `cwd` (else `workspacePaths[0]`); never fails the hook
@@ -63,10 +64,11 @@ enum Cmd {
         /// `gate` only: the agent CLI running the hook (claude | codex)
         #[arg(long)]
         provider: Option<String>,
-        /// `idle` only (Stop hook): record the turn's last reply from the hook payload
+        /// `idle` only (Stop hook): read the hook's JSON payload from stdin and record
+        /// its `session_id`; prints nothing
         #[arg(long, conflicts_with = "stdin_payload")]
         stdin: bool,
-        /// `idle` only (StopFailure hook): record that the turn ended with an error
+        /// `idle` only (StopFailure hook): the turn ended with an error; prints nothing
         #[arg(long)]
         failed: bool,
         /// Read the hook's JSON payload from stdin and record its `session_id` with
@@ -77,34 +79,11 @@ enum Cmd {
     /// Manage project configuration
     #[command(subcommand)]
     Config(ConfigCmd),
-    /// Bind this worktree as the driver of another
-    #[command(long_about = drive::DRIVE_GUIDANCE)]
-    Drive(drive::DriveArgs),
-    /// End a drive binding
-    Release(drive::ReleaseArgs),
-    /// List drive bindings in this project
-    Drives,
-    /// Send a prompt to a driven worktree
-    Send(drive::SendArgs),
-    /// Block until a driven worktree finishes its turn, needs a decision, stalls, or has a send refused
-    Wait(drive::WaitArgs),
-    /// Read a driven worktree's pane tail or last reply
-    Read(drive::ReadArgs),
-    /// List pending brokered prompts
-    Prompts(drive::PromptsArgs),
-    /// Decide a brokered prompt
-    Answer(drive::AnswerArgs),
-    /// Start a fresh conversation in a driven worktree, optionally on another provider
-    Reset(drive::ResetArgs),
-    /// Switch a driven worktree's provider, carrying context (needs a human confirm)
-    Swap(drive::SwapArgs),
-    /// Start a driven worktree's agent when it isn't running (resuming its conversation)
-    Wake(drive::WakeArgs),
     /// Show what the running Keitora app knows: herdr link, request pipeline,
     /// each worktree's session, and health findings
     #[command(long_about = STATUS_ABOUT)]
     Status {
-        /// Show one worktree in detail (its findings and last turns)
+        /// Show one worktree in detail (its findings in full)
         worktree: Option<String>,
     },
 }
@@ -114,33 +93,11 @@ Show what the running Keitora app knows about this project, read from its status
 file and the project's task database: whether the app runs and sees herdr, whether \
 the request pipeline is alive, each worktree's session as the app sees it (and its \
 hook row), and the app's health findings. With a worktree, also that worktree's \
-findings in full and its last turns. Read-only: it never talks to herdr and never \
+findings in full. Read-only: it never talks to herdr and never \
 writes. Without a running app it shows the hook rows only.
 
 Exit codes: 0 with output; 1 when the project can't be resolved; 4 for an unknown \
 worktree.";
-
-impl Cmd {
-    /// The driver verb this command is, if it is one.
-    fn into_verb(self) -> Option<drive::Verb> {
-        Some(match self {
-            Cmd::Drive(a) => drive::Verb::Drive(a),
-            Cmd::Release(a) => drive::Verb::Release(a),
-            Cmd::Drives => drive::Verb::Drives,
-            Cmd::Send(a) => drive::Verb::Send(a),
-            Cmd::Wait(a) => drive::Verb::Wait(a),
-            Cmd::Read(a) => drive::Verb::Read(a),
-            Cmd::Prompts(a) => drive::Verb::Prompts(a),
-            Cmd::Answer(a) => drive::Verb::Answer(a),
-            Cmd::Reset(a) => drive::Verb::Reset(a),
-            Cmd::Swap(a) => drive::Verb::Swap(a),
-            Cmd::Wake(a) => drive::Verb::Wake(a),
-            Cmd::Task(_) | Cmd::Session { .. } | Cmd::Config(_) | Cmd::Status { .. } => {
-                return None
-            }
-        })
-    }
-}
 
 #[derive(Subcommand)]
 enum TaskCmd {
@@ -387,12 +344,12 @@ async fn main() {
     keitora_tasks::allow_live_paths();
     set_spawn_path();
     if let Err(e) = run().await {
-        // An empty message means the verb already printed its result on stdout.
+        // An empty message means the command already printed its result on stdout.
         let msg = e.to_string();
         if !msg.is_empty() {
             eprintln!("error: {msg}");
         }
-        std::process::exit(drive::exit_code(e.as_ref()));
+        std::process::exit(output::exit_code(e.as_ref()));
     }
 }
 
@@ -441,7 +398,7 @@ async fn run() -> Result<(), Box<dyn Error>> {
         ..
     } = cli.cmd
     else {
-        return run_resolved(&roots, cli, None).await;
+        return run_resolved(&roots, cli, false).await;
     };
     let invoked_by_hook = session_invoked_by_hook(&cli.cmd);
 
@@ -450,12 +407,8 @@ async fn run() -> Result<(), Box<dyn Error>> {
         // Move into the payload's directory before resolve(); a payload naming no
         // usable directory is a deliberate skip.
         match enter_payload_dir(if_fully_idle) {
-            Ok(raw) => {
-                // A fully idle Stop ends the turn: it also records the turn's reply,
-                // so a driver's `wait` sees it finish.
-                let turn_end = if_fully_idle.then_some(raw);
-                run_resolved(&roots, cli, turn_end).await
-            }
+            // A fully idle Stop ends the turn.
+            Ok(()) => run_resolved(&roots, cli, if_fully_idle).await,
             Err(skip) => {
                 if skip.logged() {
                     hook_log::log(&roots, keitora_tasks::HookLogLevel::Warn, &skip.message());
@@ -464,7 +417,7 @@ async fn run() -> Result<(), Box<dyn Error>> {
             }
         }
     } else {
-        run_resolved(&roots, cli, None).await
+        run_resolved(&roots, cli, false).await
     };
     // `--stdin-payload` never fails the hook (an agent must not break on Keitora's
     // account).
@@ -512,10 +465,9 @@ fn finish_session(
     }
 }
 
-/// Read the hook payload from stdin and change into its directory, returning the
-/// payload, or why the hook does nothing (unreadable, oversize, filtered out, no
-/// such dir).
-fn enter_payload_dir(if_fully_idle: bool) -> Result<Vec<u8>, hook_payload::PayloadSkip> {
+/// Read the hook payload from stdin and change into its directory, or say why the hook
+/// does nothing (unreadable, oversize, filtered out, no such dir).
+fn enter_payload_dir(if_fully_idle: bool) -> Result<(), hook_payload::PayloadSkip> {
     use hook_payload::{
         interpret_payload, read_capped, read_outcome, PayloadAction, PayloadSkip, MAX_PAYLOAD_BYTES,
     };
@@ -525,7 +477,7 @@ fn enter_payload_dir(if_fully_idle: bool) -> Result<Vec<u8>, hook_payload::Paylo
         PayloadAction::Skip(why) => return Err(why),
     };
     if cwd.is_dir() && std::env::set_current_dir(&cwd).is_ok() {
-        Ok(raw)
+        Ok(())
     } else {
         Err(PayloadSkip::NotADirectory(cwd))
     }
@@ -538,13 +490,9 @@ pub(crate) fn project_env() -> Option<String> {
 }
 
 /// Everything after the config short-circuit: resolve the project, open the
-/// stores and run the task or session command. `turn_end` is the payload of a hook
-/// that already read stdin and ends a turn (see [`run_session`]).
-async fn run_resolved(
-    roots: &PathRoots,
-    cli: Cli,
-    turn_end: Option<Vec<u8>>,
-) -> Result<(), Box<dyn Error>> {
+/// stores and run the task or session command. `turn_end`: a hook that already read
+/// stdin says the turn ended (see [`run_session`]).
+async fn run_resolved(roots: &PathRoots, cli: Cli, turn_end: bool) -> Result<(), Box<dyn Error>> {
     let config = resolve(roots, project_env().as_deref())
         .map(Config::from_project)
         .map_err(|e| -> Box<dyn Error> {
@@ -558,8 +506,8 @@ async fn run_resolved(
             }
         })?;
 
-    // Session hooks and the driver verbs need only the local store: they never open
-    // the task backend (a GitHub backend must not be contacted to answer a prompt).
+    // Session hooks and `status` need only the local store: they never open the task
+    // backend (a GitHub backend must not be contacted to record a hook).
     let task = match cli.cmd {
         Cmd::Config(_) => unreachable!("handled above"),
         Cmd::Session {
@@ -577,7 +525,7 @@ async fn run_resolved(
                 SessionCapture {
                     stdin,
                     failed,
-                    turn_end: turn_end.as_deref(),
+                    turn_end,
                     payload_session,
                 },
                 cli.json,
@@ -587,10 +535,6 @@ async fn run_resolved(
         Cmd::Status { worktree } => {
             return run_status(roots, &config, worktree.as_deref(), cli.json)
         }
-        other => {
-            let verb = other.into_verb().ok_or("not a driver verb")?;
-            return run_drive(roots, &config, verb, cli.json);
-        }
     };
 
     let backend = keitora_tasks::open_backend(config.project_config())?;
@@ -598,36 +542,41 @@ async fn run_resolved(
     run_task(roots, task, backend.as_ref(), &local, &config, cli.json).await
 }
 
-/// How `keitora session` records the turn's reply, if at all.
-struct SessionCapture<'a> {
-    /// `--stdin`: read the Stop payload from stdin.
+/// The hook flags of one `keitora session` call.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+struct SessionCapture {
+    /// `--stdin`: the Stop hook; read its payload from stdin for the `session_id`.
     stdin: bool,
     /// `--failed`: the turn ended with an error.
     failed: bool,
-    /// A payload already read by `--stdin-payload --if-fully-idle` (Antigravity's
-    /// Stop). Its reply text is usually empty: the payload carries no message and
-    /// its transcript format isn't read, but the turn still counts as finished.
-    turn_end: Option<&'a [u8]>,
+    /// A turn-ending `--stdin-payload --if-fully-idle` hook (Antigravity's Stop), whose
+    /// payload was already read.
+    turn_end: bool,
     /// `--payload-session`: read stdin only for the payload's `session_id`.
     payload_session: bool,
 }
 
-/// The payload to record the turn's reply from, or `None` when this call records no
-/// reply: empty for `--failed`, the already-read payload of a turn-ending
-/// `--stdin-payload` hook (`idle` only), else stdin for `--stdin`.
-fn reply_payload(
-    state: &str,
-    cap: &SessionCapture<'_>,
-    read_stdin: impl FnOnce() -> Vec<u8>,
-) -> Option<Vec<u8>> {
-    if cap.failed {
-        return Some(Vec::new());
+impl SessionCapture {
+    /// Whether this call is a hook's report of a turn's end.
+    fn ends_turn(&self, state: &str) -> bool {
+        self.failed || self.stdin || (self.turn_end && state == "idle")
     }
-    if let Some(raw) = cap.turn_end.filter(|_| state == "idle") {
-        return Some(raw.to_vec());
+
+    /// Whether this call reads the hook's payload from stdin: the Stop hook of a turn
+    /// that did not fail, else a `--payload-session` hook.
+    fn reads_stdin(&self) -> bool {
+        if self.stdin {
+            !self.failed
+        } else {
+            self.payload_session
+        }
     }
-    cap.stdin.then(read_stdin)
 }
+
+/// Most bytes of hook payload `keitora session` reads from stdin.
+const SESSION_STDIN_CAP: u64 = 64 * 1024;
+/// How long `keitora session` waits for stdin to reach its end.
+const SESSION_STDIN_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(1);
 
 /// `keitora session <state>`: the hook entry point. Runs on every turn, so keep it
 /// cheap: one targeted query for the active task id, no full list scan.
@@ -635,7 +584,7 @@ fn run_session(
     config: &Config,
     state: &str,
     provider: Option<&str>,
-    cap: SessionCapture<'_>,
+    cap: SessionCapture,
     json: bool,
 ) -> Result<(), Box<dyn Error>> {
     check_session_flags(state, provider, cap.stdin, cap.failed)?;
@@ -644,12 +593,7 @@ fn run_session(
     let quiet = record_session(&local, &me, state, &cap, || {
         let input = std::io::stdin();
         let terminal = input.is_terminal();
-        gate::read_bounded(
-            input,
-            stop_capture::STOP_STDIN_CAP,
-            stop_capture::STOP_STDIN_TIMEOUT,
-            terminal,
-        )
+        bounded_read::read_bounded(input, SESSION_STDIN_CAP, SESSION_STDIN_TIMEOUT, terminal)
     })?;
     if !quiet {
         emit_ok(json, &format!("  {me} session → {state}"))?;
@@ -657,178 +601,30 @@ fn run_session(
     Ok(())
 }
 
-/// Record `me`'s session `state`, and the turn's reply when this call ends one,
-/// reading stdin through `read_stdin` at most once. Returns whether the command must
-/// print nothing: the reply-capture and `--payload-session` forms run with stdout
-/// attached to the agent (a `UserPromptSubmit` hook's stdout enters its context).
+/// Record `me`'s session `state`, reading stdin through `read_stdin` at most once and
+/// only for the forms that take a payload. Returns whether the command must print
+/// nothing: the turn-end and `--payload-session` forms run with stdout attached to the
+/// agent (a `UserPromptSubmit` hook's stdout enters its context).
 fn record_session(
     local: &LocalStore,
     me: &str,
     state: &str,
-    cap: &SessionCapture<'_>,
+    cap: &SessionCapture,
     read_stdin: impl FnOnce() -> Vec<u8>,
 ) -> Result<bool, Box<dyn Error>> {
-    let mut read_stdin = Some(read_stdin);
-    let mut stdin = || read_stdin.take().map(|f| f()).unwrap_or_default();
-    let payload = reply_payload(state, cap, &mut stdin);
-    let capture = payload.is_some();
-    // The writing agent's session: from the Stop payload already read, else from a
-    // `--payload-session` read. Antigravity's `--stdin-payload` records none: its
-    // payload's ids are not known to match the session herdr reports.
-    let session_id = match &payload {
-        Some(p) if cap.stdin => hook_payload::payload_session_id(p),
-        _ if cap.payload_session => hook_payload::payload_session_id(&stdin()),
-        _ => None,
-    };
-    // Exactly one turn per call, whatever the payload holds; a Stop repeated for the
-    // same turn id is not a second turn. The recorder writes the reply before the
-    // state, so whoever sees `idle` already sees the turn.
-    let reply = payload.map(|payload| {
-        let message = stop_capture::capture_message(cap.failed, &payload);
-        let turn_id = cap
-            .stdin
-            .then(|| stop_capture::payload_turn_id(&payload))
-            .flatten();
-        (message, turn_id)
-    });
+    // The writing agent's session, from the payload of a Stop or `--payload-session`
+    // hook. Antigravity's `--stdin-payload` records none: its payload's ids are not
+    // known to match the session herdr reports.
+    let session_id = cap
+        .reads_stdin()
+        .then(read_stdin)
+        .and_then(|payload| hook_payload::payload_session_id(&payload));
     let event = HookEvent {
         state,
         session_id: session_id.as_deref(),
-        reply: reply.as_ref().map(|(message, turn_id)| HookReply {
-            message,
-            turn_id: turn_id.as_deref(),
-        }),
     };
     local.record_hook_event(me, &event)?;
-    Ok(capture || cap.payload_session)
-}
-
-/// Run a driver verb and print its result. A worktree named `proj/wt` runs the verb in
-/// that registered project, with the caller as `own/me`; `release --all`, `prompts` and
-/// `drives` also cover the caller's drives held in other projects. A non-zero outcome
-/// (timeout, refusal) exits with its code after printing.
-fn run_drive(
-    roots: &PathRoots,
-    config: &Config,
-    mut verb: drive::Verb,
-    json: bool,
-) -> Result<(), Box<dyn Error>> {
-    let me = cli_actor();
-    drive::require_me(&me)?;
-    let user = UserConfig::load_from(&roots.registry_path()).ok();
-    let own = user
-        .as_ref()
-        .and_then(|u| registry::key_of(u, &config.project_config().root));
-    let out = match drive::localize(&mut verb, own.as_deref())? {
-        Some(target) => {
-            let (Some(user), Some(own)) = (&user, &own) else {
-                return Err(Box::new(drive::ExitError::new(
-                    6,
-                    "this project isn't registered with Keitora, so it can't drive another \
-                     project's worktrees — add it in the app first",
-                )));
-            };
-            let Some(there) = registry::project_in(roots, user, &target) else {
-                return Err(Box::new(drive::ExitError::new(
-                    6,
-                    format!(
-                        "unknown project \"{target}\" — run `keitora config projects` to see \
-                         registered names"
-                    ),
-                )));
-            };
-            let me = keitora_tasks::qualify_worktree(own, &me);
-            drive_in(roots, &there, Some(target), me, Some(user), verb)?
-        }
-        None if drive::spans_projects(&verb) => {
-            let key = drive::list_key(&verb);
-            let mut outs = vec![drive_in(
-                roots,
-                config,
-                own.clone(),
-                me.clone(),
-                user.as_ref(),
-                verb.clone(),
-            )?];
-            if let (Some(user), Some(own)) = (&user, &own) {
-                let mine = keitora_tasks::qualify_worktree(own, &me);
-                let ours = |driver: &str| match verb {
-                    drive::Verb::Drives => keitora_tasks::split_qualified(driver)
-                        .is_some_and(|(p, _)| p == own.as_str()),
-                    _ => driver == mine,
-                };
-                let mut projects: Vec<String> = registry::drives_elsewhere(roots, user, own)
-                    .into_iter()
-                    .filter(|(_, d)| ours(&d.driver))
-                    .map(|(p, _)| p)
-                    .collect();
-                projects.dedup();
-                for p in projects {
-                    if let Some(there) = registry::project_in(roots, user, &p) {
-                        outs.push(drive_in(
-                            roots,
-                            &there,
-                            Some(p),
-                            mine.clone(),
-                            Some(user),
-                            verb.clone(),
-                        )?);
-                    }
-                }
-            }
-            drive::combine(key, outs)
-        }
-        None => drive_in(roots, config, own, me, user.as_ref(), verb)?,
-    };
-    println!("{}", out.render(json));
-    if out.code != 0 {
-        return Err(Box::new(drive::ExitError::new(out.code, "")));
-    }
-    Ok(())
-}
-
-/// Run `verb` against `config`'s project (registry name `key`) as the caller `me`.
-fn drive_in(
-    roots: &PathRoots,
-    config: &Config,
-    key: Option<String>,
-    me: String,
-    user: Option<&UserConfig>,
-    verb: drive::Verb,
-) -> Result<drive::Output, drive::ExitError> {
-    let local = LocalStore::open(&config.db_path).map_err(drive::store_err)?;
-    let worktree_path = |w: &str| {
-        config
-            .worktree_path(w)
-            .unwrap_or_else(|_| config.main_worktree_path().join(w))
-    };
-    let registered = || require_registered(roots, config);
-    let read_stdin = |cap: usize| -> std::io::Result<Vec<u8>> {
-        use std::io::Read as _;
-        let mut buf = Vec::new();
-        std::io::stdin().take(cap as u64).read_to_end(&mut buf)?;
-        Ok(buf)
-    };
-    let worktree_cli = |w: &str| worktree_cli(roots, config, w);
-    let elsewhere = || match (user, &key) {
-        (Some(u), Some(k)) => registry::drives_elsewhere(roots, u, k),
-        _ => Vec::new(),
-    };
-    let ctx = drive::Ctx {
-        local: &local,
-        me,
-        worktrees: config.worktrees.clone(),
-        worktree_path: &worktree_path,
-        worktree_cli: &worktree_cli,
-        registered: &registered,
-        clock: &gate::RealClock,
-        stdin: &read_stdin,
-        project: config.project_config().project.name.clone(),
-        status_db: Some(roots.status_db()),
-        key: key.clone(),
-        elsewhere: &elsewhere,
-    };
-    drive::run(&ctx, verb)
+    Ok(cap.ends_turn(state) || cap.payload_session)
 }
 
 /// `keitora status`: read-only over the project's task DB and the app's `status.db`.
@@ -838,7 +634,7 @@ fn run_status(
     worktree: Option<&str>,
     json: bool,
 ) -> Result<(), Box<dyn Error>> {
-    let local = LocalStore::open_read_only(&config.db_path).map_err(drive::store_err)?;
+    let local = LocalStore::open_read_only(&config.db_path).map_err(output::store_err)?;
     let worktree_cli = |w: &str| worktree_cli(roots, config, w);
     let status_db = roots.status_db();
     let input = status::StatusInput {
@@ -1370,13 +1166,13 @@ async fn cmd_task_dispatch(
     }
 
     let mut req = local.dispatch_request_add(id, target, me)?;
-    let mut diagnosis: Option<drive::TimeoutDiag> = None;
+    let mut diagnosis: Option<dispatch_wait::TimeoutDiag> = None;
     // One budget for the whole wait: the app's outcome, then (with --until-claimed)
     // the agent's claim.
     let deadline = std::time::Instant::now() + std::time::Duration::from_secs(wait);
     if wait > 0 {
         while !req.is_resolved() && std::time::Instant::now() < deadline {
-            std::thread::sleep(drive::REQUEST_POLL);
+            std::thread::sleep(dispatch_wait::REQUEST_POLL);
             req = local
                 .dispatch_request_get(req.id)?
                 .ok_or_else(|| format!("dispatch request {} vanished", req.id))?;
@@ -1390,8 +1186,12 @@ async fn cmd_task_dispatch(
                 worktree.unwrap_or("(auto-pick)"),
                 req.id
             );
-            let d = drive::diagnose_dispatch_timeout(
-                &drive::presence_at(Some(&roots.status_db()), &project, keitora_tasks::now_ms()),
+            let d = dispatch_wait::diagnose_dispatch_timeout(
+                &dispatch_wait::presence_at(
+                    Some(&roots.status_db()),
+                    &project,
+                    keitora_tasks::now_ms(),
+                ),
                 &project,
                 &what,
             );
@@ -1421,7 +1221,7 @@ async fn cmd_task_dispatch(
             if progress != ClaimProgress::Waiting || std::time::Instant::now() >= deadline {
                 break;
             }
-            std::thread::sleep(drive::REQUEST_POLL);
+            std::thread::sleep(dispatch_wait::REQUEST_POLL);
         }
         claim = Some(progress);
     }
@@ -1719,16 +1519,10 @@ fn watch_sessions(
             .filter(|s| worktrees.is_empty() || worktrees.contains(&s.worktree))
             .collect());
     };
-    let drivers = local
-        .drives_list()?
-        .into_iter()
-        .map(|d| (d.driven, d.driver))
-        .collect();
     Ok(keitora_tasks::overlay_sessions(
         rows,
         Some(&views),
         worktrees,
-        &drivers,
     ))
 }
 
@@ -2221,54 +2015,45 @@ mod tests {
         assert!(Cli::try_parse_from(["keitora", "list"]).is_err());
     }
 
-    #[test]
-    fn reply_payload_picks_the_capture_source() {
-        let cap = |stdin, failed, turn_end| SessionCapture {
-            stdin,
-            failed,
-            turn_end,
-            payload_session: false,
-        };
-        let stdin = || b"from-stdin".to_vec();
-        let agy_stop = br#"{"fullyIdle":true}"#.as_slice();
-        // No capture flag: no reply.
-        assert_eq!(reply_payload("idle", &cap(false, false, None), stdin), None);
-        // --stdin reads stdin; --failed records an empty payload.
-        assert_eq!(
-            reply_payload("idle", &cap(true, false, None), stdin),
-            Some(b"from-stdin".to_vec())
-        );
-        assert_eq!(
-            reply_payload("idle", &cap(false, true, None), stdin),
-            Some(Vec::new())
-        );
-        // A turn-ending payload hook records from the payload it already read...
-        assert_eq!(
-            reply_payload("idle", &cap(false, false, Some(agy_stop)), stdin),
-            Some(agy_stop.to_vec())
-        );
-        // ...but only for `idle`.
-        assert_eq!(
-            reply_payload("busy", &cap(false, false, Some(agy_stop)), stdin),
-            None
-        );
-        // Antigravity's Stop payload has no reply text: the turn counts, with no message.
-        assert_eq!(stop_capture::capture_message(false, agy_stop), "");
-    }
-
     fn temp_local() -> (tempfile::TempDir, LocalStore) {
         let dir = tempfile::tempdir().unwrap();
         let local = LocalStore::open(dir.path().join("tasks.db").to_str().unwrap()).unwrap();
         (dir, local)
     }
 
-    fn capture(stdin: bool, payload_session: bool) -> SessionCapture<'static> {
+    fn capture(stdin: bool, payload_session: bool) -> SessionCapture {
         SessionCapture {
             stdin,
-            failed: false,
-            turn_end: None,
             payload_session,
+            ..SessionCapture::default()
         }
+    }
+
+    #[test]
+    fn a_turn_ends_on_a_stop_a_failure_or_a_fully_idle_payload() {
+        let cap = |stdin, failed, turn_end| SessionCapture {
+            stdin,
+            failed,
+            turn_end,
+            payload_session: false,
+        };
+        assert!(!cap(false, false, false).ends_turn("idle"));
+        assert!(cap(true, false, false).ends_turn("idle"));
+        assert!(cap(false, true, false).ends_turn("idle"));
+        assert!(cap(false, false, true).ends_turn("idle"));
+        // A fully idle payload ends a turn only for `idle`.
+        assert!(!cap(false, false, true).ends_turn("busy"));
+        // Stdin is read for a Stop that did not fail, else for `--payload-session`.
+        assert!(cap(true, false, false).reads_stdin());
+        assert!(!cap(true, true, false).reads_stdin());
+        assert!(!cap(false, true, false).reads_stdin());
+        assert!(!cap(false, false, true).reads_stdin());
+        assert!(capture(false, true).reads_stdin());
+        let failed_with_session = SessionCapture {
+            failed: true,
+            ..capture(false, true)
+        };
+        assert!(failed_with_session.reads_stdin());
     }
 
     #[test]
@@ -2299,7 +2084,7 @@ mod tests {
     }
 
     #[test]
-    fn stop_capture_records_the_payload_session_from_one_read() {
+    fn a_stop_records_idle_and_the_payloads_session_from_one_read() {
         let (_dir, local) = temp_local();
         let reads = std::cell::Cell::new(0);
         let payload = || {
@@ -2312,12 +2097,8 @@ mod tests {
         assert_eq!(reads.get(), 1);
         assert_eq!(local.session_ids().unwrap()["alpha"], "s-7");
         assert_eq!(
-            local
-                .session_reply_get("alpha")
-                .unwrap()
-                .unwrap()
-                .last_message,
-            "done"
+            local.session_state_get("alpha").unwrap().as_deref(),
+            Some("idle")
         );
     }
 
@@ -2341,10 +2122,10 @@ mod tests {
     /// What `--stdin` reads for `raw` through the real bounded reader: an oversize
     /// payload is cut at the cap; a stalled one is cut at the timeout.
     fn bounded(raw: Vec<u8>) -> Vec<u8> {
-        gate::read_bounded(
+        bounded_read::read_bounded(
             std::io::Cursor::new(raw),
-            stop_capture::STOP_STDIN_CAP,
-            stop_capture::STOP_STDIN_TIMEOUT,
+            SESSION_STDIN_CAP,
+            SESSION_STDIN_TIMEOUT,
             false,
         )
     }
@@ -2355,93 +2136,66 @@ mod tests {
             first: Some(first.to_vec()),
             hold,
         };
-        let out = gate::read_bounded(
+        let out = bounded_read::read_bounded(
             r,
-            stop_capture::STOP_STDIN_CAP,
-            Duration::from_millis(50),
+            SESSION_STDIN_CAP,
+            std::time::Duration::from_millis(50),
             false,
         );
         drop(_tx);
         out
     }
 
-    fn stop_payload(message: serde_json::Value, turn_id: Option<&str>) -> Vec<u8> {
-        let mut v = json!({
-            "session_id": "s-1",
-            "transcript_path": "/Users/me/.codex/sessions/missing.jsonl",
-            "cwd": "/Users/me/proj",
-            "hook_event_name": "Stop",
-            "last_assistant_message": message,
-        });
-        if let Some(t) = turn_id {
-            v["turn_id"] = json!(t);
-        }
-        v.to_string().into_bytes()
-    }
-
-    fn reply(local: &LocalStore) -> (i64, String) {
-        let r = local.session_reply_get("alpha").unwrap().unwrap();
-        (r.turn, r.last_message)
-    }
-
-    /// One `keitora session idle --stdin` run over `raw`.
-    fn stop(local: &LocalStore, raw: Vec<u8>) -> bool {
-        record_session(local, "alpha", "idle", &capture(true, false), move || raw).unwrap()
-    }
-
-    use std::time::Duration;
-
     #[test]
-    fn one_turn_per_invocation_for_every_payload_shape() {
-        let big = json!({ "last_assistant_message": "x".repeat(stop_capture::STOP_STDIN_CAP as usize * 2) });
-        let shapes: Vec<(&str, Vec<u8>, &str)> = vec![
-            ("full payload", stop_payload(json!("done"), None), "done"),
+    fn a_stop_records_idle_quietly_for_every_payload_shape() {
+        let big = json!({ "session_id": "s-1", "pad": "x".repeat(SESSION_STDIN_CAP as usize * 2) });
+        let shapes: Vec<(&str, Vec<u8>, Option<&str>)> = vec![
             (
-                "null message",
-                stop_payload(serde_json::Value::Null, None),
-                "",
+                "full payload",
+                br#"{"session_id":"s-1","turn_id":"t-1","hook_event_name":"Stop"}"#.to_vec(),
+                Some("s-1"),
             ),
-            ("empty-string message", stop_payload(json!(""), None), ""),
-            ("JSON null", b"null".to_vec(), ""),
-            ("JSON array", b"[1,2]".to_vec(), ""),
-            ("garbage bytes", b"\x00\x01not json".to_vec(), ""),
-            (
-                "invalid UTF-8",
-                b"{\"last_assistant_message\":\"\xff\xfe\"}".to_vec(),
-                "",
-            ),
-            ("empty stdin", Vec::new(), ""),
+            ("no session id", br#"{"turn_id":"t-1"}"#.to_vec(), None),
+            ("JSON null", b"null".to_vec(), None),
+            ("JSON array", b"[1,2]".to_vec(), None),
+            ("garbage bytes", b"\x00\x01not json".to_vec(), None),
+            ("empty stdin", Vec::new(), None),
             (
                 "oversize payload",
                 bounded(big.to_string().into_bytes()),
-                "",
+                None,
             ),
             (
                 "read timeout",
-                stalled(br#"{"last_assistant_message":"cut"#),
-                "",
+                stalled(br#"{"session_id":"s-1","pad":"cut"#),
+                None,
             ),
         ];
-        for (name, raw, want) in shapes {
+        for (name, raw, session) in shapes {
             let (_dir, local) = temp_local();
-            assert!(
-                local.session_reply_get("alpha").unwrap().is_none(),
-                "{name}"
-            );
-            assert!(stop(&local, raw.clone()), "{name}: prints nothing");
-            assert_eq!(reply(&local), (1, want.to_string()), "{name}: first");
-            assert!(stop(&local, raw), "{name}");
-            assert_eq!(reply(&local).0, 2, "{name}: exactly one more turn");
+            local.session_upsert("alpha", "busy", None, None).unwrap();
+            let quiet = record_session(&local, "alpha", "idle", &capture(true, false), move || raw)
+                .unwrap();
+            assert!(quiet, "{name}: prints nothing");
             assert_eq!(
                 local.session_state_get("alpha").unwrap().as_deref(),
                 Some("idle"),
                 "{name}"
             );
+            assert_eq!(
+                local
+                    .session_ids()
+                    .unwrap()
+                    .get("alpha")
+                    .map(String::as_str),
+                session,
+                "{name}"
+            );
         }
     }
 
     #[test]
-    fn failed_stop_records_one_turn_with_the_fixed_message() {
+    fn a_failed_stop_records_idle_quietly_without_reading_stdin() {
         let (_dir, local) = temp_local();
         let cap = SessionCapture {
             failed: true,
@@ -2450,20 +2204,38 @@ mod tests {
         let quiet =
             record_session(&local, "alpha", "idle", &cap, || panic!("no stdin read")).unwrap();
         assert!(quiet);
-        assert_eq!(reply(&local), (1, stop_capture::FAILED_MESSAGE.to_string()));
-        record_session(&local, "alpha", "idle", &cap, Vec::new).unwrap();
-        assert_eq!(reply(&local).0, 2);
+        assert_eq!(
+            local.session_state_get("alpha").unwrap().as_deref(),
+            Some("idle")
+        );
+        // `--stdin --failed` reads none either.
+        let both = SessionCapture {
+            failed: true,
+            ..capture(true, false)
+        };
+        assert!(
+            record_session(&local, "alpha", "idle", &both, || panic!("no stdin read")).unwrap()
+        );
+    }
+
+    #[test]
+    fn a_fully_idle_payload_hook_is_quiet_for_idle_only() {
+        let (_dir, local) = temp_local();
+        let cap = SessionCapture {
+            turn_end: true,
+            ..capture(false, false)
+        };
+        let no_read = || -> Vec<u8> { panic!("its payload was already read") };
+        assert!(record_session(&local, "alpha", "idle", &cap, no_read).unwrap());
+        assert!(!record_session(&local, "alpha", "busy", &cap, no_read).unwrap());
+        assert!(local.session_ids().unwrap().is_empty());
     }
 
     /// What a hook call leaves in the store, heartbeat aside.
-    fn hook_rows(local: &LocalStore) -> (Option<String>, Option<String>, Option<(i64, String)>) {
+    fn hook_rows(local: &LocalStore) -> (Option<String>, Option<String>) {
         (
             local.session_state_get("alpha").unwrap(),
             local.session_ids().unwrap().get("alpha").cloned(),
-            local
-                .session_reply_get("alpha")
-                .unwrap()
-                .map(|r| (r.turn, r.last_message)),
         )
     }
 
@@ -2474,13 +2246,7 @@ mod tests {
             failed: true,
             ..capture(false, false)
         };
-        let cases: Vec<(
-            &str,
-            &str,
-            SessionCapture<'static>,
-            &[u8],
-            HookEvent<'static>,
-        )> = vec![
+        let cases: Vec<(&str, &str, SessionCapture, &[u8], HookEvent<'static>)> = vec![
             (
                 "--stdin",
                 "idle",
@@ -2489,10 +2255,6 @@ mod tests {
                 HookEvent {
                     state: "idle",
                     session_id: Some("s-1"),
-                    reply: Some(HookReply {
-                        message: "done",
-                        turn_id: Some("t-1"),
-                    }),
                 },
             ),
             (
@@ -2503,10 +2265,6 @@ mod tests {
                 HookEvent {
                     state: "idle",
                     session_id: None,
-                    reply: Some(HookReply {
-                        message: stop_capture::FAILED_MESSAGE,
-                        turn_id: None,
-                    }),
                 },
             ),
             (
@@ -2517,7 +2275,6 @@ mod tests {
                 HookEvent {
                     state: "busy",
                     session_id: Some("s-2"),
-                    reply: None,
                 },
             ),
             (
@@ -2528,7 +2285,6 @@ mod tests {
                 HookEvent {
                     state: "busy",
                     session_id: None,
-                    reply: None,
                 },
             ),
         ];
@@ -2540,49 +2296,6 @@ mod tests {
             assert_eq!(hook_rows(&cli), hook_rows(&direct), "{name}");
             assert_eq!(hook_rows(&cli).0.as_deref(), Some(state), "{name}");
         }
-    }
-
-    #[test]
-    fn repeated_stop_with_the_same_turn_id_does_not_bump_twice() {
-        let (_dir, local) = temp_local();
-        stop(&local, stop_payload(json!("a"), Some("t-1")));
-        stop(&local, stop_payload(json!("a"), Some("t-1")));
-        assert_eq!(reply(&local).0, 1, "same turn id: one turn");
-        stop(&local, stop_payload(json!("b"), Some("t-2")));
-        assert_eq!(reply(&local), (2, "b".to_string()), "a new turn id bumps");
-        // Claude's Stop has no turn id: every call is a turn (the old behaviour).
-        stop(&local, stop_payload(json!("c"), None));
-        stop(&local, stop_payload(json!("c"), None));
-        assert_eq!(reply(&local).0, 4);
-    }
-
-    #[test]
-    fn repeated_stop_fills_an_empty_message_but_never_replaces_text() {
-        let (_dir, local) = temp_local();
-        stop(&local, stop_payload(serde_json::Value::Null, Some("t-1")));
-        assert_eq!(reply(&local), (1, String::new()));
-        stop(&local, stop_payload(json!("the text"), Some("t-1")));
-        assert_eq!(reply(&local), (1, "the text".to_string()), "filled");
-        stop(&local, stop_payload(json!("other text"), Some("t-1")));
-        assert_eq!(reply(&local), (1, "the text".to_string()), "kept");
-    }
-
-    #[test]
-    fn dedupe_keeps_state_idle_and_prints_nothing() {
-        let (_dir, local) = temp_local();
-        assert!(stop(&local, stop_payload(json!("a"), Some("t-1"))));
-        local.session_upsert("alpha", "busy", None, None).unwrap();
-        assert!(
-            stop(&local, stop_payload(json!("a"), Some("t-1"))),
-            "prints nothing"
-        );
-        assert_eq!(reply(&local).0, 1);
-        assert_eq!(
-            local.session_state_get("alpha").unwrap().as_deref(),
-            Some("idle"),
-            "the deduped Stop still records idle"
-        );
-        assert_eq!(local.session_ids().unwrap()["alpha"], "s-1");
     }
 
     #[test]
@@ -2782,7 +2495,6 @@ mod tests {
     fn task_watch_overlays_engine_state_when_fresh() {
         let dir = tempfile::tempdir().unwrap();
         let local = LocalStore::open(dir.path().join("tasks.db").to_str().unwrap()).unwrap();
-        local.drive_bind("alpha", "bravo", None, false).unwrap();
         local
             .session_upsert("bravo", "offline", None, None)
             .unwrap();
@@ -2806,8 +2518,6 @@ mod tests {
             agent_session: None,
             state_change_seq: Some(2),
             completion_seq: None,
-            brokered: false,
-            escalated_reason: None,
             last_change_at: now,
         };
         let writer = keitora_tasks::WriterRow {
@@ -2863,9 +2573,6 @@ mod tests {
             current_task_id: task,
             pid: None,
             last_heartbeat: beat.into(),
-            driven_by: None,
-            brokered: false,
-            escalated_reason: None,
             agent: None,
             herdr_status: None,
             stale: false,

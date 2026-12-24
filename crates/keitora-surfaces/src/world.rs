@@ -42,17 +42,6 @@ pub struct WorldSession {
     pub state: SessionState,
 }
 
-/// One drive binding, as a CLI `keitora drive` leaves it: `driver` drives `driven` (both
-/// worktrees of the project registered as `key`), and the driven agent's hook has filed
-/// `pending` permission prompts to run a command, none answered yet.
-#[derive(Clone, Debug, PartialEq)]
-pub struct WorldDrive {
-    pub key: String,
-    pub driver: String,
-    pub driven: String,
-    pub pending: u32,
-}
-
 /// The file name of the Claude transcript every world holds for its active project's main
 /// worktree (a transfer preview of that worktree names it).
 pub const MAIN_TRANSCRIPT_FILE: &str = "00000000-0000-4000-8000-000000000000.jsonl";
@@ -115,8 +104,6 @@ pub struct World {
     pub tasks: Vec<WorldTask>,
     /// Dependency edges `(project key, task, depends on)`.
     pub deps: Vec<(String, i64, i64)>,
-    /// The drive bindings (none unless [`World::with_drive`]).
-    pub drives: Vec<WorldDrive>,
 }
 
 fn task(
@@ -248,25 +235,7 @@ impl World {
             server: true,
             tasks: Vec::new(),
             deps: Vec::new(),
-            drives: Vec::new(),
         }
-    }
-
-    /// This world with `driver` driving `driven` in the project registered as `key`, and
-    /// `pending` prompts waiting on it.
-    pub fn with_drive(mut self, key: &str, driver: &str, driven: &str, pending: u32) -> World {
-        self.drives.push(WorldDrive {
-            key: key.into(),
-            driver: driver.into(),
-            driven: driven.into(),
-            pending,
-        });
-        self
-    }
-
-    /// The drive bindings of the project registered as `key`.
-    pub fn drives_of(&self, key: &str) -> Vec<&WorldDrive> {
-        self.drives.iter().filter(|d| d.key == key).collect()
     }
 
     /// This world with a task store in `proj`: #1 open; #2 open and blocked by #1; #3
@@ -334,7 +303,6 @@ impl World {
             server: true,
             tasks,
             deps,
-            drives: Vec::new(),
         }
     }
 

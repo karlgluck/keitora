@@ -290,8 +290,8 @@ pub fn restart_to_finish_with_nothing_waiting_is_refused(make: Make) {
 /// One `#[test]` per settings contract, over the subjects `$make` (`fn(&World) -> Subject`)
 /// builds.
 ///
-/// `fakes:` marks the cases that drive the world's fakes (an import, the update pane, the
-/// drives a CLI binds, an installer): `#[cfg(any())]` leaves them out for a world built
+/// `fakes:` marks the cases that drive the world's fakes (an import, the update pane,
+/// an installer): `#[cfg(any())]` leaves them out for a world built
 /// without them.
 #[macro_export]
 macro_rules! settings_contract {

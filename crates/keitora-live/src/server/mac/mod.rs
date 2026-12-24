@@ -7,7 +7,7 @@ use std::path::{Path, PathBuf};
 use std::process::Command;
 use std::time::Duration;
 
-use crate::server::herdr::{run_bounded, run_bounded_with_input, HerdrError, RawOutput};
+use crate::server::herdr::{run_bounded, HerdrError, RawOutput};
 use crate::server::isolation::{
     EndpointProbe, ExitWaiter, IsolationError, Peer, ProcessFacts, ProcessId, ServerProcess,
 };
@@ -118,16 +118,6 @@ impl ServerOps for MacServerOps {
 
     fn run(&self, cmd: Command, label: &str, deadline: Duration) -> Result<RawOutput, HerdrError> {
         run_bounded(cmd, label, deadline)
-    }
-
-    fn run_with_input(
-        &self,
-        cmd: Command,
-        label: &str,
-        deadline: Duration,
-        input: &[u8],
-    ) -> Result<RawOutput, HerdrError> {
-        run_bounded_with_input(cmd, label, deadline, Some(input))
     }
 
     fn sleep(&self, d: Duration) {

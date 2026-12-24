@@ -7,18 +7,20 @@
 //! - [`progress`] — a log-driven Unreal Build Tool build-progress engine.
 //!
 //! [`ActivityEngine`] fuses them: over the worktrees a host enumerates (cached), it returns
-//! each one's workflow stage, branch, any attributed UBT build, drive state, and a
+//! each one's workflow stage, branch, any attributed UBT build, and a
 //! `working` flag (build running, or a session the host reads as busy). It never counts
 //! processes or agents — Claude Code's internal Task subagents are OS-invisible, so a count
 //! would be false precision. The host wires the live inputs: the UBT log path and process
-//! probe, the read-only store handles, and which sessions are busy.
+//! probe, and which sessions are busy.
 
 pub mod branch;
 pub mod progress;
 pub mod workflow;
 
 use std::collections::{HashMap, HashSet};
-use std::path::{Path, PathBuf};
+#[cfg(test)]
+use std::path::Path;
+use std::path::PathBuf;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{mpsc, Arc, Condvar, Mutex, OnceLock, Weak};
 use std::thread::JoinHandle;
@@ -26,7 +28,6 @@ use std::time::{Duration, Instant};
 
 use serde::Serialize;
 
-use crate::projects::stores::ReadStores;
 use progress::BuildProgress;
 use workflow::{DiscoveryJob, WorkflowSlot, WorkflowState};
 
@@ -67,173 +68,17 @@ pub struct WorktreeActivity {
     /// The worktree is doing something now: a build is running, or a herdr pane in it is
     /// busy. (Internal Claude Task subagents are OS-invisible and never counted.)
     pub working: bool,
-    /// The driver worktree when this worktree is driven.
-    #[serde(skip_serializing_if = "Option::is_none")]
-    pub driven_by: Option<String>,
-    /// Worktrees this worktree drives (names, sorted; one in another project as
-    /// `project/worktree`); empty when it drives none.
-    #[serde(skip_serializing_if = "Vec::is_empty")]
-    pub drives: Vec<String>,
-    /// Pending, undecided brokered prompts for this worktree (0 when not driven).
-    pub pending_prompts: u32,
-    /// This worktree's drive is paused.
-    #[serde(skip_serializing_if = "std::ops::Not::not")]
-    pub drive_paused: bool,
-}
-
-/// One project's drive state for a tick: its bindings and live pending-prompt counts.
-#[derive(Debug, Default, Clone)]
-struct ProjectDrives {
-    drives: Vec<keitora_tasks::Drive>,
-    pending: HashMap<String, usize>,
-}
-
-/// A worktree's drive fields on [`WorktreeActivity`].
-#[derive(Debug, Default, Clone, PartialEq, Eq)]
-struct DriveFields {
-    driven_by: Option<String>,
-    drives: Vec<String>,
-    pending_prompts: u32,
-    drive_paused: bool,
-}
-
-/// Read one project's drive state through a read-only handle. `None` when the DB
-/// can't be opened or read (missing, locked); a DB without the drive tables reads
-/// as no drives.
-#[cfg(test)]
-fn read_project_drives(db_path: &Path) -> Option<ProjectDrives> {
-    let local = keitora_tasks::LocalStore::open_read_only(&db_path.to_string_lossy()).ok()?;
-    read_drives_from(&local).ok()
-}
-
-fn read_drives_from(local: &keitora_tasks::LocalStore) -> keitora_tasks::Result<ProjectDrives> {
-    Ok(ProjectDrives {
-        drives: local.drives_list()?,
-        pending: local.drive_pending_prompt_counts()?,
-    })
-}
-
-/// A project's last drive read, with the handle and `data_version` it was read at.
-struct CachedDrives {
-    /// The [`ReadStore`](crate::projects::stores::ReadStore) id the read went through.
-    store_id: u64,
-    /// `PRAGMA data_version` observed just before `info` was read.
-    version: i64,
-    info: ProjectDrives,
-}
-
-/// Per-DB drive reads held across ticks, over the shared read-only handles. While a
-/// DB's `data_version` is unchanged the drive bindings are reused; pending-prompt
-/// counts are also time-sensitive (stale prompts drop out), so they are re-read while
-/// any are live.
-struct DriveCache {
-    stores: std::sync::Arc<ReadStores>,
-    entries: HashMap<PathBuf, CachedDrives>,
-    /// Full (drives + pending) reads performed; lets tests observe the skip.
-    full_reads: usize,
-}
-
-impl DriveCache {
-    fn over(stores: std::sync::Arc<ReadStores>) -> Self {
-        DriveCache {
-            stores,
-            entries: HashMap::new(),
-            full_reads: 0,
-        }
-    }
-
-    /// Drop the reads of DBs no longer in `keep` (their handles go with the registry).
-    fn retain_paths(&mut self, keep: &HashSet<&PathBuf>) {
-        self.entries.retain(|p, _| keep.contains(p));
-    }
-
-    fn read(&mut self, db_path: &Path) -> Option<ProjectDrives> {
-        let entries = &mut self.entries;
-        let full_reads = &mut self.full_reads;
-        let r = self.stores.with(db_path, |rs| {
-            let v = rs.store.data_version()?;
-            if let Some(entry) = entries.get_mut(db_path) {
-                if entry.store_id == rs.id && entry.version == v {
-                    if !entry.info.pending.is_empty() {
-                        entry.info.pending = rs.store.drive_pending_prompt_counts()?;
-                    }
-                    return Ok(entry.info.clone());
-                }
-            }
-            *full_reads += 1;
-            let info = read_drives_from(&rs.store)?;
-            entries.insert(
-                db_path.to_path_buf(),
-                CachedDrives {
-                    store_id: rs.id,
-                    version: v,
-                    info: info.clone(),
-                },
-            );
-            Ok(info)
-        });
-        match r {
-            Ok(info) => Some(info),
-            Err(_) => {
-                self.entries.remove(db_path);
-                None
-            }
-        }
-    }
-}
-
-/// Pure: `worktree`'s drive fields within its project's drive state.
-fn drive_fields(info: Option<&ProjectDrives>, worktree: &str) -> DriveFields {
-    let Some(info) = info else {
-        return DriveFields::default();
-    };
-    let own = info.drives.iter().find(|d| d.driven == worktree);
-    let mut drives: Vec<String> = info
-        .drives
-        .iter()
-        .filter(|d| d.driver == worktree)
-        .map(|d| d.driven.clone())
-        .collect();
-    drives.sort();
-    DriveFields {
-        driven_by: own.map(|d| d.driver.clone()),
-        drives,
-        pending_prompts: info.pending.get(worktree).copied().unwrap_or(0) as u32,
-        drive_paused: own.is_some_and(|d| d.paused),
-    }
-}
-
-/// The worktrees each driver from another project drives, keyed by that driver's
-/// qualified name (`proj/alpha`), each named `project/worktree`. `projects` pairs a
-/// project's registry name with its drive state; a drive whose driver is in the same
-/// project is left to [`drive_fields`].
-fn cross_project_drives<'a>(
-    projects: impl IntoIterator<Item = (&'a str, &'a ProjectDrives)>,
-) -> HashMap<String, Vec<String>> {
-    let mut out: HashMap<String, Vec<String>> = HashMap::new();
-    for (key, info) in projects {
-        for d in &info.drives {
-            if keitora_tasks::split_qualified(&d.driver).is_some() {
-                out.entry(d.driver.clone())
-                    .or_default()
-                    .push(keitora_tasks::qualify_worktree(key, &d.driven));
-            }
-        }
-    }
-    out
 }
 
 /// One enumerated worktree (resolved from the registry).
 #[derive(Clone, Debug, PartialEq)]
 pub struct WtRef {
-    /// The project's registry name: how a drive from another project names it.
-    pub key: String,
     /// The project's resolved name (`[project].name`), the session namespace.
     pub project: String,
     pub worktree: String,
     pub path: PathBuf,
     pub cli: keitora_tasks::CliKind,
-    /// The project's task DB (drive state lives there).
+    /// The project's task DB.
     pub db_path: PathBuf,
 }
 
@@ -284,8 +129,8 @@ struct InFlight {
 }
 
 /// The activity engine: the workflow-slot + branch caches (one lock), the enumerated-worktree
-/// TTL cache (its own lock, so the config I/O never blocks the slot reads), the drive reads,
-/// and the single UBT engine (its own interior lock).
+/// TTL cache (its own lock, so the config I/O never blocks the slot reads), and the
+/// single UBT engine (its own interior lock).
 ///
 /// Workflow discovery (the directory walk) never runs inside [`ActivityEngine::compute`]:
 /// due walks go to a background thread, spawned on first use, which installs each result
@@ -294,7 +139,6 @@ struct InFlight {
 pub struct ActivityEngine {
     inner: Arc<Mutex<Inner>>,
     worktrees: Mutex<Option<(Vec<WtRef>, Instant)>>,
-    drives: Mutex<DriveCache>,
     ubt: progress::UbtEngine,
     /// Set by the first [`ActivityEngine::compute`], the one whose two ends are stamped.
     computed: AtomicBool,
@@ -328,12 +172,11 @@ struct Inner {
 }
 
 impl ActivityEngine {
-    /// An engine over the UBT engine `ubt` and the read-only store handles `stores`.
-    pub fn new(ubt: progress::UbtEngine, stores: std::sync::Arc<ReadStores>) -> ActivityEngine {
+    /// An engine over the UBT engine `ubt`.
+    pub fn new(ubt: progress::UbtEngine) -> ActivityEngine {
         ActivityEngine {
             inner: Arc::default(),
             worktrees: Mutex::default(),
-            drives: Mutex::new(DriveCache::over(stores)),
             ubt,
             computed: AtomicBool::new(false),
             discovery: Mutex::default(),
@@ -658,7 +501,7 @@ pub fn enumerate_worktrees_in(
     roots: &keitora_tasks::PathRoots,
 ) -> Vec<WtRef> {
     let mut out = Vec::new();
-    for (key, pref) in &cfg.projects {
+    for pref in cfg.projects.values() {
         let Ok(pc) = keitora_tasks::effective_config(pref, roots) else {
             continue;
         };
@@ -675,7 +518,6 @@ pub fn enumerate_worktrees_in(
                 continue;
             }
             out.push(WtRef {
-                key: key.clone(),
                 project: project.clone(),
                 worktree: w.name,
                 path: w.path,
@@ -750,44 +592,10 @@ impl ActivityEngine {
             .collect();
         let build = self.ubt.tick(&wt_paths, now_ms); // Option<(composite, BuildProgress)>
 
-        // Drive state: one cached read-only handle per project DB, one read per tick.
-        let mut project_drives: HashMap<PathBuf, Option<ProjectDrives>> = HashMap::new();
-        {
-            let mut cache = lock(&self.drives);
-            let keep: HashSet<&PathBuf> = prepared.iter().map(|p| &p.wt.db_path).collect();
-            cache.retain_paths(&keep);
-            for p in &prepared {
-                if !project_drives.contains_key(&p.wt.db_path) {
-                    let info = cache.read(&p.wt.db_path);
-                    project_drives.insert(p.wt.db_path.clone(), info);
-                }
-            }
-        }
-
-        // Drives whose driver is in another project than the driven worktree.
-        let keys: HashMap<PathBuf, String> = prepared
-            .iter()
-            .map(|p| (p.wt.db_path.clone(), p.wt.key.clone()))
-            .collect();
-        let cross = cross_project_drives(
-            project_drives
-                .iter()
-                .filter_map(|(path, info)| Some((keys.get(path)?.as_str(), info.as_ref()?))),
-        );
-
         prepared
             .into_iter()
             .map(|p| {
                 let key = composite(&p.wt.project, &p.wt.worktree);
-                let mut drive = drive_fields(
-                    project_drives.get(&p.wt.db_path).and_then(Option::as_ref),
-                    &p.wt.worktree,
-                );
-                let me = keitora_tasks::qualify_worktree(&p.wt.key, &p.wt.worktree);
-                if let Some(more) = cross.get(&me) {
-                    drive.drives.extend(more.iter().cloned());
-                    drive.drives.sort();
-                }
                 let bp = build
                     .as_ref()
                     .filter(|(k, _)| *k == key)
@@ -807,10 +615,6 @@ impl ActivityEngine {
                     workflow: p.workflow,
                     build: bp,
                     working,
-                    driven_by: drive.driven_by,
-                    drives: drive.drives,
-                    pending_prompts: drive.pending_prompts,
-                    drive_paused: drive.drive_paused,
                 }
             })
             .collect()
@@ -837,193 +641,6 @@ mod tests {
         assert_eq!(*lock(&m), 3, "and the lock keeps working");
     }
 
-    /// A temp project DB with `alpha` driving `bravo` and `charlie`, `charlie`'s drive
-    /// paused, and one pending prompt on `bravo`.
-    fn bound_project_db(dir: &Path) -> PathBuf {
-        let path = dir.join("tasks.db");
-        let local = keitora_tasks::LocalStore::open(&path.to_string_lossy()).unwrap();
-        local.drive_bind("alpha", "bravo", None, false).unwrap();
-        local.drive_bind("alpha", "charlie", None, false).unwrap();
-        local.drive_set_paused("charlie", true).unwrap();
-        local
-            .drive_prompt_insert(&keitora_tasks::NewDrivePrompt {
-                driven: "bravo".to_string(),
-                provider: "claude".to_string(),
-                kind: "permission".to_string(),
-                tool_name: "Bash".to_string(),
-                tool_input: "{}".to_string(),
-                summary: "ls".to_string(),
-                hook_pid: None,
-            })
-            .unwrap();
-        path
-    }
-
-    #[test]
-    fn drive_fields_for_a_bound_pair_and_a_paused_drive() {
-        let tmp = tempfile::tempdir().unwrap();
-        let info = read_project_drives(&bound_project_db(tmp.path())).expect("readable");
-
-        let alpha = drive_fields(Some(&info), "alpha");
-        assert_eq!(alpha.driven_by, None);
-        assert_eq!(
-            alpha.drives,
-            vec!["bravo".to_string(), "charlie".to_string()]
-        );
-        assert_eq!(alpha.pending_prompts, 0);
-        assert!(!alpha.drive_paused);
-
-        let bravo = drive_fields(Some(&info), "bravo");
-        assert_eq!(bravo.driven_by.as_deref(), Some("alpha"));
-        assert!(bravo.drives.is_empty());
-        assert_eq!(bravo.pending_prompts, 1);
-        assert!(!bravo.drive_paused);
-
-        let charlie = drive_fields(Some(&info), "charlie");
-        assert_eq!(charlie.driven_by.as_deref(), Some("alpha"));
-        assert!(charlie.drive_paused);
-
-        assert_eq!(drive_fields(Some(&info), "main"), DriveFields::default());
-    }
-
-    #[test]
-    fn a_missing_or_old_db_reads_as_no_drives() {
-        let tmp = tempfile::tempdir().unwrap();
-        // Missing file: no info this tick, and the fields default.
-        assert!(read_project_drives(&tmp.path().join("absent.db")).is_none());
-        assert_eq!(drive_fields(None, "bravo"), DriveFields::default());
-        // An empty file is a valid DB without the drive tables: no drives.
-        let old = tmp.path().join("old.db");
-        std::fs::write(&old, b"").unwrap();
-        let info = read_project_drives(&old).expect("readable");
-        assert!(info.drives.is_empty());
-        assert_eq!(drive_fields(Some(&info), "bravo"), DriveFields::default());
-    }
-
-    #[test]
-    fn drive_cache_skips_unchanged_reads_and_picks_up_changes() {
-        let tmp = tempfile::tempdir().unwrap();
-        let path = tmp.path().join("tasks.db");
-        let writer = keitora_tasks::LocalStore::open(&path.to_string_lossy()).unwrap();
-        let mut cache = DriveCache::over(std::sync::Arc::default());
-
-        // Missing DB: nothing cached, nothing read.
-        assert!(cache.read(&tmp.path().join("absent.db")).is_none());
-        assert_eq!(cache.full_reads, 0);
-
-        assert!(cache.read(&path).unwrap().drives.is_empty());
-        assert_eq!(cache.full_reads, 1);
-        // Unchanged DB: the cached read is reused.
-        assert!(cache.read(&path).unwrap().drives.is_empty());
-        assert!(cache.read(&path).unwrap().drives.is_empty());
-        assert_eq!(cache.full_reads, 1, "no re-read while data_version holds");
-
-        // Another connection commits a new drive: picked up on the next read.
-        writer.drive_bind("alpha", "bravo", None, false).unwrap();
-        let info = cache.read(&path).unwrap();
-        assert_eq!(info.drives.len(), 1);
-        assert_eq!(cache.full_reads, 2);
-    }
-
-    #[test]
-    fn drive_cache_reads_through_shared_handles_and_rereads_after_a_reopen() {
-        let tmp = tempfile::tempdir().unwrap();
-        let path = tmp.path().join("tasks.db");
-        let _writer = keitora_tasks::LocalStore::open(&path.to_string_lossy()).unwrap();
-        let stores = std::sync::Arc::new(crate::projects::stores::ReadStores::default());
-        let mut cache = DriveCache::over(std::sync::Arc::clone(&stores));
-
-        assert!(cache.read(&path).is_some());
-        assert!(
-            stores.contains(&path),
-            "the handle lives in the shared cache"
-        );
-        // The handle is evicted (its project left the registry) and reopened: the
-        // old data_version is never trusted on the new connection.
-        stores.retain(|_| false);
-        assert!(cache.read(&path).is_some());
-        assert_eq!(cache.full_reads, 2);
-        // Reads of DBs outside the keep set are dropped.
-        cache.retain_paths(&HashSet::new());
-        assert!(cache.entries.is_empty());
-    }
-
-    #[test]
-    fn same_named_worktrees_in_two_projects_do_not_share_drive_state() {
-        let tmp = tempfile::tempdir().unwrap();
-        let a = tmp.path().join("proj");
-        let b = tmp.path().join("other-proj");
-        std::fs::create_dir_all(&a).unwrap();
-        std::fs::create_dir_all(&b).unwrap();
-        let bound = read_project_drives(&bound_project_db(&a)).unwrap();
-        let empty_path = b.join("tasks.db");
-        keitora_tasks::LocalStore::open(&empty_path.to_string_lossy()).unwrap();
-        let empty = read_project_drives(&empty_path).unwrap();
-        assert_eq!(
-            drive_fields(Some(&bound), "bravo").driven_by.as_deref(),
-            Some("alpha")
-        );
-        assert_eq!(drive_fields(Some(&empty), "bravo"), DriveFields::default());
-    }
-
-    #[test]
-    fn cross_project_drives_name_each_driven_worktree_by_its_project() {
-        let tmp = tempfile::tempdir().unwrap();
-        let path = tmp.path().join("tasks.db");
-        let local = keitora_tasks::LocalStore::open(&path.to_string_lossy()).unwrap();
-        local.drive_bind("alpha", "bravo", None, false).unwrap();
-        local
-            .drive_bind("proj/alpha", "charlie", None, false)
-            .unwrap();
-        local
-            .drive_bind("proj/alpha", "delta", None, false)
-            .unwrap();
-        drop(local);
-        let info = read_project_drives(&path).unwrap();
-        let cross = cross_project_drives([("other-proj", &info)]);
-        // The same-project drive (alpha -> bravo) is drive_fields' business.
-        assert_eq!(cross.len(), 1, "{cross:?}");
-        let mut driven = cross["proj/alpha"].clone();
-        driven.sort();
-        assert_eq!(driven, vec!["other-proj/charlie", "other-proj/delta"]);
-        // This project's own alpha drives only bravo.
-        assert_eq!(
-            drive_fields(Some(&info), "alpha").drives,
-            vec!["bravo".to_string()]
-        );
-    }
-
-    #[test]
-    fn drive_fields_serialize_only_when_set() {
-        let mut a = WorktreeActivity {
-            project: "proj".to_string(),
-            worktree: "bravo".to_string(),
-            cli: keitora_tasks::CliKind::Claude,
-            branch: None,
-            workflow: None,
-            build: None,
-            working: false,
-            driven_by: None,
-            drives: vec![],
-            pending_prompts: 0,
-            drive_paused: false,
-        };
-        let v = serde_json::to_value(&a).unwrap();
-        assert!(v.get("driven_by").is_none());
-        assert!(v.get("drives").is_none());
-        assert!(v.get("drive_paused").is_none());
-        assert_eq!(v["pending_prompts"], 0);
-        a.driven_by = Some("alpha".to_string());
-        a.drives = vec!["charlie".to_string()];
-        a.pending_prompts = 2;
-        a.drive_paused = true;
-        let v = serde_json::to_value(&a).unwrap();
-        assert_eq!(v["driven_by"], "alpha");
-        assert_eq!(v["drives"], serde_json::json!(["charlie"]));
-        assert_eq!(v["pending_prompts"], 2);
-        assert_eq!(v["drive_paused"], true);
-    }
-
     #[test]
     fn composite_key_disambiguates_same_named_worktrees_across_projects() {
         // Two projects can each have a worktree called "alpha"; the composite key keeps the
@@ -1037,7 +654,7 @@ mod tests {
             None,
             std::sync::Arc::new(progress::procs::UnavailableProbe::default()),
         );
-        ActivityEngine::new(ubt, std::sync::Arc::default())
+        ActivityEngine::new(ubt)
     }
 
     #[test]
@@ -1110,7 +727,6 @@ mod tests {
     fn a_worktree_with_nothing_going_on_is_not_working() {
         let tmp = tempfile::tempdir().unwrap();
         let wt = WtRef {
-            key: "proj".into(),
             project: "proj".into(),
             worktree: "alpha".into(),
             path: tmp.path().to_path_buf(),
@@ -1143,7 +759,6 @@ mod tests {
             .unwrap();
         }
         WtRef {
-            key: "proj".into(),
             project: "proj".into(),
             worktree: name.into(),
             path,

@@ -24,8 +24,6 @@ pub struct HeaderView {
     pub work: Option<WorkDot>,
     /// The live-session count as shown; empty at 0 so the slot keeps its width.
     pub count: String,
-    /// Lanes driven by another worktree; the header shows `N driven` when non-zero.
-    pub driven: u32,
 }
 
 pub fn header_view(stats: &SummaryStats, open: bool) -> HeaderView {
@@ -44,7 +42,6 @@ pub fn header_view(stats: &SummaryStats, open: bool) -> HeaderView {
         } else {
             String::new()
         },
-        driven: stats.driven,
     }
 }
 
@@ -91,9 +88,6 @@ pub fn group_aria_label(key: &str, stats: &SummaryStats) -> String {
     }
     if stats.busy > 0 {
         parts.push(format!("{} busy", stats.busy));
-    }
-    if stats.driven > 0 {
-        parts.push(format!("{} driven", stats.driven));
     }
     if stats.live > 0 {
         parts.push(plural(stats.live, "live session", "live sessions"));
@@ -189,7 +183,6 @@ mod tests {
             overflow: 0,
             last_activity: None,
             active: false,
-            driven: 0,
         }
     }
 
@@ -214,49 +207,22 @@ mod tests {
                 DotState::Offline
             },
             stale: false,
-            drive: None,
             emoji: None,
         }
     }
 
     #[test]
-    fn carries_the_driven_count_into_the_header_view() {
-        assert_eq!(header_view(&stats(), true).driven, 0);
-        assert_eq!(
-            header_view(
-                &SummaryStats {
-                    driven: 2,
-                    ..stats()
-                },
-                false
-            )
-            .driven,
-            2
-        );
-    }
-
-    #[test]
-    fn names_the_driven_lanes_in_the_accessible_label() {
+    fn names_the_summary_s_signals_in_the_accessible_label() {
         let s = SummaryStats {
             busy: 1,
-            driven: 2,
             live: 3,
             ..stats()
         };
         assert_eq!(
             group_aria_label("my-game", &s),
-            "my-game, 1 busy, 2 driven, 3 live sessions"
+            "my-game, 1 busy, 3 live sessions"
         );
-        assert_eq!(
-            group_aria_label(
-                "my-game",
-                &SummaryStats {
-                    driven: 0,
-                    ..stats()
-                }
-            ),
-            "my-game"
-        );
+        assert_eq!(group_aria_label("my-game", &stats()), "my-game");
     }
 
     #[test]

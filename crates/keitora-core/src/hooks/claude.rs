@@ -52,8 +52,8 @@ fn is_exec(p: &Path) -> bool {
 /// `busy`. `SubagentStop` is intentionally absent — it fires mid-turn and would
 /// wrongly flip the main session to idle.
 ///
-/// `Stop`/`StopFailure` also capture the turn's reply for a driver (`--stdin` /
-/// `--failed`), still ending in the same `idle` state.
+/// `Stop`/`StopFailure` pass `--stdin` / `--failed`, which carry the session id and
+/// tell a finished turn from a failed one; both end in the same `idle` state.
 pub const HOOK_MAP: [(&str, &str, HookCmd); 6] = [
     ("UserPromptSubmit", "", HookCmd::State("busy")),
     (
@@ -67,23 +67,51 @@ pub const HOOK_MAP: [(&str, &str, HookCmd); 6] = [
     ("SessionEnd", "", HookCmd::State("offline")),
 ];
 
-/// (event, matcher) pairs that run the permission/question gate. `PermissionRequest`
-/// covers every tool; `PreToolUse` is limited to `AskUserQuestion` so a driver can
-/// answer questions. Both carry [`keitora_tasks::DRIVE_HOOK_TIMEOUT_S`].
-pub const CLAUDE_GATE_MAP: [(&str, &str); 2] =
-    [("PermissionRequest", ""), ("PreToolUse", "AskUserQuestion")];
-
 /// Which command a hook entry runs.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum HookCmd {
     /// `session <state>`, all streams silenced.
     State(&'static str),
-    /// Turn end: capture the reply from stdin, then record idle.
+    /// Turn end: record idle with the payload's session id.
     Stop,
     /// Errored turn end: record the failure, then idle.
     StopFailure,
-    /// Permission/question gate; stdout reaches Claude, stderr is discarded.
-    Gate,
+}
+
+/// The text every permission-gate command Keitora once installed carries. Nothing
+/// installs one now; the writers remove those they find (see [`drop_retired`]).
+pub const RETIRED_GATE_COMMAND: &str = "session gate ";
+
+/// Whether `entry` is one of ours (by `is_ours`) that runs the retired permission gate.
+pub fn is_retired(entry: &Value, is_ours: fn(&Value) -> bool) -> bool {
+    is_ours(entry)
+        && entry["hooks"].as_array().is_some_and(|hs| {
+            hs.iter().any(|h| {
+                h["command"]
+                    .as_str()
+                    .is_some_and(|c| c.contains(RETIRED_GATE_COMMAND))
+            })
+        })
+}
+
+/// Remove our retired gate entries from every event of a hooks map, and an event they
+/// leave empty. Anyone else's entries, and events that are not arrays, stay as they are.
+/// Returns whether anything was removed.
+pub fn drop_retired(
+    hooks: &mut serde_json::Map<String, Value>,
+    is_ours: fn(&Value) -> bool,
+) -> bool {
+    let mut changed = false;
+    hooks.retain(|_, entries| {
+        let Some(arr) = entries.as_array_mut() else {
+            return true;
+        };
+        let before = arr.len();
+        arr.retain(|e| !is_retired(e, is_ours));
+        changed |= arr.len() != before;
+        arr.len() == before || !arr.is_empty()
+    });
+    changed
 }
 
 /// Marker embedded in every command we write, so we can recognize (and replace)
@@ -146,11 +174,6 @@ fn hook_command_unguarded(task_bin: &str, cmd: HookCmd) -> String {
         HookCmd::State(state) => {
             posix_fallback_command(&bin, &format!("{state} --payload-session"), state, m)
         }
-        // Only fd 2 is redirected so stdout (the decision) reaches Claude; `|| true`
-        // forces exit 0 whatever the child did.
-        HookCmd::Gate => format!(
-            "[ -x \"{bin}\" ] && \"{bin}\" session gate --provider claude 2>/dev/null || true # {m}"
-        ),
         // Fall back to a plain `session idle` so an older installed CLI still records
         // idle and a session can never stick at `busy`.
         HookCmd::Stop => posix_fallback_command(&bin, "idle --stdin", "idle", m),
@@ -225,19 +248,7 @@ fn merged_hooks_settings_for(existing: Value, task_bin: &str, launch: bool) -> V
             }),
         );
     }
-    for (event, matcher) in CLAUDE_GATE_MAP {
-        install(
-            event,
-            json!({
-                "matcher": matcher,
-                "hooks": [ {
-                    "type": "command",
-                    "command": hook_command(task_bin, HookCmd::Gate, launch),
-                    "timeout": keitora_tasks::DRIVE_HOOK_TIMEOUT_S,
-                } ],
-            }),
-        );
-    }
+    drop_retired(hooks, is_ours);
     root
 }
 
@@ -388,7 +399,7 @@ pub const CLAUDE_LAUNCH_SETTINGS: &str = "claude-launch-settings.json";
 
 /// Bump whenever any generated hook command text changes, so a launch made with
 /// older hooks can be told apart.
-pub const HOOK_VERSION: u32 = 3;
+pub const HOOK_VERSION: u32 = 4;
 
 /// What one hook-file install did.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
@@ -766,8 +777,6 @@ mod tests {
             hook_command(b, HookCmd::State("busy"), true),
             "[ -x \"/abs/keitora\" ] && { \"/abs/keitora\" session busy --payload-session 2>/dev/null || \"/abs/keitora\" session busy >/dev/null 2>&1; } || true # keitora:session-hook"
         );
-        let gate = "[ -x \"/abs/keitora\" ] && \"/abs/keitora\" session gate --provider claude 2>/dev/null || true # keitora:session-hook";
-        assert_eq!(hook_command(b, HookCmd::Gate, true), gate);
         assert_eq!(
             hook_command(b, HookCmd::Stop, true),
             "[ -x \"/abs/keitora\" ] && { \"/abs/keitora\" session idle --stdin 2>/dev/null || \"/abs/keitora\" session idle >/dev/null 2>&1; } || true # keitora:session-hook"
@@ -777,12 +786,7 @@ mod tests {
             "[ -x \"/abs/keitora\" ] && { \"/abs/keitora\" session idle --failed 2>/dev/null || \"/abs/keitora\" session idle >/dev/null 2>&1; } || true # keitora:session-hook"
         );
         // The project copy is the same command behind the launch guard.
-        for cmd in [
-            HookCmd::State("busy"),
-            HookCmd::Gate,
-            HookCmd::Stop,
-            HookCmd::StopFailure,
-        ] {
+        for cmd in [HookCmd::State("busy"), HookCmd::Stop, HookCmd::StopFailure] {
             assert_eq!(
                 hook_command(b, cmd, false),
                 format!(
@@ -791,8 +795,18 @@ mod tests {
                 )
             );
         }
-        // The CLI's install check keys off this literal.
-        assert!(gate.contains("session gate"));
+    }
+
+    /// The gate entry older versions installed, as it sits in a worktree's settings file.
+    fn old_gate_entry(bin: &str, matcher: &str) -> Value {
+        json!({
+            "matcher": matcher,
+            "hooks": [ {
+                "type": "command",
+                "command": format!("[ -z \"$KEITORA_LAUNCH_HOOKS\" ] && [ -x \"{bin}\" ] && \"{bin}\" session gate --provider claude 2>/dev/null || true # {HOOK_MARKER}"),
+                "timeout": 600,
+            } ],
+        })
     }
 
     /// Every command a settings value installs.
@@ -809,7 +823,7 @@ mod tests {
     fn project_file_hook_commands_carry_the_launch_guard() {
         let out = merged_hooks_settings(json!({}), "/abs/keitora");
         let cmds = all_commands(&out);
-        assert_eq!(cmds.len(), HOOK_MAP.len() + CLAUDE_GATE_MAP.len());
+        assert_eq!(cmds.len(), HOOK_MAP.len());
         for c in cmds {
             assert!(c.starts_with("[ -z \"$KEITORA_LAUNCH_HOOKS\" ] && "), "{c}");
             assert!(c.ends_with(&format!("|| true # {HOOK_MARKER}")), "{c}");
@@ -820,12 +834,12 @@ mod tests {
     fn launch_settings_commands_do_not_carry_the_launch_guard() {
         let out = launch_hooks_settings("/abs/keitora");
         let cmds = all_commands(&out);
-        assert_eq!(cmds.len(), HOOK_MAP.len() + CLAUDE_GATE_MAP.len());
+        assert_eq!(cmds.len(), HOOK_MAP.len());
         for c in &cmds {
             assert!(!c.contains("KEITORA_LAUNCH_HOOKS"), "{c}");
             assert!(c.starts_with("[ -x \"/abs/keitora\" ]"), "{c}");
         }
-        // Same events, matchers and timeouts as the project copy.
+        // Same events and matchers as the project copy.
         let project = merged_hooks_settings(json!({}), "/abs/keitora");
         assert_eq!(
             out["hooks"].as_object().unwrap().keys().collect::<Vec<_>>(),
@@ -834,10 +848,6 @@ mod tests {
                 .unwrap()
                 .keys()
                 .collect::<Vec<_>>()
-        );
-        assert_eq!(
-            out["hooks"]["PermissionRequest"][0]["hooks"][0]["timeout"],
-            600
         );
         // Both copies are ours: a project merge over the launch copy replaces it.
         let merged = merged_hooks_settings(out, "/abs/keitora");
@@ -923,18 +933,13 @@ mod tests {
     }
 
     #[test]
-    fn gate_entries_installed_with_timeout_only_there() {
+    fn no_gate_entry_or_timeout_is_installed() {
         let out = merged_hooks_settings(json!({}), "/abs/keitora");
-        let gate = hook_command("/abs/keitora", HookCmd::Gate, false);
-        for (event, matcher) in CLAUDE_GATE_MAP {
-            let arr = out["hooks"][event].as_array().unwrap();
-            assert_eq!(arr.len(), 1, "{event}");
-            assert_eq!(arr[0]["matcher"], matcher);
-            assert_eq!(arr[0]["hooks"][0]["command"], gate);
-            assert_eq!(arr[0]["hooks"][0]["timeout"], 600);
+        assert!(out["hooks"].get("PermissionRequest").is_none());
+        assert!(out["hooks"].get("PreToolUse").is_none());
+        for c in all_commands(&out) {
+            assert!(!c.contains(RETIRED_GATE_COMMAND), "{c}");
         }
-        assert_eq!(out["hooks"]["PermissionRequest"][0]["matcher"], "");
-        assert_eq!(out["hooks"]["PreToolUse"][0]["matcher"], "AskUserQuestion");
         for (event, _m, _c) in HOOK_MAP {
             for e in out["hooks"][event].as_array().unwrap() {
                 assert!(e["hooks"][0].get("timeout").is_none(), "{event}");
@@ -944,53 +949,49 @@ mod tests {
 
     #[test]
     fn is_ours_matches_every_new_command() {
-        for cmd in [
-            HookCmd::State("idle"),
-            HookCmd::Stop,
-            HookCmd::StopFailure,
-            HookCmd::Gate,
-        ] {
+        for cmd in [HookCmd::State("idle"), HookCmd::Stop, HookCmd::StopFailure] {
             let entry = json!({ "hooks": [ { "type": "command", "command": hook_command("/abs/keitora", cmd, false) } ] });
             assert!(is_ours(&entry), "{cmd:?}");
+            assert!(!is_retired(&entry, is_ours), "{cmd:?}");
         }
+        assert!(is_retired(&old_gate_entry("/abs/keitora", ""), is_ours));
     }
 
     #[test]
-    fn user_hooks_on_gate_events_are_preserved() {
+    fn a_merge_removes_old_gate_entries_and_keeps_the_users_own() {
+        let mine = json!({ "matcher": "Bash", "hooks": [ { "type": "command", "command": "/usr/bin/mine.sh" } ] });
+        // A user's own hook that happens to run a command named like the gate is not ours.
+        let lookalike = json!({ "matcher": "", "hooks": [ { "type": "command", "command": "/usr/bin/other session gate --x" } ] });
         let existing = json!({
             "hooks": {
-                "PermissionRequest": [ { "matcher": "Bash", "hooks": [ { "type": "command", "command": "/usr/bin/mine.sh" } ] } ],
-                "PreToolUse": [ { "matcher": "Write", "hooks": [ { "type": "command", "command": "/usr/bin/lint.sh" } ] } ]
+                "PermissionRequest": [ mine, old_gate_entry("/abs/keitora", ""), lookalike ],
+                "PreToolUse": [ old_gate_entry("/abs/keitora", "AskUserQuestion") ]
             }
         });
         let out = merged_hooks_settings(existing, "/abs/keitora");
-        let gate = hook_command("/abs/keitora", HookCmd::Gate, false);
         assert_eq!(
             commands_for(&out, "PermissionRequest"),
-            vec!["/usr/bin/mine.sh".to_string(), gate.clone()]
+            vec![
+                "/usr/bin/mine.sh".to_string(),
+                "/usr/bin/other session gate --x".to_string()
+            ]
         );
-        assert_eq!(
-            commands_for(&out, "PreToolUse"),
-            vec!["/usr/bin/lint.sh".to_string(), gate]
-        );
+        // An event the removal empties goes with it.
+        assert!(out["hooks"].get("PreToolUse").is_none());
+        assert_eq!(out, merged_hooks_settings(out.clone(), "/abs/keitora"));
     }
 
     #[test]
-    fn gate_path_change_replaces_and_second_install_is_noop() {
-        let first = merged_hooks_settings(json!({}), "/old/keitora");
-        let second = merged_hooks_settings(first, "/new/keitora");
-        assert_eq!(
-            commands_for(&second, "PermissionRequest"),
-            vec![hook_command("/new/keitora", HookCmd::Gate, false)]
-        );
-        assert_eq!(
-            commands_for(&second, "PreToolUse"),
-            vec![hook_command("/new/keitora", HookCmd::Gate, false)]
-        );
-        assert_eq!(
-            second,
-            merged_hooks_settings(second.clone(), "/new/keitora")
-        );
+    fn drop_retired_leaves_unknown_shapes_and_reports_a_change() {
+        let mut v = json!({
+            "A": "not an array",
+            "B": [],
+            "C": [ old_gate_entry("/abs/keitora", "") ],
+        });
+        let hooks = v.as_object_mut().unwrap();
+        assert!(drop_retired(hooks, is_ours));
+        assert_eq!(v, json!({ "A": "not an array", "B": [] }));
+        assert!(!drop_retired(v.as_object_mut().unwrap(), is_ours));
     }
 
     #[test]
@@ -999,7 +1000,8 @@ mod tests {
         install_hooks_for(tmp.path(), "/abs/keitora");
         let file = tmp.path().join(".claude/settings.local.json");
         let first = std::fs::read_to_string(&file).unwrap();
-        assert!(first.contains("session gate --provider claude"));
+        assert!(first.contains("session idle --stdin"));
+        assert!(!first.contains(RETIRED_GATE_COMMAND));
         install_hooks_for(tmp.path(), "/abs/keitora");
         assert_eq!(first, std::fs::read_to_string(&file).unwrap());
     }

@@ -24,50 +24,17 @@ use futures::StreamExt;
 use gpui_kit::{App, AppContext, ClipboardItem, Context, Entity, Global, Task};
 use keitora_surfaces::agent_updates::{AgentSessionsEvent, AgentUpdatesSnapshot};
 use keitora_surfaces::clock::Clock;
-use keitora_surfaces::drive::{swap_in_progress, DriveSwapAsk, SwapReport};
-use keitora_surfaces::providers::{cli_title, ByCli};
+use keitora_surfaces::providers::ByCli;
 use keitora_surfaces::{
     keys::transfer_key,
     transfer::{TransferMode, TransferOutcome},
 };
-use keitora_surfaces::{BackendError, BackendFuture, Event, Keitora, Sessions, SWAP_NOT_WAITING};
+use keitora_surfaces::{BackendError, BackendFuture, Event, Keitora, Sessions};
 use keitora_surfaces::{CliKind, SessionState};
 use keitora_terminal::pane_status::Status;
 
-use crate::dialog::confirm::{Choice, ConfirmOptions};
 use crate::focus::overlay::RESUME_NOTICE_FOR;
 use crate::toast::{self, Toast};
-
-/// What a cancelled drive swap is refused with.
-pub const SWAP_CANCELLED: &str = "swap cancelled in Keitora";
-/// What a drive swap no window can show is refused with.
-pub const SWAP_NO_WINDOW: &str = "Keitora has no window to confirm a swap in";
-/// The toast for a swap confirmed after its request stopped waiting.
-pub const SWAP_EXPIRED: &str = "That swap request expired before you confirmed it.";
-
-/// The confirm a driver's swap shows: who asked, what moves where, and what it costs.
-pub fn drive_swap_confirm(ask: &DriveSwapAsk) -> ConfirmOptions {
-    let to = cli_title(ask.to);
-    let cost = match ask.to {
-        CliKind::Codex => {
-            "The Claude conversation is imported into a new Codex session and the worktree's \
-             agent restarts on Codex. This can't be undone."
-        }
-        _ => {
-            "The agent restarts on Claude with a summary of the Codex conversation, so some \
-             details can be lost."
-        }
-    };
-    ConfirmOptions::new(
-        format!("Transfer {} to {to}?", ask.worktree),
-        format!(
-            "{} asked to transfer {} in {} to {to}.\n\n{cost}",
-            ask.driver, ask.worktree, ask.project
-        ),
-        format!("Transfer to {to}"),
-    )
-    .danger()
-}
 
 pub struct PaneOverlayStore {
     keitora: Keitora,
@@ -86,9 +53,6 @@ pub struct PaneOverlayStore {
     versions: ByCli<Option<String>>,
     /// Resume notice lines, by session key.
     notices: HashMap<String, Notice>,
-    /// The drive swaps whose transfer runs, by transfer key: (project, request id), so its
-    /// outcome is reported to the backend.
-    drive_swaps: HashMap<String, (String, i64)>,
     #[cfg(test)]
     reads: std::cell::Cell<u64>,
     _events: Task<()>,
@@ -143,11 +107,8 @@ impl PaneOverlayStore {
     fn new(keitora: Keitora, clock: Arc<dyn Clock>, cx: &mut Context<Self>) -> Self {
         // Subscribe before the seed, so nothing between the two is missed.
         let mut events = keitora.subscribe();
-        // Subscribed: a driver's swap now reaches this store, which shows it to the human.
-        let confirms = keitora.sessions.drive_swaps_confirmed_here();
         let seed = keitora.agent_updates.agent_updates_status();
         let task = cx.spawn(async move |this, cx| {
-            let _ = confirms.await;
             if let Ok(s) = seed.await {
                 let versions = versions_of(&s);
                 if this
@@ -176,7 +137,6 @@ impl PaneOverlayStore {
             mounted: HashSet::new(),
             versions: ByCli::default(),
             notices: HashMap::new(),
-            drive_swaps: HashMap::new(),
             #[cfg(test)]
             reads: std::cell::Cell::new(0),
             _events: task,
@@ -259,87 +219,8 @@ impl PaneOverlayStore {
             Event::PlainShellNotice { worktree, why, .. } => {
                 toast::show(cx, Toast::info(plain_shell_message(&worktree, &why)));
             }
-            Event::DriveSwap(ask) => self.drive_swap(ask, cx),
             _ => {}
         }
-    }
-
-    // ── Drive swaps ──────────────────────────────────────────────────────────
-
-    /// A driver asked to swap a worktree: ask the human, then run the transfer and report
-    /// how it ended. Refused at once while the worktree transfers, or with no window.
-    fn drive_swap(&mut self, ask: DriveSwapAsk, cx: &mut Context<Self>) {
-        let key = transfer_key(&ask.project, &ask.worktree);
-        if self.transfers.contains_key(&key) {
-            self.refuse_swap(&ask, swap_in_progress(&ask.worktree), cx);
-            return;
-        }
-        let Some(host) = crate::dialog::Host::active_or_any(cx) else {
-            self.refuse_swap(&ask, SWAP_NO_WINDOW.into(), cx);
-            return;
-        };
-        let choice = crate::dialog::confirm::confirm(&host, drive_swap_confirm(&ask), cx);
-        let keitora = self.keitora.clone();
-        cx.spawn(async move |this, cx| {
-            if choice.await != Choice::Confirm {
-                let cancelled = SwapReport::Refused(SWAP_CANCELLED.into());
-                let fut =
-                    keitora
-                        .sessions
-                        .drive_swap_report(&ask.project, ask.request_id, cancelled);
-                log_swap_report(ask.request_id, fut).await;
-                return;
-            }
-            let accepted = keitora
-                .sessions
-                .drive_swap_report(&ask.project, ask.request_id, SwapReport::Accepted)
-                .await;
-            let _ = this.update(cx, |s, cx| match accepted {
-                Ok(()) => s.begin_drive_swap(ask, cx),
-                Err(e) => {
-                    toast::show(cx, Toast::info(swap_not_started(&e)));
-                }
-            });
-        })
-        .detach();
-    }
-
-    /// The confirmed swap's transfer (its own confirm named no transcript: the newest);
-    /// refused when the worktree began transferring since.
-    fn begin_drive_swap(&mut self, ask: DriveSwapAsk, cx: &mut Context<Self>) {
-        let key = transfer_key(&ask.project, &ask.worktree);
-        if self.begin(
-            &ask.project,
-            &ask.worktree,
-            ask.to,
-            TransferMode::Transfer,
-            None,
-            cx,
-        ) {
-            self.drive_swaps.insert(key, (ask.project, ask.request_id));
-        } else {
-            self.refuse_swap(&ask, swap_in_progress(&ask.worktree), cx);
-        }
-    }
-
-    fn refuse_swap(&self, ask: &DriveSwapAsk, why: String, cx: &mut Context<Self>) {
-        self.report_swap(&ask.project, ask.request_id, SwapReport::Refused(why), cx);
-    }
-
-    /// Tell the backend; a swap that stopped waiting is only logged.
-    fn report_swap(
-        &self,
-        project: &str,
-        request_id: i64,
-        report: SwapReport,
-        cx: &mut Context<Self>,
-    ) {
-        let fut = self
-            .keitora
-            .sessions
-            .drive_swap_report(project, request_id, report);
-        cx.spawn(async move |_, _| log_swap_report(request_id, fut).await)
-            .detach();
     }
 
     /// Show `line` as `key`'s resume notice (re-arming its expiry), or take the notice down
@@ -557,21 +438,6 @@ impl PaneOverlayStore {
             TransferEffect::Settle { project, worktree } => {
                 let fut = self.keitora.sessions.transfer_settled(&project, &worktree);
                 forget(fut, cx);
-            }
-            // Only a driver's swap is reported; the human's own transfers aren't.
-            TransferEffect::Report {
-                project,
-                worktree,
-                ok,
-                message,
-            } => {
-                if let Some((p, id)) = self.drive_swaps.remove(&transfer_key(&project, &worktree)) {
-                    let report = match ok {
-                        true => SwapReport::Applied(message),
-                        false => SwapReport::Refused(message),
-                    };
-                    self.report_swap(&p, id, report, cx);
-                }
             }
         }
     }
@@ -836,24 +702,9 @@ fn versions_of(s: &AgentUpdatesSnapshot) -> ByCli<Option<String>> {
 #[path = "pane_overlay_store_tests.rs"]
 mod tests;
 
-/// Await a swap report nobody else reads; a failure (it stopped waiting) is logged.
-async fn log_swap_report(request_id: i64, fut: BackendFuture<()>) {
-    if let Err(e) = fut.await {
-        eprintln!("keitora-app: drive swap {request_id}: {}", e.message());
-    }
-}
-
 /// The toast for a worktree that opened a plain shell instead of its agent.
 fn plain_shell_message(worktree: &str, why: &str) -> String {
     format!("@{worktree} opened a plain shell: {why}")
-}
-
-/// The toast for a confirmed swap the backend wouldn't start: expired, or why.
-fn swap_not_started(e: &BackendError) -> String {
-    match e {
-        BackendError::Unavailable(m) if m == SWAP_NOT_WAITING => SWAP_EXPIRED.to_string(),
-        other => format!("The swap didn't start: {}", other.message()),
-    }
 }
 
 /// Run a backend call whose answer nobody reads (its errors are not shown either).

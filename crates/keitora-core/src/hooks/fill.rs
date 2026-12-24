@@ -9,7 +9,11 @@
 //! - an event with no Keitora entry gets one;
 //! - an event whose Keitora entries all name a binary that is gone gets a fresh one,
 //!   but only when the caller says the gone state has lasted (`replace_gone`), so a
-//!   brief gap during an update never forces a rewrite.
+//!   brief gap during an update never forces a rewrite;
+//! - a Keitora entry that runs the retired permission gate is removed wherever it sits,
+//!   and never holds an event: no version of this writer installs one, so removing it
+//!   cannot be undone by another pass of this writer. (An older app that still installs
+//!   the gate would put it back on its own pass; the two then differ only on that entry.)
 //!
 //! The binary a fill writes is the live one already in the file when there is one, so
 //! entries in one file never disagree; otherwise the caller's own.
@@ -61,13 +65,9 @@ pub fn liveness(command: &str) -> Liveness {
     }
 }
 
-/// The events of the Claude settings file this writer fills, state hooks then gates.
+/// The events of the Claude settings file this writer fills.
 pub fn claude_events() -> Vec<&'static str> {
-    claude::HOOK_MAP
-        .iter()
-        .map(|(e, _, _)| *e)
-        .chain(claude::CLAUDE_GATE_MAP.iter().map(|(e, _)| *e))
-        .collect()
+    claude::HOOK_MAP.iter().map(|(e, _, _)| *e).collect()
 }
 
 /// The events of the Codex hooks file this writer fills.
@@ -134,7 +134,8 @@ pub fn has_gone_gap(existing: &Value, desired: &Value, is_ours: fn(&Value) -> bo
 /// filled from `desired`, a full set built by the writer's merge (for example
 /// [`claude::merged_hooks_settings`] of `{}`). Every key and entry that is not ours is
 /// kept as it is; a `hooks` value that is not an object, or an event that is not an
-/// array, is a shape this writer doesn't know, so it is left alone too.
+/// array, is a shape this writer doesn't know, so it is left alone too. Our retired gate
+/// entries are removed first, on every event, so one never counts as holding its event.
 pub fn fill_hook_events(
     existing: Value,
     desired: &Value,
@@ -153,6 +154,7 @@ pub fn fill_hook_events(
     let Some(hooks) = hooks.as_object_mut() else {
         return root;
     };
+    claude::drop_retired(hooks, is_ours);
     for (event, entries) in wanted {
         let arr = hooks.entry(event.clone()).or_insert_with(|| json!([]));
         let Some(arr) = arr.as_array_mut() else {
@@ -602,18 +604,15 @@ mod tests {
         let tmp = tempfile::tempdir().unwrap();
         let theirs = bin_in(tmp.path(), "theirs");
         let mut older = claude_full(&theirs);
-        older["hooks"]
-            .as_object_mut()
-            .unwrap()
-            .remove("PermissionRequest");
+        older["hooks"].as_object_mut().unwrap().remove("SessionEnd");
         let filled = fill(older.clone(), &theirs, false);
         assert_eq!(
             filled["hooks"]["Stop"], older["hooks"]["Stop"],
             "theirs kept as written"
         );
         assert_eq!(
-            filled["hooks"]["PermissionRequest"],
-            claude_full(&theirs)["hooks"]["PermissionRequest"]
+            filled["hooks"]["SessionEnd"],
+            claude_full(&theirs)["hooks"]["SessionEnd"]
         );
         // The older app's next pass replaces only its own events; the fill then holds.
         let after_theirs = claude::merged_hooks_settings(filled.clone(), &theirs);
@@ -622,6 +621,77 @@ mod tests {
             after_theirs,
             "stable"
         );
+    }
+
+    /// The Claude gate entry older versions installed.
+    fn old_claude_gate(bin: &str, matcher: &str) -> Value {
+        json!({ "matcher": matcher, "hooks": [ {
+            "type": "command",
+            "command": format!("[ -z \"$KEITORA_LAUNCH_HOOKS\" ] && [ -x \"{bin}\" ] && \"{bin}\" session gate --provider claude 2>/dev/null || true # keitora:session-hook"),
+            "timeout": 600,
+        } ] })
+    }
+
+    #[test]
+    fn stale_claude_gate_entries_go_and_the_users_own_stay() {
+        let tmp = tempfile::tempdir().unwrap();
+        let theirs = bin_in(tmp.path(), "theirs");
+        let mine = bin_in(tmp.path(), "mine");
+        let own = json!({ "matcher": "Bash", "hooks": [ { "type": "command", "command": "/usr/bin/mine.sh" } ] });
+        // A live set as an older version wrote it: every state hook plus both gates.
+        let mut file = claude_full(&theirs);
+        file["hooks"]["PermissionRequest"] = json!([own, old_claude_gate(&theirs, "")]);
+        file["hooks"]["PreToolUse"] = json!([old_claude_gate(&theirs, "AskUserQuestion")]);
+        let filled = fill(file.clone(), &mine, false);
+        assert_eq!(filled["hooks"]["PermissionRequest"], json!([own]));
+        assert!(filled["hooks"].get("PreToolUse").is_none());
+        // Nothing else moved: the live state hooks are theirs as written.
+        for event in claude_events() {
+            assert_eq!(filled["hooks"][event], file["hooks"][event], "{event}");
+        }
+        assert_eq!(
+            fill(filled.clone(), &mine, false),
+            filled,
+            "a second fill is a no-op"
+        );
+    }
+
+    #[test]
+    fn a_stale_codex_gate_entry_is_replaced_by_the_waiting_report() {
+        use crate::hooks::codex;
+        let tmp = tempfile::tempdir().unwrap();
+        let theirs = bin_in(tmp.path(), "theirs");
+        let full = |bin: &str| codex::merged_codex_hooks(json!({}), bin);
+        let fill = |existing: Value| {
+            let bin = adopted_bin(&existing, codex_events(), codex::is_ours).unwrap();
+            fill_hook_events(existing, &full(&bin), codex::is_ours, false)
+        };
+        for windows in [false, true] {
+            let gate = if windows {
+                format!("if (Test-Path -LiteralPath \"{theirs}\") {{ & \"{theirs}\" session gate --provider codex 2>$null; if ($LASTEXITCODE -ne 0) {{ & \"{theirs}\" session waiting *> $null }} }}; exit 0 # keitora:codex-session-hook")
+            } else {
+                format!("[ -x \"{theirs}\" ] && {{ \"{theirs}\" session gate --provider codex 2>/dev/null || \"{theirs}\" session waiting >/dev/null 2>&1; }} || true # keitora:codex-session-hook")
+            };
+            let own = json!({ "hooks": [ { "type": "command", "command": "/usr/bin/mine.sh" } ] });
+            let mut file = full(&theirs);
+            file["hooks"]["PermissionRequest"] = json!([
+                own,
+                { "hooks": [ { "type": "command", "command": gate, "timeout": 600 } ] }
+            ]);
+            assert!(
+                !codex::hooks_installed(&file),
+                "a stale gate is not a full set"
+            );
+            let filled = fill(file.clone());
+            let mut want = full(&theirs)["hooks"]["PermissionRequest"].clone();
+            want.as_array_mut().unwrap().insert(0, own);
+            assert_eq!(filled["hooks"]["PermissionRequest"], want);
+            assert!(codex::hooks_installed(&filled));
+            for event in ["SessionStart", "UserPromptSubmit", "Stop", "SessionEnd"] {
+                assert_eq!(filled["hooks"][event], file["hooks"][event], "{event}");
+            }
+            assert_eq!(fill(filled.clone()), filled, "a second fill is a no-op");
+        }
     }
 
     #[test]

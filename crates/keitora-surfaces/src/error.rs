@@ -14,7 +14,7 @@ pub type BackendFuture<T> = BoxFuture<'static, Result<T, BackendError>>;
 /// Why a backend call failed.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum BackendError {
-    /// The project, worktree or drive named in the call does not exist.
+    /// The project or worktree named in the call does not exist.
     NotFound(String),
     /// The call's arguments don't fit the current state.
     Invalid(String),

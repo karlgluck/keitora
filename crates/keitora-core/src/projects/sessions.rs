@@ -34,12 +34,6 @@ pub fn reconciled_sessions_in(
     config: &ProjectConfig,
 ) -> Result<Reconciled, String> {
     let rows = local.sessions_list().map_err(|e| e.to_string())?;
-    // A store without drive tables (or a read error) only costs synthesized rows their
-    // `driven_by`.
-    let drivers: HashMap<String, String> = local
-        .drives_list()
-        .map(|ds| ds.into_iter().map(|d| (d.driven, d.driver)).collect())
-        .unwrap_or_default();
     // `worktree_sessions` rows carry no project column and the DB keeps a row for every
     // worktree that ever ran a session; only the configured ones are shown. An empty
     // configured set doesn't restrict.
@@ -54,7 +48,7 @@ pub fn reconciled_sessions_in(
     };
     unconfigured.sort();
     unconfigured.dedup();
-    let mut sessions = keitora_tasks::overlay_sessions(rows, views, &configured, &drivers);
+    let mut sessions = keitora_tasks::overlay_sessions(rows, views, &configured);
     for s in &mut sessions {
         s.project = project.to_string();
     }

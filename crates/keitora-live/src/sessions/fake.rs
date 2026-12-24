@@ -89,15 +89,6 @@ pub struct FakeHost {
     io: Mutex<Vec<String>>,
     /// The text typed into each pane, in order.
     sent: Mutex<Vec<(String, String)>>,
-    /// The paste chunks typed into each pane, in order.
-    pasted: Mutex<Vec<(String, String)>>,
-    /// The agent prompts sent to each pane, in order.
-    prompts: Mutex<Vec<(String, String)>>,
-    /// What the next agent prompt answers instead of sending (one use).
-    pub(crate) fail_prompt: Mutex<Option<HostError>>,
-    /// The paste chunk that fails, by how many chunks were recorded before it (a failed
-    /// chunk isn't recorded; a cut-short paste's end marker is).
-    pub(crate) fail_paste_at: Mutex<Option<usize>>,
     /// What a read answers (`None`: an empty screen).
     pub(crate) read_answer: Mutex<Option<Result<String, HostError>>>,
     /// What `agent list` answers (`None`: an idle entry for each pane whose foreground
@@ -314,16 +305,6 @@ impl FakeHost {
     /// The text typed into panes, as `(pane id, text)`.
     pub(crate) fn sent(&self) -> Vec<(String, String)> {
         lock(&self.sent).clone()
-    }
-
-    /// The agent prompts sent into panes, as `(pane id, text)`.
-    pub(crate) fn prompts(&self) -> Vec<(String, String)> {
-        lock(&self.prompts).clone()
-    }
-
-    /// The paste chunks typed into panes, in order.
-    pub(crate) fn pasted_chunks(&self) -> Vec<String> {
-        lock(&self.pasted).iter().map(|(_, c)| c.clone()).collect()
     }
 
     /// Every agent it started has exited: each pane is a bare shell again.
@@ -670,29 +651,6 @@ impl PaneIo for FakeHost {
     fn send_text(&self, pane: &HostPane, text: &str) -> Result<(), HostError> {
         self.io_call(pane, format!("send-text {} {text}", pane.pane_id))?;
         lock(&self.sent).push((pane.pane_id.clone(), text.to_string()));
-        Ok(())
-    }
-
-    fn agent_prompt(&self, pane: &HostPane, text: &str) -> Result<(), HostError> {
-        if let Some(e) = lock(&self.fail_prompt).take() {
-            return Err(e);
-        }
-        self.io_call(pane, format!("prompt {} {}", pane.pane_id, text.len()))?;
-        lock(&self.prompts).push((pane.pane_id.clone(), text.to_string()));
-        Ok(())
-    }
-
-    fn paste_chunk(&self, pane: &HostPane, chunk: &str) -> Result<(), HostError> {
-        let n = lock(&self.pasted).len();
-        {
-            let mut fail = lock(&self.fail_paste_at);
-            if *fail == Some(n) {
-                *fail = None;
-                return Err(HostError::Failed("paste chunk failed".into()));
-            }
-        }
-        self.io_call(pane, format!("paste {} {}", pane.pane_id, chunk.len()))?;
-        lock(&self.pasted).push((pane.pane_id.clone(), chunk.to_string()));
         Ok(())
     }
 

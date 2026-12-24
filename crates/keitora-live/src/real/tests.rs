@@ -73,10 +73,6 @@ fn a_home_from_settings_reads_the_registry_the_settings_name() {
     let paths = home.session_paths().unwrap();
     assert_eq!(paths.herdr_home, th.herdr_home());
     assert!(home.has_lane("proj"));
-    assert_eq!(
-        home.drive_claims_file(),
-        Some(keitora_core::run::DataLayout::new(&th.data()).drive_claims)
-    );
     assert_eq!(home.tools().user_home(), Some(th.user()));
 }
 
@@ -419,7 +415,6 @@ fn real(world: &World) -> Subject {
         FlowParts {
             panes: None,
             launcher: fakes.launcher.clone(),
-            reader: None,
             app_env: None,
         },
         tuning,
@@ -518,7 +513,7 @@ fn on_host(world: &World, before: impl FnOnce(&TestHome)) -> OnHost {
 }
 
 /// What a subject's flows run through: the import's gate, the update pane, the server the
-/// handoffs are typed into, and the Test home the drives are bound in.
+/// handoffs are typed into, and the Test home.
 struct Fakes {
     sb: TestHome,
     flows: Option<flows::Fakes>,
@@ -573,7 +568,6 @@ fn subject_with(backend: Arc<Live>, tmp: HomeDir, fakes: Fakes) -> Subject {
     let rx = std::sync::Mutex::new(keitora.subscribe());
     let registry = fakes.sb.registry();
     let fixture = fakes.sb.clone();
-    let home = fakes.sb.clone();
     let release = fakes.gate.clone();
     let handoffs = fakes.host.clone();
     let lines = fakes.flows.as_ref().map(|f| Arc::clone(&f.pane));
@@ -634,9 +628,6 @@ fn subject_with(backend: Arc<Live>, tmp: HomeDir, fakes: Fakes) -> Subject {
             // The reply itself waits on the transfer thread.
             Until::Settled => {}
             Until::Steps(n) => std::thread::sleep(Duration::from_millis(10 * u64::from(n))),
-        }),
-        seed_drive: Box::new(move |key, driver, driven, pending| {
-            home.bind_drive(key, driver, driven, pending).unwrap()
         }),
         saved: Box::new(move || settings::saved_at(&registry)),
         herdr_fixture: Box::new(move || settings::tool(&fixture, "herdr").display().to_string()),
@@ -963,9 +954,6 @@ fn skeleton_surfaces_answer_empty_or_unavailable() {
         .unwrap()
         .is_empty());
     assert!(block_on(b.settings.health_list()).unwrap().is_empty());
-    assert!(block_on(b.sessions.drives_list("proj-core"))
-        .unwrap()
-        .is_empty());
     let unavailable = |r: Result<(), BackendError>| matches!(r, Err(BackendError::Unavailable(_)));
     assert!(unavailable(block_on(
         b.sessions.session_terminate("proj-core", "proj")
@@ -1028,35 +1016,6 @@ fn a_project_s_first_hook_row_tells_sessions_changed() {
     assert_eq!(told, 1);
 }
 
-/// The poll tells the banner of a drive change made by a CLI: the baseline tells nothing,
-/// a bind and a pause each tell that project only, and a tick with no write tells nothing.
-#[test]
-fn the_poll_tells_drives_changed_for_the_project_a_cli_wrote() {
-    let (b, _, tmp) = real_backend(&World::standard());
-    let sb = th_of(&tmp);
-    let mut rx = b.subscribe();
-    b.poll_sessions_once();
-    let drives = |rx: &mut keitora_surfaces::EventReceiver| -> Vec<String> {
-        std::iter::from_fn(|| rx.try_recv().ok())
-            .filter_map(|e| match e {
-                Event::DrivesChanged { project } => Some(project),
-                _ => None,
-            })
-            .collect()
-    };
-    assert!(drives(&mut rx).is_empty(), "the baseline tells nothing");
-    sb.bind_drive("proj", "proj", "alpha", 0).unwrap();
-    b.poll_sessions_once();
-    assert_eq!(drives(&mut rx), ["proj-core"]);
-    b.poll_sessions_once();
-    assert!(drives(&mut rx).is_empty(), "no write, nothing told");
-    #[allow(clippy::disallowed_methods)] // the sandbox's own DB, as the CLI writes it
-    let cli = LocalStore::open(&sb.task_db("proj").to_string_lossy()).unwrap();
-    cli.drive_set_paused("alpha", true).unwrap();
-    b.poll_sessions_once();
-    assert_eq!(drives(&mut rx), ["proj-core"]);
-}
-
 #[test]
 fn an_unreadable_registry_skips_a_tick_and_keeps_the_last_view() {
     let (b, _, tmp) = real_backend(&World::standard());
@@ -1085,17 +1044,13 @@ fn an_unreadable_registry_skips_a_tick_and_keeps_the_last_view() {
 
 // ── Registry refresh ─────────────────────────────────────────────────────────
 
-/// How many `ProjectsChanged` the receiver holds, and the projects its `DrivesChanged` name.
-fn projects_told(rx: &mut keitora_surfaces::EventReceiver) -> (usize, Vec<String>) {
-    let (mut told, mut drives) = (0, Vec::new());
+/// How many `ProjectsChanged` the receiver holds.
+fn projects_told(rx: &mut keitora_surfaces::EventReceiver) -> usize {
+    let mut told = 0;
     while let Ok(e) = rx.try_recv() {
-        match e {
-            Event::ProjectsChanged => told += 1,
-            Event::DrivesChanged { project } => drives.push(project),
-            _ => {}
-        }
+        told += usize::from(matches!(e, Event::ProjectsChanged));
     }
-    (told, drives)
+    told
 }
 
 /// Append a line to `path` (its length moves, so a write within one timestamp tick still
@@ -1112,7 +1067,7 @@ fn the_baseline_tick_and_a_quiet_tick_tell_no_projects_changed() {
     let mut rx = b.subscribe();
     b.poll_sessions_once();
     b.poll_sessions_once();
-    assert_eq!(projects_told(&mut rx), (0, vec![]));
+    assert_eq!(projects_told(&mut rx), 0);
 }
 
 #[test]
@@ -1123,9 +1078,9 @@ fn a_rewritten_registry_tells_projects_changed_once() {
     let mut rx = b.subscribe();
     touch(&sb.registry(), "\n");
     b.poll_sessions_once();
-    assert_eq!(projects_told(&mut rx).0, 1);
+    assert_eq!(projects_told(&mut rx), 1);
     b.poll_sessions_once();
-    assert_eq!(projects_told(&mut rx).0, 0, "no write, nothing told");
+    assert_eq!(projects_told(&mut rx), 0, "no write, nothing told");
 }
 
 #[test]
@@ -1142,40 +1097,9 @@ fn a_changed_project_keitora_toml_tells_projects_changed() {
         "# edited by hand\n",
     );
     b.poll_sessions_once();
-    assert_eq!(projects_told(&mut rx).0, 1);
+    assert_eq!(projects_told(&mut rx), 1);
     b.poll_sessions_once();
-    assert_eq!(projects_told(&mut rx).0, 0);
-}
-
-#[test]
-fn projects_changed_also_tells_drives_changed_for_every_project() {
-    let (b, _, tmp) = real_backend(&World::standard());
-    let sb = th_of(&tmp);
-    b.poll_sessions_once();
-    let mut rx = b.subscribe();
-    touch(&sb.registry(), "\n");
-    b.poll_sessions_once();
-    let (told, mut drives) = projects_told(&mut rx);
-    drives.sort();
-    assert_eq!(told, 1);
-    assert_eq!(drives, ["other-proj", "proj-core", "shared-tools"]);
-}
-
-/// A tick whose projects and one project's drives both moved tells that project's
-/// `DrivesChanged` once, not twice.
-#[test]
-fn projects_and_drives_moving_together_tell_each_project_s_drives_once() {
-    let (b, _, tmp) = real_backend(&World::standard());
-    let sb = th_of(&tmp);
-    b.poll_sessions_once();
-    let mut rx = b.subscribe();
-    sb.bind_drive("proj", "proj", "alpha", 0).unwrap();
-    touch(&sb.registry(), "\n");
-    b.poll_sessions_once();
-    let (told, mut drives) = projects_told(&mut rx);
-    drives.sort();
-    assert_eq!(told, 1);
-    assert_eq!(drives, ["other-proj", "proj-core", "shared-tools"]);
+    assert_eq!(projects_told(&mut rx), 0);
 }
 
 /// The app's own registry writes tell their own events: the next tick tells no
@@ -1188,7 +1112,7 @@ fn an_app_registry_write_tells_no_projects_changed_but_an_outside_one_does() {
     let mut rx = b.subscribe();
     block_on(b.set_active_project("other-proj")).unwrap();
     b.poll_sessions_once();
-    assert_eq!(projects_told(&mut rx).0, 0, "setting the active project");
+    assert_eq!(projects_told(&mut rx), 0, "setting the active project");
     let mut order: Vec<String> = block_on(b.list_projects())
         .unwrap()
         .into_iter()
@@ -1197,18 +1121,18 @@ fn an_app_registry_write_tells_no_projects_changed_but_an_outside_one_does() {
     order.reverse();
     block_on(b.reorder_projects(&order)).unwrap();
     b.poll_sessions_once();
-    assert_eq!(projects_told(&mut rx).0, 0, "reordering the projects");
+    assert_eq!(projects_told(&mut rx), 0, "reordering the projects");
     block_on(b.remove_project("shared-tools")).unwrap();
     assert_eq!(
-        projects_told(&mut rx).0,
+        projects_told(&mut rx),
         1,
         "removing a project tells its own"
     );
     b.poll_sessions_once();
-    assert_eq!(projects_told(&mut rx).0, 0, "removing a project");
+    assert_eq!(projects_told(&mut rx), 0, "removing a project");
     touch(&sb.registry(), "\n");
     b.poll_sessions_once();
-    assert_eq!(projects_told(&mut rx).0, 1, "a write from outside the app");
+    assert_eq!(projects_told(&mut rx), 1, "a write from outside the app");
     assert_eq!(b.session_poll_panics(), 0);
 }
 
@@ -1238,9 +1162,7 @@ fn an_outside_write_before_an_app_write_in_one_tick_is_still_told() {
     order.reverse();
     block_on(b.reorder_projects(&order)).unwrap();
     b.poll_sessions_once();
-    let (told, drives) = projects_told(&mut rx);
-    assert_eq!(told, 1, "the CLI's add is told");
-    assert!(drives.iter().any(|p| p == "my-game"), "{drives:?}");
+    assert_eq!(projects_told(&mut rx), 1, "the CLI's add is told");
     assert_eq!(b.session_poll_panics(), 0);
 }
 
@@ -1256,7 +1178,7 @@ fn removing_a_project_that_is_not_active_tells_projects_changed() {
         Some("shared-tools".to_string())
     );
     block_on(b.remove_project("shared-tools")).unwrap();
-    assert_eq!(projects_told(&mut rx).0, 1);
+    assert_eq!(projects_told(&mut rx), 1);
 }
 
 #[test]
@@ -1268,16 +1190,12 @@ fn an_unreadable_registry_still_tells_projects_changed_when_its_file_changed_and
     let registry = std::fs::read(sb.registry()).unwrap();
     std::fs::write(sb.registry(), "not toml [").unwrap();
     b.poll_sessions_once();
-    assert_eq!(
-        projects_told(&mut rx),
-        (1, vec![]),
-        "the file moved; no project can be named"
-    );
+    assert_eq!(projects_told(&mut rx), 1, "the file moved");
     b.poll_sessions_once();
-    assert_eq!(projects_told(&mut rx).0, 0, "still broken, but unchanged");
+    assert_eq!(projects_told(&mut rx), 0, "still broken, but unchanged");
     std::fs::write(sb.registry(), &registry).unwrap();
     b.poll_sessions_once();
-    assert_eq!(projects_told(&mut rx).0, 1, "repaired");
+    assert_eq!(projects_told(&mut rx), 1, "repaired");
     assert_eq!(b.session_poll_panics(), 0);
 }
 
@@ -1300,9 +1218,7 @@ fn a_project_added_from_the_cli_appears_after_the_next_tick() {
     )
     .unwrap();
     b.poll_sessions_once();
-    let (told, drives) = projects_told(&mut rx);
-    assert_eq!(told, 1);
-    assert!(drives.iter().any(|p| p == "my-game"), "{drives:?}");
+    assert_eq!(projects_told(&mut rx), 1);
     let names: Vec<String> = block_on(b.list_projects())
         .unwrap()
         .into_iter()
@@ -1496,7 +1412,7 @@ fn reordering_skips_a_project_whose_config_cannot_load() {
 }
 
 #[test]
-fn a_live_project_without_a_committed_config_reads_its_drives() {
+fn a_live_project_without_a_committed_config_resolves_by_name() {
     let _env = keitora_tasks::test_env::EnvOverride::isolated();
     let tmp = tempfile::TempDir::new().unwrap();
     let sb = TestHome::create(&tmp.path().join("sb"), &World::standard()).unwrap();
@@ -1526,8 +1442,11 @@ fn a_live_project_without_a_committed_config_reads_its_drives() {
             .collect();
     assert_eq!(names.len(), 3, "{names:?}");
     for name in names {
-        let drives = block_on(b.drives_list(&name));
-        assert!(drives.is_ok(), "{name}: {drives:?}");
+        let found = block_on(b.job({
+            let name = name.clone();
+            move |s| s.project_config_by_name(&name).map(drop)
+        }));
+        assert!(found.is_ok(), "{name}: {found:?}");
     }
     b.quiesce();
 }
@@ -2047,182 +1966,6 @@ fn a_github_task_store_is_not_served() {
     });
     let r = block_on(b.board_snapshot());
     assert!(matches!(r, Err(BackendError::Unavailable(_))), "{r:?}");
-}
-
-// ── Turn replies from agent transcripts ──────────────────────────────────────
-
-/// When the fixture's turn was delivered (unix ms) and its transcript lines' timestamp,
-/// half a second later.
-const TURN_AT_MS: i64 = 1_800_000_000_000;
-const TURN_LINE_AT: &str = "2027-01-15T08:00:00.500Z";
-
-/// A real-projects home over `sb`'s registry with no permission beside it (no live
-/// agents), the user's home at `user`, its data folder `data`.
-fn transcript_home(sb: &TestHome, user: &Path, data: &Path) -> Home {
-    std::fs::create_dir_all(data).unwrap();
-    Home::on_dirs(
-        sb.registry(),
-        LiveDirs {
-            user_home: Some(user.to_path_buf()),
-            ..LiveDirs::default()
-        },
-        data,
-        crate::real::HostEnv::for_tests(),
-    )
-    .unwrap()
-}
-
-fn transcript_test_home(tmp: &tempfile::TempDir, world: &World) -> TestHome {
-    TestHome::create(&tmp.path().join("sb"), world).unwrap()
-}
-
-fn claude_query(project: &str, worktree: &str) -> keitora_core::status::turns::ReplyQuery {
-    keitora_core::status::turns::ReplyQuery {
-        key: SessionKey {
-            project: project.into(),
-            worktree: worktree.into(),
-        },
-        agent: Some("claude".into()),
-        agent_session: None,
-        agent_session_kind: None,
-        delivered_at_ms: TURN_AT_MS,
-        detected_at_ms: TURN_AT_MS + 3_000,
-    }
-}
-
-/// A Claude transcript for `worktree` under `projects`, written just after the delivery,
-/// whose one turn replies `reply`.
-fn claude_transcript(projects: &Path, worktree: &Path, reply: &str) {
-    let encoded = keitora_core::transfer::transcript::encoded_cwd_dir_name(worktree).unwrap();
-    let dir = projects.join(encoded);
-    std::fs::create_dir_all(&dir).unwrap();
-    let body = format!(
-        "{}\n{}\n",
-        serde_json::json!({"type": "user", "timestamp": TURN_LINE_AT,
-            "message": {"role": "user", "content": "say it"}}),
-        serde_json::json!({"type": "assistant", "timestamp": TURN_LINE_AT,
-            "message": {"role": "assistant", "content": [{"type": "text", "text": reply}]}}),
-    );
-    let path = dir.join("s-1.jsonl");
-    std::fs::write(&path, body).unwrap();
-    std::fs::File::options()
-        .write(true)
-        .open(&path)
-        .unwrap()
-        .set_modified(
-            std::time::UNIX_EPOCH + std::time::Duration::from_millis(TURN_AT_MS as u64 + 1_000),
-        )
-        .unwrap();
-}
-
-/// On real projects the turn engine reads a hook-less turn's reply from the agent's own
-/// transcript: Claude's newest fresh one in the worktree's project folder (the fake agent
-/// names no session), the worktree found through the registry.
-#[test]
-fn real_projects_read_a_turn_s_reply_from_the_claude_transcript() {
-    let tmp = tempfile::TempDir::new().unwrap();
-    let sb = transcript_test_home(&tmp, &World::standard());
-    let user = tmp.path().join("user");
-    let home = transcript_home(&sb, &user, &tmp.path().join("data"));
-    let state = State::new(home, Arc::new(RecordingOpener::default()));
-    let source = transcript_source(state.home(), &state, &[]).expect("a transcript reader");
-    let alpha = state.worktree_dir("proj-core", "alpha").unwrap();
-    claude_transcript(
-        &user.join(".claude").join("projects"),
-        &alpha,
-        "from the transcript",
-    );
-    assert_eq!(
-        source.reply(&claude_query("proj-core", "alpha")),
-        Ok(keitora_core::status::turns::TurnReply {
-            text: "from the transcript".into()
-        })
-    );
-    // A worktree with no transcript, a project the registry doesn't know, and an agent
-    // with no transcript reader.
-    assert_eq!(
-        source.reply(&claude_query("proj-core", "proj")),
-        Err(keitora_tasks::transcript::miss::NOT_FOUND)
-    );
-    assert_eq!(
-        source.reply(&claude_query("no-such-proj", "alpha")),
-        Err(keitora_tasks::transcript::miss::NOT_FOUND)
-    );
-    let mut shell = claude_query("proj-core", "alpha");
-    shell.agent = Some("shell".into());
-    assert_eq!(
-        source.reply(&shell),
-        Err(keitora_tasks::transcript::miss::NO_PROVIDER_SUPPORT)
-    );
-    // Once the backend's state is gone, a lookup finds no worktree.
-    drop(state);
-    assert_eq!(
-        source.reply(&claude_query("proj-core", "alpha")),
-        Err(keitora_tasks::transcript::miss::NOT_FOUND)
-    );
-}
-
-/// The transcript folders of a real-projects home: the user's Claude projects folder even
-/// without the live-agents permission, Codex's home from `CODEX_HOME` when the app env sets
-/// it (else under the user's home), and Antigravity's conversations.
-#[test]
-fn real_projects_transcript_dirs_need_no_agents_permission_and_honour_codex_home() {
-    let tmp = tempfile::TempDir::new().unwrap();
-    let sb = transcript_test_home(&tmp, &World::standard());
-    let user = tmp.path().join("user");
-    let home = transcript_home(&sb, &user, &tmp.path().join("data"));
-    assert!(home.real_projects());
-    let dirs = home
-        .transcript_dirs(&[])
-        .expect("real projects read transcripts");
-    assert_eq!(
-        dirs.claude_projects,
-        Some(user.join(".claude").join("projects"))
-    );
-    assert_eq!(dirs.codex_home, Some(user.join(".codex")));
-    assert_eq!(
-        dirs.agy_conversations,
-        Some(keitora_core::run::tools::agy_state_dir(&user).join("conversations"))
-    );
-    let codex = tmp.path().join("codex-elsewhere");
-    let env = [("CODEX_HOME".to_string(), codex.clone().into_os_string())];
-    assert_eq!(home.transcript_dirs(&env).unwrap().codex_home, Some(codex));
-}
-
-/// A worktree's directory by its project's resolved name: the main worktree is the
-/// project's root, another its stored path; a name two projects share is no project.
-#[test]
-fn worktree_dir_resolves_through_the_registry_and_refuses_a_shared_name() {
-    let tmp = tempfile::TempDir::new().unwrap();
-    let sb = transcript_test_home(&tmp, &World::standard());
-    let state = State::new(
-        Home::new(&sb.run_settings().unwrap()).unwrap(),
-        Arc::new(RecordingOpener::default()),
-    );
-    let user = keitora_tasks::UserConfig::load_from(&sb.registry()).unwrap();
-    let root = &user.projects["proj"].path;
-    let main = state.worktree_dir("proj-core", "proj").unwrap();
-    assert!(
-        keitora_tasks::path_key::same_path(&main, root),
-        "{main:?} vs {root:?}"
-    );
-    let alpha = state.worktree_dir("proj-core", "alpha").unwrap();
-    assert!(alpha.is_dir(), "{alpha:?}");
-    assert!(!keitora_tasks::path_key::same_path(&alpha, root));
-    let config = state.project_config(&user.projects["proj"]).unwrap();
-    assert_eq!(alpha, config.worktree_path("alpha"));
-    assert_eq!(state.worktree_dir("no-such-proj", "alpha"), None);
-
-    let tmp2 = tempfile::TempDir::new().unwrap();
-    let mut shared = World::standard();
-    shared.projects[1].resolved_name = "proj-core".into();
-    let sb2 = transcript_test_home(&tmp2, &shared);
-    let state2 = State::new(
-        Home::new(&sb2.run_settings().unwrap()).unwrap(),
-        Arc::new(RecordingOpener::default()),
-    );
-    assert_eq!(state2.worktree_dir("proj-core", "proj"), None);
-    assert_eq!(state2.project_by_name("proj-core"), None);
 }
 
 // ── Settings: dependency setup and agent update tracking ─────────────────────
@@ -2789,11 +2532,6 @@ const NEWLY_ENABLED: &[(&str, &str)] = &[
         "task DB migrate",
         "an_older_task_schema_is_refused_when_another_cli_may_read_it",
     ),
-    ("request pass", "a_health_request_pass_runs_on_the_home"),
-    (
-        "request pass",
-        "a_request_pass_remedy_serves_the_pending_requests_of_its_project",
-    ),
     ("deps install", "an_install_runs_to_done_and_tells"),
     ("deps install", "deps_install_runs_on_the_home"),
     (
@@ -2824,7 +2562,6 @@ const ENABLED_OPERATIONS: &[&str] = &[
     "worktree removal",
     "task DB create",
     "task DB migrate",
-    "request pass",
     "deps install",
     "deps upgrade",
     "settings writes",
@@ -2907,7 +2644,7 @@ fn transfer_diagnostics_is_none_without_a_trail_and_scrubs_the_home_with_one() {
     );
 }
 
-// ── Flows: transfer, drive and the update pane, over the Test home's fakes ────
+// ── Flows: transfer and the update pane, over the Test home's fakes ──────────
 
 pub(crate) mod flows {
     use std::sync::atomic::AtomicUsize;
@@ -2918,7 +2655,6 @@ pub(crate) mod flows {
     use keitora_tasks::UserConfig;
 
     use super::*;
-    use crate::flows::drive::{NoPaneReader, PaneReader};
     use crate::flows::fakes::{FakeLauncher, FakePaneControl};
     use crate::flows::FlowParts;
     use crate::sessions::fake::FakeHost;
@@ -2990,7 +2726,6 @@ pub(crate) mod flows {
         pub launcher: Arc<FakeLauncher>,
         pub panes: Arc<FakePaneControl>,
         pub pane: Arc<FakePane>,
-        pub reader: Arc<dyn PaneReader>,
     }
 
     impl Fakes {
@@ -3003,7 +2738,6 @@ pub(crate) mod flows {
                 } else {
                     "cmd.exe"
                 }))),
-                reader: Arc::new(NoPaneReader),
             }
         }
     }
@@ -3045,7 +2779,6 @@ pub(crate) mod flows {
             FlowParts {
                 panes: Some(fakes.panes.clone()),
                 launcher: fakes.launcher.clone(),
-                reader: Some(Arc::clone(&fakes.reader)),
                 app_env: None,
             },
             tuning,
@@ -3077,7 +2810,6 @@ pub(crate) mod flows {
             FlowParts {
                 panes: None,
                 launcher: fakes.launcher.clone(),
-                reader: None,
                 app_env: None,
             },
             tuning,
@@ -3241,16 +2973,9 @@ fn a_home_without_a_status_path_serves_and_publishes_nothing() {
 #[test]
 fn user_facing_texts_name_no_mode() {
     let texts = [
-        crate::flows::drive_serve::LEFTOVER,
-        crate::flows::drive_live::OWN_SHELL,
-        crate::flows::drive_live::NO_AGENT_LAUNCH,
-        crate::flows::drive_live::NO_AGENT_TO_WAKE,
-        crate::flows::drive::NO_SWAP,
-        crate::flows::drive_swap::NO_CONFIRMER,
         crate::health::NOT_REPAIRED_CLI,
         crate::hooks::FILL_NOT_SHOWN,
         crate::flows::NO_PANES,
-        keitora_surfaces::SWAP_NOT_WAITING,
     ];
     for t in texts {
         let lower = t.to_ascii_lowercase();
@@ -3258,119 +2983,6 @@ fn user_facing_texts_name_no_mode() {
             assert!(!lower.contains(word), "{t:?} names {word}");
         }
     }
-}
-
-// ── Drive request serves ─────────────────────────────────────────────────────
-
-/// Serves on `state` run `hook` in place of a real serve.
-fn hook_serves(state: &State, hook: impl Fn(&[String]) + Send + Sync + 'static) {
-    *lock(&state.serve_hook) = Some(Arc::new(hook));
-}
-
-/// Wait (at most ten seconds) until `done` holds.
-fn wait_until(what: &str, done: impl Fn() -> bool) {
-    let until = std::time::Instant::now() + std::time::Duration::from_secs(10);
-    while !done() {
-        assert!(
-            std::time::Instant::now() < until,
-            "timed out waiting for {what}"
-        );
-        std::thread::sleep(std::time::Duration::from_millis(5));
-    }
-}
-
-#[test]
-fn a_panicking_serve_is_caught_and_a_later_serve_still_runs() {
-    let (_th, state) = test_state(&World::standard());
-    let (tx, rx) = mpsc::channel::<Vec<String>>();
-    let tx = Mutex::new(tx);
-    hook_serves(&state, move |batch| {
-        lock(&tx).send(batch.to_vec()).unwrap();
-        assert!(batch != ["boom"], "a serve hit a bug");
-    });
-    state.serve_requests_if(vec!["boom".into()], true);
-    assert_eq!(rx.recv().unwrap(), ["boom"]);
-    wait_until("the panicked serve to clear", || !state.serving());
-    assert_eq!(
-        state.last_pass("boom"),
-        None,
-        "a panicked serve records no pass"
-    );
-    state.serve_requests_if(vec!["proj".into()], true);
-    assert_eq!(rx.recv().unwrap(), ["proj"]);
-    wait_until("the serve's pass", || state.last_pass("proj").is_some());
-}
-
-#[test]
-fn a_serve_queued_when_stop_begins_serves_nothing() {
-    let (_th, state) = test_state(&World::standard());
-    let served = Arc::new(AtomicBool::new(false));
-    let seen = Arc::clone(&served);
-    hook_serves(&state, move |_| seen.store(true, Ordering::SeqCst));
-    // Hold the serve worker so the serve below waits in its queue.
-    let (gate_tx, gate) = mpsc::channel::<()>();
-    let (held_tx, held) = mpsc::channel::<()>();
-    assert!(state.serve_worker().0.queue(Box::new(move || {
-        held_tx.send(()).unwrap();
-        let _ = gate.recv();
-    })));
-    held.recv().unwrap();
-    state.serve_requests_if(vec!["proj".into()], true);
-    let stopping = Arc::clone(&state);
-    let stopper = std::thread::spawn(move || stopping.stop());
-    wait_until("stop to begin", || !state.is_live());
-    drop(gate_tx);
-    stopper.join().unwrap();
-    assert!(
-        !served.load(Ordering::SeqCst),
-        "the queued serve ran after stop"
-    );
-    assert!(!state.serving());
-}
-
-#[test]
-fn stop_returns_once_the_serve_in_flight_finishes() {
-    let (_th, state) = test_state(&World::standard());
-    let (started_tx, started) = mpsc::channel::<()>();
-    let started_tx = Mutex::new(started_tx);
-    let (gate_tx, gate) = mpsc::channel::<()>();
-    let gate = Mutex::new(gate);
-    let finished = Arc::new(AtomicBool::new(false));
-    let done = Arc::clone(&finished);
-    hook_serves(&state, move |_| {
-        lock(&started_tx).send(()).unwrap();
-        let _ = lock(&gate).recv();
-        done.store(true, Ordering::SeqCst);
-    });
-    state.serve_requests_if(vec!["proj".into()], true);
-    started.recv().unwrap();
-    let stopping = Arc::clone(&state);
-    let stopper = std::thread::spawn(move || stopping.stop());
-    wait_until("stop to begin", || !state.is_live());
-    std::thread::sleep(std::time::Duration::from_millis(50));
-    assert!(!stopper.is_finished(), "stop waits for the serve in flight");
-    drop(gate_tx);
-    stopper.join().unwrap();
-    assert!(
-        finished.load(Ordering::SeqCst),
-        "stop returned before the serve ended"
-    );
-}
-
-#[test]
-fn a_refused_serve_queue_puts_its_projects_back_in_pending() {
-    let (_th, state) = test_state(&World::standard());
-    // A serve worker whose thread is gone: every queue is refused.
-    let (tx, rx) = mpsc::channel::<Job>();
-    drop(rx);
-    let other = std::thread::spawn(|| std::thread::current().id())
-        .join()
-        .unwrap();
-    assert!(state.serve_worker.set((Worker { tx }, other)).is_ok());
-    state.serve_requests_if(vec!["proj".into(), "other-proj".into()], true);
-    assert!(!state.serving(), "a refused serve isn't in flight");
-    let pending: Vec<String> = lock(&state.serve_pending).iter().cloned().collect();
-    assert_eq!(pending, ["other-proj", "proj"]);
 }
 
 #[cfg(unix)]

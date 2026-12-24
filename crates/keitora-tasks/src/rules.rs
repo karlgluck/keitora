@@ -172,11 +172,6 @@ pub fn unknown_worktree_refusal(worktree: &str, configured: &[String]) -> Option
     })
 }
 
-/// The refusal of a drive of `driven` while `owner` drives it (a take-over needs force).
-pub fn already_driven_refusal(driven: &str, owner: &str) -> String {
-    format!("@{driven} is already driven by @{owner} (use --force to take over)")
-}
-
 /// A new worktree's name, or why it is refused: blank, a path separator, `..`, a leading `.`,
 /// or a name the project already has. Does not trim.
 pub fn validate_worktree_name(name: &str, existing: &[String]) -> Result<(), String> {
@@ -407,14 +402,6 @@ mod tests {
         );
         // An empty list restricts nothing.
         assert_eq!(unknown_worktree_refusal("bravo", &[]), None);
-    }
-
-    #[test]
-    fn a_drive_conflict_names_the_current_driver() {
-        assert_eq!(
-            already_driven_refusal("bravo", "alpha"),
-            "@bravo is already driven by @alpha (use --force to take over)"
-        );
     }
 
     #[test]

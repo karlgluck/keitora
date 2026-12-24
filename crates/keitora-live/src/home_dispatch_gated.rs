@@ -9,11 +9,7 @@
 //!   `claude` and started by typing its path into the shell, as a user types `claude`),
 //!   the dispatch line and its Enter reach the agent's input;
 //! - a CLI dispatch request is taken only for a lane whose pane runs an agent: requests for
-//!   two bare-shell lanes keep their rows exactly as filed, with nothing reserved or logged;
-//! - with the permission to drive (and no Keitora app holding the temp `status.db`), a
-//!   multi-line drive send goes through the server's own agent prompt: the agent (which
-//!   reports itself idle to the server and turned bracketed paste on) reads it as one
-//!   bracketed block, then Enter.
+//!   two bare-shell lanes keep their rows exactly as filed, with nothing reserved or logged.
 //!
 //! Runs only with `KEITORA_TEST_HERDR_BIN` naming a built `keitora-herdr` (on Windows with
 //! its `conpty\` folder beside it), and skips with a note otherwise. The live gate reads a fake
@@ -305,61 +301,6 @@ impl Rig {
         assert!(facts.job_empty, "{facts:?}");
         assert!(facts.process_gone, "{facts:?}");
     }
-}
-
-#[test]
-fn a_real_projects_drive_send_reaches_the_agent_as_one_bracketed_paste() {
-    let Some(l) = start() else { return };
-    let pane = l.shell(PROJECT, KEY, MAIN);
-    l.start_agent(&pane);
-    l.sb.write_hook(KEY, MAIN, SessionState::Idle).unwrap();
-    // Keitora's hooks in the worktree, as the hook writer installs them.
-    let claude_dir = l.sb.root().join("repos").join(MAIN).join(".claude");
-    std::fs::create_dir_all(&claude_dir).unwrap();
-    let hooks = keitora_core::hooks::claude::merged_hooks_settings(
-        serde_json::json!({}),
-        r"C:\Users\x\bin\keitora.exe",
-    );
-    std::fs::write(claude_dir.join("settings.local.json"), hooks.to_string()).unwrap();
-    l.sb.bind_drive(KEY, "alpha", MAIN, 0).unwrap();
-    let id =
-        l.sb.file_request(
-            KEY,
-            "send",
-            MAIN,
-            "alpha",
-            &serde_json::json!({ "text": "first line\nsecond line" }),
-        )
-        .unwrap();
-    let row = || {
-        keitora_tasks::LocalStore::open_read_only(&l.sb.task_db(KEY).to_string_lossy())
-            .unwrap()
-            .drive_request_get(id)
-            .unwrap()
-            .unwrap()
-    };
-    let applied = until(|| {
-        l.b.poll_sessions_once();
-        row().status == "applied"
-    });
-    assert!(applied, "{:?}\n{}", row(), l.screen(&pane));
-    let want = b"\x1b[200~first line\nsecond line\x1b[201~";
-    let input = l.sb.bin().join("claude.input");
-    let pasted = until(|| {
-        std::fs::read_to_string(&input)
-            .map(|log| {
-                let bytes = unhex(&log);
-                bytes.windows(want.len()).any(|w| w == want) && bytes.ends_with(ENTER)
-            })
-            .unwrap_or(false)
-    });
-    assert!(
-        pasted,
-        "never one bracketed block then Enter:\n{}\n-- input:\n{:?}",
-        l.screen(&pane),
-        String::from_utf8_lossy(&unhex(&std::fs::read_to_string(&input).unwrap_or_default()))
-    );
-    l.stop();
 }
 
 #[test]

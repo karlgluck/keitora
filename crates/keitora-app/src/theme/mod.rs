@@ -575,10 +575,6 @@ pub struct Derived {
     pub lane_sel_border: Rgba,
     /// The needs-input ring around the header's waiting dot.
     pub wait_ring: Rgba,
-    /// The brokered block's and the escalated badge's fill.
-    pub waiting_wash: Rgba,
-    /// The deciding badge's dashed border.
-    pub deciding_border: Rgba,
     /// The stage chip's tones: gate, warn and default fills and borders.
     pub gate_bg: Rgba,
     pub gate_border: Rgba,
@@ -797,8 +793,6 @@ impl Derived {
             lane_hover_border: mix(t.accent, 28.0, t.line),
             lane_sel_border: mix(t.accent, 55.0, TRANSPARENT),
             wait_ring: mix(t.waiting, 35.0, TRANSPARENT),
-            waiting_wash: mix(t.waiting, 16.0, TRANSPARENT),
-            deciding_border: mix(t.waiting, 60.0, TRANSPARENT),
             gate_bg: mix(t.urgent, 15.0, TRANSPARENT),
             gate_border: mix(t.urgent, 32.0, TRANSPARENT),
             warn_bg: mix(t.busy, 12.0, TRANSPARENT),
@@ -812,7 +806,7 @@ impl Derived {
 /// A project's identity palette (`.rail-group` and its children).
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub struct ProjectPalette {
-    /// `--proj`: the hue at full strength (monogram, drive badge text).
+    /// `--proj`: the hue at full strength (monogram).
     pub proj: Rgba,
     /// `--card-bg`: a faint wash of the hue over the rail surface.
     pub card_bg: Rgba,
@@ -822,9 +816,6 @@ pub struct ProjectPalette {
     pub border: Rgba,
     /// The lane spine.
     pub spine: Rgba,
-    /// The drive badge's fill and border.
-    pub badge_bg: Rgba,
-    pub badge_border: Rgba,
     /// The monogram tile's fill on a plain header and on the active one.
     pub tile_on_card: Rgba,
     pub tile_on_active: Rgba,
@@ -851,8 +842,6 @@ impl ProjectPalette {
             },
             border: mix(proj, 12.0, t.line),
             spine: mix(proj, 45.0, TRANSPARENT),
-            badge_bg: mix(proj, 14.0, TRANSPARENT),
-            badge_border: mix(proj, 32.0, TRANSPARENT),
             tile_on_card: tile_bg(proj, card_bg),
             tile_on_active: tile_bg(proj, t.active_head_bg()),
             tile_ring: mix(proj, 34.0, TRANSPARENT),
@@ -928,9 +917,8 @@ mod tests {
         assert!((pd.card_bg.a - 1.0).abs() < 1e-6);
         assert!(close(pd.card_bg, mix(pd.proj, 5.0, d.bg1)));
         assert!(close(pl.card_bg, mix(pl.proj, 4.0, l.bg2)));
-        // The spine and badge shades are the hue faded, not darkened.
+        // The spine shade is the hue faded, not darkened.
         assert!((pd.spine.a - 0.45).abs() < 1e-4);
-        assert!((pd.badge_bg.a - 0.14).abs() < 1e-4);
         // Different keys can land on different hues.
         assert_ne!(
             ProjectPalette::for_key("shared-tools", &d).proj,

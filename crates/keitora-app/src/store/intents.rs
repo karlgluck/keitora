@@ -9,7 +9,6 @@ use keitora_surfaces::CliKind;
 use super::{Changes, RailStore, Update};
 use crate::dialog::copy::SessionKill;
 use crate::intent::Notice;
-use crate::rail::drive_badge::{drive_action_toast, DriveMenuItem};
 use crate::rail::expand::forget;
 use crate::rail::order::Submit;
 use crate::rail_controller::{Done, RailIntent, Settled};
@@ -179,26 +178,6 @@ impl RailStore {
                     f.notices.push(Notice::failure(Some(&prefix), e));
                 }
             }
-            RailIntent::Drive {
-                item,
-                driven,
-                driver,
-                ..
-            } => match done {
-                // Nothing was taken: a note, not a confirmation.
-                Done::Count(Ok(0)) if item == DriveMenuItem::TakeOver => f.notices.push(
-                    Notice::Toast(Toast::info(drive_action_toast(item, &driven, &driver, 0))),
-                ),
-                Done::Count(Ok(n)) => {
-                    f.notices
-                        .push(Notice::Toast(Toast::success(drive_action_toast(
-                            item, &driven, &driver, n,
-                        ))))
-                }
-                other => f
-                    .notices
-                    .extend(other.error().map(|e| Notice::failure(None, e))),
-            },
             RailIntent::RemoveProject { key } => match done.error() {
                 None => {
                     f.changes = self.update_expanded(|s| forget(s, &key).into_owned());

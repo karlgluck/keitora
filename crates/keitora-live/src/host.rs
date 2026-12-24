@@ -363,18 +363,6 @@ impl PaneIo for LiveHost {
             .map_err(host_error)
     }
 
-    fn paste_chunk(&self, pane: &HostPane, chunk: &str) -> Result<(), HostError> {
-        self.server
-            .paste_chunk(&pane.pane_id, chunk)
-            .map_err(host_error)
-    }
-
-    fn agent_prompt(&self, pane: &HostPane, text: &str) -> Result<(), HostError> {
-        self.server
-            .agent_prompt(&pane.pane_id, text)
-            .map_err(host_error)
-    }
-
     fn read(&self, pane: &HostPane, lines: u32) -> Result<String, HostError> {
         self.server.read(&pane.pane_id, lines).map_err(host_error)
     }

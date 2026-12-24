@@ -1,20 +1,17 @@
-//! `SessionsChanged`, `TasksChanged` and `DrivesChanged` from the task DBs: each project's
-//! session, task and drive revisions are read on a period, and the rail is told once per
-//! tick in which any of them moved (`DrivesChanged` once per project whose drives moved).
+//! `SessionsChanged` and `TasksChanged` from the task DBs: each project's session and task
+//! revisions are read on a period, and the rail is told once per tick in which either moved.
 //! Every project's DB is polled read-only, so the overview's lanes stay current with no file
 //! watcher.
 //!
 //! Each tick first stamps the registry file and every project's `keitora.toml` (their size
 //! and modified time, read with `metadata` only). While the stamp holds, the tick reuses the
 //! registry and the configs it last parsed; when it moved, it parses them again and tells
-//! `ProjectsChanged`, with `DrivesChanged` for every project, so a project added from the CLI
-//! shows without a restart. Each file is stamped before it is parsed, so a write landing
+//! `ProjectsChanged`, so a project added from the CLI shows without a restart. Each file is stamped before it is parsed, so a write landing
 //! mid-parse is parsed on the next tick. A project whose config doesn't resolve is parsed
 //! again on every tick until it does. The app's own registry writes restamp the poll
 //! ([`Poller::own_write`]): they tell their own events, so only an outside write counts
 //! (one that landed since the last tick keeps the baseline, and is told). Every
-//! project's pending drive requests are then served, and its pending CLI dispatch requests
-//! (on the home). Last, the home's sessions tell the rail dock the server's status and
+//! project's pending CLI dispatch requests are then served (on the home). Last, the home's sessions tell the rail dock the server's status and
 //! stats ([`crate::sessions::dock`]).
 //!
 //! A timer thread queues each tick on the backend's worker, so every registry read stays on
@@ -22,7 +19,7 @@
 //! dropped (its stop channel disconnects). Each timed tick then calls its `after_tick` hook
 //! (the backend's: queue a check for agents the user quit on the session worker).
 
-use std::collections::{BTreeMap, BTreeSet};
+use std::collections::BTreeMap;
 use std::panic::{catch_unwind, AssertUnwindSafe};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
@@ -41,14 +38,11 @@ pub(crate) type AfterTick = Arc<dyn Fn() + Send + Sync>;
 /// How often the task DBs are read.
 pub(crate) const PERIOD: Duration = Duration::from_millis(2500);
 
-/// A task DB's revisions: its sessions', its tasks' and its drives', and the resolved name
-/// of the project it belongs to.
+/// A task DB's revisions: its sessions' and its tasks'.
 #[derive(Clone, Debug, Default, PartialEq)]
 struct DbRevisions {
-    name: String,
     sessions: String,
     tasks: String,
-    drives: String,
 }
 
 /// A file as a tick last saw it: its modified time and length (both, since two writes
@@ -106,9 +100,6 @@ struct Moved {
     projects: bool,
     sessions: bool,
     tasks: bool,
-    /// The resolved names of the projects whose drives moved (a DB that appeared or went
-    /// counts as moved).
-    drives: BTreeSet<String>,
     /// Every project's resolved name, read this tick.
     names: Vec<String>,
     /// The registry and configs this tick read; `None` when the registry can't be read.
@@ -216,19 +207,17 @@ impl Revisions {
         let names: Vec<String> = dbs.iter().map(|(name, _)| name.clone()).collect();
         let next: BTreeMap<PathBuf, DbRevisions> = dbs
             .into_iter()
-            .map(|(name, db)| {
+            .map(|(_, db)| {
                 let last = self
                     .dbs
                     .as_ref()
                     .and_then(|l| l.get(&db))
                     .cloned()
                     .unwrap_or_default();
-                let (sessions, tasks, drives) = revisions(&db);
+                let (sessions, tasks) = revisions(&db);
                 let rev = DbRevisions {
-                    name,
                     sessions: sessions.unwrap_or(last.sessions),
                     tasks: tasks.unwrap_or(last.tasks),
-                    drives: drives.unwrap_or(last.drives),
                 };
                 (db, rev)
             })
@@ -243,20 +232,9 @@ impl Revisions {
                     next.len() != last.len()
                         || next.iter().any(|(db, r)| last.get(db).map(f) != Some(f(r)))
                 };
-                let mut drives: BTreeSet<String> = next
-                    .iter()
-                    .filter(|(db, r)| last.get(*db).map(|l| &l.drives) != Some(&r.drives))
-                    .map(|(_, r)| r.name.clone())
-                    .collect();
-                drives.extend(
-                    last.iter()
-                        .filter(|(db, _)| !next.contains_key(*db))
-                        .map(|(_, r)| r.name.clone()),
-                );
                 Moved {
                     sessions: half(|r| &r.sessions),
                     tasks: half(|r| &r.tasks),
-                    drives,
                     names,
                     ..Moved::default()
                 }
@@ -276,17 +254,13 @@ pub(crate) fn task_dbs(configs: &[(String, ProjectConfig)]) -> Vec<(String, Path
         .collect()
 }
 
-/// `db`'s session, task and drive revisions: `""` (`"0"` for the drives) before anything
-/// created it, `None` for one that can't be read.
-fn revisions(db: &std::path::Path) -> (Option<String>, Option<String>, Option<String>) {
+/// `db`'s session and task revisions: `""` before anything created it, `None` for one that
+/// can't be read.
+fn revisions(db: &std::path::Path) -> (Option<String>, Option<String>) {
     match open_task_db(db) {
-        Ok(Some(local)) => (
-            local.session_revision().ok(),
-            local.task_revision().ok(),
-            local.drives_revision().ok(),
-        ),
-        Ok(None) => (Some(String::new()), Some(String::new()), Some("0".into())),
-        Err(_) => (None, None, None),
+        Ok(Some(local)) => (local.session_revision().ok(), local.task_revision().ok()),
+        Ok(None) => (Some(String::new()), Some(String::new())),
+        Err(_) => (None, None),
     }
 }
 
@@ -312,9 +286,9 @@ pub(crate) struct Poller {
     status: Mutex<Option<Weak<crate::status::StatusLink>>>,
     /// The health monitor each tick gives a turn; `None` without one.
     health: Mutex<Option<crate::health::HealthMonitor>>,
-    /// The drive turn tracker each tick steps under the status file's lease (the installed
+    /// The lane views each tick derives under the status file's lease (the installed
     /// Keitora's, on real projects); `None` elsewhere.
-    turns: Mutex<Option<Arc<crate::flows::turns::TurnEngine>>>,
+    views: Mutex<Option<Arc<crate::flows::lane_views::LaneViews>>>,
     /// The monitor's list, for the window (empty without a monitor).
     health_list: Mutex<Option<crate::health::HealthList>>,
 }
@@ -329,15 +303,13 @@ impl Poller {
             status: Mutex::new(None),
             health: Mutex::new(None),
             health_list: Mutex::new(None),
-            turns: Mutex::new(None),
+            views: Mutex::new(None),
         })
     }
 
     /// One tick over `state`: `ProjectsChanged` when the registry or a project's
     /// `keitora.toml` moved, `SessionsChanged` and `TasksChanged` to the subscribers, each
-    /// when its half moved, and `DrivesChanged` once for each project whose drives moved
-    /// (every project when the projects moved); then every project's pending drive requests
-    /// are served.
+    /// when its half moved; then every project's pending dispatch requests are served.
     pub(crate) fn run_once(&self, state: &State) {
         if self.quiet.load(Ordering::SeqCst) {
             return;
@@ -352,12 +324,8 @@ impl Poller {
                 if keitora_probe_counters::ENABLED && !self.ticked.swap(true, Ordering::Relaxed) {
                     keitora_probe_counters::stamps::stamp("first_poll_tick");
                 }
-                // Every project's drives when the projects moved, else those that moved:
-                // each told once.
-                let mut drives = moved.drives;
                 if moved.projects {
                     state.send(Event::ProjectsChanged);
-                    drives.extend(moved.names.iter().cloned());
                 }
                 if moved.sessions {
                     state.send(Event::SessionsChanged);
@@ -365,17 +333,10 @@ impl Poller {
                 if moved.tasks {
                     state.send(Event::TasksChanged);
                 }
-                for project in drives {
-                    state.send(Event::DrivesChanged { project });
-                }
                 let names = moved.names;
-                // Whether no other Keitora app holds the status.db, read once for both serves
-                // (each reads it again before a row it takes).
+                // Whether no other Keitora app holds the status.db, read once for the serve
+                // and the pump (each reads it again before a row it takes).
                 let open = state.home().live_requests_open();
-                // Every project, every tick: a row left waiting (a send for a busy lane, a
-                // woken one) is served once its lane is ready, which moves no revision. A
-                // project with nothing pending is only read, never opened writable.
-                state.serve_requests_if(names.clone(), open);
                 // CLI dispatch requests, here on the worker so none races a board dispatch.
                 // Every tick: a filed request moves no revision this poll reads. Served for
                 // the home's lanes whose pane runs an agent while no other Keitora app holds
@@ -402,10 +363,9 @@ impl Poller {
                     self.panics.fetch_add(1, Ordering::Relaxed);
                     eprintln!("keitora-app: sending the pending tasks hit a bug");
                 }
-                // Drive turns, after the serves that recorded this tick's deliveries and
-                // before the status pass, under the status file's lease.
+                // The lane views, before the status pass, under the status file's lease.
                 let link = lock(&self.status).as_ref().and_then(Weak::upgrade);
-                let engine = lock(&self.turns).clone();
+                let engine = lock(&self.views).clone();
                 if let (Some(engine), Some(link)) = (engine, link) {
                     let stepped = catch_unwind(AssertUnwindSafe(|| {
                         engine.pass(
@@ -417,11 +377,11 @@ impl Poller {
                     }));
                     if stepped.is_err() {
                         self.panics.fetch_add(1, Ordering::Relaxed);
-                        eprintln!("keitora-app: tracking drive turns hit a bug");
+                        eprintln!("keitora-app: deriving the lane views hit a bug");
                     }
                 }
                 // The health monitor's turn (an evaluation when one is due), after the
-                // serves it judges and the turn pass whose memory it reads, and before the
+                // serves it judges and the view pass whose memory it reads, and before the
                 // status pass, so a status file gets this tick's findings with its presence.
                 let checked = catch_unwind(AssertUnwindSafe(|| {
                     if let Some(m) = lock(&self.health).as_mut() {
@@ -438,8 +398,8 @@ impl Poller {
                 // This tick's pass, as the CLI reads it: every project open, its pending.
                 let link = lock(&self.status).as_ref().and_then(Weak::upgrade);
                 if let Some(link) = link {
-                    // The session views come from the turn engine's pass just above.
-                    let engine = lock(&self.turns).clone();
+                    // The session views come from the view pass just above.
+                    let engine = lock(&self.views).clone();
                     let passed = catch_unwind(AssertUnwindSafe(|| {
                         link.pass(state, keitora_tasks::now_ms(), engine.as_deref());
                     }));
@@ -500,15 +460,15 @@ impl Poller {
         self.quiet.swap(true, Ordering::SeqCst)
     }
 
-    /// Step `engine` on each tick, under the published status file's lease.
-    pub(crate) fn track_turns(&self, engine: Arc<crate::flows::turns::TurnEngine>) {
-        *lock(&self.turns) = Some(engine);
+    /// Derive `views` on each tick, under the published status file's lease.
+    pub(crate) fn track_views(&self, views: Arc<crate::flows::lane_views::LaneViews>) {
+        *lock(&self.views) = Some(views);
     }
 
-    /// Whether a turn tracker is stepped on each tick.
+    /// Whether lane views are derived on each tick.
     #[cfg(test)]
-    pub(crate) fn tracks_turns(&self) -> bool {
-        lock(&self.turns).is_some()
+    pub(crate) fn tracks_views(&self) -> bool {
+        lock(&self.views).is_some()
     }
 
     /// Publish each tick's presence to `link` (while it lives).
@@ -541,17 +501,17 @@ impl Poller {
         }
     }
 
-    /// Run `f` with what this poll feeds the health monitor: the lanes' launches, its turn
-    /// tracker, and the link its status file last published.
+    /// Run `f` with what this poll feeds the health monitor: the lanes' launches, its lane
+    /// views, and the link its status file last published.
     fn with_feeds(&self, state: &State, f: impl FnOnce(crate::health::Feeds)) {
-        let turns = lock(&self.turns).clone();
+        let views = lock(&self.views).clone();
         let link = lock(&self.status)
             .as_ref()
             .and_then(Weak::upgrade)
             .and_then(|l| l.link_facts());
         f(crate::health::Feeds {
             launches: &launches_of(state),
-            turns: turns.as_deref(),
+            views: views.as_deref(),
             link,
         });
     }

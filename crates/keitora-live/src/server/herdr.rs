@@ -468,35 +468,16 @@ impl Runner for RealRunner {
 
 /// Run `cmd` (already built at a choke point) to its end under `deadline`, reading its output;
 /// past the deadline the child is killed, by its handle. `label` names it in a timeout.
-pub fn run_bounded(cmd: Command, label: &str, deadline: Duration) -> Result<RawOutput, HerdrError> {
-    run_bounded_with_input(cmd, label, deadline, None)
-}
-
-/// [`run_bounded`], with `input` written to the child's stdin (then closed) from a thread of
-/// its own, so a child that doesn't read it can't stall the deadline; `None`: no stdin.
-pub fn run_bounded_with_input(
+pub fn run_bounded(
     mut cmd: Command,
     label: &str,
     deadline: Duration,
-    input: Option<&[u8]>,
 ) -> Result<RawOutput, HerdrError> {
     {
-        cmd.stdin(if input.is_some() {
-            Stdio::piped()
-        } else {
-            Stdio::null()
-        })
-        .stdout(Stdio::piped())
-        .stderr(Stdio::piped());
+        cmd.stdin(Stdio::null())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped());
         let mut child = cmd.spawn().map_err(|e| HerdrError::Spawn(e.to_string()))?;
-        if let (Some(input), Some(mut stdin)) = (input, child.stdin.take()) {
-            let input = input.to_vec();
-            std::thread::spawn(move || {
-                use std::io::Write as _;
-                let _ = stdin.write_all(&input);
-                // Dropped here: the child reads end of input.
-            });
-        }
         let drain = |r: Option<Box<dyn Read + Send>>| {
             std::thread::spawn(move || {
                 let mut buf = Vec::new();

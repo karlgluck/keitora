@@ -1,7 +1,6 @@
 //! Shared read-only handles on each project's `tasks.db`: one long-lived read-only
-//! `LocalStore` per DB path ([`ReadStores`]), shared by the session engine's evidence, the
-//! rail's drive reads, the background notifier and the drive pass. The host owns its
-//! cache and drops handles of DBs that left its registry.
+//! `LocalStore` per DB path ([`ReadStores`]), shared by the session engine's evidence and
+//! the background notifier. The host owns its cache and drops handles of DBs that left its registry.
 
 use std::collections::HashMap;
 use std::path::{Path, PathBuf};

@@ -26,7 +26,6 @@ use crate::dialog;
 use crate::dialog::confirm::{Choice, ConfirmOptions};
 use crate::dialog::copy::{RestartCopy, SessionKill};
 use crate::focus::launch_failure::LaunchFailure;
-use crate::rail::drive_badge::DriveMenuItem;
 use crate::rail::expand::{collapse_others, expand_all, toggle};
 use crate::rail::worktree_order::{RailViewPrefs, WorktreeSort};
 use crate::rail::{OpenTarget, RailOptions};
@@ -188,14 +187,6 @@ impl AppModel {
             let ups = c.read(first_batch_reads()).await;
             if this.update(cx, |m, cx| m.apply(ups, cx)).is_err() {
                 return;
-            }
-            let active = this
-                .read_with(cx, |m, _| m.store.active_resolved().map(str::to_string))
-                .ok()
-                .flatten();
-            if let Some(project) = active {
-                let ups = c.read(vec![Read::Drives(project)]).await;
-                let _ = this.update(cx, |m, cx| m.apply(ups, cx));
             }
             // Observers (`when_loaded`) see this notification. The activity follow-up runs
             // as its own task so the event loop below keeps going while it is answered.
@@ -948,24 +939,6 @@ impl AppModel {
                 v.read_activity(cx);
             }
         });
-    }
-
-    /// Run a drive action on `driven` and toast its result or its error (`runDriveAction`).
-    pub(crate) fn drive_action(
-        &mut self,
-        resolved: &str,
-        driven: &str,
-        item: DriveMenuItem,
-        driver: String,
-        cx: &mut Context<Self>,
-    ) {
-        let intent = RailIntent::Drive {
-            item,
-            resolved: resolved.to_string(),
-            driven: driven.to_string(),
-            driver,
-        };
-        self.dispatch(intent, cx);
     }
 
     /// Remove a project once its confirm says so, then forget its open state; the list
