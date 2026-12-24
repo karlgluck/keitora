@@ -1,0 +1,907 @@
+use std::sync::atomic::AtomicBool;
+
+use super::*;
+use crate::test_util::wait_until;
+
+const WAIT: Duration = Duration::from_secs(20);
+const TICK: Duration = Duration::from_millis(2);
+
+fn session_id(n: u32) -> String {
+    format!("session:00000000-0000-7000-8000-{n:012x}")
+}
+
+fn block_id(n: u32) -> String {
+    format!("block:00000000-0000-7000-8000-{n:012x}")
+}
+
+fn api_error(code: &str) -> ControlError {
+    ControlError::Api(keitora_rex::ApiError {
+        code: code.to_owned(),
+        message: "scripted".to_owned(),
+        status: 400,
+    })
+}
+
+struct FakeSession {
+    id: String,
+    label: String,
+    block: Option<String>,
+    options: Value,
+    process: Value,
+    status: Value,
+    written: Vec<String>,
+    content: String,
+}
+
+#[derive(Default)]
+struct FakeState {
+    sessions: Vec<FakeSession>,
+    /// What the one connection is attached to.
+    attached: HashSet<String>,
+    /// Every call's method, in order.
+    calls: Vec<String>,
+    next: u32,
+    /// No server answers.
+    down: bool,
+    connects: u32,
+}
+
+/// A rex server in memory: sessions with one terminal each, and a connection that must attach
+/// to a session before it calls into it.
+#[derive(Default)]
+struct Fake {
+    st: Mutex<FakeState>,
+    /// The connection ended.
+    closed: AtomicBool,
+}
+
+impl Fake {
+    /// A session labelled `label`, as another client would have made it.
+    fn add(&self, label: &str) -> HostPane {
+        let mut st = lock(&self.st);
+        st.next += 1;
+        let (id, block) = (session_id(st.next), block_id(st.next));
+        st.sessions.push(FakeSession {
+            id: id.clone(),
+            label: label.to_owned(),
+            block: Some(block.clone()),
+            options: Value::Null,
+            process: json!({"child": {"pid": 10, "name": "cmd.exe"}}),
+            status: json!({"records": []}),
+            written: Vec::new(),
+            content: String::new(),
+        });
+        RexHost::pane(&id, &block).unwrap()
+    }
+
+    fn with<T>(&self, pane: &HostPane, f: impl FnOnce(&mut FakeSession) -> T) -> T {
+        let rex = RexPane::parse(&pane.pane_id).unwrap();
+        let mut st = lock(&self.st);
+        let s = st.sessions.iter_mut().find(|s| s.id == rex.session());
+        f(s.expect("the session is there"))
+    }
+
+    fn labels(&self) -> Vec<String> {
+        let st = lock(&self.st);
+        st.sessions.iter().map(|s| s.label.clone()).collect()
+    }
+
+    fn calls(&self) -> Vec<String> {
+        lock(&self.st).calls.clone()
+    }
+
+    /// The connection drops and a new one, attached to nothing, takes its place.
+    fn reconnect(&self) {
+        lock(&self.st).attached.clear();
+    }
+}
+
+impl RexApi for Fake {
+    fn connect(&self) -> Result<u32, ControlError> {
+        let mut st = lock(&self.st);
+        st.connects += 1;
+        if st.down {
+            return Err(ControlError::Io("no server".into()));
+        }
+        self.closed.store(false, Ordering::SeqCst);
+        Ok(31)
+    }
+
+    fn call(&self, method: &str, payload: Value) -> Result<Value, ControlError> {
+        let mut st = lock(&self.st);
+        if st.down {
+            return Err(ControlError::Io("no server".into()));
+        }
+        st.calls.push(method.to_owned());
+        match method {
+            "server.status" => return Ok(json!({"pid": 4242})),
+            "session.list" => {
+                let all: Vec<Value> = st
+                    .sessions
+                    .iter()
+                    .map(|s| json!({"session_id": s.id, "label": s.label}))
+                    .collect();
+                return Ok(json!({"sessions": all}));
+            }
+            "session.create" => {
+                st.next += 1;
+                let (id, block) = (session_id(st.next), block_id(st.next));
+                let options = payload
+                    .pointer("/initial_windows/0/layout/block/options")
+                    .cloned()
+                    .unwrap();
+                assert_eq!(
+                    payload.pointer("/initial_windows/0/layout/block/flavor"),
+                    Some(&json!(SHELL_FLAVOR))
+                );
+                st.sessions.push(FakeSession {
+                    id: id.clone(),
+                    label: payload["label"].as_str().unwrap().to_owned(),
+                    block: Some(block.clone()),
+                    options,
+                    process: json!({"child": {"pid": 10, "name": "cmd.exe"}}),
+                    status: json!({"records": []}),
+                    written: Vec::new(),
+                    content: String::new(),
+                });
+                return Ok(json!({"session_id": id,
+                    "initial_windows": [{"window_id": "w", "block_ids": [block], "revision": 1}]}));
+            }
+            _ => {}
+        }
+        let id = payload["session_id"].as_str().unwrap().to_owned();
+        if !st.sessions.iter().any(|s| s.id == id) {
+            return Err(api_error("session_not_found"));
+        }
+        if method == "session.attach" {
+            st.attached.insert(id);
+            return Ok(json!({}));
+        }
+        if !st.attached.contains(&id) {
+            return Err(api_error("conflict"));
+        }
+        let at = st.sessions.iter().position(|s| s.id == id).unwrap();
+        match method {
+            "session.destroy" => {
+                assert_eq!(payload["undoable"], false);
+                st.sessions.remove(at);
+                return Ok(json!({}));
+            }
+            "session.list_blocks" => {
+                let blocks: Vec<Value> = st.sessions[at]
+                    .block
+                    .iter()
+                    .map(|b| {
+                        json!({"block_id": b, "flavor": SHELL_FLAVOR, "label": "",
+                        "placement": "placed"})
+                    })
+                    .collect();
+                return Ok(json!({"blocks": blocks}));
+            }
+            _ => {}
+        }
+        let s = &mut st.sessions[at];
+        if s.block.as_deref() != payload["block_id"].as_str() {
+            return Err(api_error("block_not_found"));
+        }
+        let args = &payload["args"];
+        Ok(match method.strip_prefix(TERMINAL).unwrap() {
+            "write" => {
+                let data = args["data"].as_str().unwrap();
+                s.written.push(data.to_owned());
+                json!({"bytes_written": data.len()})
+            }
+            "process" => s.process.clone(),
+            "program_status" => s.status.clone(),
+            "format" => {
+                assert_eq!(args["format"], "text");
+                let part = args["max_bytes"].as_u64().unwrap() as usize;
+                match s.content.len() <= part {
+                    true => json!({"content": s.content, "eof": true}),
+                    false => json!({"content": s.content[..part], "id": 7,
+                        "total": s.content.len()}),
+                }
+            }
+            "blob_read" => {
+                assert_eq!(args["id"], 7);
+                let from = args["offset"].as_u64().unwrap() as usize;
+                let to = s
+                    .content
+                    .len()
+                    .min(from + args["max_bytes"].as_u64().unwrap() as usize);
+                json!({"id": 7, "data": s.content[from..to], "eof": to == s.content.len()})
+            }
+            other => panic!("unexpected call: {other}"),
+        })
+    }
+
+    fn closed_within(&self, wait: Duration) -> bool {
+        if self.closed.load(Ordering::SeqCst) {
+            return true;
+        }
+        std::thread::sleep(wait);
+        false
+    }
+}
+
+/// A lane folder and an agent CLI in a folder of its own.
+struct World {
+    _tmp: tempfile::TempDir,
+    lane: PathBuf,
+    agent: PathBuf,
+}
+
+fn world() -> World {
+    let tmp = tempfile::tempdir().unwrap();
+    let root = std::fs::canonicalize(tmp.path()).unwrap();
+    // A canonical Windows path carries the `\\?\` prefix, which no pane path has.
+    let root = PathBuf::from(root.to_string_lossy().trim_start_matches(r"\\?\"));
+    let lane = root.join("alpha");
+    let bin = root.join("tools");
+    std::fs::create_dir_all(&lane).unwrap();
+    std::fs::create_dir_all(&bin).unwrap();
+    let agent = bin.join(if cfg!(windows) {
+        "claude.exe"
+    } else {
+        "claude"
+    });
+    std::fs::write(&agent, "").unwrap();
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        std::fs::set_permissions(&agent, std::fs::Permissions::from_mode(0o755)).unwrap();
+    }
+    World {
+        _tmp: tmp,
+        lane,
+        agent,
+    }
+}
+
+fn pane_vars() -> Vec<(String, OsString)> {
+    vec![("KEITORA_PANE".to_owned(), OsString::from("1"))]
+}
+
+fn spec(w: &World, tag: &str) -> RexSpec {
+    RexSpec {
+        rules: crate::server::platform::current(),
+        tag: tag.to_owned(),
+        shell: PathBuf::from(if cfg!(windows) {
+            r"C:\Windows\System32\cmd.exe"
+        } else {
+            "/bin/zsh"
+        }),
+        utf8: true,
+        allowed: vec![w.lane.clone()],
+        update_home: None,
+        forbidden: Vec::new(),
+        base_env: Vec::new(),
+        pane_vars: pane_vars(),
+        cli_dir: None,
+    }
+}
+
+fn quick() -> RexTuning {
+    RexTuning {
+        poll: TICK,
+        retries: 2,
+        retry_wait: TICK,
+        launch_grace: Duration::from_secs(600),
+    }
+}
+
+fn host_of(fake: &Arc<Fake>, spec: RexSpec) -> RexHost {
+    RexHost::with_api(fake.clone(), spec, None, quick()).unwrap()
+}
+
+fn host(fake: &Arc<Fake>, w: &World) -> RexHost {
+    host_of(fake, spec(w, "t1"))
+}
+
+#[test]
+fn a_home_tag_follows_the_folders_text_alone() {
+    let a = home_tag(Path::new("C:/Users/x/AppData/Local/keitora"));
+    assert_eq!(a, home_tag(Path::new(r"c:\users\X\appdata\local\Keitora\")));
+    assert_ne!(a, home_tag(Path::new("D:/scratch/home/keitora")));
+    assert!(tag_ok(&a), "{a}");
+    assert_eq!(a.len(), 17);
+}
+
+#[test]
+fn only_plain_tags_stand_in_a_label() {
+    for good in ["t1", "ktest-12_a.b", "h0123456789abcdef"] {
+        assert!(tag_ok(good), "{good}");
+    }
+    for bad in ["", "a/b", "a b", "é", &"x".repeat(41)] {
+        assert!(!tag_ok(bad), "{bad}");
+    }
+    let w = world();
+    let made = RexHost::with_api(Arc::new(Fake::default()), spec(&w, "a/b"), None, quick());
+    assert!(made.is_err());
+}
+
+#[test]
+fn a_label_is_the_prefix_and_the_folders_name_cut_to_fit() {
+    let prefix = label_prefix("t1");
+    assert_eq!(prefix, "keitora/t1/");
+    assert_eq!(
+        session_label(&prefix, Path::new("D:/repos/proj/alpha")),
+        "keitora/t1/alpha"
+    );
+    assert_eq!(session_label(&prefix, Path::new("/")), "keitora/t1/pane");
+    let long = session_label(&prefix, &Path::new("D:/repos").join("é".repeat(300)));
+    assert_eq!(long.chars().count(), LABEL_MAX);
+    assert!(long.starts_with("keitora/t1/éé"));
+    assert_eq!(
+        session_label(&prefix, Path::new("D:/repos/a\tb")),
+        "keitora/t1/a_b"
+    );
+}
+
+#[test]
+fn a_start_connects_and_says_whether_sessions_of_ours_are_there() {
+    let (fake, w) = (Arc::new(Fake::default()), world());
+    fake.add("keitora/other/alpha");
+    fake.add("keitora/t12/alpha");
+    fake.add("work");
+    let host = host(&fake, &w);
+    let status = host.start().unwrap();
+    assert!(status.running);
+    assert_eq!(status.how, HostStart::Started);
+    assert_eq!(status.pid, Some(4242));
+    assert_eq!(status.version.as_deref(), Some("rex (API revision 31)"));
+    assert_eq!(host.list().unwrap(), []);
+    let ours = fake.add("keitora/t1/alpha");
+    assert_eq!(host.start().unwrap().how, HostStart::Adopted);
+    assert_eq!(host.list().unwrap(), [ours]);
+    assert!(host.status().unwrap().running);
+}
+
+#[test]
+fn no_server_is_down_and_says_how_to_start_one() {
+    let (fake, w) = (Arc::new(Fake::default()), world());
+    lock(&fake.st).down = true;
+    let host = host(&fake, &w);
+    match host.start() {
+        Err(HostError::Down(why)) => assert!(why.contains("rex server start"), "{why}"),
+        other => panic!("{other:?}"),
+    }
+    assert_eq!(host.status(), Ok(HostStatus::default()));
+    // Nothing to end on a server that isn't there.
+    assert_eq!(host.stop(), Ok(()));
+    assert!(matches!(host.list(), Err(HostError::Down(_))));
+}
+
+#[test]
+fn a_create_makes_one_session_with_the_shell_the_folder_and_the_variables() {
+    let (fake, w) = (Arc::new(Fake::default()), world());
+    let mut spec = spec(&w, "t1");
+    spec.base_env = vec![
+        ("KEITORA_HOME".to_owned(), "D:/scratch/home".to_owned()),
+        ("keitora_pane".to_owned(), "0".to_owned()),
+        ("=C:".to_owned(), "C:\\".to_owned()),
+    ];
+    let shell = spec.shell.to_string_lossy().into_owned();
+    let host = host_of(&fake, spec);
+    let pane = host.create(&w.lane, &pane_vars(), Some(&w.agent)).unwrap();
+    assert_eq!(fake.labels(), ["keitora/t1/alpha"]);
+    let rex = RexPane::parse(&pane.pane_id).unwrap();
+    assert_eq!(pane.terminal_id, rex.block());
+    let options = fake.with(&pane, |s| s.options.clone());
+    assert_eq!(options["shell"], shell.as_str());
+    assert_eq!(options["cwd"], w.lane.to_str().unwrap());
+    let agent_dir = w.agent.parent().unwrap().to_str().unwrap();
+    assert_eq!(options["path_prepend"], json!([agent_dir]));
+    let env = options["env"].as_object().unwrap();
+    assert_eq!(env["KEITORA_HOME"], "D:/scratch/home");
+    assert_eq!(env[AGENT_MARKER.0], AGENT_MARKER.1);
+    assert!(!env.contains_key("=C:"));
+    // The pane's own value wins over the home's; names fold as the system folds them.
+    if cfg!(windows) {
+        assert_eq!(env["keitora_pane"], "1");
+        assert_eq!(env.len(), 3);
+    } else {
+        assert_eq!(env["KEITORA_PANE"], "1");
+    }
+    // A plain shell carries no agent marker and no folder in front of its PATH.
+    let plain = host.create(&w.lane, &pane_vars(), None).unwrap();
+    let options = fake.with(&plain, |s| s.options.clone());
+    assert!(options.get("path_prepend").is_none());
+    assert!(!options["env"]
+        .as_object()
+        .unwrap()
+        .contains_key(AGENT_MARKER.0));
+    assert_eq!(host.list().unwrap(), [pane, plain]);
+}
+
+#[test]
+fn a_create_is_refused_outside_the_lanes_or_with_other_variables() {
+    let (fake, w) = (Arc::new(Fake::default()), world());
+    let host = host(&fake, &w);
+    let elsewhere = w.lane.parent().unwrap().join("tools");
+    let refused = |r: Result<HostPane, HostError>| match r {
+        Err(HostError::Refused(why)) => why,
+        other => panic!("{other:?}"),
+    };
+    let why = refused(host.create(&elsewhere, &pane_vars(), None));
+    assert!(why.contains("not the lane's worktree"), "{why}");
+    let extra = [
+        ("KEITORA_PANE".to_owned(), OsString::from("1")),
+        ("PATH".to_owned(), OsString::from("x")),
+    ];
+    refused(host.create(&w.lane, &extra, None));
+    refused(host.create(&w.lane, &[], None));
+    let not_an_agent = w
+        .agent
+        .with_file_name(if cfg!(windows) { "tool.exe" } else { "tool" });
+    std::fs::write(&not_an_agent, "").unwrap();
+    refused(host.create(&w.lane, &pane_vars(), Some(&not_an_agent)));
+    assert_eq!(fake.labels(), [] as [&str; 0]);
+    assert!(!fake.calls().iter().any(|c| c == "session.create"));
+}
+
+#[test]
+fn an_agent_in_a_forbidden_folder_is_refused() {
+    let (fake, w) = (Arc::new(Fake::default()), world());
+    let mut spec = spec(&w, "t1");
+    spec.forbidden = vec![w.agent.parent().unwrap().to_path_buf()];
+    let host = host_of(&fake, spec);
+    assert!(matches!(
+        host.create(&w.lane, &pane_vars(), Some(&w.agent)),
+        Err(HostError::Refused(_))
+    ));
+}
+
+#[test]
+fn run_agent_types_the_run_line_and_enter_into_the_pane_made_for_it() {
+    let (fake, w) = (Arc::new(Fake::default()), world());
+    let host = host(&fake, &w);
+    let pane = host.create(&w.lane, &pane_vars(), Some(&w.agent)).unwrap();
+    host.run_agent(&pane, &w.agent, AgentArgs::none()).unwrap();
+    let line = host
+        .rules()
+        .run_line(w.agent.to_str().unwrap(), &[])
+        .unwrap();
+    assert_eq!(
+        fake.with(&pane, |s| s.written.clone()),
+        [format!("{line}\r")]
+    );
+    // A plain shell was made for no agent, and another home's pane is not ours.
+    let plain = host.create(&w.lane, &pane_vars(), None).unwrap();
+    let other = fake.add("keitora/other/alpha");
+    for p in [&plain, &other] {
+        assert!(matches!(
+            host.run_agent(p, &w.agent, AgentArgs::none()),
+            Err(HostError::Refused(_))
+        ));
+        assert_eq!(fake.with(p, |s| s.written.len()), 0);
+    }
+}
+
+#[test]
+fn calls_attach_first_and_again_after_a_new_connection() {
+    let (fake, w) = (Arc::new(Fake::default()), world());
+    let host = host(&fake, &w);
+    let pane = host.create(&w.lane, &pane_vars(), None).unwrap();
+    host.send_text(&pane, "one").unwrap();
+    host.send_text(&pane, "two").unwrap();
+    let attaches = || {
+        let calls = fake.calls();
+        calls.iter().filter(|c| *c == "session.attach").count()
+    };
+    assert_eq!(attaches(), 1);
+    fake.reconnect();
+    host.send_text(&pane, "three").unwrap();
+    assert_eq!(attaches(), 2);
+    assert_eq!(
+        fake.with(&pane, |s| s.written.clone()),
+        ["one", "two", "three"]
+    );
+}
+
+#[test]
+fn typed_text_and_keys_keep_the_panes_limits() {
+    let (fake, w) = (Arc::new(Fake::default()), world());
+    let host = host(&fake, &w);
+    let pane = host.create(&w.lane, &pane_vars(), None).unwrap();
+    let most = "x".repeat(SEND_TEXT_MAX);
+    host.send_text(&pane, &most).unwrap();
+    for bad in [
+        "",
+        "-flag",
+        "a\nb",
+        "a\x1bb",
+        &"x".repeat(SEND_TEXT_MAX + 1),
+    ] {
+        assert!(
+            matches!(host.send_text(&pane, bad), Err(HostError::Refused(_))),
+            "{bad:?}"
+        );
+    }
+    for key in [PaneKey::Enter, PaneKey::Escape, PaneKey::CtrlC] {
+        host.send_keys(&pane, key).unwrap();
+    }
+    assert_eq!(
+        fake.with(&pane, |s| s.written.clone()),
+        [most.as_str(), "\r", "\x1b", "\x03"]
+    );
+    // Nothing is typed into a session that is not this home's.
+    let other = fake.add("work");
+    assert!(matches!(
+        host.send_text(&other, "hello"),
+        Err(HostError::Refused(_))
+    ));
+    assert!(matches!(
+        host.send_keys(&other, PaneKey::CtrlC),
+        Err(HostError::Refused(_))
+    ));
+    assert_eq!(fake.with(&other, |s| s.written.len()), 0);
+}
+
+#[test]
+fn a_read_gives_the_last_lines_of_a_short_or_a_long_screen() {
+    let (fake, w) = (Arc::new(Fake::default()), world());
+    let host = host(&fake, &w);
+    let pane = host.create(&w.lane, &pane_vars(), None).unwrap();
+    fake.with(&pane, |s| s.content = "one\ntwo\nthree\n\n\n".to_owned());
+    assert_eq!(host.read(&pane, 2).unwrap(), "two\nthree");
+    assert_eq!(host.read(&pane, 50).unwrap(), "one\ntwo\nthree");
+    for bad in [0, READ_LINES_MAX + 1] {
+        assert!(matches!(host.read(&pane, bad), Err(HostError::Refused(_))));
+    }
+    // Longer than one part: the rest is read after it.
+    let lines: Vec<String> = (0..40_000).map(|n| format!("line {n:06}")).collect();
+    fake.with(&pane, |s| s.content = lines.join("\n"));
+    assert_eq!(host.read(&pane, 2).unwrap(), "line 039998\nline 039999");
+    // Longer than a read fetches: its end, from a whole line on.
+    let lines: Vec<String> = (0..200_000).map(|n| format!("line {n:06}")).collect();
+    fake.with(&pane, |s| s.content = lines.join("\n"));
+    let tail = host.read(&pane, READ_LINES_MAX).unwrap();
+    assert_eq!(tail.lines().count(), READ_LINES_MAX as usize);
+    assert!(tail.starts_with("line 198000\n"), "{}", &tail[..24]);
+    assert!(tail.ends_with("line 199999"));
+}
+
+#[test]
+fn processes_are_the_shell_and_the_foreground_chain() {
+    let process = json!({
+        "child": {"pid": 10, "name": "cmd.exe", "path": "C:/Windows/System32/cmd.exe"},
+        "foreground": {"pid": 30, "name": "node.exe", "path": "C:/tools/node.exe"},
+        "ancestors": [{"pid": 20, "name": "claude.exe", "path": "C:/tools/claude.exe"},
+            {"pid": 30}],
+    });
+    assert_eq!(
+        pane_processes(&process),
+        PaneProcesses {
+            shell_pid: Some(10),
+            pids: vec![30, 20],
+        }
+    );
+    assert_eq!(pane_processes(&json!({})), PaneProcesses::default());
+    // The host answers from the terminal, and names a process's image from its last answer
+    // when the system is not asked.
+    let (fake, w) = (Arc::new(Fake::default()), world());
+    let host = host(&fake, &w);
+    let pane = host.create(&w.lane, &pane_vars(), None).unwrap();
+    fake.with(&pane, |s| s.process = process);
+    assert_eq!(host.processes(&pane).unwrap().pids, [30, 20]);
+    let image = |pid| host.image_of(pid).map(|i| i.image);
+    assert_eq!(image(20).as_deref(), Some("C:/tools/claude.exe"));
+    assert_eq!(image(10).as_deref(), Some("C:/Windows/System32/cmd.exe"));
+    assert_eq!(image(99), None);
+    // With a system reader, only the system is asked.
+    let reader: ImageReader = Box::new(|pid| (pid == 7).then(|| "C:/x/agy.exe".to_owned()));
+    let host = RexHost::with_api(fake.clone(), spec(&w, "t1"), Some(reader), quick()).unwrap();
+    host.processes(&pane).unwrap();
+    assert_eq!(
+        host.image_of(7).map(|i| i.image).as_deref(),
+        Some("C:/x/agy.exe")
+    );
+    assert_eq!(host.image_of(20), None);
+}
+
+#[test]
+fn an_agent_and_its_status_are_read_from_the_terminal() {
+    let shell = json!({"pid": 10, "name": "cmd.exe"});
+    let at_prompt = json!({"child": shell, "foreground": shell});
+    let claude = json!({"child": shell,
+        "foreground": {"pid": 20, "name": "claude.exe", "path": "C:/tools/claude.exe"}});
+    let node = json!({"child": shell, "foreground": {"pid": 30, "name": "node.exe"},
+        "ancestors": [{"pid": 20, "name": "cmd.exe"}]});
+    let under_node = json!({"child": shell, "foreground": {"pid": 30, "name": "git.exe"},
+        "ancestors": [{"pid": 20, "path": "/usr/local/bin/codex"}]});
+    let none = json!({"records": []});
+    let says = |state: &str, app: &str| {
+        json!({"records": [
+        {"id": "sub", "state": "working", "app": "other"},
+        {"state": state, "app": app}]})
+    };
+    let seen = |p: &Value, s: &Value, made: Option<&str>| {
+        let (agent, state) = observe(p, s, made);
+        (agent, state)
+    };
+    let some = |kind: &str, state: &str| (Some(kind.to_owned()), state.to_owned());
+    let nobody = (None, "idle".to_owned());
+    // Only a shell: nobody, whatever was reported or meant.
+    assert_eq!(seen(&at_prompt, &none, Some("claude")), nobody);
+    assert_eq!(seen(&at_prompt, &says("working", "claude"), None), nobody);
+    assert_eq!(seen(&json!({}), &none, Some("claude")), nobody);
+    // The program's name says who; one that has reported nothing is idle.
+    assert_eq!(seen(&claude, &none, None), some("claude", "idle"));
+    assert_eq!(seen(&under_node, &none, None), some("codex", "idle"));
+    for (reported, want) in [
+        ("working", "working"),
+        ("blocked", "blocked"),
+        ("done", "done"),
+        ("idle", "idle"),
+        ("error", "idle"),
+        ("later", "idle"),
+    ] {
+        let got = seen(&claude, &says(reported, "claude"), None);
+        assert_eq!(got, some("claude", want), "{reported}");
+    }
+    // A CLI run through another program: the pane's own agent, else the one the report names.
+    assert_eq!(seen(&node, &none, Some("codex")), some("codex", "idle"));
+    assert_eq!(
+        seen(&node, &says("working", "agy"), None),
+        some("agy", "working")
+    );
+    assert_eq!(seen(&node, &says("working", "vim"), None), nobody);
+    assert_eq!(seen(&node, &none, None), nobody);
+    // The record without an id is the terminal's own; with none, the first.
+    let only_sub = json!({"records": [{"id": "a", "state": "blocked", "app": "claude"}]});
+    assert_eq!(seen(&claude, &only_sub, None), some("claude", "blocked"));
+}
+
+fn agent_of<'a>(all: &'a [AgentInfo], pane: &HostPane) -> &'a AgentInfo {
+    all.iter().find(|a| a.pane_id == pane.pane_id).unwrap()
+}
+
+#[test]
+fn agents_count_each_panes_changes_and_stamp_finished_work() {
+    let (fake, w) = (Arc::new(Fake::default()), world());
+    let host = host(&fake, &w);
+    let a = host.create(&w.lane, &pane_vars(), Some(&w.agent)).unwrap();
+    let b = host.create(&w.lane, &pane_vars(), Some(&w.agent)).unwrap();
+    fake.add("work");
+    let shell = json!({"pid": 10, "name": "cmd.exe"});
+    let running = json!({"child": shell, "foreground": {"pid": 20, "name": "claude.exe"}});
+    let set = |pane: &HostPane, state: &str| {
+        fake.with(pane, |s| {
+            s.process = running.clone();
+            s.status = json!({"records": [{"state": state, "app": "claude"}]});
+        });
+    };
+    let all = host.agents().unwrap();
+    assert_eq!(all.len(), 2, "only this home's panes");
+    let first = agent_of(&all, &a);
+    assert_eq!(
+        (first.agent.clone(), first.agent_status.as_str()),
+        (None, "idle")
+    );
+    assert_eq!((first.state_change_seq, first.completion_seq), (1, None));
+    assert_eq!(first.terminal_id, a.terminal_id);
+    assert_eq!(first.cwd.as_deref(), w.lane.to_str());
+    assert!(!first.launch_pending);
+    assert_eq!(first.agent_session, None);
+    // The line is typed: launching until the agent shows.
+    host.run_agent(&a, &w.agent, AgentArgs::none()).unwrap();
+    let all = host.agents().unwrap();
+    assert!(agent_of(&all, &a).launch_pending);
+    assert!(!agent_of(&all, &b).launch_pending);
+    assert_eq!(agent_of(&all, &a).state_change_seq, 1, "nothing changed");
+    set(&a, "working");
+    let all = host.agents().unwrap();
+    let now = agent_of(&all, &a);
+    assert_eq!(now.agent.as_deref(), Some("claude"));
+    assert_eq!(
+        (now.agent_status.as_str(), now.launch_pending),
+        ("working", false)
+    );
+    assert_eq!((now.state_change_seq, now.completion_seq), (2, None));
+    assert_eq!(agent_of(&all, &b).state_change_seq, 1);
+    // Work that ends is stamped; the stamps count across the panes.
+    set(&a, "idle");
+    set(&b, "blocked");
+    host.agents().unwrap();
+    set(&b, "done");
+    let all = host.agents().unwrap();
+    assert_eq!(agent_of(&all, &a).completion_seq, Some(1));
+    assert_eq!(agent_of(&all, &a).state_change_seq, 3);
+    assert_eq!(agent_of(&all, &b).completion_seq, Some(2));
+    // Idle to idle again stamps nothing; a second piece of work stamps anew.
+    set(&a, "working");
+    host.agents().unwrap();
+    set(&a, "done");
+    let all = host.agents().unwrap();
+    assert_eq!(agent_of(&all, &a).completion_seq, Some(3));
+    assert_eq!(agent_of(&all, &a).state_change_seq, 5);
+    assert_eq!(agent_of(&all, &b).completion_seq, Some(2));
+}
+
+#[test]
+fn a_launch_that_shows_no_agent_stops_counting_as_one() {
+    let (fake, w) = (Arc::new(Fake::default()), world());
+    let tuning = RexTuning {
+        launch_grace: Duration::ZERO,
+        ..quick()
+    };
+    let host = RexHost::with_api(fake.clone(), spec(&w, "t1"), None, tuning).unwrap();
+    let pane = host.create(&w.lane, &pane_vars(), Some(&w.agent)).unwrap();
+    host.run_agent(&pane, &w.agent, AgentArgs::none()).unwrap();
+    assert!(!host.agents().unwrap()[0].launch_pending);
+}
+
+#[test]
+fn a_pane_whose_shell_ended_leaves_the_lists_and_its_session_is_ended() {
+    let (fake, w) = (Arc::new(Fake::default()), world());
+    let host = host(&fake, &w);
+    let kept = host.create(&w.lane, &pane_vars(), None).unwrap();
+    let ended = host.create(&w.lane, &pane_vars(), None).unwrap();
+    assert_eq!(host.agents().unwrap().len(), 2);
+    fake.with(&ended, |s| s.block = None);
+    // The terminal no longer answers: the pane is left out, and the next look asks the session.
+    assert_eq!(host.agents().unwrap().len(), 1);
+    assert_eq!(host.agents().unwrap().len(), 1);
+    assert_eq!(fake.labels().len(), 2);
+    assert_eq!(host.list().unwrap(), std::slice::from_ref(&kept));
+    assert_eq!(fake.labels().len(), 1, "the empty session is ended");
+    // Closing what is already gone is a close.
+    assert_eq!(host.close(&ended), Ok(()));
+    assert_eq!(host.list().unwrap(), [kept]);
+}
+
+#[test]
+fn close_ends_only_a_session_of_this_home() {
+    let (fake, w) = (Arc::new(Fake::default()), world());
+    let host = host(&fake, &w);
+    let pane = host.create(&w.lane, &pane_vars(), None).unwrap();
+    let theirs = fake.add("work");
+    let other_home = fake.add("keitora/t2/alpha");
+    for p in [&theirs, &other_home] {
+        assert!(matches!(host.close(p), Err(HostError::Refused(_))));
+    }
+    let junk = HostPane {
+        pane_id: "w1:p1".into(),
+        terminal_id: "t1".into(),
+    };
+    assert!(matches!(host.close(&junk), Err(HostError::Refused(_))));
+    host.close(&pane).unwrap();
+    assert_eq!(fake.labels(), ["work", "keitora/t2/alpha"]);
+}
+
+#[test]
+fn adopt_keeps_the_saved_panes_still_there_and_stop_ends_only_ours() {
+    let (fake, w) = (Arc::new(Fake::default()), world());
+    let first = host(&fake, &w);
+    let a = first.create(&w.lane, &pane_vars(), None).unwrap();
+    let b = first.create(&w.lane, &pane_vars(), None).unwrap();
+    first.close(&b).unwrap();
+    fake.add("work");
+    fake.add("keitora/t2/alpha");
+    // Another run of the app, on the same home.
+    let second = host(&fake, &w);
+    assert_eq!(second.start().unwrap().how, HostStart::Adopted);
+    let stranger = fake.add("elsewhere");
+    let saved = [a.clone(), b, stranger];
+    assert_eq!(second.adopt(&saved).unwrap(), std::slice::from_ref(&a));
+    second.send_text(&a, "hello").unwrap();
+    assert_eq!(second.stop(), Ok(()));
+    assert_eq!(fake.labels(), ["work", "keitora/t2/alpha", "elsewhere"]);
+    assert_eq!(second.start().unwrap().how, HostStart::Started);
+}
+
+#[test]
+fn a_lost_connection_that_comes_back_says_nothing() {
+    let (fake, w) = (Arc::new(Fake::default()), world());
+    let host = host(&fake, &w);
+    host.start().unwrap();
+    let gone = host.exited().unwrap();
+    let before = lock(&fake.st).connects;
+    fake.closed.store(true, Ordering::SeqCst);
+    wait_until("a reconnect", WAIT, TICK, || {
+        lock(&fake.st).connects > before
+    });
+    assert!(gone.recv_timeout(Duration::from_millis(50)).is_err());
+    assert_eq!(host.gone(), None);
+}
+
+#[test]
+fn a_connection_lost_for_good_tells_the_listeners_once() {
+    let (fake, w) = (Arc::new(Fake::default()), world());
+    let host = host(&fake, &w);
+    host.start().unwrap();
+    let gone = host.exited().unwrap();
+    lock(&fake.st).down = true;
+    fake.closed.store(true, Ordering::SeqCst);
+    let why = gone.recv_timeout(WAIT).unwrap();
+    assert!(why.contains("rex"), "{why}");
+    assert_eq!(host.gone(), Some(why.clone()));
+    // A listener that asks afterwards hears it too, and a new start clears it.
+    assert_eq!(host.exited().unwrap().recv_timeout(WAIT), Ok(why));
+    lock(&fake.st).down = false;
+    host.start().unwrap();
+    assert_eq!(host.gone(), None);
+}
+
+#[test]
+fn a_stop_is_not_reported_as_the_server_going_away() {
+    let (fake, w) = (Arc::new(Fake::default()), world());
+    let host = host(&fake, &w);
+    host.start().unwrap();
+    let gone = host.exited().unwrap();
+    host.stop().unwrap();
+    lock(&fake.st).down = true;
+    fake.closed.store(true, Ordering::SeqCst);
+    assert!(gone.recv_timeout(Duration::from_millis(100)).is_err());
+    assert_eq!(host.gone(), None);
+}
+
+/// A port that records which pane each open named, and opens nothing.
+#[derive(Default)]
+struct Opened(Mutex<Vec<String>>);
+
+impl StreamPort for Opened {
+    fn open(&self, pane: &PaneId, _: Size, _: u16) -> Result<Box<dyn Link>, LinkError> {
+        lock(&self.0).push(pane.0.clone());
+        Err(LinkError::Closed)
+    }
+}
+
+#[test]
+fn the_pane_port_opens_only_this_homes_terminals_by_their_whole_name() {
+    let (fake, w) = (Arc::new(Fake::default()), world());
+    let host = Arc::new(host(&fake, &w));
+    assert!(
+        host.stream_port().is_none(),
+        "a scripted host has no server"
+    );
+    let opened = Arc::new(Opened::default());
+    let port = host.port_over(opened.clone());
+    let size = Size { cols: 80, rows: 24 };
+    let open = |terminal: &str| port.open(&PaneId(terminal.to_owned()), size, 0).err();
+    let pane = host.create(&w.lane, &pane_vars(), None).unwrap();
+    // A pane another run of the app made is found by asking the server.
+    let adopted = fake.add("keitora/t1/bravo");
+    let theirs = fake.add("work");
+    assert_eq!(open(&pane.terminal_id), Some(LinkError::Closed));
+    assert_eq!(open(&adopted.terminal_id), Some(LinkError::Closed));
+    assert_eq!(open(&theirs.terminal_id), Some(LinkError::NotFound));
+    assert_eq!(open("t9"), Some(LinkError::NotFound));
+    assert_eq!(*lock(&opened.0), [pane.pane_id, adopted.pane_id]);
+}
+
+#[cfg(any(windows, target_os = "macos"))]
+#[test]
+fn a_test_homes_spec_carries_its_own_tag_lanes_and_environment() {
+    use keitora_core::run::PaneEnv;
+    use keitora_test_home::TestHome;
+    let sb = TestHome::temp(&keitora_surfaces::World::standard());
+    let mut settings = sb.run_settings().unwrap();
+    let lanes = crate::Home::new(&settings).unwrap().server_lanes().unwrap();
+    let spec = rex_home_spec(&lanes, &settings, None).unwrap();
+    let homes = settings.homes.clone().unwrap();
+    assert_eq!(spec.tag, home_tag(&homes.data_dir));
+    assert!(!spec.allowed.is_empty());
+    assert_eq!(spec.allowed.len(), lanes.lanes.len());
+    assert_eq!(spec.pane_vars.len(), lanes.pane_vars.len());
+    assert_eq!(spec.update_home.as_deref(), Some(homes.user.home.as_path()));
+    assert!(spec.forbidden.is_empty());
+    // A Test home's panes take the run's environment, which names the Test home; a stock
+    // home's take the rex server's and only the pane's own variables on top.
+    assert_eq!(homes.pane_env, PaneEnv::Process);
+    assert_eq!(spec.base_env.len(), settings.spawn_env.pairs().len());
+    settings.homes.as_mut().unwrap().pane_env = PaneEnv::Stock;
+    let stock = rex_home_spec(&lanes, &settings, Some(Path::new("/app/keitora-app"))).unwrap();
+    assert_eq!(stock.base_env, []);
+    assert_eq!(stock.forbidden, [PathBuf::from("/app")]);
+    // A run without a home has no terminal server, and a network address is no local one.
+    let demo = keitora_core::run::RunSettings::demo();
+    assert!(rex_home_spec(&lanes, &demo, None).is_err());
+    settings.homes.as_mut().unwrap().rex_endpoint = Some("tcp://203.0.113.1:7000".into());
+    let why = rex_home_host(&lanes, &settings, None).err().unwrap();
+    assert!(why.contains("KEITORA_REX_ENDPOINT"), "{why}");
+    settings.homes.as_mut().unwrap().rex_endpoint = Some("npipe:////./pipe/rex-x".into());
+    let host = rex_home_host(&lanes, &settings, None).unwrap();
+    assert_eq!(host.label_prefix(), format!("keitora/{}/", spec.tag));
+}

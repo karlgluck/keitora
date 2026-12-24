@@ -7,7 +7,7 @@ use std::path::{Path, PathBuf};
 use super::guard::{self, Guard};
 use super::{
     env_names, AgentDiscovery, HerdrSettings, HomePath, Homes, Knobs, Origins, OsDirs, PaneEnv,
-    ProcessEnv, RunArgs, RunError, RunSettings, ServerLife, UserDirs,
+    ProcessEnv, RunArgs, RunError, RunSettings, ServerLife, TerminalBackend, UserDirs,
 };
 
 /// The Run settings for `args` over the process environment `env` and this user's OS
@@ -215,6 +215,18 @@ fn homes(
         }
     };
 
+    // Read under a `--home` root too, so a Test home can run on either.
+    let terminal = match env(env_names::TERMINAL) {
+        None => TerminalBackend::default(),
+        Some(v) => {
+            let text = v.to_string_lossy().into_owned();
+            TerminalBackend::parse(&text).ok_or(RunError::BadTerminal(text))?
+        }
+    };
+    let rex_endpoint = env(env_names::REX_ENDPOINT)
+        .map(|v| v.to_string_lossy().trim().to_owned())
+        .filter(|v| !v.is_empty());
+
     let origins = Origins {
         keitora_home: k_explicit,
         config_home: c_explicit,
@@ -237,6 +249,8 @@ fn homes(
         agents,
         pane_env,
         server_life,
+        terminal,
+        rex_endpoint,
         scan_processes: root.is_none(),
         first_run_import: own_home,
         defer_attention: own_home,

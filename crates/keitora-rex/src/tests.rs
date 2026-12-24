@@ -20,7 +20,7 @@ use keitora_term::stream::{
     WireEndReason,
 };
 
-use crate::{lock, Endpoint, RexPane, RexPort};
+use crate::{lock, ControlError, Endpoint, RexClient, RexPane, RexPort};
 
 const SESSION: &str = "session:00000000-0000-7000-8000-00000000000a";
 const BLOCK: &str = "block:00000000-0000-7000-8000-00000000000b";
@@ -900,4 +900,68 @@ fn an_exit_during_another_fetch_loses_no_output() {
     }
     assert_eq!(output(&*link, 0, 6), b"onetwo");
     assert_eq!(link.recv(), Ok(LinkMsg::Ended(WireEndReason::PaneExited)));
+}
+
+const CALL: Duration = Duration::from_secs(5);
+
+fn pane() -> RexPane {
+    RexPane::new(SESSION, BLOCK).unwrap()
+}
+
+// A blocking client opens its connection with the first call, and its calls reach the server.
+#[test]
+fn a_blocking_client_calls_from_an_ordinary_thread() {
+    let server = Server::start(Script::default());
+    let client = RexClient::new(server.endpoint.clone());
+    assert!(client.closed_within(Duration::ZERO), "none opened yet");
+    assert_eq!(client.connect(CALL), Ok(0));
+    let args = json!({"data": "ls\r"});
+    let reply = client.call_terminal(&pane(), "write", args.clone(), CALL);
+    assert_eq!(reply, Ok(json!({"bytes_written": 3})));
+    assert_eq!(server.driven(), [("write".to_owned(), args)]);
+    assert_eq!(
+        client.call("session.attach", json!({"session_id": SESSION}), CALL),
+        Ok(json!({}))
+    );
+    assert!(!client.closed_within(Duration::from_millis(20)));
+    assert_eq!(lock(&server.state).controls, 1, "one connection for all");
+}
+
+// The server's refusal comes back as its error, and the connection stays.
+#[test]
+fn a_blocking_client_reports_a_refused_call() {
+    let server = Server::start(Script {
+        failing: Some(("write", "not_found")),
+        ..Script::default()
+    });
+    let client = RexClient::new(server.endpoint.clone());
+    let reply = client.call_terminal(&pane(), "write", json!({"data": "x"}), CALL);
+    match reply {
+        Err(ControlError::Api(e)) => assert_eq!(e.code, "not_found"),
+        other => panic!("{other:?}"),
+    }
+    assert!(!client.closed_within(Duration::from_millis(20)));
+}
+
+// A dropped connection is seen as closed, and the next call opens another.
+#[test]
+fn a_blocking_client_reconnects_after_a_drop() {
+    let server = Server::start(Script::default());
+    let client = RexClient::new(server.endpoint.clone());
+    client.connect(CALL).unwrap();
+    let tx = lock(&server.state).drop_control.take().unwrap();
+    tx.send(()).unwrap();
+    assert!(client.closed_within(PATIENCE));
+    let reply = client.call_terminal(&pane(), "write", json!({"data": "x"}), CALL);
+    assert_eq!(reply, Ok(json!({"bytes_written": 1})));
+    assert_eq!(lock(&server.state).controls, 2);
+}
+
+// No server at the endpoint: the call fails, and a later one tries again.
+#[test]
+fn a_blocking_client_fails_without_a_server() {
+    let client = RexClient::new(unique_endpoint());
+    assert!(client.connect(CALL).is_err());
+    assert!(client.call("server.status", json!({}), CALL).is_err());
+    assert!(client.closed_within(PATIENCE));
 }

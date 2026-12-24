@@ -131,18 +131,18 @@ impl Diagnostics {
 }
 
 /// Held by every task that has a connection to close; the runtime waits for them to go.
-type Alive = mpsc::Sender<()>;
+pub(crate) type Alive = mpsc::Sender<()>;
 
 /// The runtime thread. It ends once the port and every link are gone and their connections
 /// are closed.
-struct Runtime {
-    handle: Handle,
-    alive: Alive,
+pub(crate) struct Runtime {
+    pub(crate) handle: Handle,
+    pub(crate) alive: Alive,
     _stop: oneshot::Sender<()>,
 }
 
 impl Runtime {
-    fn start() -> io::Result<Arc<Runtime>> {
+    pub(crate) fn start() -> io::Result<Arc<Runtime>> {
         let rt = tokio::runtime::Builder::new_current_thread()
             .enable_io()
             .enable_time()

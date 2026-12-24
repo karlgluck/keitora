@@ -31,6 +31,7 @@ serde_json = "1"
 ureq = { version = "2.12", default-features = false, features = ["tls"] }
 # The server module: a pane's byte stream port, its exit signal and its start log line.
 keitora-term = { path = "../keitora-term", features = ["herdr"] }
+keitora-rex = { path = "../keitora-rex" }
 async-channel = "2"
 log = "0.4"
 # The launch record's digest of what the server was started with.

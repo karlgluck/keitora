@@ -39,6 +39,7 @@ pub mod opener;
 mod poll;
 pub mod real;
 mod registry_view;
+pub mod rex_host;
 pub mod server;
 pub mod sessions;
 mod settings;
@@ -53,6 +54,7 @@ pub use keitora_tasks::allow_live_paths;
 pub use host::LiveHost;
 pub use opener::{Opener, OsOpener, RecordingOpener};
 pub use real::{Home, HostEnv, Live, ServerLanes};
+pub use rex_host::RexHost;
 /// The test host, and the quick recovery tuning over a headroom source a test switches,
 /// for another crate's tests of the backend.
 #[cfg(any(test, feature = "test-support"))]

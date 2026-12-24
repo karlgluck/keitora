@@ -37,6 +37,11 @@ pub const HERDR_BIN: &str = "KEITORA_HERDR_BIN";
 pub const PANE_ENV: &str = "KEITORA_PANE_ENV";
 /// How long the terminal server lives: `detached` (the default) or `kill-on-close`.
 pub const SERVER_LIFE: &str = "KEITORA_SERVER_LIFE";
+/// The terminal server the sessions run on: `herdr` (the default) or `rex`.
+pub const TERMINAL: &str = "KEITORA_TERMINAL";
+/// Where the rex server listens, as `rex server status` prints it (a local pipe or socket);
+/// unset, `rex` on the `PATH` is asked. Read only when the sessions run on rex.
+pub const REX_ENDPOINT: &str = "KEITORA_REX_ENDPOINT";
 
 /// The profile folder on Windows.
 pub const USERPROFILE: &str = "USERPROFILE";

@@ -10,6 +10,10 @@
 //! empty. The live herdr server's PID and start time are read before and after (its
 //! markers, the process's creation time and the read-only `status`) and must not change.
 //!
+//! On a home whose sessions run on the user's rex server (`KEITORA_TERMINAL=rex`) the server
+//! is not the run's: no PID is recorded for it, and the last step checks that the stop ended
+//! every session of the home and left the server running.
+//!
 //! Before stopping, it proves background attention: with OS notifications on, it launches
 //! a lane in a project that isn't the active one, waits until the rail's overview shows it
 //! idle (the fake agent's own `idle` once up), writes `waiting` into that lane's hook row in
@@ -58,7 +62,7 @@ use keitora_app::harness::focus::FocusShell;
 use keitora_app::harness::model::AppModel;
 use keitora_app::harness::stamps::stamp;
 use keitora_core::run::RunSettings;
-use keitora_live::LiveHost;
+use keitora_live::{HostPane, LiveHost, PaneIo as _, RexHost, SessionHost as _};
 
 /// How long the server's start, an attach or a pane's end may take.
 pub(crate) const STEP_TIMEOUT: Duration = Duration::from_secs(30);
@@ -94,7 +98,8 @@ impl ServerId {
     }
 }
 
-/// What the home's server's stop found.
+/// What the home's server's stop found. On a rex server, which is the user's and keeps
+/// running, both say whether every session of the home is gone and the server still answers.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct StopFacts {
     pub pid_gone: bool,
@@ -471,7 +476,7 @@ pub struct SessionSmokeRun {
     /// the session map).
     pub live: Arc<Live>,
     pub source: Arc<keitora_surfaces::PaneSource>,
-    pub host: LiveHost,
+    pub host: SmokeHost,
     pub place: SmokePlace,
     pub lane: Option<(String, String)>,
     pub out: Option<PathBuf>,
@@ -553,8 +558,10 @@ pub(crate) fn run_parts(
         live,
         pane_source,
         host,
+        rex,
         ..
     } = ctx;
+    let host = host.map(SmokeHost::Herdr).or(rex.map(SmokeHost::Rex));
     match (shell, live, pane_source, host, place) {
         (Some(shell), Some(live), Some(source), Some(host), Some(place)) => Some((
             shell,
@@ -772,10 +779,7 @@ impl Driver for AppDriver<'_> {
     }
 
     fn home_server(&self) -> Option<ServerId> {
-        self.run.host.started().map(|s| ServerId {
-            pid: s.pid,
-            start_time: s.start_time,
-        })
+        self.run.host.started()
     }
 
     async fn launch(&mut self) -> Result<u64, String> {
@@ -947,11 +951,19 @@ impl Driver for AppDriver<'_> {
             .daemon_shutdown()
             .await
             .map_err(backend_error)?;
-        let stop = self
-            .run
-            .host
-            .last_stop()
-            .ok_or("the server's stop left no record")?;
+        let host = match &self.run.host {
+            SmokeHost::Herdr(host) => host,
+            SmokeHost::Rex(host) => {
+                let host = Arc::clone(host);
+                let left = self
+                    .cx
+                    .background_executor()
+                    .spawn(async move { host.list().map_err(|e| e.to_string()) })
+                    .await?;
+                return Ok(rex_stop_facts(left.len()));
+            }
+        };
+        let stop = host.last_stop().ok_or("the server's stop left no record")?;
         if pid.is_some_and(|p| p != stop.pid) {
             return Err(format!("the stop was of {}, not {pid:?}", stop.pid));
         }
@@ -1048,7 +1060,7 @@ impl Driver for AppDriver<'_> {
                 let host = self.run.host.clone();
                 self.cx
                     .background_executor()
-                    .spawn(async move { host.read_pane(&b.pane_id, DUMP_LINES) })
+                    .spawn(async move { host.read_pane(&b.pane_id, &b.terminal_id) })
                     .await
             }
             None => Err("the lane has no pane bound".into()),
@@ -1065,6 +1077,51 @@ impl Driver for AppDriver<'_> {
         std::fs::write(&file, dump_text(step, server, &screen))
             .map_err(|e| format!("writing {}: {e}", file.display()))?;
         Ok(Some(file.display().to_string()))
+    }
+}
+
+/// The terminal server a home's sessions run on, as the smoke holds it.
+#[derive(Clone)]
+pub(crate) enum SmokeHost {
+    /// The home's own keitora-herdr.
+    Herdr(LiveHost),
+    /// The user's rex server.
+    Rex(Arc<RexHost>),
+}
+
+impl SmokeHost {
+    /// The home's own server as its start recorded it; a rex server is not the home's.
+    fn started(&self) -> Option<ServerId> {
+        match self {
+            SmokeHost::Herdr(host) => host.started().map(|s| ServerId {
+                pid: s.pid,
+                start_time: s.start_time,
+            }),
+            SmokeHost::Rex(_) => None,
+        }
+    }
+
+    /// The last [`DUMP_LINES`] lines of a pane, as the server has it.
+    fn read_pane(&self, pane_id: &str, terminal_id: &str) -> Result<String, String> {
+        match self {
+            SmokeHost::Herdr(host) => host.read_pane(pane_id, DUMP_LINES),
+            SmokeHost::Rex(host) => {
+                let pane = HostPane {
+                    pane_id: pane_id.to_owned(),
+                    terminal_id: terminal_id.to_owned(),
+                };
+                host.read(&pane, DUMP_LINES).map_err(|e| e.to_string())
+            }
+        }
+    }
+}
+
+/// What a stop on a rex server found, from how many of the home's sessions the server still
+/// lists (it answered, so it still runs): both facts hold when none is left.
+fn rex_stop_facts(sessions_left: usize) -> StopFacts {
+    StopFacts {
+        pid_gone: sessions_left == 0,
+        job_empty: sessions_left == 0,
     }
 }
 
@@ -1519,6 +1576,14 @@ mod tests {
         assert_eq!(r["ok"], json!(false));
     }
 
+    #[test]
+    fn a_stop_on_rex_holds_only_once_no_session_of_the_home_is_left() {
+        let clean = rex_stop_facts(0);
+        assert!(clean.pid_gone && clean.job_empty);
+        let left = rex_stop_facts(2);
+        assert!(!left.pid_gone && !left.job_empty);
+    }
+
     fn project(name: &str, resolved: &str, active: bool, wts: &[&str]) -> ProjectSummary {
         ProjectSummary {
             name: name.into(),
@@ -1527,6 +1592,8 @@ mod tests {
             active,
             db_path: String::new(),
             worktrees: wts.iter().map(|w| w.to_string()).collect(),
+            worktree_order: Vec::new(),
+            worktree_emoji: Default::default(),
             backend: String::new(),
         }
     }

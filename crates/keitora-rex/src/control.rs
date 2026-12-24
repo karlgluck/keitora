@@ -187,7 +187,15 @@ fn hello() -> String {
 }
 
 /// Checks the welcome and returns the largest message the server takes.
-fn parse_welcome(text: &str) -> Result<usize, ControlError> {
+/// What a welcome says that this client keeps.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+struct Welcome {
+    max_message: usize,
+    /// The newest revision of the control API the server speaks; 0 when it does not say.
+    server_revision: u32,
+}
+
+fn parse_welcome(text: &str) -> Result<Welcome, ControlError> {
     let bad = |what: &str| ControlError::Incompatible(format!("the server's welcome {what}"));
     let msg: Value = serde_json::from_str(text).map_err(|_| bad("is not JSON"))?;
     if msg["type"] != "welcome" {
@@ -200,7 +208,14 @@ fn parse_welcome(text: &str) -> Result<usize, ControlError> {
         .as_u64()
         .and_then(|n| usize::try_from(n).ok())
         .unwrap_or(MIN_MESSAGE_LIMIT);
-    Ok(limit.max(MIN_MESSAGE_LIMIT))
+    let server_revision = msg["api_server_revision"]
+        .as_u64()
+        .and_then(|n| u32::try_from(n).ok())
+        .unwrap_or(0);
+    Ok(Welcome {
+        max_message: limit.max(MIN_MESSAGE_LIMIT),
+        server_revision,
+    })
 }
 
 /// A WebSocket that failed to open, as a control error.
@@ -247,6 +262,7 @@ pub struct Control {
     closed: watch::Receiver<bool>,
     next_id: AtomicU64,
     max_message: usize,
+    server_revision: u32,
 }
 
 impl Control {
@@ -268,7 +284,7 @@ impl Control {
         ws.send(Message::text(hello()))
             .await
             .map_err(|e| ControlError::Io(e.to_string()))?;
-        let max_message = timeout(HANDSHAKE_WAIT, read_welcome(&mut ws))
+        let welcome = timeout(HANDSHAKE_WAIT, read_welcome(&mut ws))
             .await
             .map_err(|_| ControlError::TimedOut)??;
 
@@ -285,7 +301,8 @@ impl Control {
             events,
             closed,
             next_id: AtomicU64::new(1),
-            max_message,
+            max_message: welcome.max_message,
+            server_revision: welcome.server_revision,
         })
     }
 
@@ -334,6 +351,11 @@ impl Control {
         self.max_message
     }
 
+    /// The newest revision of the control API the server speaks; 0 when it did not say.
+    pub fn server_revision(&self) -> u32 {
+        self.server_revision
+    }
+
     pub fn is_closed(&self) -> bool {
         *self.closed.borrow()
     }
@@ -345,7 +367,7 @@ impl Control {
     }
 }
 
-async fn read_welcome(ws: &mut WebSocket) -> Result<usize, ControlError> {
+async fn read_welcome(ws: &mut WebSocket) -> Result<Welcome, ControlError> {
     loop {
         match ws.next().await {
             Some(Ok(Message::Text(text))) => return parse_welcome(&text),
@@ -533,7 +555,14 @@ mod tests {
     #[test]
     fn the_welcome_must_name_the_protocol() {
         let ok = r#"{"type":"welcome","protocol":"rex.control.v1","limits":{"max_message_bytes":1048576}}"#;
-        assert_eq!(parse_welcome(ok), Ok(1_048_576));
+        let welcome = parse_welcome(ok).unwrap();
+        assert_eq!(
+            (welcome.max_message, welcome.server_revision),
+            (1_048_576, 0)
+        );
+        let revised = r#"{"type":"welcome","protocol":"rex.control.v1","limits":{"max_message_bytes":1},"api_server_revision":31}"#;
+        let welcome = parse_welcome(revised).unwrap();
+        assert_eq!((welcome.max_message, welcome.server_revision), (65_536, 31));
         for bad in [
             r#"{"type":"event","protocol":"rex.control.v1"}"#,
             r#"{"type":"welcome","protocol":"rex.control.v2"}"#,
