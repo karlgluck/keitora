@@ -218,8 +218,8 @@ fn hooks_missing_names_each_fact() {
     .unwrap();
     assert_eq!(
         f.message,
-        "@bravo: .codex/hooks.json is missing Keitora's hooks; the permission gate and Stop \
-         capture won't run"
+        "@bravo: .codex/hooks.json is missing Keitora's hooks; its session state may go \
+         unreported"
     );
     assert_eq!(f.severity, Severity::Warn);
     assert_eq!(
@@ -267,7 +267,7 @@ fn hooks_missing_names_each_fact() {
     assert_eq!(
         f.message,
         "@bravo: .codex/hooks.json is missing Keitora's hooks; the last launch ran without the \
-         hook trust bypass; the permission gate and Stop capture won't run"
+         hook trust bypass; its session state may go unreported"
     );
 }
 

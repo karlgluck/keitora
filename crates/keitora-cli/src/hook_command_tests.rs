@@ -105,16 +105,6 @@ fn hook_file_commands(v: &Value) -> Vec<(String, String)> {
     out
 }
 
-/// Invocations in one installed Claude command: one for the gate, two (the primary and
-/// its fallback) for every other event.
-fn claude_expected(command: &str) -> usize {
-    if command.contains("session gate") {
-        1
-    } else {
-        2
-    }
-}
-
 #[test]
 fn claude_commands_parse() {
     let mut total = 0;
@@ -129,16 +119,10 @@ fn claude_commands_parse() {
         ),
     ] {
         let commands = hook_file_commands(&file);
-        assert_eq!(
-            commands.len(),
-            claude::HOOK_MAP.len() + claude::CLAUDE_GATE_MAP.len()
-        );
+        assert_eq!(commands.len(), claude::HOOK_MAP.len());
         for (event, command) in commands {
-            total += check_command(
-                &command,
-                claude_expected(&command),
-                &format!("{name} {event}"),
-            );
+            // Every event's command is a primary call and its fallback.
+            total += check_command(&command, 2, &format!("{name} {event}"));
         }
     }
     let cmds = [
@@ -148,7 +132,6 @@ fn claude_commands_parse() {
         (claude::HookCmd::State("offline"), 2),
         (claude::HookCmd::Stop, 2),
         (claude::HookCmd::StopFailure, 2),
-        (claude::HookCmd::Gate, 1),
     ];
     for launch in [true, false] {
         for (cmd, expected) in cmds {
@@ -160,8 +143,8 @@ fn claude_commands_parse() {
             );
         }
     }
-    // Both files (6 two-call events and 2 one-call gates each) and every command twice.
-    assert_eq!(total, 2 * (6 * 2 + 2) + 2 * (6 * 2 + 1));
+    // Both files (6 two-call events each) and every command twice.
+    assert_eq!(total, 2 * (6 * 2) + 2 * (6 * 2));
 }
 
 #[test]
@@ -172,12 +155,11 @@ fn codex_commands_parse() {
         codex::CodexCmd::State("waiting"),
         codex::CodexCmd::State("idle"),
         codex::CodexCmd::State("offline"),
-        codex::CodexCmd::Gate,
         codex::CodexCmd::Stop,
     ];
     for (windows, bin) in [(false, POSIX_BIN), (true, WINDOWS_BIN)] {
         for cmd in cmds {
-            // Every Codex form, the gate included, falls back to a plain call.
+            // Every Codex form falls back to a plain call.
             let command = codex::build_command(bin, cmd, windows);
             total += check_command(&command, 2, &format!("codex {cmd:?} windows={windows}"));
         }
@@ -193,7 +175,24 @@ fn codex_commands_parse() {
     for (event, command) in commands {
         total += check_command(&command, 2, &format!("codex file {event}"));
     }
-    assert_eq!(total, 2 * 6 * 2 + 5 * 2);
+    assert_eq!(total, 2 * 5 * 2 + 5 * 2);
+}
+
+/// The permission-gate commands older versions wrote into agents' hook files, which
+/// stay there until the app next fills them: each must still parse, flags and all.
+#[test]
+fn retired_gate_commands_still_parse() {
+    let claude_project = r#"[ -z "$KEITORA_LAUNCH_HOOKS" ] && [ -x "/Users/me/bin dir/keitora" ] && "/Users/me/bin dir/keitora" session gate --provider claude 2>/dev/null || true # keitora:session-hook"#;
+    let claude_launch = r#"[ -x "/Users/me/bin dir/keitora" ] && "/Users/me/bin dir/keitora" session gate --provider claude 2>/dev/null || true # keitora:session-hook"#;
+    let codex_posix = r#"[ -x "/Users/me/bin dir/keitora" ] && { "/Users/me/bin dir/keitora" session gate --provider codex 2>/dev/null || "/Users/me/bin dir/keitora" session waiting >/dev/null 2>&1; } || true # keitora:codex-session-hook"#;
+    let codex_windows = r#"if (Test-Path -LiteralPath "C:\Users\x\bin dir\keitora.exe") { & "C:\Users\x\bin dir\keitora.exe" session gate --provider codex 2>$null; if ($LASTEXITCODE -ne 0) { & "C:\Users\x\bin dir\keitora.exe" session waiting *> $null } }; exit 0 # keitora:codex-session-hook"#;
+    check_command(claude_project, 1, "old claude project gate");
+    check_command(claude_launch, 1, "old claude launch gate");
+    check_command(codex_posix, 2, "old codex gate");
+    check_command(codex_windows, 2, "old codex gate, windows");
+    let first = |command: &str| session_invocations(command)[0].join(" ");
+    assert_eq!(first(claude_project), "gate --provider claude");
+    assert_eq!(first(codex_windows), "gate --provider codex");
 }
 
 #[test]

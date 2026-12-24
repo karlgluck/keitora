@@ -94,7 +94,7 @@ pub use drive::{
 };
 pub use factory::open_backend;
 pub use home::{is_blank, unusable_reason, usable_override, KEITORA_HOME_ENV};
-pub use hook_event::{HookEvent, HookReply};
+pub use hook_event::HookEvent;
 pub use hook_log::{HookLogLevel, HookLogLine};
 pub use live_guard::{
     allow_live_paths, enforce as enforce_override, guard_armed, live_homes, os_profile,

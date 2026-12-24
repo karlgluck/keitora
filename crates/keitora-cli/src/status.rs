@@ -1,28 +1,19 @@
 //! `keitora status [<wt>]`: what the running app knows about this project, read from
 //! `status.db` (the app's heartbeat, herdr link, presence, engine views and health
-//! findings) and the project's `tasks.db` (hook rows, drives, turns). Read-only: it
-//! never talks to herdr and never writes. Without a fresh app it falls back to the
-//! hook rows (`source: "legacy"`).
-//!
-//! The same findings are attached (at most two, `warn`/`error` only) to `wait`
-//! stalls and request timeouts, through [`health_notes`].
+//! findings) and the project's `tasks.db` (hook rows). Read-only: it never talks to
+//! herdr and never writes. Without a fresh app it falls back to the hook rows
+//! (`source: "legacy"`).
 
 use std::collections::HashMap;
 use std::path::Path;
 
 use keitora_tasks::{
-    age_text, clock_text, freshness, sqlite_utc_to_ms, AppProject, CliKind, DriveTurn, EngineRead,
-    FindingRow, Freshness, LocalStore, ProjectStatus, StatusReader, StatusSession, WorktreeSession,
-    WriterRow,
+    age_text, clock_text, sqlite_utc_to_ms, AppProject, CliKind, EngineRead, FindingRow,
+    LocalStore, ProjectStatus, StatusReader, StatusSession, WorktreeSession, WriterRow,
 };
 use serde_json::{json, Value};
 
-use crate::drive::{ExitError, Output};
-
-/// How many turns `status <wt>` shows.
-pub const STATUS_TURNS: usize = 5;
-/// How many findings a stall or timeout carries.
-pub const HEALTH_NOTES_MAX: usize = 2;
+use crate::output::{ExitError, Output};
 
 /// What `status` reads, injected so tests use temp DBs and a fixed clock.
 pub struct StatusInput<'a> {
@@ -88,57 +79,6 @@ fn finding_json(f: &FindingRow) -> Value {
     })
 }
 
-/// `status.db`'s reader and how fresh its writer row is, stale or not (`None`:
-/// missing or unreadable).
-fn open_status(path: Option<&Path>, now_ms: i64) -> Option<(StatusReader, Freshness)> {
-    let reader = StatusReader::open(path?).ok().flatten()?;
-    let fresh = freshness(reader.writer().ok().flatten(), now_ms);
-    Some((reader, fresh))
-}
-
-/// [`open_status`] only when a live app writes it (`None`: stale, missing or
-/// unreadable).
-fn fresh_reader(path: Option<&Path>, now_ms: i64) -> Option<(StatusReader, Freshness)> {
-    open_status(path, now_ms).filter(|(_, f)| !matches!(f, Freshness::Stale { .. }))
-}
-
-/// The active `warn`/`error` findings of `project`'s `worktree`, at most
-/// [`HEALTH_NOTES_MAX`], highest severity then newest; `None` unless `status.db` is
-/// fresh. What a `wait` stall and a request timeout carry.
-pub fn health_notes(
-    status_db: Option<&Path>,
-    project: &str,
-    worktree: &str,
-    now_ms: i64,
-) -> Option<Vec<FindingRow>> {
-    let (reader, _) = fresh_reader(status_db, now_ms)?;
-    let rows = reader.findings(project, Some(worktree)).ok()?;
-    let mut rows = sort_active(rows);
-    rows.retain(|f| severity_rank(&f.severity) >= 1);
-    rows.truncate(HEALTH_NOTES_MAX);
-    Some(rows)
-}
-
-/// Add `notes` to `out`: a `findings` array (JSON) and one `  health: {message}` line
-/// each (human). `None` (no fresh app) adds nothing.
-pub fn attach_health(out: &mut Output, notes: Option<Vec<FindingRow>>) {
-    let Some(notes) = notes else {
-        return;
-    };
-    if let Some(obj) = out.value.as_object_mut() {
-        obj.insert(
-            "findings".into(),
-            notes
-                .iter()
-                .map(|f| json!({"check_id": f.check_id, "severity": f.severity, "message": f.message}))
-                .collect(),
-        );
-    }
-    for f in &notes {
-        out.human.push_str(&format!("\n  health: {}", f.message));
-    }
-}
-
 // ---- status ----
 
 /// Everything `status` gathered, for its JSON and human forms.
@@ -152,8 +92,8 @@ struct Report {
     app_project: Option<AppProject>,
     rows: Vec<Row>,
     findings: Vec<FindingRow>,
-    /// `status <wt>`'s recent turns; `None` for the whole project.
-    turns: Option<Vec<DriveTurn>>,
+    /// `status <wt>`: one worktree, its findings in full.
+    detail: bool,
 }
 
 /// One worktree's line, as gathered.
@@ -165,7 +105,6 @@ struct Row {
     /// The engine can't vouch for `state` (herdr not ready, or a stale view).
     stale: bool,
     hook: Option<WorktreeSession>,
-    driven_by: Option<String>,
     findings: Vec<String>,
 }
 
@@ -233,12 +172,6 @@ pub fn status(input: &StatusInput, filter: Option<&str>) -> Result<Output, ExitE
         .into_iter()
         .map(|s| (s.worktree.clone(), s))
         .collect();
-    let drivers: HashMap<String, String> = input
-        .local
-        .drives_list()?
-        .into_iter()
-        .map(|d| (d.driven, d.driver))
-        .collect();
     let mut findings: Vec<FindingRow> = Vec::new();
     if let Some(r) = &reader {
         findings.extend(r.findings("", None).unwrap_or_default());
@@ -265,7 +198,6 @@ pub fn status(input: &StatusInput, filter: Option<&str>) -> Result<Output, ExitE
                 view,
                 stale,
                 hook,
-                driven_by: drivers.get(name).cloned(),
                 findings: findings
                     .iter()
                     .filter(|f| f.project == input.project && &f.worktree == name)
@@ -278,10 +210,6 @@ pub fn status(input: &StatusInput, filter: Option<&str>) -> Result<Output, ExitE
     let app_project = reader
         .as_ref()
         .and_then(|r| r.app_project(&input.project).ok().flatten());
-    let turns = match filter {
-        Some(wt) => Some(input.local.drive_turns_recent(wt, STATUS_TURNS)?),
-        None => None,
-    };
 
     let report = Report {
         writer,
@@ -290,7 +218,7 @@ pub fn status(input: &StatusInput, filter: Option<&str>) -> Result<Output, ExitE
         app_project,
         rows,
         findings,
-        turns,
+        detail: filter.is_some(),
     };
     Ok(Output {
         value: status_json(input, &report),
@@ -353,7 +281,6 @@ fn status_json(input: &StatusInput, r: &Report) -> Value {
                 "stale": row.stale || v.is_some_and(|v| v.stale),
                 "pane_id": v.and_then(|v| v.pane_id.clone()),
                 "agent_session": v.and_then(|v| v.agent_session.clone()),
-                "driven_by": row.driven_by,
                 "last_change_age_s": v.map(|v| age_s(now, v.last_change_at)),
                 "hook": row.hook.as_ref().map(|h| json!({
                     "state": h.state,
@@ -363,24 +290,13 @@ fn status_json(input: &StatusInput, r: &Report) -> Value {
             })
         })
         .collect();
-    let mut value = json!({
+    json!({
         "source": if r.writer.is_some() { "status_db" } else { "legacy" },
         "app": app,
         "project": project,
         "worktrees": worktrees,
         "findings": r.findings.iter().map(finding_json).collect::<Vec<_>>(),
-    });
-    if let Some(turns) = &r.turns {
-        value["detail"] = json!({
-            "turns": turns.iter().map(|t| json!({
-                "kind": t.kind,
-                "signal": t.signal,
-                "reply_source": t.reply_source,
-                "completed_at": sqlite_utc_to_ms(&t.completed_at).map_or(Value::Null, rfc3339),
-            })).collect::<Vec<_>>(),
-        });
-    }
-    value
+    })
 }
 
 /// The `herdr: ...` part of a worktree line; `stale` when the engine can't vouch
@@ -413,17 +329,18 @@ fn status_human(input: &StatusInput, report: &Report) -> String {
         app_project,
         rows,
         findings,
-        turns,
+        detail,
         ..
     } = report;
     let mut out = Vec::new();
-    out.push(match turns {
-        Some(_) => format!(
+    out.push(if *detail {
+        format!(
             "keitora status @{} (project {})",
             rows.first().map_or("", |r| r.name.as_str()),
             input.project
-        ),
-        None => format!("keitora status (project {})", input.project),
+        )
+    } else {
+        format!("keitora status (project {})", input.project)
     });
     match writer {
         Some(w) => {
@@ -465,7 +382,7 @@ fn status_human(input: &StatusInput, report: &Report) -> String {
             ));
         }
     }
-    out.push(if turns.is_some() {
+    out.push(if *detail {
         "  worktree".to_string()
     } else {
         "  worktrees".to_string()
@@ -487,9 +404,6 @@ fn status_human(input: &StatusInput, report: &Report) -> String {
         if writer.is_some() {
             line.push_str(&format!("  {}", herdr_text(r.view.as_ref(), r.stale)));
         }
-        if let Some(d) = &r.driven_by {
-            line.push_str(&format!("   driven by @{d}"));
-        }
         if let Some(h) = &r.hook {
             if writer.is_none() || h.state != r.state {
                 let at = sqlite_utc_to_ms(&h.last_heartbeat)
@@ -503,7 +417,7 @@ fn status_human(input: &StatusInput, report: &Report) -> String {
     if writer.is_some() {
         out.push(format!("  findings ({})", findings.len()));
         for f in findings {
-            if turns.is_some() {
+            if *detail {
                 out.push(format!(
                     "    {:<5} {}  {}",
                     f.severity, f.check_id, f.message
@@ -531,17 +445,6 @@ fn status_human(input: &StatusInput, report: &Report) -> String {
                     f.severity, f.check_id, f.message
                 ));
             }
-        }
-    }
-    if let Some(turns) = turns {
-        out.push(format!("  turns (last {})", turns.len()));
-        for t in turns {
-            let at = sqlite_utc_to_ms(&t.completed_at)
-                .map_or_else(|| t.completed_at.clone(), clock_text);
-            out.push(format!(
-                "    {at}  {:<6} {:<5} reply: {}",
-                t.kind, t.signal, t.reply_source
-            ));
         }
     }
     out.join("\n")

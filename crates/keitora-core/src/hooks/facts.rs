@@ -11,7 +11,7 @@ use serde_json::Value;
 
 use super::claude::{
     agy_command_path, every_event_has, exe_is_untrusted_for_bundled_cli, resolve_keitora_bin,
-    KeitoraBinSources, CLAUDE_GATE_MAP, HOOK_MAP, HOOK_MARKER, HOOK_VERSION, PANE_MARKER_ENV,
+    KeitoraBinSources, HOOK_MAP, HOOK_MARKER, HOOK_VERSION, PANE_MARKER_ENV,
 };
 
 /// Whether a Claude launch passes its hooks in a per-launch settings file.
@@ -145,11 +145,7 @@ pub fn read_json(file: &Path) -> Option<Value> {
 
 /// Whether a `.claude/settings.local.json` value carries our hooks on every event.
 fn claude_hooks_installed(v: &Value) -> bool {
-    let events = HOOK_MAP
-        .iter()
-        .map(|(e, _, _)| *e)
-        .chain(CLAUDE_GATE_MAP.iter().map(|(e, _)| *e));
-    every_event_has(v, events, HOOK_MARKER)
+    every_event_has(v, HOOK_MAP.iter().map(|(e, _, _)| *e), HOOK_MARKER)
 }
 
 /// The agy facts from the global hooks file's value (`None`: missing/unreadable).

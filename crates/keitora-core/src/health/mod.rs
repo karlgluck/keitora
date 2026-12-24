@@ -400,7 +400,7 @@ pub fn hooks_missing(p: &ProjectInputs, w: &WorktreeInputs) -> Option<Finding> {
         HOOKS_MISSING,
         Severity::Warn,
         format!(
-            "@{}: {}; the permission gate and Stop capture won't run",
+            "@{}: {}; its session state may go unreported",
             w.name,
             parts.join("; ")
         ),

@@ -100,12 +100,6 @@ fn each_prompt_is_a_turn_and_exit_goes_offline() {
     let text = String::from_utf8_lossy(&out.stdout);
     assert!(text.contains("first\r\nsecond\r\nclaude>"), "{text:?}");
 
-    let reply = store(&root).session_reply_get(MAIN).unwrap().unwrap();
-    assert_eq!(
-        reply.turn, 2,
-        "one turn per prompt, none for the empty Enter"
-    );
-    assert_eq!(reply.last_message, "first\nsecond");
     assert_eq!(state_of(&root).as_deref(), Some("offline"));
     assert!(
         !root.join("bin/claude.hooks").exists(),
@@ -122,7 +116,6 @@ fn a_started_agent_reads_idle_and_end_of_input_writes_nothing_more() {
     let out = run(&root, &env, "");
     assert!(out.status.success(), "{out:?}");
     assert_eq!(state_of(&root).as_deref(), Some("idle"));
-    assert!(store(&root).session_reply_get(MAIN).unwrap().is_none());
 }
 
 /// A case's pane env, made from the Test home's own.

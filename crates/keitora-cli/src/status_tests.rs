@@ -1,6 +1,5 @@
 //! `keitora status` over temp DBs: the JSON and human shapes for a fresh, stale and
-//! missing `status.db`, the worktree filter with its turns, exit codes, and the
-//! health notes stalls and timeouts carry.
+//! missing `status.db`, the worktree filter and exit codes.
 
 use std::path::PathBuf;
 
@@ -22,7 +21,6 @@ struct Rig {
 fn rig() -> Rig {
     let dir = tempfile::tempdir().unwrap();
     let local = LocalStore::open(dir.path().join("tasks.db").to_str().unwrap()).unwrap();
-    local.drive_bind("alpha", "bravo", None, false).unwrap();
     local
         .session_upsert("bravo", "offline", None, None)
         .unwrap();
@@ -195,11 +193,11 @@ fn fresh_json_has_the_documented_shape() {
             "worktrees": [
                 { "name": "alpha", "provider": "claude", "state": "idle", "agent": "present",
                   "herdr_status": "idle", "settled": true, "stale": false, "pane_id": "p-alpha",
-                  "agent_session": "00000000-0000-4000-8000-000000000001", "driven_by": null,
+                  "agent_session": "00000000-0000-4000-8000-000000000001",
                   "last_change_age_s": 31, "hook": null, "findings": [] },
                 { "name": "bravo", "provider": "codex", "state": "idle", "agent": "present",
                   "herdr_status": "idle", "settled": true, "stale": false, "pane_id": "p-bravo",
-                  "agent_session": "00000000-0000-4000-8000-000000000001", "driven_by": "alpha",
+                  "agent_session": "00000000-0000-4000-8000-000000000001",
                   "last_change_age_s": 31,
                   "hook": { "state": "offline", "last_write_age_s": 7200 },
                   "findings": ["hooks_vs_herdr"] }
@@ -226,7 +224,7 @@ fn fresh_human_output() {
   project   open in window; watcher running; 0 pending requests
   worktrees
     @alpha  idle  claude  herdr: idle (settled)
-    @bravo  idle  codex   herdr: idle (settled)   driven by @alpha   hooks: offline, last write 2h ago
+    @bravo  idle  codex   herdr: idle (settled)   hooks: offline, last write 2h ago
   findings (1)
     warn  @bravo  hooks_vs_herdr  hooks_vs_herdr message"
     );
@@ -269,7 +267,7 @@ fn a_stale_status_db_shows_the_hook_rows_only() {
   app       not running (last update 5m ago); showing hook rows only
   worktrees
     @alpha  offline  claude
-    @bravo  offline  codex    driven by @alpha   hooks: offline, last write 2h ago"
+    @bravo  offline  codex    hooks: offline, last write 2h ago"
     );
 }
 
@@ -319,7 +317,7 @@ fn while_herdr_recovers_the_hook_rows_stand_in_marked_stale() {
     assert!(
         out.human.contains(
             "
-    @bravo  busy  codex   herdr: idle (settled) [stale]   driven by @alpha"
+    @bravo  busy  codex   herdr: idle (settled) [stale]"
         ),
         "{}",
         out.human
@@ -357,47 +355,15 @@ fn a_stale_view_falls_back_to_the_hook_row() {
     assert_eq!(out.value["worktrees"][1]["stale"], true);
 }
 
-fn add_turns(local: &LocalStore, n: usize) {
-    for i in 0..n {
-        let reply = format!("reply {i}");
-        local
-            .drive_turn_insert(&keitora_tasks::NewDriveTurn {
-                driven: "bravo",
-                kind: "human",
-                delivery_id: None,
-                outcome: "finished",
-                signal: if i % 2 == 0 { "herdr" } else { "hook" },
-                clause: "completion_seq",
-                completion_seq: None,
-                state_change_seq: None,
-                reply: &reply,
-                reply_source: if i % 2 == 0 { "none" } else { "hook" },
-                caveat: None,
-            })
-            .unwrap()
-            .unwrap();
-    }
-}
-
 #[test]
-fn a_worktree_filter_adds_its_last_five_turns() {
+fn a_worktree_filter_shows_one_worktree_and_its_findings_in_full() {
     let r = rig();
     publish(&r);
-    add_turns(&r.local, 6);
     let out = run(&r, Some(&r.status_db()), Some("bravo")).unwrap();
     let wts = out.value["worktrees"].as_array().unwrap();
     assert_eq!(wts.len(), 1);
     assert_eq!(wts[0]["name"], "bravo");
-    let turns = out.value["detail"]["turns"].as_array().unwrap();
-    assert_eq!(turns.len(), STATUS_TURNS);
-    // Sorted here: a workspace build that turns on serde_json's `preserve_order` (GPUI
-    // does) keeps insertion order instead of sorting map keys.
-    let mut keys = turns[0].as_object().unwrap().keys().collect::<Vec<_>>();
-    keys.sort();
-    assert_eq!(keys, ["completed_at", "kind", "reply_source", "signal"]);
-    assert_eq!(turns[0]["kind"], "human");
-    assert_eq!(turns[0]["signal"], "hook", "newest first (the sixth turn)");
-    assert!(turns[0]["completed_at"].as_str().unwrap().ends_with('Z'));
+    assert!(out.value.get("detail").is_none());
     assert_eq!(
         out.value["findings"].as_array().unwrap().len(),
         1,
@@ -411,11 +377,11 @@ fn a_worktree_filter_adds_its_last_five_turns() {
         "          first seen {}, 1x",
         keitora_tasks::clock_text(1_767_261_900_000)
     )));
-    assert!(human.contains("\n  turns (last 5)\n"));
-    assert!(human.contains("human  hook  reply: hook"));
-    // Without the filter there is no detail.
+    assert!(!human.contains("turns"));
+    // Without the filter a finding is one line, with no "first seen".
     let out = run(&r, Some(&r.status_db()), None).unwrap();
-    assert!(out.value.get("detail").is_none());
+    assert!(out.human.starts_with("keitora status (project my-game)\n"));
+    assert!(!out.human.contains("first seen"));
 }
 
 #[test]
@@ -428,62 +394,8 @@ fn exit_codes() {
     // A task DB that can't be opened is an unresolvable project: exit 1.
     let missing = r.dir.path().join("nope").join("tasks.db");
     let e = LocalStore::open_read_only(missing.to_str().unwrap())
-        .map_err(crate::drive::store_err)
+        .map_err(crate::output::store_err)
         .err()
         .unwrap();
     assert_eq!(e.code, 1);
-}
-
-#[test]
-fn health_notes_are_the_two_worst_active_ones_while_fresh() {
-    let r = rig();
-    let now = r.now();
-    write_status_for_test(&r.status_db(), writer(now), &[]).unwrap();
-    write_findings_for_test(
-        &r.status_db(),
-        &[
-            finding("my-game", "bravo", "a_info", "info", now),
-            finding("my-game", "bravo", "b_warn_old", "warn", now - 10),
-            finding("my-game", "bravo", "c_warn_new", "warn", now),
-            finding("my-game", "bravo", "d_error", "error", now - 99),
-            FindingRow {
-                cleared_at: Some(now),
-                ..finding("my-game", "bravo", "e_cleared", "error", now)
-            },
-            finding("my-game", "alpha", "f_other", "error", now),
-        ],
-    )
-    .unwrap();
-    let notes = health_notes(Some(&r.status_db()), "my-game", "bravo", now).unwrap();
-    let ids: Vec<&str> = notes.iter().map(|f| f.check_id.as_str()).collect();
-    assert_eq!(ids, ["d_error", "c_warn_new"]);
-    // Stale: none at all.
-    assert!(health_notes(Some(&r.status_db()), "my-game", "bravo", now + 60_000).is_none());
-    assert!(health_notes(None, "my-game", "bravo", now).is_none());
-
-    let mut out = Output {
-        value: json!({"event": "stalled"}),
-        human: "  @bravo looks stalled".into(),
-        code: 0,
-    };
-    attach_health(&mut out, Some(notes));
-    assert_eq!(
-        out.value["findings"],
-        json!([
-            {"check_id": "d_error", "severity": "error", "message": "d_error message"},
-            {"check_id": "c_warn_new", "severity": "warn", "message": "c_warn_new message"},
-        ])
-    );
-    assert_eq!(
-        out.human,
-        "  @bravo looks stalled\n  health: d_error message\n  health: c_warn_new message"
-    );
-    let mut out = Output {
-        value: json!({}),
-        human: "x".into(),
-        code: 0,
-    };
-    attach_health(&mut out, None);
-    assert!(out.value.get("findings").is_none());
-    assert_eq!(out.human, "x");
 }
