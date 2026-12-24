@@ -192,6 +192,39 @@ The installed app updates itself the way the Tauri Keitora did, from the same ch
   macOS the older app's own updater refuses a bundle without its terminal helper, so it cannot
   update itself onto this release: install the DMG by hand, after quitting Keitora and ending its
   `keitora-herdr` process. Neither path has been run end to end.
+- **What that stop reaches, read from the older app's code.** The installer calls the old app
+  with no other flag, so it stops the server of the default home: the one a plain start of the
+  installed app uses. Two cases it does not reach:
+  - a server started on another home (`--home`) or from a development build. An update started
+    inside the older app stops such a server itself before it hands over to the installer; an
+    installer run by hand does not, and removing `herdr\` then fails on the running file;
+  - a server left by the first, pre-`herdr\` desktop app, which kept no folder beside the app.
+    Nothing stops it. End it by hand before the first start.
+
+### Checking a Windows upgrade from a release with a terminal server, by hand
+
+Not automated, and not yet done. On a machine or account whose Keitora home can be thrown away:
+
+1. Install the last release that bundled a terminal server. Start it, launch two lanes and leave
+   their agents at a prompt. Note the `keitora-herdr.exe` process id and that
+   `<install folder>\herdr\` exists.
+2. With the app still running, run the new installer. Expect: it asks to close the app, then
+   finishes with no error.
+3. Before starting the new app, check: no `keitora-herdr.exe` process is left, the agents it ran
+   are gone, `<install folder>\herdr\` is gone, and `<install folder>\installed-build` exists.
+4. Start the new app with rex running. Expect: each lane resumes its conversation once, in a rex
+   session labelled for this home (`rex ls`), and no lane shows two agents.
+5. Repeat from step 1 through the older app's own "update" action instead of running the
+   installer by hand.
+6. Repeat step 2 with the older app closed first but its server still running (it outlives the
+   app).
+7. Run the new installer a second time over the new install. Expect: nothing is stopped and
+   nothing fails (`--stop-managed-server` is not run, since `herdr\` is gone).
+8. Uninstall. Expect: the install folder is removed and the rex server and its sessions are
+   untouched.
+
+If step 3 finds the old server still running, do not start the new app: its recovery would
+start a second agent on each conversation.
 - **How it installs.** Applying only stages the verified installer; the app quits (its windows
   close through their close path) and starts it once its loop has ended:
   `Keitora_<v>_x64-setup.exe /P /R /NS` (passive, relaunch, shortcuts left as they are),
