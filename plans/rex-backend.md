@@ -100,6 +100,13 @@ left.
 
 Drive's removal (`plans/remove-drive.md`) is done and this branch sits on it.
 
+Status: stages 1 to 4 are built. With `KEITORA_TERMINAL=rex` the app runs a home's sessions on
+rex, shows rex where it showed herdr, and follows lane status from rex's events. Verified with the
+harness's session smoke on a Test home and with the real Claude Code and Codex through the session
+host. Stage 5 needs no code of its own so far: recovery runs through the host seam, and what is
+left is to test it (a resumed conversation on rex, and a rex server restart). Stages 6 and 7 are
+not started; stage 6 waits until rex has carried real work.
+
 ## Inventory: what rerouting through rex retires
 
 Three groups: what goes because herdr goes, what can go if a decision is made, and what stays.
