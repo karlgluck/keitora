@@ -163,12 +163,18 @@ pub const LANE_ENDED: &str = "The lane's terminal on the host has ended";
 pub const LANE_ENDED_HOST_CHANGED: &str = "The host's identity changed: the machine now at \
      its address does not have this lane's terminal";
 
+/// What a lane says that ended because its host's rex server started again. The server
+/// brings each terminal back as an empty shell; nothing is started in it from here.
+pub const LANE_ENDED_SERVER_RESTARTED: &str =
+    "The host's rex server restarted; the agent is no longer running";
+
 /// Why an ended lane ended; `None` for one that has not.
-fn ended_why(ended: bool, host_changed: bool) -> Option<&'static str> {
-    match (ended, host_changed) {
-        (false, _) => None,
-        (true, true) => Some(LANE_ENDED_HOST_CHANGED),
-        (true, false) => Some(LANE_ENDED),
+fn ended_why(lane: &StoredLane) -> Option<&'static str> {
+    match (lane.ended, lane.server_restarted, lane.host_changed) {
+        (false, _, _) => None,
+        (true, true, _) => Some(LANE_ENDED_SERVER_RESTARTED),
+        (true, false, true) => Some(LANE_ENDED_HOST_CHANGED),
+        (true, false, false) => Some(LANE_ENDED),
     }
 }
 
@@ -388,7 +394,7 @@ impl RemoteHosts {
 
     /// Looks at one host: its connection's state, and, when it answers, its lanes.
     fn look(&self, remote: &Remote) {
-        let probed = remote.host.answers_within(self.tuning.probe_wait);
+        let probed = remote.host.run_within(self.tuning.probe_wait);
         let state = {
             let mut seen = lock(&remote.seen);
             seen.state = match &probed {
@@ -407,6 +413,11 @@ impl RemoteHosts {
             return;
         }
         let host_id = remote.used.host_id.as_str();
+        if let Ok(Some(run)) = &probed {
+            if self.server_ran_anew(remote, run) {
+                return;
+            }
+        }
         let saved: Vec<HostPane> = {
             let inner = lock(&self.inner);
             (inner.stored.lanes.iter())
@@ -471,6 +482,68 @@ impl RemoteHosts {
         let mut seen = lock(&remote.seen);
         seen.adopted = true;
         seen.agents = agents;
+    }
+
+    /// Notes that `remote`'s server answers as the run `run`. When the home last saw another
+    /// run, the server started again in between: it has brought this home's terminals back
+    /// under their ids as empty shells, with nothing of the agents that ran in them. Those are
+    /// closed (never typed into, and no agent is started again from here: the user decides
+    /// that on a machine that is not theirs to script), and the host's lanes end saying why.
+    /// Gives whether that happened; a failure to close leaves the note as it was, so the next
+    /// look tries again.
+    fn server_ran_anew(&self, remote: &Remote, run: &str) -> bool {
+        let host_id = remote.used.host_id.as_str();
+        let (before, saved) = {
+            let inner = lock(&self.inner);
+            let before = (inner.stored.hosts.iter())
+                .find(|u| u.host_id == host_id)
+                .and_then(|u| u.server_run.clone());
+            let saved: Vec<HostPane> = (inner.stored.lanes.iter())
+                .filter(|l| l.host_id == host_id && !l.ended)
+                .filter_map(|l| {
+                    Some(HostPane {
+                        pane_id: l.pane_id.clone()?,
+                        terminal_id: l.terminal_id.clone()?,
+                    })
+                })
+                .collect();
+            (before, saved)
+        };
+        if before.as_deref() == Some(run) {
+            return false;
+        }
+        let restarted = before.is_some();
+        if restarted {
+            // Only this home's own panes come back from the adopt, so only those are closed.
+            let Ok(back) = remote.host.adopt(&saved) else {
+                return true;
+            };
+            for pane in &back {
+                if remote.host.close(pane).is_err() {
+                    return true;
+                }
+            }
+        }
+        let mut inner = lock(&self.inner);
+        for used in (inner.stored.hosts.iter_mut()).filter(|u| u.host_id == host_id) {
+            used.server_run = Some(run.to_owned());
+        }
+        if restarted {
+            for lane in (inner.stored.lanes.iter_mut()).filter(|l| l.host_id == host_id) {
+                if !lane.ended {
+                    lane.ended = true;
+                    lane.server_restarted = true;
+                }
+            }
+        }
+        let _ = self.save(&inner);
+        drop(inner);
+        if restarted {
+            let mut seen = lock(&remote.seen);
+            seen.adopted = true;
+            seen.agents.clear();
+        }
+        restarted
     }
 
     /// Looks at every used host. An interface calls this on its poll.
@@ -588,6 +661,10 @@ impl RemoteHosts {
             host_id: host_id.clone(),
             label: label.clone(),
             endpoint: address.clone(),
+            // The run that answered, so a restart before the first look is still seen.
+            server_run: (status["instance_id"].as_str())
+                .filter(|id| !id.is_empty())
+                .map(str::to_owned),
         };
         let remote = Arc::new(Remote::new(used.clone(), &self.tag)?);
         {
@@ -664,6 +741,8 @@ impl RemoteHosts {
         let mut used = None;
         for host in (inner.stored.hosts.iter_mut()).filter(|u| u.host_id == host_id) {
             host.host_id.clone_from(&found);
+            // Another machine: whatever run its server is on is its first here.
+            host.server_run = None;
             used = Some(host.clone());
         }
         for lane in (inner.stored.lanes.iter_mut()).filter(|l| l.host_id == host_id) {
@@ -714,7 +793,7 @@ impl RemoteHosts {
             last_seen: lane.last_seen,
             host_state: self.state_of(inner, &lane.host_id),
             ended: lane.ended,
-            ended_why: ended_why(lane.ended, lane.host_changed),
+            ended_why: ended_why(lane),
             unavailable: &Feature::ALL,
         }
     }
@@ -775,6 +854,7 @@ impl RemoteHosts {
             last_seen: Some(now_secs()),
             ended: false,
             host_changed: false,
+            server_restarted: false,
         };
         // Kept before the agent starts: a lane that runs is never one the home forgot.
         {

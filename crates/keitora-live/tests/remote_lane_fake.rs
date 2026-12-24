@@ -13,7 +13,9 @@ use std::path::Path;
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
-use keitora_live::remote::{store, Feature, HostState, LaneView, RemoteHosts, RemoteTuning};
+use keitora_live::remote::{
+    store, Feature, HostState, LaneView, RemoteHosts, RemoteTuning, LANE_ENDED_SERVER_RESTARTED,
+};
 use keitora_live::sessions::{HostError, PaneIo, PaneKey, SessionHost};
 use keitora_rex::fake::FakeRex;
 use keitora_tasks::CliKind;
@@ -551,4 +553,81 @@ fn this_machines_server_changing_its_identity_locks_nothing() {
     let stored = store::load(&home.path().join(store::STORE_FILE)).unwrap();
     let text = format!("{stored:?}");
     assert!(!text.contains(&before) && !text.contains(&after), "{text}");
+}
+
+// What a real rex server does when it starts again, on a host: the lane's terminal is back
+// under its id as an empty shell. The home closes it without typing into it, starts no agent
+// there, and the lane ends saying the server restarted. A lane made afterwards is a new one.
+#[test]
+fn a_hosts_server_that_started_again_ends_its_lanes_and_keeps_no_shell() {
+    if in_a_pane() {
+        return;
+    }
+    let (local, host, home) = (FakeRex::start(), machine(0), tempfile::tempdir().unwrap());
+    list(&local, "host-a", &host);
+    let hosts = open(home.path(), &local);
+    hosts.add_host("host-a").unwrap();
+    let made = hosts
+        .create_lane(&host.host_id(), FOLDER, CliKind::Claude)
+        .unwrap();
+    let running = lane_when(&hosts, "the agent at work", |l| {
+        l.status.as_deref() == Some("working")
+    });
+    assert_eq!(running.ended_why, None);
+    // Another home's session on the same host is not this home's to end.
+    let other_home = tempfile::tempdir().unwrap();
+    let others = open(other_home.path(), &local);
+    others.add_host("host-a").unwrap();
+    let theirs = others
+        .create_lane(&host.host_id(), FOLDER, CliKind::Claude)
+        .unwrap();
+    assert_eq!(host.labels().len(), 2);
+    drop(others);
+
+    host.start_again();
+    assert_eq!(
+        host.labels().len(),
+        2,
+        "the server brought both sessions back"
+    );
+
+    let ended = lane_when(&hosts, "the lane ended by the restart", |l| l.ended);
+    assert_eq!(ended.id, made.id);
+    assert_eq!(ended.ended_why, Some(LANE_ENDED_SERVER_RESTARTED));
+    assert_eq!(ended.host_state, HostState::Connected);
+    // Only this home's restored shell is gone, and nothing was started in its place.
+    assert_eq!(host.labels().len(), 1);
+    let router = hosts.router(None);
+    let pane = running.pane.clone().unwrap();
+    assert!(router.send_text(&pane, "echo no").is_err());
+    drop(router);
+
+    // The next run reads the same from the file, and the run is not taken for new again.
+    drop(hosts);
+    let hosts = open(home.path(), &local);
+    let after = lane_when(&hosts, "the host on the next run", |l| {
+        l.host_state == HostState::Connected
+    });
+    assert!(after.ended);
+    assert_eq!(after.ended_why, Some(LANE_ENDED_SERVER_RESTARTED));
+    hosts.close_lane(&after.id).unwrap();
+    let fresh = hosts
+        .create_lane(&host.host_id(), FOLDER, CliKind::Claude)
+        .unwrap();
+    let fresh = lane_when(&hosts, "a new lane at work", |l| {
+        l.id == fresh.id && l.status.as_deref() == Some("working")
+    });
+    assert!(!fresh.ended);
+    hosts.refresh();
+    assert!(!hosts.lanes()[0].ended, "the same run ends nothing");
+    hosts.close_lane(&fresh.id).unwrap();
+
+    // The other home meets the restart on its own next look.
+    let others = open(other_home.path(), &local);
+    let theirs_now = wait_for("the other home's lane ended", || {
+        others.refresh();
+        (others.lanes().into_iter()).find(|l| l.id == theirs.id && l.ended)
+    });
+    assert_eq!(theirs_now.ended_why, Some(LANE_ENDED_SERVER_RESTARTED));
+    assert_eq!(host.labels(), Vec::<String>::new());
 }

@@ -235,7 +235,10 @@ off: Keitora resumes its lanes). After a restart of the app the panes are still 
 server kept them, and the next run takes them back. When the server itself goes away, the
 recovery machine (`sessions/recovery.rs`) waits for it to answer again and resumes the lanes
 on a pool of `resume_concurrency` threads, active project first; a user launch is admitted
-while they resume, and a per-lane claim keeps the two off the same lane.
+while they resume, and a per-lane claim keeps the two off the same lane. A rex server that itself starts again brings its sessions back as empty shells with no
+agent in them: the home notes which run of the server it last saw (`rex-server` in its data
+folder), ends the sessions another run restored and resumes its lanes in new panes. On another
+machine nothing is started again: those lanes end, saying the host's server restarted.
 
 A home under a `--home` root never asks `rex` for the machine's server: its sessions go only
 to the server its launch names in `KEITORA_REX_ENDPOINT`, so a test never reaches the user's
@@ -247,7 +250,9 @@ programs on pipes. The same host tests run on it and, ignored, on a real server
 **Other machines.** A host is a rex server on another machine, reached over TLS
 (`https://host`, certificate verified against the system's roots with nothing to turn that
 off) or, for the local end of a forward the user set up, plain `http://` on this machine's
-loopback (`keitora_rex::Endpoint`). Rex keeps the host list; a home keeps which hosts it uses
+loopback (`keitora_rex::Endpoint`). That second form has no supported use yet: rex offers a
+plain TCP listener only with anonymous access (`--allow-anonymous`), which Keitora never
+suggests, so only the tests' own servers answer it. Rex keeps the host list; a home keeps which hosts it uses
 and the `host_id` each named when the user added it, with its lanes there, in
 `remote-hosts.json` (`keitora_live::remote`). Every connection asks the server who it is
 before anything else, and one that names another id is asked nothing more until the user

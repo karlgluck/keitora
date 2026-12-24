@@ -22,6 +22,10 @@ pub struct UsedHost {
     pub label: String,
     /// The address it is reached at, as [`keitora_rex::Endpoint::parse_host`] reads it.
     pub endpoint: String,
+    /// The run of the host's server this home last saw (the `instance_id` of its
+    /// `server.status`): another one means the server started again and its programs are gone.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub server_run: Option<String>,
 }
 
 /// A lane on a host: a terminal in a folder there, with an agent in it.
@@ -50,6 +54,10 @@ pub struct StoredLane {
     /// that then ends did so because the machine it ran on is no longer the host.
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub host_changed: bool,
+    /// The lane ended because its host's server started again: the server brought the
+    /// terminal back as an empty shell, which was closed.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub server_restarted: bool,
 }
 
 /// The whole file.
@@ -108,6 +116,7 @@ mod tests {
                 host_id: "host-a-id".into(),
                 label: "host-a".into(),
                 endpoint: "https://host-a.example.com".into(),
+                server_run: None,
             }],
             lanes: vec![StoredLane {
                 id: "lane-1".into(),
@@ -120,6 +129,7 @@ mod tests {
                 last_seen: Some(1_800_000_000),
                 ended: false,
                 host_changed: false,
+                server_restarted: false,
             }],
         }
     }

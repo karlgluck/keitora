@@ -1593,6 +1593,17 @@ impl RexHost {
         Ok(revision)
     }
 
+    /// [`RexHost::answers_within`] that also gives which run of the server answered: the
+    /// `instance_id` of its status, `None` from a server that names none.
+    pub fn run_within(&self, wait: Duration) -> Result<Option<String>, ControlError> {
+        self.api.connect()?;
+        let status = self.api.call_within("server.status", json!({}), wait)?;
+        Ok(status["instance_id"]
+            .as_str()
+            .filter(|id| !id.is_empty())
+            .map(str::to_owned))
+    }
+
     /// Whether this host's server is another machine's.
     pub fn is_remote(&self) -> bool {
         self.expected_host.is_some()

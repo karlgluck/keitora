@@ -48,6 +48,7 @@ fn a_home_reads_its_file_and_keeps_a_host_it_cannot_reach() {
             host_id: "host-a-id".into(),
             label: "host-a".into(),
             endpoint: "ssh://host-a".into(),
+            server_run: None,
         }],
         lanes: vec![StoredLane {
             id: "lane-1".into(),
@@ -60,6 +61,7 @@ fn a_home_reads_its_file_and_keeps_a_host_it_cannot_reach() {
             last_seen: Some(1_800_000_000),
             ended: false,
             host_changed: false,
+            server_restarted: false,
         }],
     };
     store::save(&dir.path().join(store::STORE_FILE), &stored).unwrap();
@@ -126,9 +128,60 @@ fn the_waits_of_a_host_are_seconds_and_past_the_servers_minute() {
 // An ended lane says why in one line, and a lane that has not ended says nothing.
 #[test]
 fn an_ended_lane_says_why() {
-    assert_eq!(ended_why(false, false), None);
-    assert_eq!(ended_why(false, true), None);
-    assert_eq!(ended_why(true, false), Some(LANE_ENDED));
-    assert_eq!(ended_why(true, true), Some(LANE_ENDED_HOST_CHANGED));
+    let lane = |ended, host_changed, server_restarted| StoredLane {
+        id: "lane-1".into(),
+        host_id: "host-a-id".into(),
+        folder: "/home/me/proj".into(),
+        agent: CliKind::Claude,
+        pane_id: None,
+        terminal_id: None,
+        last_status: None,
+        last_seen: None,
+        ended,
+        host_changed,
+        server_restarted,
+    };
+    assert_eq!(ended_why(&lane(false, false, false)), None);
+    assert_eq!(ended_why(&lane(false, true, false)), None);
+    assert_eq!(ended_why(&lane(true, false, false)), Some(LANE_ENDED));
+    assert_eq!(
+        ended_why(&lane(true, true, false)),
+        Some(LANE_ENDED_HOST_CHANGED)
+    );
+    // A restart is the nearer cause, whatever else happened to the host before.
+    for host_changed in [false, true] {
+        assert_eq!(
+            ended_why(&lane(true, host_changed, true)),
+            Some(LANE_ENDED_SERVER_RESTARTED)
+        );
+    }
+    assert!(LANE_ENDED_SERVER_RESTARTED.contains("restarted"));
+    assert!(LANE_ENDED_SERVER_RESTARTED.contains("no longer running"));
     assert!(LANE_ENDED_HOST_CHANGED.starts_with("The host's identity changed"));
+}
+
+// A file written before a host's server run and a lane's restart were kept still loads, and
+// the new fields are left out of a file that has nothing to say in them.
+#[test]
+fn a_file_without_the_servers_run_still_loads() {
+    let dir = tempfile::tempdir().unwrap();
+    let file = dir.path().join(store::STORE_FILE);
+    let earlier = r#"{"version":1,
+        "hosts":[{"host_id":"host-a-id","label":"host-a","endpoint":"https://host-a.example.com"}],
+        "lanes":[{"id":"lane-1","host_id":"host-a-id","folder":"/home/me/proj","agent":"claude",
+                  "pane_id":"session:1 block:2","terminal_id":"block:2"}]}"#;
+    std::fs::write(&file, earlier).unwrap();
+    let mut got = store::load(&file).unwrap();
+    assert_eq!(got.hosts[0].server_run, None);
+    assert!(!got.lanes[0].server_restarted);
+    store::save(&file, &got).unwrap();
+    let text = std::fs::read_to_string(&file).unwrap();
+    assert!(!text.contains("server_run"), "{text}");
+    assert!(!text.contains("server_restarted"), "{text}");
+
+    got.hosts[0].server_run = Some("run-1".into());
+    got.lanes[0].ended = true;
+    got.lanes[0].server_restarted = true;
+    store::save(&file, &got).unwrap();
+    assert_eq!(store::load(&file).unwrap(), got);
 }

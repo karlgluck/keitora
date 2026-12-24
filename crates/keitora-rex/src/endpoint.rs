@@ -30,6 +30,11 @@ pub enum Endpoint {
     Tls { host: String, port: u16 },
     /// A plain connection to this machine's own loopback address (`http://127.0.0.1:port`):
     /// the local end of a forward the user set up. Never another machine.
+    ///
+    /// No supported use yet. Rex 1.0.1 refuses to start a plain TCP listener unless it is
+    /// told to admit anonymous callers with full access (`--allow-anonymous`), because it
+    /// cannot tell who such a caller is, and Keitora never suggests that. Until rex can
+    /// identify a caller on such a listener, the form is kept for the tests' own servers.
     Loopback { host: String, port: u16 },
 }
 
@@ -130,7 +135,7 @@ impl Endpoint {
     /// Parses an address a host is listed with: every local form [`Endpoint::parse`] takes,
     /// `https://host[:port]`, a bare `host[:port]` under `.ts.net` (rex lists a tailnet name
     /// without its scheme; it is served over https), and `http://` for this machine's loopback
-    /// only.
+    /// only (a form with no supported use yet: see [`Endpoint::Loopback`]).
     pub fn parse_host(address: &str) -> Result<Endpoint, AddressError> {
         let address = address.trim();
         if let Some(local) = Endpoint::parse(address) {
