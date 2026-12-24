@@ -854,6 +854,12 @@ impl FocusShell {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
+        // A remote lane's changes are on its host: there is nothing here to diff.
+        if keitora_surfaces::hosts::is_host_key(key) {
+            let why = pane::remote_refusal(keitora_live::remote::Feature::Diff);
+            crate::toast::error(cx, why);
+            return;
+        }
         let (diff, state) = (Arc::clone(&self.keitora.diff), self.state.clone());
         let events = self.keitora.subscribe();
         let view = cx.new(|cx| DiffView::new(diff, events, key, worktree, state, cx));
@@ -2235,6 +2241,8 @@ impl FocusShell {
                     .zip(self.target.worktree.as_deref())
             })
             .flatten()
+            // A note is kept with the project; a host's group has none.
+            .filter(|(p, _)| !keitora_surfaces::hosts::is_host_key(p))
             .map(|(p, w)| NoteKey::new(p, w));
         self.sticky
             .update(cx, |s, cx| s.set_target(key, window, cx));

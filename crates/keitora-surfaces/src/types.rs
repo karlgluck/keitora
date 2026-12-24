@@ -176,6 +176,10 @@ pub struct ProjectSummary {
     /// Each worktree's emoji, by worktree name.
     #[serde(default)]
     pub worktree_emoji: std::collections::BTreeMap<String, String>,
+    /// Set for a host's group (its key is a `hosts::host_key`): how the connection to that
+    /// machine stands. `None` for a project.
+    #[serde(default)]
+    pub host: Option<crate::hosts::HostLink>,
 }
 
 /// A git worktree found under a project root (`git worktree list`), offered for tracking.

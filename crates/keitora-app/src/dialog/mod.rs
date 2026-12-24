@@ -30,6 +30,7 @@ pub mod create_worktree;
 pub mod frame;
 pub mod path_picker;
 pub mod quit;
+pub mod remote_lane;
 pub mod task_form;
 pub mod worktree_picker;
 

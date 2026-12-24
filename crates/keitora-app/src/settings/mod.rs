@@ -37,6 +37,7 @@ pub mod dispatch;
 pub mod form;
 pub mod health;
 pub mod health_rows;
+pub mod hosts;
 pub mod intents;
 pub mod project;
 pub mod provider;
@@ -78,6 +79,7 @@ use daemon::DaemonSection;
 use deps::DepsSection;
 use form::SettingsForm;
 use health::HealthSection;
+use hosts::HostsSection;
 use project::ProjectSection;
 use provider::{ProviderGroup, RestartPrompt};
 use updates::UpdatesSection;
@@ -190,6 +192,7 @@ pub struct SettingsDrawer {
     updates: Entity<UpdatesSection>,
     agents: Entity<AgentsSection>,
     deps: Entity<DepsSection>,
+    hosts: Entity<HostsSection>,
     health: Entity<HealthSection>,
     _subs: Vec<Subscription>,
     /// Puts the keyboard back on the drawer when the control that had it went away.
@@ -253,6 +256,7 @@ impl SettingsDrawer {
         let agent_updates = Arc::clone(&keitora.agent_updates);
         let agents = cx.new(|cx| AgentsSection::new(agent_updates, &banners, &form, window, cx));
         let deps = cx.new(|cx| DepsSection::new(deps, cx));
+        let hosts = cx.new(|cx| HostsSection::new(&keitora, cx));
         let health = cx.new(|cx| HealthSection::new(model, cx));
         let emoji_model = model.downgrade();
         let subs = vec![
@@ -288,6 +292,7 @@ impl SettingsDrawer {
             updates,
             agents,
             deps,
+            hosts,
             health,
             _subs: subs,
             _focus_lost: focus_lost,
@@ -669,6 +674,7 @@ impl Render for SettingsDrawer {
         sections.push(divided(false, self.agents.clone(), &t).into_any_element());
         let deps_at = sections.len();
         sections.push(divided(false, self.deps.clone(), &t).into_any_element());
+        sections.push(divided(false, self.hosts.clone(), &t).into_any_element());
         let health_at = sections.len();
         sections.push(divided(false, self.health.clone(), &t).into_any_element());
         // The providers come with the read: until then there is nothing to hold.

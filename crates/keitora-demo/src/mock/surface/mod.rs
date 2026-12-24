@@ -9,6 +9,7 @@ use super::Demo;
 
 mod agent_updates;
 mod diff;
+pub mod hosts;
 mod perf;
 mod projects;
 mod sessions;

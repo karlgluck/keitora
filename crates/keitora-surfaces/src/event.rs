@@ -27,6 +27,8 @@ pub enum Event {
     ProjectsChanged,
     /// `project://changed`: the active project changed (or went away).
     ProjectChanged(Option<ProjectSummary>),
+    /// A host's state, or the set of used hosts, changed: re-read `hosts_list`.
+    HostsChanged,
     /// `worktrees://changed`: re-read `worktrees` (and the overview).
     WorktreesChanged,
     /// `sessions://changed`: re-read `sessions_list` (and live counts).

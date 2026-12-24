@@ -36,6 +36,7 @@ pub use updates::{drain, drain_told, ImmediateTimer, MakeUpdates, UpdatesSubject
 
 pub mod agent_updates;
 pub mod diff;
+pub mod hosts;
 pub mod perf;
 pub mod projects;
 pub mod sessions;

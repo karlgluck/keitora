@@ -695,6 +695,7 @@ keitora_surfaces::diff_contract!(real);
 keitora_surfaces::settings_contract!(real);
 keitora_surfaces::agent_updates_contract!(real);
 keitora_surfaces::perf_contract!(real);
+keitora_surfaces::hosts_contract!(real);
 
 /// The real subject on a server can crash it (so no recovery contract case skips for want
 /// of it), and its recovery brings the server back.

@@ -68,6 +68,14 @@ id_fns! {
     /// A default CLI button.
     settings_default_cli(cli) => "settings-default-cli";
     /// A registered project's Remove, and its Confirm and Cancel.
+    /// A host's row in the Hosts section (by its label) and the row's actions.
+    settings_host(label) => "settings-host";
+    settings_host_add(label) => "settings-host-add";
+    settings_host_remove(label) => "settings-host-remove";
+    settings_host_accept(label) => "settings-host-accept";
+    settings_host_lane(label) => "settings-host-lane";
+    /// The new-lane dialog's agent choice (by provider).
+    remote_lane_agent(cli) => "remote-lane-agent";
     settings_remove(name) => "settings-remove";
     settings_remove_confirm(name) => "settings-remove-confirm";
     settings_remove_cancel(name) => "settings-remove-cancel";
@@ -267,6 +275,8 @@ pub const TOPBAR: &str = "topbar";
 pub const VIEW_SWITCH: &str = "view-switch";
 /// The TopBar's `project / worktree` breadcrumb.
 pub const CRUMB: &str = "topbar-crumb";
+/// The crumb's line for a lane on another machine.
+pub const CRUMB_REMOTE: &str = "crumb-remote";
 /// The stage the selected lane's pane is drawn in.
 pub const STAGE: &str = "stage";
 /// The frame (`.pane`) around the stage's pane.
@@ -514,6 +524,15 @@ pub const SETTINGS_ADD_PROJECT: &str = "settings-add-project";
 pub const SETTINGS_RESTART_PROMPT: &str = "settings-restart-prompt";
 pub const SETTINGS_RESTART_LATER: &str = "settings-restart-later";
 /// The Dependencies section and its controls.
+/// The Hosts section: the other machines the home opens lanes on.
+pub const SETTINGS_HOSTS: &str = "settings-hosts";
+pub const SETTINGS_HOSTS_REFRESH: &str = "settings-hosts-refresh";
+pub const SETTINGS_HOSTS_ERROR: &str = "settings-hosts-error";
+/// The new-lane-on-a-host dialog.
+pub const REMOTE_LANE_FOLDER: &str = "remote-lane-folder";
+pub const REMOTE_LANE_ERROR: &str = "remote-lane-error";
+pub const REMOTE_LANE_CANCEL: &str = "remote-lane-cancel";
+pub const REMOTE_LANE_OK: &str = "remote-lane-ok";
 pub const SETTINGS_DEPS: &str = "settings-deps";
 pub const SETTINGS_DEPS_COPY: &str = "settings-deps-copy";
 pub const SETTINGS_DEPS_RECHECK: &str = "settings-deps-recheck";

@@ -1834,8 +1834,40 @@ impl Live {
             agent_updates: self.exec.clone(),
             updates,
             perf: self.exec.clone(),
+            hosts: Arc::new(keitora_surfaces::HostsOff),
             events: self.exec.clone(),
         }
+    }
+
+    /// The same Surfaces with the hosts' groups and lanes added and the Hosts Surface over
+    /// `hosts`, which are looked at on a thread of their own. The returned world also feeds
+    /// the pane source ([`Live::remote_pane_source`]).
+    pub fn keitora_with_hosts(
+        &self,
+        updates: Arc<dyn Updates>,
+        hosts: Arc<crate::remote::RemoteHosts>,
+    ) -> (Keitora, Arc<crate::remote::surface::RemoteWorld>) {
+        let state = Arc::clone(&self.exec.state);
+        let world = crate::remote::surface::RemoteWorld::start(hosts, move |e| state.send(e));
+        (
+            crate::remote::surface::keitora(self.keitora(updates), &world),
+            world,
+        )
+    }
+
+    /// The terminal source over the home's sessions and the remote lanes, streamed through
+    /// `port` (the router's, which opens a remote lane's pane on its host).
+    pub fn remote_pane_source(
+        &self,
+        world: &Arc<crate::remote::surface::RemoteWorld>,
+        port: Arc<dyn keitora_term::stream::StreamPort>,
+        timer: Arc<dyn keitora_surfaces::Timer>,
+    ) -> Option<Arc<keitora_surfaces::PaneSource>> {
+        let map = self.session_map()?;
+        let feed = crate::remote::surface::feed(Arc::new(map), world);
+        Some(Arc::new(keitora_surfaces::PaneSource::new(
+            feed, port, timer,
+        )))
     }
 
     /// How many holders the diff watcher of `worktree` in project `key` has.

@@ -16,6 +16,7 @@
 //! machine's own session host behind the session seams, a pane's address naming its host.
 
 pub mod store;
+pub mod surface;
 
 use std::collections::HashMap;
 use std::ffi::OsString;
@@ -675,6 +676,20 @@ impl RemoteHosts {
             ended: lane.ended,
             unavailable: &Feature::ALL,
         }
+    }
+
+    /// The hosts the home uses, as kept: `(host_id, label, state)`. Asks no server.
+    pub fn used(&self) -> Vec<(String, String, HostState)> {
+        let inner = lock(&self.inner);
+        (inner.stored.hosts.iter())
+            .map(|u| {
+                (
+                    u.host_id.clone(),
+                    u.label.clone(),
+                    self.state_of(&inner, &u.host_id),
+                )
+            })
+            .collect()
     }
 
     /// The home's remote lanes, as last looked at ([`RemoteHosts::refresh`]).

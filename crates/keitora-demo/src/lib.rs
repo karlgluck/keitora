@@ -131,6 +131,7 @@ mod mock_contract {
     keitora_surfaces::settings_contract!(mock);
     keitora_surfaces::agent_updates_contract!(mock);
     keitora_surfaces::perf_contract!(mock);
+    keitora_surfaces::hosts_contract!(mock);
 }
 
 /// The mock's updater simulation under the updater contract suite.

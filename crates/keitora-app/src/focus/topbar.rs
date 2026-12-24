@@ -134,6 +134,19 @@ pub fn topbar(
                     .child(SharedString::from(p.to_string())),
             )
             .children(worktree.into_iter().flatten())
+            // A lane on another machine says so, and what it cannot do, in one line.
+            .children(keitora_surfaces::hosts::is_host_key(p).then(|| {
+                div()
+                    .id(ids::CRUMB_REMOTE)
+                    .min_w_0()
+                    .overflow_hidden()
+                    .text_ellipsis()
+                    .text_size(px(11.))
+                    .text_color(hsla(t.tx3))
+                    .child(keitora_surfaces::hosts::REMOTE_LANE_NOTE)
+                    .test_support()
+                    .test_text(keitora_surfaces::hosts::REMOTE_LANE_NOTE)
+            }))
             .test_support()
             .test_text(text)
     });

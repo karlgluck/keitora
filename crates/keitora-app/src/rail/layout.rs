@@ -217,6 +217,7 @@ mod tests {
                 backend: "sqlite".into(),
                 worktree_order: Vec::new(),
                 worktree_emoji: Default::default(),
+                host: None,
             },
             is_active: false,
             loading: false,

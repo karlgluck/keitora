@@ -3,6 +3,7 @@
 use std::fmt;
 use std::sync::Arc;
 
+use crate::hosts::Hosts;
 use crate::surface::{AgentUpdates, Diff, Perf, Projects, Sessions, Settings, Tasks};
 use crate::updates::Updates;
 use crate::EventReceiver;
@@ -26,6 +27,8 @@ pub struct Keitora {
     pub agent_updates: Arc<dyn AgentUpdates>,
     pub updates: Arc<dyn Updates>,
     pub perf: Arc<dyn Perf>,
+    /// The other machines the world opens lanes on.
+    pub hosts: Arc<dyn Hosts>,
     /// The world's event stream; [`Keitora::subscribe`] reads it.
     pub events: Arc<dyn Events>,
 }

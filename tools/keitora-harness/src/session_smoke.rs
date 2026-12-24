@@ -1492,6 +1492,7 @@ mod tests {
             worktree_order: Vec::new(),
             worktree_emoji: Default::default(),
             backend: String::new(),
+            host: None,
         }
     }
 

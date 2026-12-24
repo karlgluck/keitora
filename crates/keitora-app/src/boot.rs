@@ -631,9 +631,35 @@ pub fn run_app(
                     ));
                     let real = Arc::new(Live::open(home, opener, host));
                     keitora_probe_counters::stamps::stamp("live_open");
-                    let source = pane_port.and_then(|port| real.pane_source(port, pane_timer));
+                    // The hosts the home opens lanes on, beside its own server: read from
+                    // the home's file here, connected to nothing until a host is used.
+                    let remote_hosts = rex_host.as_ref().and_then(|_| {
+                        keitora_live::remote::RemoteHosts::for_home(&settings)
+                            .map_err(|e| eprintln!("keitora-app: no lanes on other machines: {e}"))
+                            .ok()
+                            .map(Arc::new)
+                    });
                     live_world = Some(Arc::clone(&real));
-                    let keitora = real.keitora(app_updates);
+                    let (keitora, source) = match (remote_hosts, &rex_host) {
+                        (Some(hosts), Some(rex)) => {
+                            let (keitora, world) =
+                                real.keitora_with_hosts(app_updates, Arc::clone(&hosts));
+                            // A pane whose address names a host opens there; every other
+                            // pane opens on this machine's server as before.
+                            let source = pane_port.and_then(|local| {
+                                let router = hosts
+                                    .router(Some(HostParts::of(Arc::clone(rex))))
+                                    .with_local_port(local);
+                                real.remote_pane_source(&world, Arc::new(router), pane_timer)
+                            });
+                            (keitora, source)
+                        }
+                        _ => {
+                            let source =
+                                pane_port.and_then(|port| real.pane_source(port, pane_timer));
+                            (real.keitora(app_updates), source)
+                        }
+                    };
                     (Arc::new(SystemClock), keitora, source)
                 }
             };

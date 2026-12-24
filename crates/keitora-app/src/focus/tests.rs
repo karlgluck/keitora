@@ -3188,6 +3188,7 @@ mod demos;
 mod deps;
 mod diff;
 mod help;
+mod hosts;
 mod keymap;
 mod launch_failure;
 mod pane_overlays;

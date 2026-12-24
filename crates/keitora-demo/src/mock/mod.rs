@@ -693,6 +693,8 @@ struct State {
     /// Steps the script driver (or `step_scripts`) has run.
     script_steps: u64,
     perf: PerfSampler,
+    /// The other machines the Hosts Surface lists.
+    hosts: Vec<keitora_surfaces::HostRow>,
     /// Transfers and switches in flight, by `transfer_key`.
     transfers: BTreeMap<String, MockTransfer>,
     /// Transfers and switches whose end persisted, by `transfer_key`: the worktree stays
@@ -839,6 +841,7 @@ type BackendResult<T> = Result<T, BackendError>;
 
 impl State {
     fn new(s: Scenario) -> State {
+        let hosts = surface::hosts::hosts_of(&s.projects);
         let mut gens = BTreeMap::new();
         for p in &s.projects {
             for row in &p.sessions {
@@ -893,6 +896,7 @@ impl State {
             agent_skipped: ByCli::default(),
             script_steps: 0,
             perf: PerfSampler::default(),
+            hosts,
             transfers: BTreeMap::new(),
             marked: BTreeSet::new(),
             handoffs: BTreeSet::new(),
@@ -1007,6 +1011,10 @@ impl State {
             backend: p.backend.clone(),
             worktree_order: p.worktree_order.clone(),
             worktree_emoji: p.worktree_emoji.clone(),
+            // A host's group reads how its host stands from the hosts list.
+            host: (self.hosts.iter())
+                .find(|h| h.used && !h.local && h.key() == p.key)
+                .and_then(|h| h.link.clone()),
         }
     }
 
@@ -4214,6 +4222,7 @@ impl Demo {
             agent_updates: d(),
             updates: d(),
             perf: d(),
+            hosts: d(),
             events: d(),
         }
     }

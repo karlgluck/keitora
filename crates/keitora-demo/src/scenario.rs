@@ -17,7 +17,7 @@ use keitora_surfaces::format::format_utc;
 use keitora_surfaces::SCALE_WORKTREE_COUNTS;
 
 /// The named scenarios, as the app's `--scenario` flag spells them.
-pub const SCENARIOS: [&str; 7] = [
+pub const SCENARIOS: [&str; 8] = [
     "normal",
     "large",
     "offline",
@@ -25,6 +25,7 @@ pub const SCENARIOS: [&str; 7] = [
     "recovering",
     "scale",
     "scale-2x",
+    "hosts",
 ];
 
 /// Worktrees per project in the large scenario: the board project, then eleven of eight.
@@ -125,6 +126,53 @@ fn default_backend() -> String {
 }
 
 impl ProjectFixture {
+    /// The group of the machine rex lists as `label`, with no lane yet. How the connection
+    /// stands is the Demo's hosts list's to say.
+    pub fn host(label: &str) -> ProjectFixture {
+        let key = keitora_surfaces::hosts::host_key(label);
+        let mut group = ProjectFixture::registered(&key, "", "");
+        group.worktrees.clear();
+        group
+    }
+
+    /// Adds a lane in `folder` on the group's host, its agent in `state`. A host that does
+    /// not answer (`connected` false) leaves the lane as last seen: stale, never ended.
+    pub fn add_lane(
+        &mut self,
+        name: &str,
+        folder: &str,
+        state: keitora_surfaces::SessionState,
+        connected: bool,
+    ) {
+        use keitora_surfaces::{AgentPresence, SessionState, WorktreeSession};
+        self.worktrees.push(keitora_surfaces::WorktreeInfo {
+            name: name.to_string(),
+            path: folder.to_string(),
+            status: keitora_surfaces::WorktreeStatus::Available,
+            cli: keitora_surfaces::CliKind::Claude,
+            terminated: false,
+            dispatch: false,
+        });
+        self.sessions.push(WorktreeSession {
+            project: self.key.clone(),
+            worktree: name.to_string(),
+            state,
+            current_task_id: None,
+            pid: None,
+            last_heartbeat: "2026-01-01T00:00:00Z".to_string(),
+            agent: Some(AgentPresence::Present),
+            herdr_status: Some(
+                match state {
+                    SessionState::Busy => "working",
+                    SessionState::Waiting => "blocked",
+                    _ => "idle",
+                }
+                .to_string(),
+            ),
+            stale: !connected,
+        });
+    }
+
     /// A newly registered project: its folder `root`, one worktree (the main one, `main`,
     /// at the root), nothing running.
     pub fn registered(key: &str, root: &str, main: &str) -> ProjectFixture {
@@ -333,11 +381,29 @@ impl Scenario {
             "large" => return Some(Scenario::large()),
             "scale" => return Some(Scenario::scale()),
             "scale-2x" => return Some(Scenario::scale_2x()),
+            "hosts" => return Some(Scenario::hosts()),
             _ => {}
         }
         let (_, json) = FIXTURES.iter().find(|(n, _)| *n == name)?;
         // The fixtures are compiled in and covered by tests, so a parse error is a bug.
         Some(Scenario::from_json(json).expect("bundled fixture parses"))
+    }
+
+    /// The normal scenario with two more groups, each another machine: `host-a`, connected,
+    /// with a lane at work, and `host-b`, which does not answer, with a lane kept as it was
+    /// last seen. Neither is a real machine.
+    pub fn hosts() -> Scenario {
+        use keitora_surfaces::SessionState;
+        let mut s = Scenario::named("normal").expect("the normal fixture");
+        for (label, state, connected) in [
+            ("host-a", SessionState::Busy, true),
+            ("host-b", SessionState::Idle, false),
+        ] {
+            let mut group = ProjectFixture::host(label);
+            group.add_lane("proj-3fa9", "/home/me/proj", state, connected);
+            s.projects.push(group);
+        }
+        s
     }
 
     /// 12 projects with a deterministic mix of states, for perf work. The active one,

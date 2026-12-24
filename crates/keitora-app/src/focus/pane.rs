@@ -122,6 +122,7 @@ use crate::ids;
 use crate::present::EagerPresent;
 use crate::theme::{hsla, mix, RailTheme};
 use crate::toast;
+use keitora_live::remote::Feature;
 use keitora_surfaces::format::format_bytes;
 use keitora_surfaces::DaemonRecovery;
 
@@ -285,6 +286,11 @@ fn clipboard_content(item: &ClipboardItem) -> ClipboardContent {
         }
     }
     c
+}
+
+/// The line a remote lane answers with for what needs its host's disk.
+pub fn remote_refusal(feature: Feature) -> String {
+    keitora_live::remote::unavailable(feature).to_string()
 }
 
 /// Why the stream refused input or a resize, for the pane's last write error.
@@ -1185,7 +1191,8 @@ impl TerminalPane {
             .committed
             .map_or(PaneSize::new(START.0, START.1), |(s, _)| s);
         self.reset_model(size.cols, size.rows, cx);
-        self.cwd = h.cwd().map(PathBuf::from);
+        // A remote lane's folder is on its host: no file link is opened from this machine.
+        self.cwd = (h.cwd().map(PathBuf::from)).filter(|_| !self.remote());
         // The reader thread only signals (and a pump that left work over
         // re-arms the same wake); the pump runs here, on the foreground.
         let (wake_tx, wake_rx) = async_channel::bounded::<()>(1);
@@ -1695,6 +1702,11 @@ impl TerminalPane {
 
     // ── Paste and drop ───────────────────────────────────────────────────────
 
+    /// Whether the pane's lane is on another machine.
+    fn remote(&self) -> bool {
+        keitora_surfaces::hosts::is_remote_lane(&self.lane)
+    }
+
     /// Paste what the clipboard holds: text, else an image saved as a clip file (its
     /// quoted path is pasted), else copied files as quoted paths.
     pub fn paste_clipboard(&mut self, cx: &mut Context<Self>) {
@@ -1704,7 +1716,16 @@ impl TerminalPane {
         let Some(item) = cx.read_from_clipboard() else {
             return;
         };
-        match paste_plan(clipboard_content(&item)) {
+        let content = clipboard_content(&item);
+        // An image or a copied file would be saved or named on this machine, where the
+        // remote lane's agent cannot read it: only text is pasted there.
+        if self.remote() && content.text.is_empty() {
+            if content.image.is_some() || !content.paths.is_empty() {
+                toast::error(cx, remote_refusal(Feature::PastedImages));
+            }
+            return;
+        }
+        match paste_plan(content) {
             PastePlan::Text(text) => self.paste_text(&text, cx),
             PastePlan::SaveImage { ext, bytes } => {
                 let dir = self.clip_dir.clone();
@@ -1782,6 +1803,11 @@ impl TerminalPane {
         cx: &mut Context<Self>,
     ) {
         if !self.input_allowed() {
+            return;
+        }
+        // The dropped files are on this machine, not on the remote lane's host.
+        if self.remote() {
+            toast::error(cx, remote_refusal(Feature::PastedImages));
             return;
         }
         let list: Vec<String> = paths

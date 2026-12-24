@@ -289,7 +289,10 @@ pub fn route_event(event: Event) -> (Vec<Update>, Vec<Read>) {
         Event::DiffBaseChanged { .. } => (vec![], vec![]),
         // The banners, the updater store, the perf overlay and the pane overlay store read
         // these themselves.
-        Event::AgentUpdatesStatus(_)
+        // The hosts section reads its list itself; a host's group carries its state in
+        // the project list, which `ProjectsChanged` repeats.
+        Event::HostsChanged
+        | Event::AgentUpdatesStatus(_)
         | Event::AgentUpdateRun(_)
         | Event::AgentUpdateStop(_)
         | Event::AgentUpdateRestart(_)
@@ -1697,7 +1700,11 @@ impl RailStore {
         Subtitle {
             group: Arc::clone(g),
             home: home.map(str::to_string),
-            path: tail_path(&short_path(&g.summary.root, home), TAIL_LEVELS),
+            // A host's group has no folder here: its subtitle is how the host stands.
+            path: match &g.summary.host {
+                Some(link) => crate::rail::titles::host_subtitle(link),
+                None => tail_path(&short_path(&g.summary.root, home), TAIL_LEVELS),
+            },
             ago,
             ago_until,
         }
