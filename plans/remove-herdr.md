@@ -306,14 +306,14 @@ Open (user):
 
 ## Status
 
-Built on `llm/karl/keitora/rex-only`, not pushed. Every stage above is committed, with the
+Built on `llm/karl/keitora/rex-only`, pushed. Every stage above is committed, with the
 proposed decisions taken as decided. What differs from the plan, and what is still open:
 
 - **Gates.** The fake rex server exists and the host-level flow runs in the ordinary test suite;
-  the windowed session smoke cannot run on Linux CI. The macOS compile job is in `ci.yml` and has
-  never run. Nothing has run on a Mac or on Linux beyond cross-target lint of the crates that
-  need no C compiler. The deletion must not merge before a push shows CI green and someone has
-  run the session smoke on a Mac.
+  the windowed session smoke cannot run on Linux CI. CI's Linux suite and Windows build pass on the pushed
+  branch. macOS is deferred (decided): no macOS job gates a PR, and the Mac paths get fixed when
+  a Mac client is built. Known there: the app compiled on a macOS runner up to one unused
+  function, since removed, and that fix has not been compiled on macOS.
 - **Installed builds.** A bundle now carries an `installed-build` marker file; the old `herdr`
   folder no longer marks an install.
 - **Windows upgrade.** The installer keeps one block for an older install: when `herdr\` exists
