@@ -119,6 +119,10 @@ impl AgentArgs {
 pub trait SessionHost: Send + Sync {
     /// The system rules this host's panes are judged by: its server's own.
     fn rules(&self) -> &'static dyn crate::server::platform::PlatformRules;
+    /// Which terminal server this host is on, for the messages that name it.
+    fn backend(&self) -> keitora_core::run::TerminalBackend {
+        keitora_core::run::TerminalBackend::Herdr
+    }
     /// Start the server; refused when anything already answers its pipe.
     fn start(&self) -> Result<HostStatus, HostError>;
     fn status(&self) -> Result<HostStatus, HostError>;

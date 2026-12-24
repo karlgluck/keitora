@@ -395,11 +395,13 @@ fn a_create_makes_one_session_with_the_shell_the_folder_and_the_variables() {
     let env = options["env"].as_object().unwrap();
     assert_eq!(env["KEITORA_HOME"], "D:/scratch/home");
     assert_eq!(env[AGENT_MARKER.0], AGENT_MARKER.1);
+    // The lane's own `keitora status` names the server it runs on.
+    assert_eq!(env["KEITORA_TERMINAL"], "rex");
     assert!(!env.contains_key("=C:"));
     // The pane's own value wins over the home's; names fold as the system folds them.
     if cfg!(windows) {
         assert_eq!(env["keitora_pane"], "1");
-        assert_eq!(env.len(), 3);
+        assert_eq!(env.len(), 4);
     } else {
         assert_eq!(env["KEITORA_PANE"], "1");
     }
@@ -717,6 +719,108 @@ fn agents_count_each_panes_changes_and_stamp_finished_work() {
     assert_eq!(agent_of(&all, &a).completion_seq, Some(3));
     assert_eq!(agent_of(&all, &a).state_change_seq, 5);
     assert_eq!(agent_of(&all, &b).completion_seq, Some(2));
+}
+
+/// What the agent in a terminal reports to rex is what its lane shows: the report is read
+/// into the host's agent list, and the lane views are derived from that list as from
+/// herdr's. The derivation also reads the worktree's hook row, which can only hold an idle
+/// lane busy or waiting, and the lane's own memory, which settles a finished turn.
+#[test]
+fn a_lane_shows_what_its_agent_reports_to_rex() {
+    use crate::flows::lane_views::LaneViews;
+    use keitora_core::health::HookEvidence;
+    use keitora_core::session::SessionKey;
+    use keitora_core::status::derive::SETTLE;
+    use keitora_core::status::model::{Presence, ProjectEvidence, View};
+
+    const T0_MS: i64 = 1_700_000_000_000;
+    let (fake, w) = (Arc::new(Fake::default()), world());
+    let host = host(&fake, &w);
+    let agent = host.create(&w.lane, &pane_vars(), Some(&w.agent)).unwrap();
+    let plain = host.create(&w.lane, &pane_vars(), None).unwrap();
+    let key = |wt: &str| SessionKey {
+        project: "proj".into(),
+        worktree: wt.into(),
+    };
+    let lanes = [
+        (key("alpha"), agent.pane_id.clone()),
+        (key("bravo"), plain.pane_id.clone()),
+    ];
+    let shell = json!({"pid": 10, "name": "cmd.exe"});
+    let running = json!({"child": shell, "foreground": {"pid": 20, "name": "claude.exe"}});
+    fake.with(&agent, |s| s.process = running.clone());
+    let report = |records: Value| fake.with(&agent, |s| s.status = json!({ "records": records }));
+    let says = |state: &str| json!([{"state": state, "app": "claude"}]);
+
+    let views = LaneViews::new();
+    let base = Instant::now();
+    let rows = |hook: Option<HookEvidence>| {
+        let evidence = ProjectEvidence {
+            db_path: "D:/repos/proj/tasks.db".into(),
+            configured: Vec::new(),
+            rows: hook.map(|h| ("alpha".to_owned(), h)).into_iter().collect(),
+        };
+        HashMap::from([("proj".to_owned(), evidence)])
+    };
+    // One poll pass at `at` after the start: the host's list, then the views of both lanes.
+    let pass = |at: Duration, hook: Option<HookEvidence>| -> (View, View) {
+        let list = host.agents().unwrap();
+        let now_ms = T0_MS + at.as_millis() as i64;
+        views.derive_from(&lanes, &list, &rows(hook), base + at, now_ms);
+        let (all, _) = views.views();
+        (all[0].1.clone(), all[1].1.clone())
+    };
+    let secs = Duration::from_secs;
+
+    // The agent runs and has reported nothing: idle. A plain shell has no agent.
+    let (alpha, bravo) = pass(secs(0), None);
+    assert_eq!((alpha.agent, alpha.state), (Presence::Present, "idle"));
+    assert_eq!(alpha.agent_kind.as_deref(), Some("claude"));
+    assert_eq!(alpha.herdr_status.as_deref(), Some("idle"));
+    assert_eq!(alpha.completion_seq, None);
+    assert_eq!((bravo.agent, bravo.state), (Presence::Absent, "offline"));
+
+    report(says("working"));
+    let (alpha, _) = pass(secs(10), None);
+    assert_eq!((alpha.state, alpha.settled), ("busy", false));
+
+    // Blocked (a permission prompt) is a lane waiting on the user.
+    report(says("blocked"));
+    let (alpha, _) = pass(secs(20), None);
+    assert_eq!(alpha.state, "waiting");
+    assert_eq!(alpha.herdr_status.as_deref(), Some("blocked"));
+
+    // A finished turn: stamped at once, and idle once it has held for the settle time.
+    report(says("working"));
+    assert_eq!(pass(secs(30), None).0.state, "busy");
+    report(says("done"));
+    let (alpha, _) = pass(secs(40), None);
+    assert_eq!((alpha.state, alpha.settled), ("busy", false));
+    assert_eq!(alpha.completion_seq, Some(1));
+    let (alpha, _) = pass(secs(40) + SETTLE, None);
+    assert_eq!((alpha.state, alpha.settled), ("idle", true));
+    assert_eq!(alpha.herdr_status.as_deref(), Some("done"));
+    assert_eq!(alpha.completion_seq, Some(1));
+
+    // The same after work that ends with no report left (the record cleared: idle).
+    report(says("working"));
+    assert_eq!(pass(secs(50), None).0.state, "busy");
+    report(json!([]));
+    pass(secs(60), None);
+    let (alpha, _) = pass(secs(60) + SETTLE, None);
+    assert_eq!((alpha.state, alpha.settled), ("idle", true));
+    assert_eq!(alpha.completion_seq, Some(2));
+
+    // The hook row is evidence only: a newer busy row holds the idle lane busy, and no row
+    // makes the plain shell's lane live.
+    let hook = HookEvidence {
+        state: "busy".into(),
+        written_ms: Some(T0_MS + 70_000),
+        session_id: None,
+    };
+    let (alpha, bravo) = pass(secs(71), Some(hook));
+    assert_eq!((alpha.state, alpha.settled), ("busy", false));
+    assert_eq!(bravo.state, "offline");
 }
 
 #[test]

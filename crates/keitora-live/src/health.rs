@@ -451,6 +451,7 @@ impl HealthMonitor {
             c.current()
         });
         HealthInputs {
+            terminal: state.home().host().terminal,
             link: link.and_then(link_input),
             lease: self.outlet.lease(),
             path_cli,

@@ -46,6 +46,10 @@ pub trait ServerRun: Send {
     fn label(&self) -> &'static str {
         "private herdr server"
     }
+    /// What the teardown's log line says was torn down.
+    fn torn_down(&self) -> &'static str {
+        "private herdr"
+    }
     /// What the start found (for a run's report).
     fn start_json(&self) -> Value {
         Value::Null
@@ -82,8 +86,9 @@ impl Inner {
     fn teardown(&self) -> Option<ServerReport> {
         let run = lock(&self.run).take();
         if let Some(run) = run {
+            let what = run.torn_down();
             let report = run.teardown();
-            eprintln!("keitora-app: private herdr torn down: {}", report.summary);
+            eprintln!("keitora-app: {what} torn down: {}", report.summary);
             *lock(&self.report) = Some(report);
         }
         lock(&self.report).clone()

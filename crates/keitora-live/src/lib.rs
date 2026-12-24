@@ -39,6 +39,7 @@ pub mod opener;
 mod poll;
 pub mod real;
 mod registry_view;
+pub mod rex_deps;
 pub mod rex_host;
 pub mod server;
 pub mod sessions;

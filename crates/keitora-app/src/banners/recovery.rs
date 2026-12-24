@@ -110,7 +110,7 @@ pub fn recovery_pane_message(
     }
     match info.phase {
         RecoveryPhase::Restarting | RecoveryPhase::Reconciling => {
-            "herdr is restarting \u{2014} your session will resume automatically"
+            crate::terminal::restarting_line(crate::terminal::backend())
         }
         RecoveryPhase::Paused => "Recovery paused \u{2014} use \u{201C}Resume now\u{201D} above",
         _ => "Recovering\u{2026}",

@@ -204,8 +204,9 @@ impl Render for DaemonSection {
                     .flex_wrap()
                     .gap(px(8.))
                     .children(reveal)
-                    .child(restart)
-                    .child(stop),
+                    // Keitora restarts and stops only a server it manages.
+                    .children(crate::terminal::managed().then_some(restart))
+                    .children(crate::terminal::managed().then_some(stop)),
             )
             .children(confirm_line)
             .test_support()

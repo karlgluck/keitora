@@ -2260,6 +2260,49 @@ pub(crate) mod settings {
         assert!(snap.herdr_installed);
     }
 
+    /// On rex the dependency section is about rex: its row comes first and offers nothing,
+    /// herdr has no row, the status asks for nothing, and every herdr action is refused.
+    #[test]
+    fn a_home_on_rex_shows_rex_and_manages_no_server() {
+        let tmp = tempfile::TempDir::new().unwrap();
+        let sb = TestHome::create(&tmp.path().join("sb"), &World::standard()).unwrap();
+        let home = Home::new(&sb.run_settings().unwrap()).unwrap();
+        let host = crate::real::HostEnv {
+            terminal: keitora_core::run::TerminalBackend::Rex,
+            // No local address: nothing is asked of any server.
+            rex_endpoint: Some("tcp://example.com:1".into()),
+            ..home.host().clone()
+        };
+        let backend = Live::with_settings(
+            home.with_host(host),
+            Arc::new(RecordingOpener::default()),
+            parts(Arc::default()),
+        );
+        // No herdr is found on this home, yet nothing reads as missing.
+        let status = block_on(backend.deps_status()).unwrap();
+        assert_eq!(status, crate::rex_deps::deps_status());
+        assert_eq!(block_on(backend.deps_recheck()).unwrap(), status);
+        let rows = block_on(backend.deps_doctor()).unwrap();
+        assert_eq!(rows[0].tool, "rex");
+        assert_eq!(rows[0].status, keitora_surfaces::DoctorStatus::Missing);
+        assert_eq!(rows[0].hint.as_deref(), Some(crate::rex_deps::START_HINT));
+        assert!(rows.iter().all(|r| r.tool != "herdr"), "{rows:?}");
+        assert!(rows.iter().any(|r| r.tool == "git"), "{rows:?}");
+        for refused in [
+            block_on(backend.deps_install(None, false)).map(|_| ()),
+            block_on(backend.deps_set_herdr_bin(None)).map(|_| ()),
+            block_on(backend.deps_restart_to_finish()).map(|_| ()),
+        ] {
+            assert_eq!(
+                refused,
+                Err(BackendError::Unavailable(
+                    crate::rex_deps::NOT_MANAGED.into()
+                ))
+            );
+        }
+        backend.quiesce();
+    }
+
     /// The production backend refuses the manual tier in its own words, as the mock does.
     #[test]
     fn the_production_backend_refuses_the_manual_tier_as_invalid() {

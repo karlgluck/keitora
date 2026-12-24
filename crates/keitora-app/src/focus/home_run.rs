@@ -100,6 +100,10 @@ impl ServerRun for RexRun {
         "rex terminal server"
     }
 
+    fn torn_down(&self) -> &'static str {
+        "the home's rex run"
+    }
+
     #[cfg(any(test, feature = "perf"))]
     fn start_json(&self) -> serde_json::Value {
         json!({ "server": "rex", "sessions": self.host.label_prefix() })

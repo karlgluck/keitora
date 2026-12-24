@@ -488,6 +488,19 @@ fn enter_payload_dir(if_fully_idle: bool) -> Result<(), hook_payload::PayloadSki
 
 /// `$KEITORA_PROJECT`: a `keitora.toml`, or a folder with one, that resolution takes over
 /// the registry and the working directory.
+/// The name of the terminal server this shell's Keitora runs on, by `$KEITORA_TERMINAL`. A
+/// lane on rex has it; anywhere else (and for any other value) it is herdr, the default.
+fn terminal_env() -> &'static str {
+    terminal_name(std::env::var("KEITORA_TERMINAL").ok().as_deref())
+}
+
+fn terminal_name(value: Option<&str>) -> &'static str {
+    match value.map(str::trim) {
+        Some("rex") => "rex",
+        _ => "herdr",
+    }
+}
+
 pub(crate) fn project_env() -> Option<String> {
     std::env::var("KEITORA_PROJECT").ok()
 }
@@ -676,6 +689,7 @@ fn run_status(
         worktree_cli: &worktree_cli,
         status_db: Some(&status_db),
         now_ms: keitora_tasks::now_ms(),
+        terminal: terminal_env(),
     };
     let out = status::status(&input, worktree)?;
     println!("{}", out.render(json));
@@ -1817,6 +1831,14 @@ fn emit_task_msg(json: bool, task: &Task, msg: &str) -> Result<(), Box<dyn Error
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn only_rex_is_named_instead_of_herdr() {
+        assert_eq!(terminal_name(Some(" rex ")), "rex");
+        for other in [None, Some("herdr"), Some(""), Some("tmux")] {
+            assert_eq!(terminal_name(other), "herdr");
+        }
+    }
 
     #[test]
     fn done_is_refused_only_to_agents_while_the_fork_workflow_is_on() {

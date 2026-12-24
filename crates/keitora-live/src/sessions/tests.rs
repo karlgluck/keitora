@@ -4477,7 +4477,7 @@ mod live_agents {
             name: P.into(),
             ..ProjectInputs::default()
         };
-        let core = agent_start_refused(&p, &w).unwrap();
+        let core = agent_start_refused(&p, &w, Default::default()).unwrap();
         assert_eq!(f.message, core.message);
         assert_eq!(
             f.message,

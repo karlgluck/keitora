@@ -6,7 +6,7 @@
 //!
 //! Everything is the shell's [`DepsController`]'s: this only draws it and asks it.
 
-use crate::settings::deps_copy::{RowActionKind, RowTone, SettingsRow};
+use crate::settings::deps_copy::{RowActionKind, RowTone, SettingsRow, NOT_FOUND, NOT_RUNNING};
 use crate::theme::color::Rgba;
 use gpui_kit::base::TestTextExt;
 use gpui_kit::prelude::*;
@@ -170,7 +170,7 @@ fn row(
         .children(
             r.hint
                 .clone()
-                .filter(|_| r.detail == "not found")
+                .filter(|_| r.detail == NOT_FOUND || r.detail == NOT_RUNNING)
                 .map(|h| mono_line(h, t).whitespace_normal()),
         )
 }
@@ -353,7 +353,8 @@ impl Render for DepsSection {
             .children(running)
             .children(failure)
             .children(manual)
-            .child(herdr_path)
+            // A herdr to pin matters only when the sessions run on herdr.
+            .children(crate::terminal::managed().then_some(herdr_path))
             .child(div().flex().child(recheck))
             .test_support()
     }

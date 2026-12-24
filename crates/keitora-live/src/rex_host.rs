@@ -514,12 +514,18 @@ impl RexHost {
     }
 
     /// The variables a pane's shell is given: the home's own first, then the pane's, then the
-    /// agent marker. A later one replaces an earlier one of the same name.
+    /// terminal server's name (so `keitora status` in the lane names rex) and the agent
+    /// marker. A later one replaces an earlier one of the same name.
     fn pane_env(&self, pane: Vec<(String, String)>, agent: bool) -> Map<String, Value> {
         let fold = self.spec.rules.flavor() == crate::server::agent::Flavor::Windows;
         let mut out: Vec<(String, String)> = Vec::new();
         let marker = agent.then(|| (AGENT_MARKER.0.to_owned(), AGENT_MARKER.1.to_owned()));
-        for (k, v) in self.spec.base_env.iter().cloned().chain(pane).chain(marker) {
+        let server = (
+            keitora_core::run::env_names::TERMINAL.to_owned(),
+            keitora_core::run::TerminalBackend::Rex.name().to_owned(),
+        );
+        let given = self.spec.base_env.iter().cloned().chain(pane);
+        for (k, v) in given.chain(Some(server)).chain(marker) {
             if !env_name_ok(&k) {
                 continue;
             }
@@ -744,6 +750,10 @@ fn observe(process: &Value, status: &Value, made_for: Option<&str>) -> (Option<S
 impl SessionHost for RexHost {
     fn rules(&self) -> &'static dyn PlatformRules {
         self.spec.rules
+    }
+
+    fn backend(&self) -> keitora_core::run::TerminalBackend {
+        keitora_core::run::TerminalBackend::Rex
     }
 
     /// Connect to the running server. Nothing is started: with no server the start fails and

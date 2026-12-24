@@ -470,6 +470,10 @@ pub fn run_app(
     // here, after the hand-off to a running instance and from the home's lanes, and started
     // by the backend's session worker. A screenshot, the rail alone and a home with no lane
     // yet run none.
+    // What the views call the terminal server, and whether they offer to restart it.
+    if let Some(homes) = &settings.homes {
+        crate::terminal::choose(homes.terminal);
+    }
     let server_host: Option<Result<HomeHost, String>> = match (&server_lanes, &settings.homes) {
         (Some(lanes), Some(homes)) if managed && !lanes_pending => {
             let exe = std::env::current_exe().ok();

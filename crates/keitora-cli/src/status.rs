@@ -27,6 +27,8 @@ pub struct StatusInput<'a> {
     /// The app's `status.db`; `None` reads as "no app".
     pub status_db: Option<&'a Path>,
     pub now_ms: i64,
+    /// The terminal server's name in the human text (the JSON keys never change).
+    pub terminal: &'a str,
 }
 
 // ---- helpers ----
@@ -301,11 +303,11 @@ fn status_json(input: &StatusInput, r: &Report) -> Value {
 
 /// The `herdr: ...` part of a worktree line; `stale` when the engine can't vouch
 /// for it.
-fn herdr_text(v: Option<&StatusSession>, stale: bool) -> String {
+fn herdr_text(v: Option<&StatusSession>, stale: bool, server: &str) -> String {
     match v {
         Some(v) if v.agent != "absent" => {
             let status = v.herdr_status.as_deref().unwrap_or("unknown");
-            let mut s = format!("herdr: {status}");
+            let mut s = format!("{server}: {status}");
             if v.agent == "starting" {
                 s.push_str(" (starting)");
             } else if v.settled {
@@ -316,12 +318,13 @@ fn herdr_text(v: Option<&StatusSession>, stale: bool) -> String {
             }
             s
         }
-        None if stale => "herdr: not ready [stale]".to_string(),
-        _ => "herdr: no agent".to_string(),
+        None if stale => format!("{server}: not ready [stale]"),
+        _ => format!("{server}: no agent"),
     }
 }
 
 fn status_human(input: &StatusInput, report: &Report) -> String {
+    let server = input.terminal;
     let now = input.now_ms;
     let heartbeat_at = report.heartbeat_at;
     let Report {
@@ -350,7 +353,7 @@ fn status_human(input: &StatusInput, report: &Report) -> String {
                     format!("snapshot {} ago", age_text(age_s(now, t)))
                 });
             out.push(format!(
-                "  app       running (pid {}, v{}), herdr {}, {snapshot}",
+                "  app       running (pid {}, v{}), {server} {}, {snapshot}",
                 w.pid, w.version, w.herdr_link
             ));
             out.push(match app_project {
@@ -402,7 +405,10 @@ fn status_human(input: &StatusInput, report: &Report) -> String {
             r.provider.unwrap_or("?"),
         );
         if writer.is_some() {
-            line.push_str(&format!("  {}", herdr_text(r.view.as_ref(), r.stale)));
+            line.push_str(&format!(
+                "  {}",
+                herdr_text(r.view.as_ref(), r.stale, server)
+            ));
         }
         if let Some(h) = &r.hook {
             if writer.is_none() || h.state != r.state {

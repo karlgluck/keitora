@@ -40,6 +40,15 @@ pub enum TerminalBackend {
 }
 
 impl TerminalBackend {
+    /// The server's name as the user reads it, and as `KEITORA_TERMINAL` spells it. Every
+    /// message that names the terminal server takes it from here.
+    pub fn name(self) -> &'static str {
+        match self {
+            TerminalBackend::Herdr => "herdr",
+            TerminalBackend::Rex => "rex",
+        }
+    }
+
     /// `herdr` or `rex`.
     pub fn parse(s: &str) -> Option<TerminalBackend> {
         match s.trim() {

@@ -35,6 +35,7 @@ use keitora_core::deps::{
 };
 use keitora_core::locks::lock;
 use keitora_core::providers::cli_availability_with;
+use keitora_core::run::TerminalBackend;
 use keitora_core::EmitSink;
 use keitora_surfaces::agent_updates::{AgentUpdatesSnapshot, RunPlan, UpdateSession};
 use keitora_surfaces::providers::ByCli;
@@ -526,7 +527,14 @@ impl EmitSink for SettingsSink {
     fn emit(&self, event: &str, payload: serde_json::Value) {
         use keitora_core::agent_updates as au;
         use keitora_core::deps as d;
+        // On rex the dependency service still looks at this machine's herdr; what it says
+        // of it is not what the sessions run on.
+        let on_rex = self
+            .0
+            .upgrade()
+            .is_some_and(|s| s.home().host().terminal == TerminalBackend::Rex);
         let event = match event {
+            d::STATUS_EVENT if on_rex => Some(Event::DepsStatus(crate::rex_deps::deps_status())),
             d::STATUS_EVENT => decode(event, payload).map(Event::DepsStatus),
             d::PROGRESS_EVENT => decode(event, payload).map(Event::DepsProgress),
             au::STATUS_EVENT => decode(event, payload).map(Event::AgentUpdatesStatus),
@@ -794,15 +802,48 @@ impl Settings {
 
     /// On the worker: a snapshot reads the registry for the pin.
     pub(crate) fn deps_status(&self) -> BackendFuture<DepsStatus> {
+        if self.rex().is_some() {
+            return ready(Ok(crate::rex_deps::deps_status()));
+        }
         self.with_deps(|d| map(&d.snapshot()))
     }
 
     pub(crate) fn deps_recheck(&self) -> BackendFuture<DepsStatus> {
+        if self.rex().is_some() {
+            return ready(Ok(crate::rex_deps::deps_status()));
+        }
         self.with_deps(|d| map(&d.recheck()))
     }
 
+    /// The tools' rows. On rex the terminal server's row is rex's own (looked at afresh on
+    /// every call), and herdr has none.
     pub(crate) fn deps_doctor(&self) -> BackendFuture<Vec<DoctorRow>> {
+        if let Some(endpoint) = self.rex() {
+            let deps = self.deps.clone();
+            return self.on_worker(move || {
+                let rows: Vec<DoctorRow> = match deps {
+                    Some(d) => map(&d.doctor())?,
+                    None => Vec::new(),
+                };
+                let probe = crate::rex_deps::probe(endpoint.as_deref());
+                Ok(crate::rex_deps::doctor_rows(rows, &probe))
+            });
+        }
         self.with_deps(|d| map(&d.doctor()))
+    }
+
+    /// `Some` when this home's sessions run on rex: the server's address, when the run names
+    /// it.
+    fn rex(&self) -> Option<Option<String>> {
+        let state = self.state.upgrade()?;
+        let host = state.home().host();
+        (host.terminal == TerminalBackend::Rex).then(|| host.rex_endpoint.clone())
+    }
+
+    /// The refusal of a herdr dependency action on rex.
+    fn rex_refusal(&self) -> Option<BackendError> {
+        self.rex()
+            .map(|_| BackendError::Unavailable(crate::rex_deps::NOT_MANAGED.into()))
     }
 
     pub(crate) fn deps_details(&self) -> BackendFuture<String> {
@@ -814,6 +855,9 @@ impl Settings {
         tier: Option<DepsTier>,
         confirm_overwrite: bool,
     ) -> BackendFuture<()> {
+        if let Some(e) = self.rex_refusal() {
+            return ready(Err(e));
+        }
         let r = self.deps().and_then(|d| {
             let tier: Option<Tier> = tier.map(|t| map(&t)).transpose()?;
             d.start_install(tier, confirm_overwrite)
@@ -831,6 +875,9 @@ impl Settings {
 
     /// Pin a herdr at any path (validated by its `--version` first), or clear the pin.
     pub(crate) fn deps_set_herdr_bin(&self, path: Option<String>) -> BackendFuture<DepsStatus> {
+        if let Some(e) = self.rex_refusal() {
+            return ready(Err(e));
+        }
         if let Some(why) = keitora_surfaces::rules::herdr_path_refusal(path.as_deref()) {
             return ready(Err(BackendError::Invalid(why)));
         }
@@ -844,6 +891,9 @@ impl Settings {
 
     /// Refused: no herdr server runs on this backend yet, so nothing waits on a restart.
     pub(crate) fn deps_restart_to_finish(&self) -> BackendFuture<DepsStatus> {
+        if let Some(e) = self.rex_refusal() {
+            return ready(Err(e));
+        }
         ready(Err(BackendError::Unavailable(
             "no herdr server runs here yet".into(),
         )))
