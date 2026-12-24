@@ -1,44 +1,7 @@
-//! The dialogs' copy and rules, ported from the earlier TypeScript dialogs (`RestartDaemonDialog.tsx`,
-//! `WorktreePicker.tsx`, `CreateWorktreeDialog.tsx`) and the task store's worktree-name
+//! The dialogs' copy and rules, ported from the earlier TypeScript dialogs (`WorktreePicker.tsx`, `CreateWorktreeDialog.tsx`) and the task store's worktree-name
 //! check, so the dialogs say and refuse exactly what those did.
 
 use keitora_surfaces::format::plural;
-
-/// `runningSessionsLabel`: "1 running session" / "N running sessions".
-pub fn running_sessions_label(n: u32) -> String {
-    format!("{n} {}", plural(n.into(), "running session"))
-}
-
-/// What the restart confirm says (`RestartDaemonDialog`'s props, with its defaults).
-#[derive(Clone, Debug, PartialEq, Eq)]
-pub struct RestartCopy {
-    pub title: String,
-    pub description: String,
-    pub confirm_label: String,
-}
-
-impl RestartCopy {
-    /// Restarting the daemon (the offline card).
-    pub fn daemon(sessions: u32) -> Self {
-        RestartCopy {
-            title: "Restart daemon?".into(),
-            description: format!(
-                "This interrupts {} in this project mid-turn. Their agents resume afterwards \
-                 with their conversation transcript kept.",
-                running_sessions_label(sessions)
-            ),
-            confirm_label: "Restart".into(),
-        }
-    }
-
-    /// Restarting herdr to finish an install (the deps line).
-    pub fn to_finish(sessions: u32) -> Self {
-        RestartCopy {
-            title: "Restart herdr to finish?".into(),
-            ..Self::daemon(sessions)
-        }
-    }
-}
 
 /// The worktree picker's primary button.
 pub fn track_label(chosen: usize, saving: bool) -> String {
@@ -180,35 +143,6 @@ mod tests {
         assert!(!SessionKill::needs_confirm(false, Some(S::Offline)));
         assert!(SessionKill::needs_confirm(false, None));
         assert!(!SessionKill::needs_confirm(true, None));
-    }
-
-    #[test]
-    fn running_sessions_are_counted_in_words() {
-        assert_eq!(running_sessions_label(1), "1 running session");
-        assert_eq!(running_sessions_label(0), "0 running sessions");
-        assert_eq!(running_sessions_label(3), "3 running sessions");
-    }
-
-    #[test]
-    fn the_restart_confirm_reads_as_react_s_defaults() {
-        let c = RestartCopy::daemon(2);
-        assert_eq!(c.title, "Restart daemon?");
-        assert_eq!(
-            c.description,
-            "This interrupts 2 running sessions in this project mid-turn. Their agents resume \
-             afterwards with their conversation transcript kept."
-        );
-        assert_eq!(c.confirm_label, "Restart");
-    }
-
-    #[test]
-    fn restarting_to_finish_an_install_only_changes_the_title() {
-        let c = RestartCopy::to_finish(1);
-        assert_eq!(c.title, "Restart herdr to finish?");
-        assert!(c
-            .description
-            .starts_with("This interrupts 1 running session in"));
-        assert_eq!(c.confirm_label, "Restart");
     }
 
     #[test]

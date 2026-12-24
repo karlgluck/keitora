@@ -11,7 +11,7 @@
 //! shows `Running <command>` and the outcome. The live pane belongs with the real terminal
 //! flows, and the step machine is complete so it can drop in.
 //!
-//! The flow is an entity (as `deps_upgrade.rs`'s is): the frame shows the title and the
+//! The flow is an entity: the frame shows the title and the
 //! flow draws the step. The banner's `update` opens it through the shell.
 //!
 //! **Accessibility:** the progress lines (`Starting the update…`, `Stopping … sessions…`,

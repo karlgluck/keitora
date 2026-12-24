@@ -114,7 +114,7 @@ impl Scenario {
             "cold_ticks": 0,
             "daemon": daemon,
             "stats": stats,
-            "deps": { "herdr_installed": true, "floor": { "type": "ok" },
+            "deps": { "floor": { "type": "ok" },
                       "platform": "windows-x86_64", "run": { "type": "idle" } },
             "projects": projects,
         });

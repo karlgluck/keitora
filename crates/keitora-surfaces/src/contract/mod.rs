@@ -27,9 +27,9 @@ use crate::tasks::{ClaimOutcome, Priority, TaskStatus, TaskUpdatePatch, ALREADY_
 use crate::transfer::{TransferOutcome, TransferPhase};
 pub use crate::world::{World, WorldProject, WorldSession, WorldWorktree};
 use crate::{
-    AgentPresence, CliKind, DaemonRecovery, DaemonState, DepsRunState, DepsTier, Keitora,
-    ProjectSummary, RecoveryItemState, RecoveryPhase, ResumeOutcome, SessionState, WorktreeSession,
-    WorktreeStatus, CLI_KINDS,
+    AgentPresence, CliKind, DaemonRecovery, DaemonState, Keitora, ProjectSummary,
+    RecoveryItemState, RecoveryPhase, ResumeOutcome, SessionState, WorktreeSession, WorktreeStatus,
+    CLI_KINDS,
 };
 use crate::{BackendError, BackendFuture, Event, EventReceiver};
 pub use updates::{drain, drain_told, ImmediateTimer, MakeUpdates, UpdatesSubject};
@@ -72,8 +72,6 @@ pub struct Subject {
     pub run_until: Box<dyn Fn(Until)>,
     /// What the settings writes saved so far.
     pub saved: Box<dyn Fn() -> Saved>,
-    /// A herdr a pin is accepted for (a file the world's probe reads as herdr 0.9.6).
-    pub herdr_fixture: Box<dyn Fn() -> String>,
 }
 
 /// Builds a subject loaded with a world.
@@ -453,8 +451,6 @@ pub struct Saved {
     pub check_hours: Option<u32>,
     /// `[updates] agent_skip_<cli>`.
     pub skipped: ByCli<Option<String>>,
-    /// `[pty] herdr_bin`.
-    pub herdr_bin: Option<String>,
 }
 
 fn invalid<T: std::fmt::Debug>(what: &str, r: Result<T, BackendError>) {

@@ -86,18 +86,13 @@ pub fn working_iff_build_without_a_server(make: Make) {
     }
 }
 
-/// Without a herdr server recovery is healthy, resuming does nothing, and the server
-/// can't be restarted.
+/// Without a terminal server recovery is healthy and resuming does nothing.
 pub fn recovery_is_quiet_without_a_server(make: Make) {
     let s = make(&World::standard().without_server());
     let b = &s.keitora;
     let recovery = block_on(b.sessions.daemon_recovery()).unwrap();
     assert_eq!(recovery.phase, crate::RecoveryPhase::Healthy);
     assert!(recovery.queue.is_empty());
-    assert!(matches!(
-        block_on(b.sessions.daemon_restart()),
-        Err(BackendError::Unavailable(_))
-    ));
     block_on(b.sessions.recovery_resume_now()).unwrap();
 }
 

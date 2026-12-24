@@ -118,48 +118,6 @@ impl keitora_surfaces::Sessions for Exec {
         self.session_job(|se, s| se.stop_all(s))
     }
 
-    /// The home's own server stopped and started again by recovery, which resumes its
-    /// sessions; refused without one (this backend never acts on another server) and while
-    /// recovery is already restarting or resuming. Not a session job: it hands the restart
-    /// to recovery and resolves once recovery took it up (waiting at most
-    /// [`PUBLISH_WAIT`]), so a read after it never sees the healthy state from before.
-    fn daemon_restart(&self) -> BackendFuture<()> {
-        let Some((se, _)) = &self.sessions else {
-            return no_sessions(&self.state);
-        };
-        // The user's rex is theirs to restart: a restart here would only end the home's
-        // sessions on it.
-        if self.state.home().host().terminal == keitora_core::run::TerminalBackend::Rex {
-            let why = crate::rex_deps::NOT_MANAGED.to_string();
-            return future::ready(Err(BackendError::Unavailable(why))).boxed();
-        }
-        if let Err(e) = se.refuse_held() {
-            return future::ready(Err(e)).boxed();
-        }
-        let se = Arc::clone(se);
-        on_thread(move || {
-            let phase = se.gate_phase();
-            if matches!(
-                phase,
-                Phase::Restarting | Phase::Reconciling | Phase::Resuming
-            ) {
-                return Err(BackendError::Unavailable(rec::RECOVERING.into()));
-            }
-            let generation = se.user_restart().0;
-            let deadline = std::time::Instant::now() + PUBLISH_WAIT;
-            while std::time::Instant::now() < deadline {
-                let taken = se
-                    .recovery()
-                    .is_none_or(|r| r.handle.generation() >= generation);
-                if taken || se.gate_phase() != Phase::Healthy {
-                    break;
-                }
-                std::thread::sleep(PUBLISH_POLL);
-            }
-            Ok(())
-        })
-    }
-
     /// The home server's Job-scoped stop, through the host's ownership check; refused
     /// without one.
     fn daemon_shutdown(&self) -> BackendFuture<()> {
@@ -284,5 +242,49 @@ impl keitora_surfaces::Sessions for Exec {
             Some(_) => self.session_job(move |_, s| flow_transfer::inject(s, &key)),
             None => self.job(move |s| flow_transfer::inject(s, &key)),
         }
+    }
+}
+
+impl Exec {
+    /// The home's own server stopped and started again by recovery, which resumes its
+    /// sessions; refused without one (this backend never acts on another server) and while
+    /// recovery is already restarting or resuming. Not a session job: it hands the restart
+    /// to recovery and resolves once recovery took it up (waiting at most
+    /// [`PUBLISH_WAIT`]), so a read after it never sees the healthy state from before.
+    pub fn daemon_restart(&self) -> BackendFuture<()> {
+        let Some((se, _)) = &self.sessions else {
+            return no_sessions(&self.state);
+        };
+        // The user's rex is theirs to restart: a restart here would only end the home's
+        // sessions on it.
+        if self.state.home().host().terminal == keitora_core::run::TerminalBackend::Rex {
+            let why = crate::rex_deps::NOT_MANAGED.to_string();
+            return future::ready(Err(BackendError::Unavailable(why))).boxed();
+        }
+        if let Err(e) = se.refuse_held() {
+            return future::ready(Err(e)).boxed();
+        }
+        let se = Arc::clone(se);
+        on_thread(move || {
+            let phase = se.gate_phase();
+            if matches!(
+                phase,
+                Phase::Restarting | Phase::Reconciling | Phase::Resuming
+            ) {
+                return Err(BackendError::Unavailable(rec::RECOVERING.into()));
+            }
+            let generation = se.user_restart().0;
+            let deadline = std::time::Instant::now() + PUBLISH_WAIT;
+            while std::time::Instant::now() < deadline {
+                let taken = se
+                    .recovery()
+                    .is_none_or(|r| r.handle.generation() >= generation);
+                if taken || se.gate_phase() != Phase::Healthy {
+                    break;
+                }
+                std::thread::sleep(PUBLISH_POLL);
+            }
+            Ok(())
+        })
     }
 }

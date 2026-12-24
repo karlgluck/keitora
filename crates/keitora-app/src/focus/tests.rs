@@ -1118,7 +1118,7 @@ fn a_pane_recovery_holds_stays_closed_while_the_daemon_is_down(cx: &mut TestAppC
     let texts = r.texts(cx);
     assert!(texts.contains(&"Waiting for its turn to resume…".to_string()));
     // The recovery banner shows the fixture's Down state under the TopBar.
-    assert!(texts.contains(&"herdr server exited".to_string()));
+    assert!(texts.contains(&"rex server exited".to_string()));
     assert!(texts.contains(&"Resume now".to_string()));
     assert!(
         r.term.calls(&lane).is_empty(),

@@ -121,7 +121,6 @@ mod mock_contract {
                 }
             }),
             saved: Box::new(move || saved.saved()),
-            herdr_fixture: Box::new(|| "D:/scratch/herdr.exe".to_string()),
         }
     }
 

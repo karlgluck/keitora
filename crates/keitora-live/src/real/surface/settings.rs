@@ -4,7 +4,7 @@ use std::sync::Arc;
 
 use keitora_surfaces::providers::ByCli;
 use keitora_surfaces::settings::{ProjectSettingsSave, SettingsSnapshot, UserSettingsSave};
-use keitora_surfaces::{BackendFuture, CliKind, DepsStatus, DepsTier, DoctorRow, HealthFinding};
+use keitora_surfaces::{BackendFuture, CliKind, DepsStatus, DoctorRow, HealthFinding};
 
 use crate::drawer;
 use crate::real::Exec;
@@ -51,11 +51,6 @@ impl keitora_surfaces::Settings for Exec {
         self.settings.deps_status()
     }
 
-    /// Refused: no herdr server runs here, so nothing waits on a restart.
-    fn deps_restart_to_finish(&self) -> BackendFuture<DepsStatus> {
-        self.settings.deps_restart_to_finish()
-    }
-
     fn deps_recheck(&self) -> BackendFuture<DepsStatus> {
         self.settings.deps_recheck()
     }
@@ -66,19 +61,5 @@ impl keitora_surfaces::Settings for Exec {
 
     fn deps_details(&self) -> BackendFuture<String> {
         self.settings.deps_details()
-    }
-
-    /// `Unavailable`: nothing is ever installed by this backend.
-    fn deps_install(&self, tier: Option<DepsTier>, confirm: bool) -> BackendFuture<()> {
-        self.settings.deps_install(tier, confirm)
-    }
-
-    fn deps_snooze_upgrade(&self) -> BackendFuture<()> {
-        self.settings.deps_snooze_upgrade()
-    }
-
-    /// A pin inside the home only.
-    fn deps_set_herdr_bin(&self, path: Option<String>) -> BackendFuture<DepsStatus> {
-        self.settings.deps_set_herdr_bin(path)
     }
 }

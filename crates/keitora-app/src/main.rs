@@ -29,7 +29,12 @@ fn run() -> i32 {
         Ok(o) => o,
         Err(e) => return e.report(),
     };
-    let pin = opts.home.herdr_bin.clone();
+    // The installer and uninstaller ask for the managed terminal server to be stopped before
+    // they replace or remove the app's files. Keitora manages none: answered at once, with
+    // no window, no single-instance hand-off and no home opened.
+    if opts.stop_managed_server {
+        return stop_managed_server();
+    }
     let settings = match app_settings(opts.home, launch.installed(), launch.env()) {
         Ok(s) => Arc::new(s),
         Err(e) if args.is_empty() && launch.installed() => {
@@ -40,11 +45,6 @@ fn run() -> i32 {
             return 2;
         }
     };
-    // The installer and uninstaller stop the managed terminal server first: no window, no
-    // single-instance hand-off, no home opened, just the stop.
-    if opts.stop_managed_server {
-        return stop_managed_server(&settings, pin);
-    }
     run_app(launch, settings, opts.config, None)
 }
 
@@ -71,7 +71,9 @@ mod tests {
             &["demo"],
             &["--terminals", "isolated-patched"],
             &["--herdr-patched-bin", "D:/x/h.exe"],
-            &["--stop-managed-server", "--herdr-patched-bin", "D:/x/h.exe"],
+            &["--herdr-bin", "D:/x/h.exe"],
+            &["--herdr-home", "D:/h"],
+            &["--stop-managed-server", "--herdr-bin", "D:/x/h.exe"],
             &["--scenario", "large"],
             &["--tick-ms", "250"],
             &["--expanded", "a,b"],

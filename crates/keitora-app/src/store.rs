@@ -18,7 +18,6 @@ use futures::future::join_all;
 
 pub mod intents;
 
-use crate::banners::recovery::{can_restart_now, show_rail_restart};
 use crate::board::lane_state::{PendingAction, WorktreeMenuItem};
 use crate::board::store::{board_inputs, BoardInputs};
 use crate::drag::{track, DragState, DropGeometry};
@@ -43,7 +42,6 @@ use crate::rail::order::{apply_order, move_to_slot, settle_override, LatestWins}
 use crate::rail::worktree_order::{
     board_worktree_order, move_worktree, settle_worktree_orders, RailViewPrefs, WorktreeSort,
 };
-use crate::settings::deps_copy::{card_model, CardModel};
 use crate::settings::health_rows::{glyph_view, GlyphView, HealthIndex};
 use keitora_surfaces::clock::Clock;
 use keitora_surfaces::format::{
@@ -53,8 +51,8 @@ use keitora_surfaces::keys::activity_key;
 use keitora_surfaces::providers::{initial_availability, with_claude_available, ByCli};
 use keitora_surfaces::{
     ActiveTask, AttentionKind, DaemonInfo, DaemonRecovery, DaemonState, DaemonStats,
-    DepsProgressEvent, DepsStatus, HealthFinding, ProjectOverview, ProjectSummary, RecoveryPhase,
-    SessionHint, TaskRef, WorktreeActivity, WorktreeSession, WorktreeStatus,
+    DepsProgressEvent, DepsStatus, HealthFinding, ProjectOverview, ProjectSummary, SessionHint,
+    TaskRef, WorktreeActivity, WorktreeSession, WorktreeStatus,
 };
 use keitora_surfaces::{BackendError, Event, Keitora, ProjectWorktrees};
 
@@ -422,11 +420,6 @@ pub struct UiState {
     pub pending: Option<Pending>,
     /// The Ctrl-held lane numbers are showing.
     pub hints: bool,
-    /// Our daemon restart request is in flight.
-    pub restart_requesting: bool,
-    /// A restart is being asked about or run: further clicks wait (the dock reads
-    /// "Restarting…" only once it is confirmed, `restart_requesting`).
-    pub restart_pending: bool,
     /// A dropped order the backend has not reported back yet. Transient: never persisted,
     /// and dropped once the backend's order catches up or its projects change.
     pub order: Option<Vec<String>>,
@@ -522,32 +515,20 @@ pub enum DaemonView {
         mem: String,
         count: u32,
     },
-    /// Disconnected: the reason, and the Restart button (`Some(enabled)`) when it helps.
-    Offline {
-        reason: Option<String>,
-        restart: Option<bool>,
-    },
+    /// Disconnected: the reason.
+    Offline { reason: Option<String> },
 }
 
-/// The dock: the daemon readout and the dependency line.
+/// The dock: the terminal server's readout.
 #[derive(Clone, Debug, PartialEq)]
 pub struct DockModel {
     pub daemon: DaemonView,
-    pub deps: Option<CardModel>,
-    /// A restart can start now (not while one runs or ours is in flight).
-    pub can_restart: bool,
-    /// Live sessions; "Restart to finish" asks first when there are any.
+    /// Live sessions; closing the window asks first when there are any.
     pub session_count: u32,
 }
 
-/// The dock from a snapshot (`DaemonStatusBadge`, `DaemonCard`, `OfflineCard`);
-/// `requesting` is our own restart request in flight.
-pub fn dock_model(s: &Snapshot, requesting: bool) -> DockModel {
-    let phase = s
-        .recovery
-        .as_ref()
-        .map_or(RecoveryPhase::Healthy, |r| r.phase);
-    let can_restart = can_restart_now(phase, requesting);
+/// The dock from a snapshot (`DaemonStatusBadge`, `DaemonCard`, `OfflineCard`).
+pub fn dock_model(s: &Snapshot) -> DockModel {
     let daemon = match &s.daemon {
         None => DaemonView::Hidden,
         Some(info) => match info.state {
@@ -570,16 +551,11 @@ pub fn dock_model(s: &Snapshot, requesting: bool) -> DockModel {
             },
             DaemonState::Disconnected => DaemonView::Offline {
                 reason: info.reason.clone(),
-                // Only a server Keitora manages has a restart.
-                restart: (show_rail_restart(info) && crate::terminal::managed())
-                    .then_some(can_restart),
             },
         },
     };
     DockModel {
         daemon,
-        deps: card_model(s.deps.as_ref()),
-        can_restart,
         session_count: s.daemon.as_ref().map_or(0, |d| d.session_count),
     }
 }
@@ -842,7 +818,7 @@ impl RailStore {
             home,
             ..Snapshot::default()
         };
-        let dock = dock_model(&snap, false);
+        let dock = dock_model(&snap);
         RailStore {
             snap,
             ui: UiState::default(),
@@ -1288,15 +1264,6 @@ impl RailStore {
     pub fn hint_lane(&self, n: usize) -> Option<(String, String)> {
         let name = self.available_lanes().into_iter().nth(n.checked_sub(1)?)?;
         Some((self.active_key()?, name))
-    }
-
-    /// Our restart request started or finished: only the dock reads it.
-    pub fn set_restart_requesting(&mut self, on: bool) -> Changes {
-        self.ui.restart_requesting = on;
-        Changes {
-            dock_changed: self.redock(),
-            ..Changes::default()
-        }
     }
 
     /// The fork's dispatch workflow is off (as the active project's worktree list last
@@ -2141,7 +2108,7 @@ impl RailStore {
 
     /// The dock from the snapshot; true when it changed.
     fn redock(&mut self) -> bool {
-        let dock = dock_model(&self.snap, self.ui.restart_requesting);
+        let dock = dock_model(&self.snap);
         let changed = dock != self.dock;
         if changed {
             self.dock = dock;
@@ -2822,7 +2789,6 @@ mod tests {
             }
             other => panic!("expected the card, got {other:?}"),
         }
-        assert_eq!(store.dock().deps, None);
     }
 
     #[test]
@@ -3360,25 +3326,6 @@ mod tests {
         ));
     }
 
-    #[test]
-    fn a_restart_request_disables_restart() {
-        let m = mock("offline");
-        let (mut store, _) = loaded(&m);
-        assert!(store.dock().can_restart);
-        let ch = store.set_restart_requesting(true);
-        assert!(ch.dock_changed);
-        assert!(matches!(
-            store.dock().daemon,
-            DaemonView::Offline {
-                restart: Some(false),
-                ..
-            }
-        ));
-        store.set_restart_requesting(false);
-        assert!(store.dock().can_restart);
-        assert_eq!(store.dock().session_count, 0);
-    }
-
     // ── Drag reorder (store level, over recorded fake bounds) ──────────────────
 
     fn v(keys: &[&str]) -> Vec<String> {
@@ -3717,23 +3664,6 @@ mod tests {
             let old = before.iter().find(|b| b.group.key == p.group.key).unwrap();
             assert_eq!(ch.changed.contains(&p.group.key), old.ago != p.ago);
         }
-    }
-
-    #[test]
-    fn a_restart_request_redraws_only_the_dock() {
-        let m = mock("offline");
-        let (mut store, _) = loaded(&m);
-        let runs = store.recomputes;
-        let ch = store.set_restart_requesting(true);
-        assert_eq!(
-            ch,
-            Changes {
-                dock_changed: true,
-                ..Changes::default()
-            }
-        );
-        assert_eq!(store.recomputes, runs);
-        assert!(!store.dock().can_restart);
     }
 
     #[test]

@@ -6,7 +6,7 @@ use std::sync::Arc;
 use futures::executor::block_on;
 use keitora_demo::{Action, ActionKind, Demo, LoggedAction};
 use keitora_surfaces::clock::FixedClock;
-use keitora_surfaces::{DaemonRecovery, DepsRunState, ManualTimer, RecoveryPhase};
+use keitora_surfaces::ManualTimer;
 
 use super::*;
 use crate::store::intents::{Folded, LaunchEffect};
@@ -435,79 +435,4 @@ fn park_types_into_the_session_and_toasts_only_a_failure() {
     let [(tone, body)] = toasts(&f).try_into().unwrap();
     assert_eq!(tone, ToastKind::Error);
     assert!(body.starts_with("Could not park main"), "{body}");
-}
-
-#[test]
-fn restart_to_finish_applies_the_returned_deps_and_clears_the_pending_flag() {
-    let mut r = rig("offline");
-    let mut deps = r.store.snap.deps.clone().unwrap();
-    deps.run = DepsRunState::Idle;
-    r.store.apply_all([crate::store::Update::Deps(deps)]);
-    assert!(r.store.dock().deps.is_some(), "the line offers the restart");
-    assert!(r.store.ask_restart());
-    let restart = RailIntent::RestartDaemon { finish: true };
-    let begun = r.store.begin(&restart);
-    assert!(begun.run && begun.changes.dock_changed);
-    assert!(r.store.ui.restart_requesting);
-    let f = r.store.settle(block_on(r.ctl.run(restart)));
-    assert_eq!(r.actions(), [Action::DepsRestartToFinish]);
-    assert_eq!(f.restarted, Some(true));
-    assert!(f.notices.is_empty());
-    assert!(
-        r.store.dock().deps.is_none(),
-        "the returned deps were applied"
-    );
-    assert!(!r.store.ui.restart_pending && !r.store.ui.restart_requesting);
-    assert!(r.store.ask_restart(), "a later restart can start");
-}
-
-#[test]
-fn a_failed_restart_names_what_it_restarted_and_reports_it_did_not_go_through() {
-    for (finish, kind, prefix) in [
-        (
-            false,
-            ActionKind::DaemonRestart,
-            "Could not restart daemon: ",
-        ),
-        (
-            true,
-            ActionKind::DepsRestartToFinish,
-            "Could not restart herdr: ",
-        ),
-    ] {
-        let mut r = rig("offline");
-        assert!(r.store.ask_restart());
-        r.mock.fail_next(kind);
-        let f = r.settle(RailIntent::RestartDaemon { finish });
-        assert_eq!(f.restarted, Some(false));
-        let [(tone, body)] = toasts(&f).try_into().unwrap();
-        assert!(
-            tone == ToastKind::Error && body.starts_with(prefix),
-            "{body}"
-        );
-        assert!(!r.store.ui.restart_pending && !r.store.ui.restart_requesting);
-    }
-}
-
-/// While a restart is under way (recovery reports it), a restart is refused: nothing is
-/// called and the pending flag is dropped, so the button comes back once it can help.
-#[test]
-fn a_restart_is_refused_while_one_is_under_way() {
-    let mut r = rig("offline");
-    assert!(r.store.ask_restart());
-    assert!(!r.store.ask_restart(), "one at a time");
-    r.store
-        .apply_all([crate::store::Update::Recovery(DaemonRecovery {
-            phase: RecoveryPhase::Restarting,
-            ..DaemonRecovery::healthy()
-        })]);
-    assert!(r
-        .dispatch(RailIntent::RestartDaemon { finish: false })
-        .is_none());
-    assert_eq!(r.actions(), []);
-    assert!(!r.store.ui.restart_pending && !r.store.ui.restart_requesting);
-    assert!(
-        !r.store.ask_restart(),
-        "nothing to restart until it settles"
-    );
 }

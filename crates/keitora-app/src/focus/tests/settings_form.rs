@@ -14,7 +14,7 @@ use keitora_surfaces::SettingsSection;
 use super::*;
 use crate::settings::dispatch::DispatchEditor;
 use crate::settings::form::{
-    SettingsForm, COMMITTED, PROJECT_EDITS_DISCARDED, PROJECT_SAVED, RESTARTING, USER_SAVED,
+    SettingsForm, COMMITTED, PROJECT_EDITS_DISCARDED, PROJECT_SAVED, USER_SAVED,
 };
 use crate::settings::project::DIR_WARNING;
 
@@ -385,17 +385,14 @@ fn autonomy_raises_the_restart_prompt_and_restarts(cx: &mut TestAppContext) {
     r.mock.clear_log();
     r.click(cx, ids::settings_autonomy("antigravity"));
     assert!(r.actions().is_empty());
-    // Restart daemon: the rail's restart, no confirm.
+    // The prompt offers no server restart: a session is restarted from its lane.
     r.click(cx, toggle.clone());
     r.click(cx, toggle);
     r.click(cx, ids::settings_autonomy("codex"));
     assert!(r.exists(cx, ids::SETTINGS_RESTART_PROMPT));
-    r.mock.clear_log();
-    r.click(cx, ids::SETTINGS_RESTART);
-    assert!(!r.exists(cx, ids::CONFIRM_OK), "the prompt is the question");
-    assert_eq!(r.actions(), [Action::DaemonRestart]);
-    assert_eq!(r.notice(cx).map(|t| t.body), Some(RESTARTING.to_string()));
-    assert!(!r.exists(cx, ids::SETTINGS_RESTART_PROMPT));
+    assert!(r.has_text(cx, crate::settings::provider::RESTART_PROMPT));
+    assert!(r.has_text(cx, "OK"));
+    assert!(!r.has_text(cx, "Restart daemon"));
 }
 
 impl Rig {

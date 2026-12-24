@@ -7,7 +7,6 @@
 //! calls at its points (the platform made, the Demo world built, the window open) and the
 //! exit code it reports. The app's own run has none.
 
-use std::path::PathBuf;
 use std::rc::Rc;
 use std::sync::Arc;
 use std::time::Duration;
@@ -16,7 +15,7 @@ use gpui_kit::{
     point, px, size, AnyWindowHandle, App, AppContext, Bounds, DisplayId, Entity, Task,
     TitlebarOptions, WindowBounds, WindowOptions,
 };
-use keitora_live::{Home, HostParts, LiveHost, OsOpener, RexHost, ServerLanes};
+use keitora_live::{Home, HostParts, OsOpener, RexHost, ServerLanes};
 use keitora_surfaces::clock::{Clock, SystemClock};
 use keitora_surfaces::{Keitora, PaneSource, Timer, Updates, UpdatesOff};
 use keitora_terminal::clip_image;
@@ -33,8 +32,8 @@ use crate::rail::{GpuiTimer, RailOptions};
 use crate::startup_phases::{stamp, Stamped};
 use crate::updates::Pick;
 use crate::{
-    a11y, assets, console, focus, logging, managed_stop, marquee, motion, pane_overlay_store, rail,
-    relaunch, shell, start_failure, theme, toast, updates,
+    a11y, assets, console, focus, logging, marquee, motion, pane_overlay_store, rail, relaunch,
+    shell, start_failure, theme, toast, updates,
 };
 use keitora_core::run::{self, ProcessEnv, RunArgs, RunError, RunSettings, TerminalBackend};
 
@@ -79,9 +78,7 @@ pub struct ScenarioCtx {
     pub live: Option<Arc<Live>>,
     /// The home's pane source, when its terminal server runs.
     pub pane_source: Option<Arc<PaneSource>>,
-    /// The home's terminal server, when it runs.
-    pub host: Option<LiveHost>,
-    /// The user's rex server, when the home's sessions run on it instead.
+    /// The user's rex server, when the home's sessions run on it.
     pub rex: Option<Arc<RexHost>>,
     /// Whether motion is reduced in this run.
     pub reduced_motion: bool,
@@ -170,7 +167,7 @@ impl Launch {
         &self.env
     }
 
-    /// Whether this is the installed build (release, with its bundled herdr).
+    /// Whether this is the installed build.
     pub fn installed(&self) -> bool {
         self.installed
     }
@@ -222,18 +219,26 @@ pub fn app_settings(
     }
 }
 
-/// The terminal server a home's sessions run on.
-enum HomeHost {
-    /// The home's own bundled herdr, which the app starts and stops.
-    Herdr(LiveHost),
-    /// The user's rex server, which the app only connects to.
-    Rex(Arc<RexHost>),
+/// Why a run on these settings is refused: the bundled herdr terminal server is gone, so a
+/// run that still asks for it (`KEITORA_TERMINAL=herdr`) fails instead of quietly running on
+/// rex. `None` for every other run.
+pub fn removed_terminal(settings: &RunSettings) -> Option<String> {
+    let asked = settings
+        .homes
+        .as_ref()
+        .is_some_and(|h| h.terminal == TerminalBackend::Herdr);
+    asked.then(|| REMOVED_TERMINAL.to_string())
 }
 
-/// Stop this install's managed terminal server (of `pin`'s development build when given)
-/// and give the exit code: the installer's call, no window.
-pub fn stop_managed_server(settings: &RunSettings, pin: Option<PathBuf>) -> i32 {
-    managed_stop::stop_installed(settings, pin)
+/// What a run that still asks for herdr is told.
+pub const REMOVED_TERMINAL: &str = "the herdr terminal server was removed: Keitora runs its \
+     sessions on rex (unset KEITORA_TERMINAL, or set it to rex)";
+
+/// The installer's and the uninstaller's `--stop-managed-server`: Keitora manages no
+/// terminal server (its sessions are on the user's rex server), so there is nothing to
+/// stop. The exit code says so.
+pub fn stop_managed_server() -> i32 {
+    0
 }
 
 /// The installed app's own launch could not resolve its Run settings (`cause`): the
@@ -292,25 +297,6 @@ fn window_options(
     options
 }
 
-/// The folders the home's terminal server stays clear of: the machine's real homes, less
-/// the run's own data folder `data` (which holds the server).
-fn server_clear_of(env: &ProcessEnv, data: &std::path::Path) -> Vec<std::path::PathBuf> {
-    let real = run::real_homes(&run::OsDirs::current(), &|k| env.get(k));
-    keitora_live::host::clear_of(real, data)
-}
-
-/// The terminal server's host from `build`, unless the app at `exe` runs from a place its
-/// server must not run from ([`managed_stop::check_managed_location`]): then nothing is built.
-fn located<T>(
-    exe: Option<&std::path::Path>,
-    build: impl FnOnce() -> Result<T, String>,
-) -> Result<T, String> {
-    if let Some(exe) = exe {
-        managed_stop::check_managed_location(exe)?;
-    }
-    build()
-}
-
 /// Whether attention posts OS notifications and the taskbar badge counts, for a run on the
 /// real backend (`real`) that may or may not `defer` attention to another Keitora on the
 /// same hook rows ([`run::Homes::defer_attention`]): only the real backend posts (the mock's
@@ -354,14 +340,38 @@ pub fn run_app(
     let measured = scenario.as_ref().is_some_and(|s| s.unthrottled());
     let after_pid = settings.knobs.after_pid;
     let data_dir = shell::identity::DataDir::of(&settings);
-    let local_data = matches!(data_dir, shell::identity::DataDir::Local { .. });
+    // A run that still asks for the removed herdr server fails loudly: the installed app's
+    // own launch in the start-failure window, any other on the console.
+    if let Some(e) = removed_terminal(&settings) {
+        eprintln!("keitora-app: {e}");
+        if shell::home::applies(plain, installed) {
+            run_start_failure(
+                &config,
+                e,
+                FailedChoice {
+                    data_dir,
+                    installed,
+                },
+                Arc::clone(&settings),
+            );
+        }
+        std::process::exit(2);
+    }
     // The first start carries over the desktop app's data before anything is chosen, when
     // the settings say so (by default, only on the user's own home).
     let mut first_run = settings
         .homes
         .as_ref()
         .filter(|h| h.first_run_import)
-        .and_then(|_| shell::first_run::at_start(&data_dir, plain, installed, &|k| env.get(k)));
+        .and_then(|h| {
+            // Asked only on the start that carries the data over: one look at the server.
+            let rex_answers = || {
+                keitora_live::rex_deps::probe(h.rex_endpoint.as_deref(), h.rex_lookup)
+                    .revision
+                    .is_some()
+            };
+            shell::first_run::at_start(&data_dir, plain, installed, &|k| env.get(k), &rex_answers)
+        });
     // A run with homes opens its home first, its lanes fixed now: when a plain launch of the
     // installed app can't open it, the start-failure window opens instead, never the demo
     // data; any other run that can't is refused.
@@ -409,18 +419,6 @@ pub fn run_app(
             std::process::exit(2);
         }
     }
-    // The development build's pin for the home's terminal server (`--herdr-bin`).
-    let pin = settings.homes.as_ref().and_then(|h| h.herdr.bin.clone());
-    // Whether an update's installer finds this home's server by itself: its bare
-    // `--stop-managed-server` resolves the installed app's settings over the environment it
-    // inherits from this run.
-    let installer_stops_it = keitora_live::server::installed::installer_names_server(
-        &settings,
-        pin.as_deref(),
-        resolve_settings(RunArgs::default(), true, &env)
-            .ok()
-            .as_ref(),
-    );
 
     // Before the app starts: a later launch of the app hands off to the first and exits.
     // Real projects with no lane yet run no terminal server.
@@ -429,7 +427,6 @@ pub fn run_app(
         None => shell::StateChoice::Mock,
         Some(_) => shell::StateChoice::Live,
     };
-    let real_projects = real.as_ref().is_some_and(Home::real_projects);
     let measures_startup = scenario.as_ref().is_some_and(|s| s.measures_startup());
     let shell::Startup {
         state,
@@ -466,67 +463,24 @@ pub fn run_app(
         }
     }
 
-    // The home's own terminal server, for the real backend's sessions and the panes: built
-    // here, after the hand-off to a running instance and from the home's lanes, and started
-    // by the backend's session worker. A screenshot, the rail alone and a home with no lane
-    // yet run none.
-    // What the views call the terminal server, and whether they offer to restart it.
-    if let Some(homes) = &settings.homes {
-        crate::terminal::choose(homes.terminal);
-    }
-    let server_host: Option<Result<HomeHost, String>> = match (&server_lanes, &settings.homes) {
-        (Some(lanes), Some(homes)) if managed && !lanes_pending => {
+    // The home's sessions run on the user's rex server: found here, never started, after the
+    // hand-off to a running instance and from the home's lanes. A screenshot, the rail alone
+    // and a home with no lane yet connect to none.
+    let server_host: Option<Result<Arc<RexHost>, String>> = match &server_lanes {
+        Some(lanes) if managed && !lanes_pending => {
             let exe = std::env::current_exe().ok();
-            Some(match homes.terminal {
-                TerminalBackend::Herdr => located(exe.as_deref(), || {
-                    keitora_live::host::home_host(
-                        lanes,
-                        pin.clone(),
-                        &server_clear_of(&env, &homes.data_dir),
-                        &settings,
-                        exe.as_deref(),
-                    )
-                })
-                .map(HomeHost::Herdr),
-                // The user's own rex server: found, never started. No bundled server is
-                // looked for.
-                TerminalBackend::Rex => {
-                    keitora_live::rex_host::rex_home_host(lanes, &settings, exe.as_deref())
-                        .map(|h| HomeHost::Rex(Arc::new(h)))
-                }
-            })
+            Some(
+                keitora_live::rex_host::rex_home_host(lanes, &settings, exe.as_deref())
+                    .map(Arc::new),
+            )
         }
         _ => None,
     };
     let rex_host: Option<Arc<RexHost>> = match &server_host {
-        Some(Ok(HomeHost::Rex(h))) => Some(Arc::clone(h)),
+        Some(Ok(h)) => Some(Arc::clone(h)),
         _ => None,
     };
-    // The home's own herdr, when that is what the sessions run on.
-    let herdr_host: Option<LiveHost> = match &server_host {
-        Some(Ok(HomeHost::Herdr(h))) => Some(h.clone()),
-        _ => None,
-    };
-    // Its server outlives the app unless the launch says otherwise.
-    // The move from the old app's terminal server: on a Mac, for the one plain copy of the
-    // installed app on its usual data, once its own server can start.
-    let move_old = shell::migrate::Applies {
-        mac: cfg!(target_os = "macos"),
-        plain,
-        installed,
-        local: local_data,
-        primary: primary.is_some(),
-        host_ok: herdr_host.is_some(),
-        real: real_projects,
-    }
-    .all();
-    // (An update never touches a rex server, so its terminals stay.)
-    let detached_server = herdr_host.is_some()
-        && settings
-            .homes
-            .as_ref()
-            .is_some_and(|h| h.server_life == keitora_core::run::ServerLife::Detached);
-
+    // The home's sessions outlive the app unless the launch says otherwise.
     let server_life = settings
         .homes
         .as_ref()
@@ -684,35 +638,17 @@ pub fn run_app(
             if release.is_some() {
                 cx.set_global(updates::UpdateQuit {
                     pending: quit_pending.clone(),
-                    // The update may replace the bundled herdr the server runs: stop it first,
-                    // whoever started it (it outlives the app), unless the staged build is the
-                    // one it runs (Windows: the installer decides).
-                    server: Box::new(managed_stop::HomeServer {
-                        host: herdr_host.clone(),
-                        settings: (*settings).clone(),
-                        pin: pin.clone(),
-                        installer_stops_it,
-                    }),
                     runner: Arc::clone(&quit_runner),
                 });
                 updates::schedule_checks(Arc::clone(&app_updates), state.clone(), cx);
             }
-            // On a home the backend's sessions run on the home's server, and the panes
-            // attach to them.
-            let host: Option<HostParts> = match &server_host {
-                Some(Ok(HomeHost::Herdr(h))) => Some(HostParts::of(Arc::new(h.clone()))),
-                Some(Ok(HomeHost::Rex(h))) => Some(HostParts::of(Arc::clone(h))),
-                _ => None,
-            };
+            // On a home the backend's sessions run on the rex server, and the panes attach
+            // to them.
+            let host: Option<HostParts> = rex_host.as_ref().map(|h| HostParts::of(Arc::clone(h)));
             // The live world, for a scripted run that needs more than its Surfaces.
             let mut live_world = None;
             let pane_timer: Arc<dyn Timer> = Arc::new(GpuiTimer(cx.background_executor().clone()));
-            let live_host = herdr_host.clone();
-            let pane_port = match &server_host {
-                Some(Ok(HomeHost::Herdr(h))) => Some(h.server().stream_port()),
-                Some(Ok(HomeHost::Rex(h))) => h.stream_port(),
-                _ => None,
-            };
+            let pane_port = rex_host.as_ref().and_then(|h| h.stream_port());
             let user_home = rail_user_home(&settings, &mock);
             // Every Surface of the world, the updater included, for the views to take from.
             let (clock, keitora, pane_source): (Arc<dyn Clock>, Keitora, _) = match real {
@@ -733,12 +669,7 @@ pub fn run_app(
                             .as_ref()
                             .map(|h| h.data_dir.join("open-shell")),
                     ));
-                    // While the move runs, the sessions wait for it (they are held).
-                    let real = Arc::new(if move_old {
-                        Live::open_held(home, opener, host)
-                    } else {
-                        Live::open(home, opener, host)
-                    });
+                    let real = Arc::new(Live::open(home, opener, host));
                     keitora_probe_counters::stamps::stamp("live_open");
                     let source = pane_port.and_then(|port| real.pane_source(port, pane_timer));
                     live_world = Some(Arc::clone(&real));
@@ -748,16 +679,11 @@ pub fn run_app(
             };
             let run_source = pane_source.clone();
             let mut server_terminals = server_host.map(|h| match (h, pane_source) {
-                (Ok(HomeHost::Herdr(h)), Some(source)) => focus::home_run::terminals(&h, source),
-                (Ok(HomeHost::Rex(h)), Some(source)) => {
-                    focus::home_run::rex_terminals(h, server_life, source)
-                }
-                (Ok(_), None) => {
-                    Terminals::Failed("The home's terminal server has no sessions here".into())
-                }
+                (Ok(h), Some(source)) => focus::home_run::rex_terminals(h, server_life, source),
+                (Ok(_), None) => Terminals::Failed("The rex server has no sessions here".into()),
                 (Err(e), _) => {
-                    eprintln!("keitora-app: no terminal server for the home: {e}");
-                    Terminals::Failed(format!("The terminal server did not start: {e}"))
+                    eprintln!("keitora-app: no rex server for the home: {e}");
+                    Terminals::Failed(format!("No rex server: {e}"))
                 }
             });
             stamp("backend");
@@ -864,12 +790,7 @@ pub fn run_app(
                             let rail = new_rail(window, cx);
                             // The app's perf lease and the updater's one store, read by the
                             // shell's overlays and banners.
-                            let update_store = updates::init(Arc::clone(&keitora.updates), cx);
-                            // An install may stop the home's server, which outlives the app: its
-                            // terminals may restart, and the banner says so.
-                            if detached_server {
-                                update_store.update(cx, |u, cx| u.set_restarts_terminals(cx));
-                            }
+                            updates::init(Arc::clone(&keitora.updates), cx);
                             pane_overlay_store::init(overlay_keitora, overlay_clock, cx);
                             let shell = cx.new(|cx| {
                                 FocusShell::new(shell_model, rail, focus_opts, window, cx)
@@ -924,11 +845,6 @@ pub fn run_app(
                 let count = model.read(cx).store().badge();
                 let _ = handle.update(cx, |_, window, cx| shell::badge::enable(window, count, cx));
             }
-            // The move runs once the window can ask its questions.
-            #[cfg(target_os = "macos")]
-            if let Some(live) = live_world.as_ref().filter(|_| move_old) {
-                shell::migrate::start(live, cx);
-            }
             // A later launch's hand-off brings this window to the front.
             if let Some(primary) = primary {
                 shell::serve_requests(primary, handle, cx);
@@ -967,7 +883,6 @@ pub fn run_app(
                         keitora,
                         live: live_world,
                         pane_source: run_source,
-                        host: live_host,
                         rex: rex_host.clone(),
                         reduced_motion: reduce,
                     },
@@ -1172,20 +1087,32 @@ mod home_choice_tests {
         assert_eq!(rail_user_home(&demo, &mock).as_deref(), Some("C:/Users/x"));
     }
 
+    /// A run that still asks for the removed herdr server is refused, in words that say
+    /// what to do; a run on rex, and one with no home, is not.
     #[test]
-    fn an_app_on_a_disk_image_or_translocated_starts_no_terminal_server() {
-        for bad in [
-            "/Volumes/Keitora/Keitora.app/Contents/MacOS/keitora-app",
-            "/private/var/folders/x/AppTranslocation/y/d/Keitora.app/Contents/MacOS/keitora-app",
-        ] {
-            let r = located(Some(std::path::Path::new(bad)), || -> Result<(), String> {
-                panic!("built for {bad}")
-            });
-            assert!(r.unwrap_err().contains("Applications"));
-        }
-        let ok = "/Applications/Keitora.app/Contents/MacOS/keitora-app";
-        assert_eq!(located(Some(std::path::Path::new(ok)), || Ok(1)), Ok(1));
-        assert_eq!(located(None, || Ok(1)), Ok(1));
+    fn a_run_that_asks_for_herdr_is_refused() {
+        let tmp = tempfile::TempDir::new().unwrap();
+        let root = tmp.path().join("home");
+        let env = ProcessEnv::of(Vec::new());
+        assert_eq!(removed_terminal(&app(None, &env)), None);
+        let rex = app(Some(&root), &env);
+        assert_eq!(removed_terminal(&rex), None);
+        let herdr = rex.on(TerminalBackend::Herdr);
+        let why = removed_terminal(&herdr).expect("refused");
+        assert!(
+            why.contains("herdr") && why.contains("was removed"),
+            "{why}"
+        );
+        assert!(
+            why.contains("rex") && why.contains("KEITORA_TERMINAL"),
+            "{why}"
+        );
+    }
+
+    /// The installer's stop finds nothing to stop and says it went well.
+    #[test]
+    fn the_installer_s_stop_has_nothing_to_stop() {
+        assert_eq!(stop_managed_server(), 0);
     }
 
     /// A scripted run that opens links as `links` says (by default it records).

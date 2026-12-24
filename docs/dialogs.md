@@ -7,14 +7,12 @@ settings page, accessibility). The code is `crates/keitora-app/src/dialog/`.
 
 | Dialog | Module | Opened by |
 |---|---|---|
-| Confirm (and React's `choiceDialog` second choice) | `confirm.rs` | Remove project; the restart confirms |
-| Restart daemon / restart to finish | `confirm.rs` (`ConfirmOptions::restart`) | The offline card; the deps line with live sessions |
+| Confirm (and React's `choiceDialog` second choice) | `confirm.rs` | Remove project |
 | Quit | `quit.rs` | The window close guard (`shell/close.rs`) |
 | New worktree | `create_worktree.rs` | The group header's + and "New worktree…" |
 | Add project, with the worktree picker | `add_project.rs`, `worktree_picker.rs` | The rail's +; the settings drawer's `Add project…` |
 | The worktree picker on its own (`worktree_picker::open`) | `worktree_picker.rs` | The settings drawer's `Re-discover worktrees` |
 | Task form (New / Edit task) | `task_form.rs` | The board's "+ New"; the task inspector's Edit |
-| herdr upgrade, with its live-session and "Replace existing herdr?" questions as steps | `deps_upgrade.rs` | The deps controller on a backend prompt; an Upgrade button (the deps line, the drawer's herdr row) |
 | Replace existing herdr? (the confirm's second choice) | `confirm.rs` (`ConfirmOptions::alt`) | An install started with no dialog open (the drawer's Install, the deps line) |
 | Agent CLI update, with its stop-first question and the interrupt confirm as steps | `agent_update.rs` | The agent update banner's `update` (through the shell) |
 
@@ -104,24 +102,13 @@ outside a click is its own view (an entity) inside the body, as `create_worktree
 - **Focus guard**: the focus shell doesn't move the keyboard while `Host::is_open_in(window)`
   (a backend event showing a lane must not pull focus out of a dialog).
 
-## Flows with steps (DepsUpgrade, AgentUpdate)
+## Flows with steps (AgentUpdate)
 
 A dialog that asks a question of its own keeps it **inside its one frame**: a flow entity
 holds a `Step`, and the builder reads it for the title, the description, the footer and
 `Frame::busy`, as `add_project.rs` does. The host would only queue a second dialog behind
 the open one, so it never opens one.
 
-- **DepsUpgrade** (`deps_upgrade.rs`, 460 px): `Step::Main` (React's dialog: the prompt,
-  the package manager's command, the live-session note, the running line, the failure with
-  Copy details and Retry / Try direct download, Later or Hide), `Step::ConfirmRestart`
-  (upgrading under live sessions: `upgrade_confirm_copy`, drawn at the restart confirm's
-  420 px) and `Step::ConfirmOverwrite` ("Replace existing herdr?": Replace / Keep it,
-  install a copy / Cancel, mapped by `overwrite_install`). Cancel, Escape and the backdrop
-  in a question go back to `Main`. Its content is the shell's `DepsController`
-  (`dialog_model`), which opens it once per backend prompt (`title|body`), again on an
-  Upgrade button (`forced`), and closes it when the model goes. An install started where no
-  dialog is open (the drawer's Install, the deps line) asks the same two questions through
-  `confirm.rs` in turn instead.
 - **AgentUpdate** (`agent_update.rs`, 560 px): `AgentUpdateStep` preparing → ask (Windows
   with live sessions only) → stopping → running → the outcome, or error. The interrupt
   confirm (`keep running` / `close anyway`) is an inline row while running; `on_cancel`
@@ -185,6 +172,6 @@ add-project folder and the herdr program). `dialog/tests.rs` covers the host on 
 
 ## Screenshots
 
-`keitora-gpui screenshot out.png --dialog-demo confirm|confirm-focused|restart|quit|create-worktree|add-project|picker|task-new|task-edit|deps-upgrade|agent-update`
+`keitora-gpui screenshot out.png --dialog-demo confirm|confirm-focused|quit|create-worktree|add-project|picker|task-new|task-edit|agent-update`
 opens one over the focus view on the mock backend, in either theme (`confirm-focused` presses
 Tab after opening, to show a focused footer button).

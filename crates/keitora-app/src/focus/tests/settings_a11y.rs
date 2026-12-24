@@ -382,7 +382,6 @@ fn tab_reaches_every_control_in_reading_order_and_stays_inside(cx: &mut TestAppC
         "Remove proj",
         "Add project…",
         "Claude path (user default)",
-        "Restart daemon",
         AUTO_CHECK,
         "Check now",
         crate::settings::agents::HOURS_LABEL,

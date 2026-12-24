@@ -30,8 +30,8 @@ use keitora_core::agent_updates::{model as update_model, run_schedule, AgentUpda
 use keitora_core::deps::floor::FloorSlot;
 use keitora_core::deps::manifest::Platform;
 use keitora_core::deps::{
-    DepsContext, DepsHost, DepsParts, DepsService, Fs, HerdrConfig, InstallError, Installer, Proc,
-    ProcError, ProcOutput, ProcSpec, RealFs, RealProc, Tier, UnpackError,
+    DepsContext, DepsHost, DepsParts, DepsService, Fs, HerdrConfig, Installer, Proc, ProcError,
+    ProcOutput, ProcSpec, RealFs, RealProc, UnpackError,
 };
 use keitora_core::locks::lock;
 use keitora_core::providers::cli_availability_with;
@@ -40,7 +40,7 @@ use keitora_core::EmitSink;
 use keitora_surfaces::agent_updates::{AgentUpdatesSnapshot, RunPlan, UpdateSession};
 use keitora_surfaces::providers::ByCli;
 use keitora_surfaces::{BackendError, BackendFuture, Event};
-use keitora_surfaces::{CliKind, DepsStatus, DepsTier, DoctorRow};
+use keitora_surfaces::{CliKind, DepsStatus, DoctorRow};
 use keitora_tasks::UserConfig;
 use serde::de::DeserializeOwned;
 
@@ -841,63 +841,8 @@ impl Settings {
             .then(|| (host.rex_endpoint.clone(), host.rex_lookup))
     }
 
-    /// The refusal of a herdr dependency action on rex.
-    fn rex_refusal(&self) -> Option<BackendError> {
-        self.rex()
-            .map(|_| BackendError::Unavailable(crate::rex_deps::NOT_MANAGED.into()))
-    }
-
     pub(crate) fn deps_details(&self) -> BackendFuture<String> {
         ready(self.deps().map(|d| d.details_report()))
-    }
-
-    pub(crate) fn deps_install(
-        &self,
-        tier: Option<DepsTier>,
-        confirm_overwrite: bool,
-    ) -> BackendFuture<()> {
-        if let Some(e) = self.rex_refusal() {
-            return ready(Err(e));
-        }
-        let r = self.deps().and_then(|d| {
-            let tier: Option<Tier> = tier.map(|t| map(&t)).transpose()?;
-            d.start_install(tier, confirm_overwrite)
-                .map_err(|e| match e {
-                    InstallError::Unavailable => BackendError::Unavailable(e.to_string()),
-                    InstallError::Refused(why) => BackendError::Invalid(why),
-                })
-        });
-        ready(r)
-    }
-
-    pub(crate) fn deps_snooze_upgrade(&self) -> BackendFuture<()> {
-        ready(self.deps().map(|d| d.snooze_prompt()))
-    }
-
-    /// Pin a herdr at any path (validated by its `--version` first), or clear the pin.
-    pub(crate) fn deps_set_herdr_bin(&self, path: Option<String>) -> BackendFuture<DepsStatus> {
-        if let Some(e) = self.rex_refusal() {
-            return ready(Err(e));
-        }
-        if let Some(why) = keitora_surfaces::rules::herdr_path_refusal(path.as_deref()) {
-            return ready(Err(BackendError::Invalid(why)));
-        }
-        self.with_deps(move |d| {
-            let snap = d
-                .set_herdr_bin(path.map(PathBuf::from))
-                .map_err(BackendError::Invalid)?;
-            map(&snap)
-        })
-    }
-
-    /// Refused: no herdr server runs on this backend yet, so nothing waits on a restart.
-    pub(crate) fn deps_restart_to_finish(&self) -> BackendFuture<DepsStatus> {
-        if let Some(e) = self.rex_refusal() {
-            return ready(Err(e));
-        }
-        ready(Err(BackendError::Unavailable(
-            "no herdr server runs here yet".into(),
-        )))
     }
 
     // ── Providers and agent updates ──

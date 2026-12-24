@@ -194,7 +194,6 @@ fn real(world: &World) -> Subject {
             }
         }),
         saved: Box::new(Saved::default),
-        herdr_fixture: Box::new(String::new),
     }
 }
 

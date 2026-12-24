@@ -10,7 +10,6 @@ use gpui_kit::{App, SharedString, Window};
 
 use super::frame::{footer, frame, Button, Frame, Tone};
 use super::{Ctl, Host, Keys, Reply};
-use crate::dialog::copy::RestartCopy;
 use crate::ids;
 
 /// What the user picked.
@@ -59,16 +58,9 @@ impl ConfirmOptions {
         self
     }
 
-    /// `RestartDaemonDialog`: Cancel and a filled confirm, 420 px wide.
-    pub fn restart(copy: RestartCopy) -> Self {
-        ConfirmOptions {
-            tone: Tone::Primary,
-            width: 420.,
-            ..ConfirmOptions::new(copy.title, copy.description, copy.confirm_label)
-        }
-    }
-
-    /// A second choice between Cancel and the confirm (`choiceDialog`'s `altLabel`).
+    /// A second choice between Cancel and the confirm (`choiceDialog`'s `altLabel`). No
+    /// dialog asks one today; the frame keeps the layout and its keyboard order.
+    #[cfg_attr(not(test), allow(dead_code))]
     pub fn alt(mut self, label: impl Into<SharedString>) -> Self {
         self.alt_label = Some(label.into());
         self

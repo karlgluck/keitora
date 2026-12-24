@@ -190,7 +190,7 @@ fn resuming() -> DaemonRecovery {
     DaemonRecovery {
         total: 3,
         resumed: 1,
-        ..recovery(RecoveryPhase::Resuming, "herdr server exited")
+        ..recovery(RecoveryPhase::Resuming, "rex server exited")
     }
 }
 

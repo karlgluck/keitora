@@ -2,7 +2,7 @@
 //!
 //! Two phases:
 //! - [`at_start`], before anything is chosen: the resume rows, the webview's UI
-//!   preferences and a note about the desktop app's herdr server (left running).
+//!   preferences and, when no rex server answers, a line saying where to get rex.
 //! - [`Started::finish_hooks`], once the real projects' home is chosen: every worktree's
 //!   agent hooks, through that home's hook policy.
 //!
@@ -21,7 +21,6 @@ use std::panic::{catch_unwind, AssertUnwindSafe};
 use std::path::{Path, PathBuf};
 
 use crate::theme::mode::ThemeMode;
-use keitora_live::first_run::herdr::{decide, SocketProbe, StockHerdrProbe};
 use keitora_live::first_run::local_storage::{read_webview2, webkit_dir, webview2_dir, TauriPrefs};
 use keitora_live::first_run::record::{
     import_resume_rows, log_line, now_secs, read_marker, with_list, write_marker, PENDING, VERSION,
@@ -49,6 +48,18 @@ const PREF_KEYS: &[(&str, &str)] = &[
     ("keitora:diffHideWs", state_file::DIFF_HIDE_WS_KEY),
     ("keitora:railExpanded", "expanded"),
 ];
+
+/// Where rex is installed from.
+pub const REX_INSTALL_PAGE: &str = "https://www.superlogical.com/rex";
+
+/// The first run's line when no rex server answers: Keitora's sessions run on rex, where to
+/// get it and how to start it.
+pub fn rex_line() -> String {
+    format!(
+        "Keitora runs its sessions on rex, and no rex server answered: install it from \
+         {REX_INSTALL_PAGE} and start it with `rex server start`"
+    )
+}
 
 /// Where the desktop app's things are.
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
@@ -105,12 +116,14 @@ pub struct Started {
 
 /// The first phase, for a plain launch (`plain`) of the installed build (`installed`), with
 /// the data folder `data`: a no-op (`None`) for any other launch, or once the marker says
-/// everything ran.
+/// everything ran. `rex_answers` looks for the rex server; it is asked only on the run that
+/// carries the data over.
 pub fn at_start(
     data: &DataDir,
     plain: bool,
     installed: bool,
     env: &dyn Fn(&str) -> Option<OsString>,
+    rex_answers: &dyn Fn() -> bool,
 ) -> Option<Started> {
     if !plain || !installed {
         return None;
@@ -120,22 +133,14 @@ pub fn at_start(
     let DataDir::Local { dir } = data else {
         return None;
     };
-    let sources = Sources::resolve(env);
-    let probe = sources
-        .keitora_home
-        .as_deref()
-        .map(SocketProbe::for_keitora_home);
-    run(
-        dir,
-        &sources,
-        probe.as_ref().map(|p| p as &dyn StockHerdrProbe),
-    )
+    run(dir, &Sources::resolve(env), rex_answers)
 }
 
-/// The first phase into the data folder `data` from `sources`, the herdr server looked at
-/// through `probe`. Never panics: a panic anywhere is caught, logged and reads as `None`.
-pub fn run(data: &Path, sources: &Sources, probe: Option<&dyn StockHerdrProbe>) -> Option<Started> {
-    match catch_unwind(AssertUnwindSafe(|| run_inner(data, sources, probe))) {
+/// The first phase into the data folder `data` from `sources`, the rex server looked for
+/// through `rex_answers`. Never panics: a panic anywhere is caught, logged and reads as
+/// `None`.
+pub fn run(data: &Path, sources: &Sources, rex_answers: &dyn Fn() -> bool) -> Option<Started> {
+    match catch_unwind(AssertUnwindSafe(|| run_inner(data, sources, rex_answers))) {
         Ok(started) => started,
         Err(_) => {
             log_line(data, "first run: panicked; starting as usual");
@@ -144,11 +149,7 @@ pub fn run(data: &Path, sources: &Sources, probe: Option<&dyn StockHerdrProbe>) 
     }
 }
 
-fn run_inner(
-    data: &Path,
-    sources: &Sources,
-    probe: Option<&dyn StockHerdrProbe>,
-) -> Option<Started> {
+fn run_inner(data: &Path, sources: &Sources, rex_answers: &dyn Fn() -> bool) -> Option<Started> {
     match read_marker(data) {
         Some(m) if m.get("hooks").and_then(Value::as_str) == Some(PENDING) => {
             return Some(Started {
@@ -178,10 +179,10 @@ fn run_inner(
     step("resume", &mut || resume(data, sources, &scratch));
     step("prefs", &mut || prefs(data, sources, &scratch));
     step("keymap", &mut || keymap(sources));
-    step("herdr", &mut || match probe {
-        Some(p) => decide(p).map(|d| d.describe().to_string()),
-        None => Ok("no desktop Keitora home".to_string()),
-    });
+    // Said only when no rex server answers: a start with one has nothing to tell.
+    if !catch_unwind(AssertUnwindSafe(rex_answers)).unwrap_or(false) {
+        step("rex", &mut || Ok(rex_line()));
+    }
     let _ = std::fs::remove_dir_all(&scratch);
     let marker = json!({
         "version": VERSION,

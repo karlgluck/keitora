@@ -27,7 +27,6 @@ pub mod agent_update;
 pub mod confirm;
 pub mod copy;
 pub mod create_worktree;
-pub mod deps_upgrade;
 pub mod frame;
 pub mod path_picker;
 pub mod quit;

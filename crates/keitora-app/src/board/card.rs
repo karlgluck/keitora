@@ -1639,11 +1639,7 @@ mod tests {
             p.release && !p.claim && !p.dispatch,
             "reserved cards offer Release only"
         );
-        let f = card_state(
-            &t,
-            &ctx("alpha", true),
-            &pending("alpha", Some("herdr down")),
-        );
+        let f = card_state(&t, &ctx("alpha", true), &pending("alpha", Some("rex down")));
         assert!(f.failed() && f.retry && f.release);
         let s = card_state(&t, &ctx("alpha", true), &sent("alpha"));
         assert!(s.emphasized && s.reserved && !s.retry);
@@ -1760,8 +1756,8 @@ mod tests {
             Some(("pending".into(), "@a is busy".to_string()))
         );
         assert_eq!(
-            chip(&pending("a", Some("herdr down"))),
-            Some(("send failed".into(), "herdr down".to_string()))
+            chip(&pending("a", Some("rex down"))),
+            Some(("send failed".into(), "rex down".to_string()))
         );
         assert_eq!(chip(&sent("a")).unwrap().0, "sent ✓");
         assert_eq!(
@@ -1811,12 +1807,8 @@ mod tests {
         assert_eq!(c.note.as_deref(), Some("@alpha is busy"));
         assert_eq!(&*c.ids.note, "card-note:4");
         assert_eq!(&*c.ids.badge, "card-pending:4");
-        let f = content(
-            &t,
-            &ctx("alpha", true),
-            &pending("alpha", Some("herdr down")),
-        );
-        assert_eq!(f.note.as_deref(), Some("herdr down"));
+        let f = content(&t, &ctx("alpha", true), &pending("alpha", Some("rex down")));
+        assert_eq!(f.note.as_deref(), Some("rex down"));
         assert_eq!(&*f.ids.badge, "card-failed:4");
         assert_eq!(f.buttons(), ["Retry", "Release"]);
         assert_eq!(&*f.ids.retry, "card-retry:4");

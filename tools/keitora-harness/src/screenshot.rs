@@ -494,18 +494,6 @@ pub fn capture(handle: AnyWindowHandle, rail: Entity<RailView>, shot: Shot, cx: 
             }
         }
         if let (Some(shell), Some(section)) = (&shell, settings_demo) {
-            if section == SettingsSection::Deps {
-                // Everything the section can show, in the mock (the doctor's rows) and in
-                // the store (the one snapshot every surface reads).
-                let s = keitora_app::harness::deps_ctl::fixtures::section();
-                backend.set_deps(s.clone());
-                cx.update(|cx| {
-                    let model = rail.read(cx).model().clone();
-                    model.update(cx, |m, cx| {
-                        m.apply(vec![keitora_app::harness::store::Update::Deps(s)], cx)
-                    })
-                });
-            }
             // Through the shell's own open, as the rail's footer or a health glyph asks;
             // the settings read lands in a task.
             let _ = cx.update_window(handle, |_, window, cx| {
@@ -609,7 +597,6 @@ fn dialog_demo_open(
     window: &mut gpui_kit::Window,
     cx: &mut App,
 ) -> Result<(), String> {
-    use keitora_app::harness::dialog::copy::RestartCopy;
     use keitora_app::harness::dialog::{self, confirm, quit};
     let host = dialog::Host::for_window(window, cx);
     let model = rail.read(cx).model().clone();
@@ -627,11 +614,6 @@ fn dialog_demo_open(
             keitora_app::harness::rail::remove_confirm("proj"),
             cx,
         )),
-        DialogDemo::Restart => drop(confirm::confirm(
-            &host,
-            confirm::ConfirmOptions::restart(RestartCopy::daemon(sessions)),
-            cx,
-        )),
         DialogDemo::Quit => drop(quit::ask(&host, sessions.max(1), cx)),
         DialogDemo::CreateWorktree => model.update(cx, |m, cx| m.new_worktree(&active, cx)),
         DialogDemo::AddProject => model.update(cx, |m, cx| m.add_project(cx)),
@@ -640,14 +622,6 @@ fn dialog_demo_open(
                 Some(keitora_demo::folders::NEW_PROJ.into())
             });
             model.update(cx, |m, cx| m.add_project(cx));
-        }
-        DialogDemo::DepsUpgrade => {
-            // The shell's deps controller opens it on the prompt, as on a backend event.
-            shell.ok_or("the upgrade dialog demo needs the focus view")?;
-            let s = keitora_app::harness::deps_ctl::fixtures::too_old(sessions.max(1) as usize);
-            model.update(cx, |m, cx| {
-                m.apply(vec![keitora_app::harness::store::Update::Deps(s)], cx)
-            });
         }
         DialogDemo::AgentUpdate => {
             // An update the banner offers, opened as its `update` button does; the run

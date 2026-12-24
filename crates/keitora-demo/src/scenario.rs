@@ -505,7 +505,6 @@ fn generated(counts: &[usize], board: bool) -> Scenario {
         },
         recovery: DaemonRecovery::healthy(),
         deps: DepsStatus {
-            herdr_installed: true,
             floor: FloorState::Ok,
             platform: Some("windows-x86_64".to_string()),
             run: DepsRunState::Idle,
@@ -802,7 +801,7 @@ mod tests {
         let rendered = format!("{:#?}", Scenario::large());
         assert_eq!(
             fnv1a(rendered.as_bytes()),
-            0x8c15_5166_ef19_b60f,
+            0xa372_a7ea_4cef_b8ad,
             "len {}",
             rendered.len()
         );

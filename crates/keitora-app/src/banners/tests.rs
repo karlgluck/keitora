@@ -344,7 +344,6 @@ fn install_from_the_release_channel_commits_the_verified_installer(cx: &mut Test
     cx.update(|cx| {
         cx.set_global(updates::UpdateQuit {
             pending: quit_pending,
-            server: Box::new(updates::NoManagedServer),
             runner: quit_runner,
         })
     });
@@ -689,7 +688,7 @@ fn strips_stack_recovery_then_update_then_agent(cx: &mut TestAppContext) {
     );
     r.recover(
         cx,
-        recovery(RecoveryPhase::Down, Some("herdr server exited"), true),
+        recovery(RecoveryPhase::Down, Some("rex server exited"), true),
     );
     let (recovery_top, update_top) = (
         r.top(cx, ids::RECOVERY_BANNER),
@@ -954,7 +953,7 @@ fn each_phase_has_its_copy_spinner_count_and_label(cx: &mut TestAppContext) {
             label: Some("Resume now (ignore memory check)"),
         },
         Case {
-            r: recovery(Restarting, Some("herdr server exited"), true),
+            r: recovery(Restarting, Some("rex server exited"), true),
             spinner: true,
             count: None,
             label: Some("Resume now"),
@@ -970,7 +969,7 @@ fn each_phase_has_its_copy_spinner_count_and_label(cx: &mut TestAppContext) {
                 total: 3,
                 resumed: 1,
                 failed: 1,
-                ..recovery(Resuming, Some("herdr server exited"), false)
+                ..recovery(Resuming, Some("rex server exited"), false)
             },
             spinner: true,
             count: Some("2 / 3"),
@@ -983,7 +982,7 @@ fn each_phase_has_its_copy_spinner_count_and_label(cx: &mut TestAppContext) {
             label: Some("Resume now (ignore memory check)"),
         },
         Case {
-            r: recovery(Down, Some("herdr server exited"), true),
+            r: recovery(Down, Some("rex server exited"), true),
             spinner: false,
             count: None,
             label: Some("Resume now"),
@@ -1089,7 +1088,7 @@ fn paused_uses_the_solid_style(cx: &mut TestAppContext) {
     assert_eq!(solid.button, solid.text, "outlined in on-accent");
     r.recover(
         cx,
-        recovery(RecoveryPhase::Down, Some("herdr server exited"), true),
+        recovery(RecoveryPhase::Down, Some("rex server exited"), true),
     );
     let drawn = cx.read(|cx| r.stack.read(cx).recovery_style(cx));
     let tinted = super::recovery_style(false, &theme);
@@ -1122,15 +1121,16 @@ fn the_resume_button_resumes_and_the_strip_shows_it(cx: &mut TestAppContext) {
     assert!(shown(cx).is_none());
 }
 
-/// Without herdr there is nothing to recover: the strip stays hidden whatever the phase.
+/// Without a terminal server there is nothing to recover: the strip stays hidden whatever
+/// the phase.
 #[gpui::test]
-fn herdr_not_found_hides_the_strip(cx: &mut TestAppContext) {
+fn a_server_not_found_hides_the_strip(cx: &mut TestAppContext) {
     let r = open(cx);
     r.recover(
         cx,
         DaemonRecovery {
             reason_code: Some(crate::banners::recovery::HERDR_NOT_FOUND.into()),
-            ..recovery(RecoveryPhase::Down, Some("herdr was not found"), true)
+            ..recovery(RecoveryPhase::Down, Some("No rex server answers"), true)
         },
     );
     assert!(!r.exists(cx, ids::RECOVERY_BANNER));
@@ -1280,7 +1280,7 @@ fn the_landing_is_the_first_enabled_button(cx: &mut TestAppContext) {
     );
     r.recover(
         cx,
-        recovery(RecoveryPhase::Down, Some("herdr server exited"), true),
+        recovery(RecoveryPhase::Down, Some("rex server exited"), true),
     );
     let resume = r.stop(cx, ids::RECOVERY_RESUME);
     assert_eq!(r.landing(cx), Some(resume), "the top strip first");
@@ -1492,194 +1492,4 @@ fn the_recovery_strip_follows_the_real_backend(cx: &mut TestAppContext) {
         std::mem::forget(tmp);
         panic!("the app still holds the backend ({holders} holders)");
     }
-}
-
-// ---- the restart strip ---------------------------------------------------------------
-
-impl Rig {
-    /// The server says whether its restart is advised.
-    fn advise(&self, cx: &mut TestAppContext, advised: bool) {
-        self.mock.set_restart_advised(advised);
-        cx.run_until_parked();
-    }
-
-    /// What the stack told the shell from now on.
-    fn told(
-        &self,
-        cx: &mut TestAppContext,
-    ) -> std::rc::Rc<std::cell::RefCell<Vec<BannerStackEvent>>> {
-        let told = std::rc::Rc::new(std::cell::RefCell::new(Vec::new()));
-        let seen = told.clone();
-        cx.update(|cx| {
-            cx.subscribe(&self.stack, move |_, ev: &BannerStackEvent, _| {
-                if *ev != BannerStackEvent::Resized {
-                    seen.borrow_mut().push(*ev);
-                }
-            })
-            .detach()
-        });
-        told
-    }
-
-    fn restart_shown(&self, cx: &mut TestAppContext) -> bool {
-        let shown = cx.read(|cx| self.stack.read(cx).restart_shown());
-        assert_eq!(shown, self.exists(cx, ids::RESTART_ADVISED_BANNER));
-        shown
-    }
-}
-
-/// The strip shows its text, Restart and a dismiss while the restart is advised and the
-/// server connected, under the recovery strip; it goes with the advice or the server.
-#[gpui::test]
-fn the_restart_strip_shows_only_while_advised_and_connected(cx: &mut TestAppContext) {
-    let r = open(cx);
-    assert!(!r.restart_shown(cx), "not advised");
-    r.advise(cx, true);
-    assert!(r.restart_shown(cx));
-    // The agreed copy.
-    assert_eq!(
-        r.text_of(cx, ids::RESTART_ADVISED_TEXT),
-        [
-            "The terminal server can restart to apply new settings. Agent sessions resume; \
-          other terminal programs end."
-        ]
-    );
-    assert_eq!(r.text_of(cx, ids::RESTART_ADVISED), ["Restart"]);
-    assert_eq!(r.text_of(cx, ids::RESTART_ADVISED_DISMISS), ["×"]);
-    assert_eq!(
-        r.node(cx, ids::RESTART_ADVISED_DISMISS).label(),
-        Some("Dismiss")
-    );
-    assert_eq!(
-        r.top(cx, ids::RESTART_ADVISED_BANNER),
-        px(0.),
-        "alone, on top"
-    );
-    // Under the recovery strip, above the update banner.
-    r.offer(cx);
-    r.recover(cx, recovery(RecoveryPhase::Paused, Some("paused"), true));
-    let (recovery_top, restart_top, update_top) = (
-        r.top(cx, ids::RECOVERY_BANNER),
-        r.top(cx, ids::RESTART_ADVISED_BANNER),
-        r.top(cx, ids::UPDATE_BANNER),
-    );
-    assert!(recovery_top < restart_top && restart_top < update_top);
-    // The advice goes.
-    r.advise(cx, false);
-    assert!(!r.restart_shown(cx));
-    // A server that stops takes it along, and a stopped server is never told.
-    r.advise(cx, true);
-    assert!(r.restart_shown(cx));
-    futures::executor::block_on(r.mock.keitora().sessions.daemon_shutdown()).unwrap();
-    cx.run_until_parked();
-    assert!(!r.restart_shown(cx));
-    r.advise(cx, true);
-    assert!(!r.restart_shown(cx));
-}
-
-/// The strip seeds from the daemon status the stack starts with.
-#[gpui::test]
-fn the_restart_strip_seeds_from_the_daemon_status(cx: &mut TestAppContext) {
-    let r = open(cx);
-    r.advise(cx, true);
-    let links = r.links.clone();
-    let keitora = r.mock.keitora();
-    let again = cx.new(|cx| BannerStack::new(keitora, links, cx));
-    cx.run_until_parked();
-    assert!(cx.read(|cx| again.read(cx).restart_shown()));
-}
-
-/// While recovery restarts the server or resumes sessions, Restart is disabled with its
-/// reason and a click asks nothing; F6 lands on the dismiss instead.
-#[gpui::test]
-fn its_restart_is_disabled_while_recovery_is_busy(cx: &mut TestAppContext) {
-    let r = open(cx);
-    r.advise(cx, true);
-    let told = r.told(cx);
-    for phase in [
-        RecoveryPhase::Restarting,
-        RecoveryPhase::Reconciling,
-        RecoveryPhase::Resuming,
-    ] {
-        r.recover(cx, recovering(phase));
-        assert!(r.restart_shown(cx), "{phase:?}");
-        assert_eq!(
-            r.node(cx, ids::RESTART_ADVISED).disabled(),
-            Some(true),
-            "{phase:?}"
-        );
-        r.click(cx, ids::RESTART_ADVISED);
-        assert!(told.borrow().is_empty(), "{phase:?}");
-        // Recovery's own strip is on top: F6 lands on its resume, else this dismiss.
-        let landing = r.landing(cx);
-        let resume = r.exists(cx, ids::RECOVERY_RESUME);
-        let want = match resume {
-            true => r.stop(cx, ids::RECOVERY_RESUME),
-            false => r.stop(cx, ids::RESTART_ADVISED_DISMISS),
-        };
-        assert_eq!(landing, Some(want), "{phase:?}");
-    }
-    assert!(r.tooltip_shows(
-        cx,
-        ids::RESTART_ADVISED,
-        "Wait for session recovery to finish"
-    ));
-    // Idle again: enabled, and F6 lands on it.
-    r.recover(cx, DaemonRecovery::healthy());
-    assert_ne!(r.node(cx, ids::RESTART_ADVISED).disabled(), Some(true));
-    let restart = r.stop(cx, ids::RESTART_ADVISED);
-    assert_eq!(r.landing(cx), Some(restart));
-    r.click(cx, ids::RESTART_ADVISED);
-    assert_eq!(*told.borrow(), [BannerStackEvent::RestartServer]);
-}
-
-/// The dismiss hides the strip for the run, whatever the same advice says again; once the
-/// advice goes, advice raised again shows it.
-#[gpui::test]
-fn dismiss_hides_it_for_the_run_and_a_new_false_status_clears_the_dismissal(
-    cx: &mut TestAppContext,
-) {
-    let r = open(cx);
-    r.advise(cx, true);
-    r.mock.clear_log();
-    r.click(cx, ids::RESTART_ADVISED_DISMISS);
-    assert!(!r.restart_shown(cx));
-    assert!(
-        r.actions().is_empty(),
-        "a dismissal asks the backend nothing"
-    );
-    assert_eq!(r.top(cx, ELSEWHERE), px(0.), "the stack is empty again");
-    r.advise(cx, true);
-    assert!(!r.restart_shown(cx), "still dismissed");
-    r.advise(cx, false);
-    assert!(!r.restart_shown(cx));
-    r.advise(cx, true);
-    assert!(r.restart_shown(cx), "new advice shows again");
-}
-
-/// Restart asks the shell, which owns the model's one restart path; the stack itself calls
-/// nothing.
-#[gpui::test]
-fn restart_emits_the_stack_event(cx: &mut TestAppContext) {
-    let r = open(cx);
-    r.advise(cx, true);
-    let told = r.told(cx);
-    r.mock.clear_log();
-    r.click(cx, ids::RESTART_ADVISED);
-    assert_eq!(*told.borrow(), [BannerStackEvent::RestartServer]);
-    assert!(r.actions().is_empty(), "no backend call from the stack");
-    // Enter on its keyboard stop does the same.
-    r.focus(cx, ids::RESTART_ADVISED);
-    r.press(cx, "enter");
-    assert_eq!(
-        *told.borrow(),
-        [
-            BannerStackEvent::RestartServer,
-            BannerStackEvent::RestartServer
-        ]
-    );
-    assert!(
-        r.restart_shown(cx),
-        "it stays until the restarted server says otherwise"
-    );
 }

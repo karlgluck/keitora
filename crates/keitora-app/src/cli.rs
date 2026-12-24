@@ -5,16 +5,16 @@
 //!             [--reduced-motion] [--terminal-theme KEY] [--font-size N]
 //!             [--present eager|vsync] [--updater mock|release|off] [--update-url URL]
 //!             [--update-dry-run] [RUN]
-//! keitora-app --stop-managed-server [RUN]          the installer's call
+//! keitora-app --stop-managed-server                the installer's call
 //!
-//! RUN: --home --keitora-home --config-home --data-dir --user-home --herdr-home
-//!      --herdr-bin --agents machine|DIR --pane-env stock|process
+//! RUN: --home --keitora-home --config-home --data-dir --user-home
+//!      --agents machine|DIR --pane-env stock|process
 //! ```
 //!
 //! A run of the app is on a home: the installed build's is the user's own, and `--home DIR`
 //! (or the other Run-settings flags, `keitora_core::run::RunArgs`) names another; a
 //! development build given no home shows the demo data, with nothing saved. Its terminals
-//! are the home's own server. The demo, screenshot, perf and smoke runs are
+//! are sessions on the user's rex server. The demo, screenshot, perf and smoke runs are
 //! `keitora-harness`'s.
 //!
 //! `--updater` picks the app's self-updater (`updates::pick` has the defaults): the release
@@ -22,8 +22,9 @@
 //! another manifest, a local mock release server included; `--update-dry-run` prints the
 //! install command instead of running it, and skips the install guards.
 //!
-//! `--stop-managed-server` stops the managed server of the build beside the app, or of
-//! `--herdr-bin`'s development build when it is given.
+//! `--stop-managed-server` is what the installer and the uninstaller run before they touch
+//! the app's files. Keitora manages no terminal server, so it does nothing and exits 0; the
+//! flag stays because installers already on users' machines pass it.
 
 use keitora_app::config::{AppConfig, AppFlags, RunFlags, ViewChoice};
 use keitora_core::run::RunArgs;
@@ -47,8 +48,8 @@ pub(crate) struct Cli {
     app: AppFlags,
     #[command(flatten)]
     home: RunFlags,
-    /// Stop this install's managed terminal server and exit (the installer's call).
-    #[arg(long)]
+    /// The installer's call: nothing to stop, exits 0.
+    #[arg(long, hide = true)]
     stop_managed_server: bool,
 }
 
@@ -60,7 +61,7 @@ pub struct Options {
     /// The Run settings' flags (`--home`, `--data-dir`, ...); `main` adds whether the build
     /// is installed and the identity's folder names.
     pub home: RunArgs,
-    /// Stop this install's managed terminal server and exit (the installer runs it).
+    /// The installer's call: there is no managed terminal server, so the app only exits.
     pub stop_managed_server: bool,
 }
 
@@ -152,16 +153,6 @@ mod tests {
         assert_eq!(APP_NAME, keitora_app::boot::APP_NAME);
     }
 
-    /// The installer's stop keeps its spelling, with a development build's server named by
-    /// `--herdr-bin`.
-    #[test]
-    fn the_shipping_cli_keeps_the_stop_managed_server_flag() {
-        assert!(!parse(&[]).unwrap().stop_managed_server);
-        let o = parse(&["--stop-managed-server", "--herdr-bin", "D:/x/h.exe"]).unwrap();
-        assert!(o.stop_managed_server);
-        assert_eq!(o.home.herdr_bin, Some(PathBuf::from("D:/x/h.exe")));
-    }
-
     /// Every Run settings' flag reaches the Run settings' arguments.
     #[test]
     fn the_shipping_cli_accepts_the_run_settings_flags() {
@@ -176,10 +167,6 @@ mod tests {
             "D:/d",
             "--user-home",
             "D:/u",
-            "--herdr-home",
-            "D:/h",
-            "--herdr-bin",
-            "D:/x/h.exe",
             "--agents",
             "machine",
             "--pane-env",
@@ -192,8 +179,7 @@ mod tests {
         assert_eq!(h.config_home, Some(PathBuf::from("D:/c")));
         assert_eq!(h.data_dir, Some(PathBuf::from("D:/d")));
         assert_eq!(h.user_home, Some(PathBuf::from("D:/u")));
-        assert_eq!(h.herdr_home, Some(PathBuf::from("D:/h")));
-        assert_eq!(h.herdr_bin, Some(PathBuf::from("D:/x/h.exe")));
+        assert_eq!((h.herdr_home.as_ref(), h.herdr_bin.as_ref()), (None, None));
         assert_eq!(h.agents, Some(AgentDiscovery::Machine));
         assert_eq!(h.pane_env, Some(PaneEnv::Stock));
         let o = parse(&["--agents", "D:/bin"]).unwrap();
@@ -259,36 +245,32 @@ mod tests {
         assert!(matches!(rule, Err(CliError::Invalid(_))));
     }
 
-    /// The spelling another program uses stays: the installer's stop.
+    /// The spelling another program uses stays: installers already on users' machines run
+    /// the app with it. It takes no terminal server flags, which are gone.
     #[test]
     fn the_installer_s_stop_keeps_its_spelling() {
-        assert!(
-            parse(&["--stop-managed-server"])
-                .unwrap()
-                .stop_managed_server
-        );
-    }
-
-    #[test]
-    fn the_installer_s_stop_flag_is_read() {
         assert!(!parse(&[]).unwrap().stop_managed_server);
         assert!(
             parse(&["--stop-managed-server"])
                 .unwrap()
                 .stop_managed_server
         );
-        // A development build's server is stopped through its pin (the older spelling is
-        // the harness's: `main`'s tests).
-        let o = parse(&[
-            "--stop-managed-server",
-            "--herdr-bin",
-            "D:/x/keitora-herdr.exe",
-        ])
-        .unwrap();
-        assert_eq!(
-            o.home.herdr_bin,
-            Some(PathBuf::from("D:/x/keitora-herdr.exe"))
-        );
+        for gone in [
+            &["--herdr-bin", "D:/x/h.exe"][..],
+            &["--herdr-home", "D:/h"],
+            &["--stop-managed-server", "--herdr-bin", "D:/x/h.exe"],
+        ] {
+            assert!(parse(gone).is_err(), "{gone:?}");
+        }
+    }
+
+    /// The flag is the installer's, not the user's: the help does not list it.
+    #[test]
+    fn the_help_does_not_list_the_installer_s_stop() {
+        use clap::CommandFactory;
+        let help = Cli::command().render_long_help().to_string();
+        assert!(!help.contains("stop-managed-server"), "{help}");
+        assert!(!help.contains("herdr"), "{help}");
     }
 
     /// A flag given twice keeps its last value, as it always has.

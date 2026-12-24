@@ -557,11 +557,10 @@ pub(crate) fn run_parts(
         keitora,
         live,
         pane_source,
-        host,
         rex,
         ..
     } = ctx;
-    let host = host.map(SmokeHost::Herdr).or(rex.map(SmokeHost::Rex));
+    let host = rex.map(SmokeHost::Rex);
     match (shell, live, pane_source, host, place) {
         (Some(shell), Some(live), Some(source), Some(host), Some(place)) => Some((
             shell,
@@ -1162,7 +1161,8 @@ impl Driver for AppDriver<'_> {
 /// The terminal server a home's sessions run on, as the smoke holds it.
 #[derive(Clone)]
 pub(crate) enum SmokeHost {
-    /// The home's own keitora-herdr.
+    /// The home's own keitora-herdr. The app starts none now, so no run builds this.
+    #[allow(dead_code)]
     Herdr(LiveHost),
     /// The user's rex server.
     Rex(Arc<RexHost>),

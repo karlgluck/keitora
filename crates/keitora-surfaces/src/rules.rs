@@ -97,12 +97,6 @@ pub fn remove_project_refusal(key: &str, active: Option<&str>) -> Option<String>
     (active == Some(key)).then(|| REMOVE_ACTIVE_PROJECT.to_string())
 }
 
-/// Why a herdr pin is refused: a blank path (`None` clears the pin and is no refusal).
-pub fn herdr_path_refusal(path: Option<&str>) -> Option<String> {
-    path.is_some_and(|p| p.trim().is_empty())
-        .then(|| "no herdr path given".to_string())
-}
-
 /// Why a transfer call is refused: a switch starts the new agent fresh, so it carries no
 /// transcript.
 pub fn switch_with_transcript_refusal(mode: TransferMode, jsonl: Option<&str>) -> Option<String> {
@@ -264,19 +258,6 @@ mod tests {
             restart_terminated_refusal("proj", "alpha"),
             "proj/alpha is terminated; launch it instead"
         );
-    }
-
-    #[test]
-    fn a_blank_herdr_path_is_refused() {
-        for blank in ["", "  ", "\t"] {
-            assert_eq!(
-                herdr_path_refusal(Some(blank)).as_deref(),
-                Some("no herdr path given"),
-                "{blank:?}"
-            );
-        }
-        assert_eq!(herdr_path_refusal(Some("D:/tools/herdr.exe")), None);
-        assert_eq!(herdr_path_refusal(None), None);
     }
 
     #[test]

@@ -236,7 +236,7 @@ fn samples_then_rows(cx: &mut TestAppContext) {
     r.steps(cx, 1);
     let texts = r.texts(cx);
     assert!(!texts.iter().any(|t| t == "Sampling…"), "{texts:?}");
-    for label in ["Keitora", "herdr", "Other", "CPU", "Mem", "IO", "Name"] {
+    for label in ["Keitora", "rex", "Other", "CPU", "Mem", "IO", "Name"] {
         assert!(
             texts.iter().any(|t| t.starts_with(label)),
             "{label}: {texts:?}"
@@ -344,7 +344,7 @@ fn a_collapsed_project_shows_its_count(cx: &mut TestAppContext) {
 }
 
 /// A worktree's chevron shows its processes (pid, `inferred` badge); Other's shows its
-/// top processes. Keitora and herdr have no chevron.
+/// top processes. Keitora and the terminal server have no chevron.
 #[gpui::test]
 fn worktree_and_other_rows_expand_to_processes(cx: &mut TestAppContext) {
     let r = open(cx);

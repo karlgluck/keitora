@@ -713,7 +713,6 @@ pub struct ManualRoute {
 /// merges). Every field past `run` defaults, so the rail's part alone still loads.
 #[derive(Serialize, Deserialize, Clone, Debug, PartialEq)]
 pub struct DepsStatus {
-    pub herdr_installed: bool,
     pub floor: FloorState,
     /// `[pty] herdr_bin`.
     #[serde(default)]
@@ -740,10 +739,9 @@ pub struct DepsStatus {
 }
 
 impl Default for DepsStatus {
-    /// Nothing known yet: herdr not found, its floor unknown, no run.
+    /// Nothing known yet: the floor unknown, no run.
     fn default() -> Self {
         DepsStatus {
-            herdr_installed: false,
             floor: FloorState::Unknown,
             pinned_bin: None,
             platform: None,
@@ -824,7 +822,6 @@ mod tests {
     #[test]
     fn deps_status_reads_the_full_wire_snapshot() {
         let s: DepsStatus = serde_json::from_value(json!({
-            "herdr_installed": true,
             "floor": {"type": "too_old", "found": "0.9.1"},
             "pinned_bin": "C:/Users/x/herdr.exe",
             "platform": "windows-x86_64",
@@ -865,7 +862,7 @@ mod tests {
     #[test]
     fn deps_status_still_reads_the_rails_part_alone() {
         let s: DepsStatus = serde_json::from_value(json!({
-            "herdr_installed": false, "floor": {"type": "unknown"}, "run": {"type": "idle"}
+            "floor": {"type": "unknown"}, "run": {"type": "idle"}
         }))
         .unwrap();
         assert_eq!(s.manual, ManualRoute::default());
@@ -1013,7 +1010,6 @@ mod tests {
     #[test]
     fn deps_status_reads_the_wire() {
         let d: DepsStatus = serde_json::from_value(json!({
-            "herdr_installed": true,
             "floor": { "type": "protocol_mismatch", "found": 21, "want": 22, "newer": false },
             "pinned_bin": null, "platform": "windows-x86_64",
             "run": { "type": "running", "run_id": 1, "tier": "direct", "stage": "downloading",

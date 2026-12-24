@@ -26,20 +26,9 @@ pub mod demo {
     };
 }
 
-/// The dependencies section's fixtures.
-#[cfg(feature = "screenshot")]
-pub mod deps_ctl {
-    pub mod fixtures {
-        pub use crate::deps_ctl::fixtures::{section, too_old};
-    }
-}
-
 /// The dialogs a screenshot opens.
 pub mod dialog {
     pub use crate::dialog::{confirm, quit, Host};
-    pub mod copy {
-        pub use crate::dialog::copy::RestartCopy;
-    }
     pub mod path_picker {
         pub use crate::dialog::path_picker::PathPicker;
     }

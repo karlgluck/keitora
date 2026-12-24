@@ -288,8 +288,6 @@ pub enum DialogDemo {
     Confirm,
     /// The same, with the keyboard on its first footer button (Tab from the surface).
     ConfirmFocused,
-    /// Restart's confirm.
-    Restart,
     /// Quit's confirm.
     Quit,
     /// The new worktree form.
@@ -302,8 +300,6 @@ pub enum DialogDemo {
     TaskNew,
     /// The inspector's Edit task form.
     TaskEdit,
-    /// The herdr upgrade dialog on a soft "too old" prompt with sessions running.
-    DepsUpgrade,
     /// The agent CLI update dialog, its update run and reported.
     AgentUpdate,
 }
@@ -1838,12 +1834,12 @@ mod tests {
     }
 
     #[test]
-    fn herdr_bin_and_its_older_spelling_are_one_flag() {
+    fn the_patched_server_flag_fills_the_home_s_server_build() {
         let o = parse(&[
             "session-smoke",
             "--home",
             "D:/th",
-            "--herdr-bin",
+            "--herdr-patched-bin",
             "D:/x/h.exe",
         ])
         .unwrap();
@@ -1857,12 +1853,12 @@ mod tests {
         ])
         .unwrap();
         assert_eq!(o.home.herdr_bin, Some(PathBuf::from("D:/x/h.exe")));
+        // The app's own spelling of it is gone.
         assert!(parse(&[
-            "--terminals",
-            "isolated-patched",
+            "session-smoke",
+            "--home",
+            "D:/th",
             "--herdr-bin",
-            "D:/x/h.exe",
-            "--herdr-patched-bin",
             "D:/x/h.exe"
         ])
         .is_err());
@@ -3127,14 +3123,12 @@ mod tests {
         for (v, want) in [
             ("confirm", DialogDemo::Confirm),
             ("confirm-focused", DialogDemo::ConfirmFocused),
-            ("restart", DialogDemo::Restart),
             ("quit", DialogDemo::Quit),
             ("create-worktree", DialogDemo::CreateWorktree),
             ("add-project", DialogDemo::AddProject),
             ("picker", DialogDemo::Picker),
             ("task-new", DialogDemo::TaskNew),
             ("task-edit", DialogDemo::TaskEdit),
-            ("deps-upgrade", DialogDemo::DepsUpgrade),
             ("agent-update", DialogDemo::AgentUpdate),
         ] {
             let o = parse(&["screenshot", "x.png", "--dialog-demo", v]).unwrap();

@@ -175,8 +175,9 @@ pub fn the_dispatch_workflow_switch_reaches_the_board(make: Make) {
     );
 }
 
-/// The deps section's reads answer: the snapshot, a doctor row for herdr, git and each
-/// provider in that order, and a details report naming herdr.
+/// The deps section's reads answer: the snapshot, a doctor row for the terminal server
+/// (rex, or a home's own herdr where one still runs), git and each provider in that order,
+/// and a details report naming the terminal server.
 pub fn the_deps_reads_answer(make: Make) {
     let s = make(&World::standard());
     let b = &s.keitora;
@@ -186,11 +187,13 @@ pub fn the_deps_reads_answer(make: Make) {
         .into_iter()
         .map(|r| r.tool)
         .collect();
-    let mut want = vec!["herdr".to_string(), "git".to_string()];
+    let server = tools.first().cloned().unwrap_or_default();
+    assert!(["rex", "herdr"].contains(&server.as_str()), "{tools:?}");
+    let mut want = vec![server.clone(), "git".to_string()];
     want.extend(CLI_KINDS.iter().map(|c| c.as_str().to_string()));
     assert_eq!(tools, want);
     let details = block_on(b.settings.deps_details()).unwrap();
-    assert!(details.contains("herdr"), "{details}");
+    assert!(details.contains(&server), "{details}");
 }
 
 /// Claude is always available: its launch falls back to the bare `claude`.
@@ -199,92 +202,6 @@ pub fn claude_is_always_available(make: Make) {
     assert!(*block_on(s.keitora.settings.available_providers())
         .unwrap()
         .get(CliKind::Claude));
-}
-
-/// A pin is saved, shown and told; clearing it does the same.
-pub fn a_pin_is_saved_and_cleared(make: Make) {
-    let s = make(&World::standard());
-    let b = &s.keitora;
-    let herdr = (s.herdr_fixture)();
-    let mut rx = b.subscribe();
-    let snap = block_on(b.settings.deps_set_herdr_bin(Some(herdr.clone()))).unwrap();
-    assert_eq!(snap.pinned_bin.as_deref(), Some(herdr.as_str()));
-    assert_eq!((s.saved)().herdr_bin.as_deref(), Some(herdr.as_str()));
-    assert!(drain(&mut rx)
-        .iter()
-        .any(|e| matches!(e, Event::DepsStatus(d) if d.pinned_bin.as_deref() == Some(&herdr))));
-    let snap = block_on(b.settings.deps_set_herdr_bin(None)).unwrap();
-    assert_eq!(snap.pinned_bin, None);
-    assert_eq!((s.saved)().herdr_bin, None);
-}
-
-/// A blank pin is refused, and nothing is saved.
-pub fn a_blank_pin_is_refused(make: Make) {
-    let s = make(&World::standard());
-    invalid(
-        "blank pin",
-        block_on(s.keitora.settings.deps_set_herdr_bin(Some(String::new()))),
-    );
-    assert_eq!((s.saved)().herdr_bin, None);
-}
-
-/// An install runs to done: it reports progress and ends with a status whose run is done.
-pub fn an_install_runs_to_done_and_tells(make: Make) {
-    let s = make(&World::standard());
-    let b = &s.keitora;
-    let mut rx = b.subscribe();
-    block_on(b.settings.deps_install(Some(DepsTier::Direct), false)).unwrap();
-    let deadline = Instant::now() + Duration::from_secs(20);
-    let run = loop {
-        let run = block_on(b.settings.deps_status()).unwrap().run;
-        if !matches!(run, DepsRunState::Running { .. }) {
-            break run;
-        }
-        assert!(Instant::now() < deadline, "the install never finished");
-        std::thread::sleep(Duration::from_millis(20));
-    };
-    assert!(
-        matches!(
-            run,
-            DepsRunState::Done {
-                restart_pending: false,
-                ..
-            }
-        ),
-        "{run:?}"
-    );
-    // The run reads done as its last status leaves; wait for that status to arrive.
-    let done =
-        |e: &Event| matches!(e, Event::DepsStatus(d) if matches!(d.run, DepsRunState::Done { .. }));
-    let mut events = drain(&mut rx);
-    while !events.iter().any(done) {
-        assert!(
-            Instant::now() < deadline,
-            "no done status was told: {events:?}"
-        );
-        std::thread::sleep(Duration::from_millis(20));
-        events.extend(drain(&mut rx));
-    }
-    assert!(events.iter().any(|e| matches!(e, Event::DepsProgress(_))));
-}
-
-/// The manual tier has nothing to install.
-pub fn the_manual_tier_is_refused(make: Make) {
-    let s = make(&World::standard());
-    invalid(
-        "manual install",
-        block_on(
-            s.keitora
-                .settings
-                .deps_install(Some(DepsTier::Manual), false),
-        ),
-    );
-}
-
-/// "Restart to finish" with no upgrade waiting on a restart is refused.
-pub fn restart_to_finish_with_nothing_waiting_is_refused(make: Make) {
-    let s = make(&World::standard());
-    assert!(block_on(s.keitora.settings.deps_restart_to_finish()).is_err());
 }
 
 /// One `#[test]` per settings contract, over the subjects `$make` (`fn(&World) -> Subject`)
@@ -337,31 +254,6 @@ macro_rules! settings_contract {
             $(#[$fakes])?
             fn claude_is_always_available() {
                 c::settings::claude_is_always_available(&make);
-            }
-            #[test]
-            $(#[$fakes])?
-            fn a_pin_is_saved_and_cleared() {
-                c::settings::a_pin_is_saved_and_cleared(&make);
-            }
-            #[test]
-            $(#[$fakes])?
-            fn a_blank_pin_is_refused() {
-                c::settings::a_blank_pin_is_refused(&make);
-            }
-            #[test]
-            $(#[$fakes])?
-            fn an_install_runs_to_done_and_tells() {
-                c::settings::an_install_runs_to_done_and_tells(&make);
-            }
-            #[test]
-            $(#[$fakes])?
-            fn the_manual_tier_is_refused() {
-                c::settings::the_manual_tier_is_refused(&make);
-            }
-            #[test]
-            $(#[$fakes])?
-            fn restart_to_finish_with_nothing_waiting_is_refused() {
-                c::settings::restart_to_finish_with_nothing_waiting_is_refused(&make);
             }
         }
     };

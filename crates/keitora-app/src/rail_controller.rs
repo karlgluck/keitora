@@ -59,8 +59,6 @@ pub enum RailIntent {
         name: String,
         target: OpenTarget,
     },
-    /// Restart the daemon, or restart herdr onto its new binary (`finish`).
-    RestartDaemon { finish: bool },
     /// Put a worktree of project `key` in (`dispatch`) or out of the dispatch pool.
     SetDispatch {
         key: String,
@@ -203,12 +201,6 @@ impl RailController {
                 OpenTarget::Folder => k.projects.open_worktree_folder(key, name),
                 OpenTarget::Shell => k.projects.open_worktree_shell(key, name),
             }),
-            RailIntent::RestartDaemon { finish: true } => k
-                .settings
-                .deps_restart_to_finish()
-                .map(|r| Done::Deps(r.map(Box::new)))
-                .boxed(),
-            RailIntent::RestartDaemon { finish: false } => unit(k.sessions.daemon_restart()),
             RailIntent::SetDispatch {
                 key,
                 name,

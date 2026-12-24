@@ -5,7 +5,8 @@
 //! harness's runners reach the app through. Every other module is private.
 //!
 //! Two bins run it. `keitora-app` (`main.rs`, `cli.rs`) is the shipping app: its flags, the
-//! Run settings' and the installer's `--stop-managed-server`, no subcommands.
+//! Run settings' and the installer's `--stop-managed-server` (kept, and it does nothing), no
+//! subcommands.
 //! `keitora-harness` (`tools/keitora-harness`) runs the demo, the screenshots, the perf runs
 //! and the smokes, and is the only build that turns the `perf` and `screenshot` features
 //! on.
@@ -13,7 +14,7 @@
 //! Keitora's focus view as a native GPUI window: the TopBar, the rail, and the selected
 //! lane's terminal pane, or the board (`--view board`, or the TopBar's switch). `--view
 //! rail` shows the rail alone. A run on a home (the installed build's own, or `--home DIR`)
-//! is the real backend there, its lanes on the home's own terminal server; a run with no
+//! is the real backend there, its lanes on the user's rex server; a run with no
 //! homes (a development build given none, or the harness's demo) shows the Demo world's
 //! named scenario.
 //!
@@ -61,7 +62,6 @@ mod keymap;
 mod layers;
 mod local_time;
 mod logging;
-mod managed_stop;
 mod marquee;
 mod menu;
 mod model;
@@ -84,7 +84,6 @@ mod startup_phases;
 mod state_file;
 mod sticky_note;
 mod store;
-mod terminal;
 mod theme;
 mod toast;
 mod updates;

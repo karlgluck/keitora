@@ -93,7 +93,6 @@ pub fn doctor_rows(rows: Vec<DoctorRow>, probe: &RexProbe) -> Vec<DoctorRow> {
 /// herdr on this machine looks like.
 pub fn deps_status() -> DepsStatus {
     DepsStatus {
-        herdr_installed: true,
         floor: FloorState::Ok,
         // A platform is named so the manual install route never shows.
         platform: Some(std::env::consts::OS.to_owned()),
@@ -165,7 +164,6 @@ mod tests {
     #[test]
     fn the_status_asks_for_nothing() {
         let s = deps_status();
-        assert!(s.herdr_installed);
         assert_eq!(s.floor, FloorState::Ok);
         assert_eq!(s.run, DepsRunState::Idle);
         assert!(s.prompt.is_none() && s.route.is_none() && s.pinned_bin.is_none());

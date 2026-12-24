@@ -547,10 +547,6 @@ impl FocusShell {
                 }
                 // The rail has already switched to the project and waited for it.
                 RailEvent::ShowBoard { .. } => this.set_view(View::Board, window, cx),
-                RailEvent::DepsAction(kind) => {
-                    let kind = *kind;
-                    this.deps.update(cx, |d, cx| d.card_action(kind, cx));
-                }
             },
         );
         // The model's news and navigation, then its slices in a fixed order: the badge,
@@ -597,10 +593,6 @@ impl FocusShell {
             |this, _, ev: &BannerStackEvent, window, cx| match ev {
                 BannerStackEvent::Resized => cx.notify(),
                 BannerStackEvent::AgentUpdate(cli) => this.open_agent_update(*cli, window, cx),
-                // The one restart path: the model's confirm, then its watched restart.
-                BannerStackEvent::RestartServer => {
-                    this.model.update(cx, |m, cx| m.restart_daemon(true, cx));
-                }
             },
         );
         // A new look swaps every pane's palette; System follows the OS appearance.
@@ -638,11 +630,7 @@ impl FocusShell {
         let keitora = opts.keitora.clone();
         let deps = {
             let (model, settings) = (model.clone(), Arc::clone(&keitora.settings));
-            let (host, links) = (
-                crate::dialog::Host::for_window(window, cx),
-                opts.links.clone(),
-            );
-            cx.new(|cx| DepsController::new(model, settings, Some(host), links, cx))
+            cx.new(|cx| DepsController::new(model, settings, cx))
         };
         let overlay_store_sub = crate::pane_overlay_store::store_opt(cx).map(|store| {
             cx.observe_in(&store, window, |this, _, window, cx| {

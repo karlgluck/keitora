@@ -1,6 +1,5 @@
 //! The platform's path prompt behind [`PathPicker`], a global that tests and demos replace:
-//! the add-project dialog's folder chooser and the herdr program chooser
-//! (`browseForHerdr`'s `open({ directory: false })`).
+//! the add-project dialog's folder chooser.
 
 use std::path::PathBuf;
 use std::rc::Rc;
@@ -30,24 +29,18 @@ impl PathPicker {
 
     /// Ask for one folder now, under `title`.
     pub fn folder(title: &'static str, cx: &mut App) -> Picked {
-        pick(false, title, cx)
-    }
-
-    /// Ask for one file now, under `title`.
-    pub fn file(title: &'static str, cx: &mut App) -> Picked {
-        pick(true, title, cx)
+        pick(title, cx)
     }
 }
 
-/// The global's answer when one is set, else the platform's prompt: one file (`files`) or
-/// one folder.
-fn pick(files: bool, title: &'static str, cx: &mut App) -> Picked {
+/// The global's answer when one is set, else the platform's prompt for one folder.
+fn pick(title: &'static str, cx: &mut App) -> Picked {
     if let Some(picker) = cx.try_global::<PathPicker>().cloned() {
         return (picker.0)(cx);
     }
     let answer = cx.prompt_for_paths(PathPromptOptions {
-        files,
-        directories: !files,
+        files: false,
+        directories: true,
         multiple: false,
         prompt: Some(title.into()),
     });

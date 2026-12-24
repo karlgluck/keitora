@@ -95,6 +95,9 @@ impl OverlayButton {
 const RESTART: &[OverlayButton] = &[OverlayButton::KillRestart, OverlayButton::StartFresh];
 const LAUNCH: &[OverlayButton] = &[OverlayButton::Launch, OverlayButton::LaunchFresh];
 const RETRY: &[OverlayButton] = &[OverlayButton::Retry];
+/// A suspended pane's line.
+pub const SUSPENDED_LINE: &str = "Suspended after rex went away — click to resume";
+
 const RECOVERING: &[OverlayButton] = &[OverlayButton::RecoveryStartFresh];
 const SUSPENDED: &[OverlayButton] = &[
     OverlayButton::RecoveryResume,
@@ -204,10 +207,7 @@ pub fn session_overlay_spec(
             spinner: true,
             ..OverlaySpec::new(recovery_message, if has_item { RECOVERING } else { &[] })
         },
-        Status::Suspended => OverlaySpec::new(
-            crate::terminal::suspended_line(crate::terminal::backend()),
-            SUSPENDED,
-        ),
+        Status::Suspended => OverlaySpec::new(SUSPENDED_LINE, SUSPENDED),
         Status::DaemonDown => OverlaySpec::new("Session paused — daemon unreachable", RETRY),
         Status::Terminated => OverlaySpec::new("Session terminated", LAUNCH),
         Status::SpawnFailed => OverlaySpec {
@@ -405,7 +405,7 @@ mod tests {
             assert!(!s.spinner);
             assert_eq!(
                 s.message.as_deref(),
-                Some("Suspended after herdr crash \u{2014} click to resume")
+                Some("Suspended after rex went away \u{2014} click to resume")
             );
             assert_eq!(labels(&s), ["Resume", "Start fresh conversation"]);
             assert_eq!(
