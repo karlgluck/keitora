@@ -11,7 +11,7 @@ use super::*;
 const WAITING: &str = "Waiting for its turn to resume\u{2026}";
 const RESUMING: &str = "Resuming your conversation\u{2026}";
 const MEMORY: &str = "Waiting for memory \u{2014} your session will resume automatically";
-const SUSPENDED: &str = "Suspended after herdr crash \u{2014} click to resume";
+const SUSPENDED: &str = "Suspended after rex went away \u{2014} click to resume";
 
 fn queued(worktree: &str, state: RecoveryItemState) -> RecoveryQueueItem {
     RecoveryQueueItem {

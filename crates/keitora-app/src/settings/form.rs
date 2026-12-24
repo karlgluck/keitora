@@ -53,7 +53,6 @@ use crate::toast::{self, Toast};
 pub const PROJECT_SAVED: &str = "Project settings saved.";
 pub const USER_SAVED: &str = "User settings saved.";
 pub const COMMITTED: &str = "Settings committed to keitora.toml.";
-pub const RESTARTING: &str = "Restarting herdr — sessions will resume";
 /// The active project changed under the drawer while the Project section had edits.
 pub const PROJECT_EDITS_DISCARDED: &str = "Project changed — unsaved project edits were discarded.";
 
@@ -156,6 +155,15 @@ fn set_value(input: &Entity<InputState>, v: &str, window: &mut Window, cx: &mut 
     if value(input, cx) != v {
         input.update(cx, |s, cx| s.set_value(v.to_string(), window, cx));
     }
+}
+
+/// The projects the Active project select offers. A host's group has no project settings
+/// to switch to, so it is not among them.
+fn active_names(s: &SettingsSnapshot) -> Vec<SharedString> {
+    keitora_surfaces::rules::project_keys(s.user.projects.iter().map(|p| p.name.as_str()))
+        .into_iter()
+        .map(SharedString::from)
+        .collect()
 }
 
 impl SettingsForm {
@@ -478,15 +486,17 @@ impl SettingsForm {
         })
     }
 
-    /// The Active project select follows the registry: its projects, the active one
-    /// selected (none, under the `(none)` placeholder, when the active isn't listed).
+    /// What the Active project select offers now (tests).
+    #[cfg(test)]
+    pub fn active_choices(&self) -> Vec<String> {
+        let names = self.snapshot().map(active_names).unwrap_or_default();
+        names.iter().map(|n| n.to_string()).collect()
+    }
+
+    /// The Active project select follows the registry: its projects (a host's group is
+    /// none), the active one selected (none, under the `(none)` placeholder, when the active isn't listed).
     fn sync_active(&mut self, s: &SettingsSnapshot, window: &mut Window, cx: &mut Context<Self>) {
-        let names: Vec<SharedString> = s
-            .user
-            .projects
-            .iter()
-            .map(|p| SharedString::from(p.name.clone()))
-            .collect();
+        let names = active_names(s);
         let index = s
             .user
             .active
@@ -651,34 +661,7 @@ impl SettingsForm {
         cx.notify();
     }
 
-    /// The restart prompt's `Restart daemon`: the rail's restart (its pending state and
-    /// the dock's "Restarting…"); the prompt clears once the restart went through, so a
-    /// failed one can be retried from here.
-    pub fn restart(&mut self, cx: &mut Context<Self>) {
-        let Some(task) = self
-            .model
-            .upgrade()
-            .and_then(|model| model.update(cx, |m, cx| m.restart_now(cx)))
-        else {
-            return;
-        };
-        cx.spawn(async move |this, cx| {
-            if task.await {
-                cx.update(|cx| {
-                    toast::show(cx, Toast::success(RESTARTING));
-                });
-                let _ = this.update(cx, |f, cx| {
-                    // The restarted sessions run with what is persisted now.
-                    f.autonomy_baseline = Some(f.autonomy());
-                    f.restart_prompt = false;
-                    cx.notify();
-                });
-            }
-        })
-        .detach();
-    }
-
-    /// The restart prompt's `Later`.
+    /// The restart prompt's `OK`.
     pub fn dismiss_restart(&mut self, cx: &mut Context<Self>) {
         self.restart_prompt = false;
         cx.notify();

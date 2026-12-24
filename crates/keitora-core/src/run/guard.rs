@@ -97,7 +97,7 @@ pub fn refuse_real_homes(homes: &Homes, real: &[PathBuf]) -> Result<(), RunError
         &homes.user.home,
         &homes.user.claude_config,
         &homes.user.codex_home,
-        &homes.herdr.home,
+        &homes.sessions_dir,
     ];
     if let AgentDiscovery::Only(dir) = &homes.agents {
         checked.push(dir);

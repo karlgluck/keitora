@@ -23,9 +23,9 @@ waiting on you, and which are free for the next task.
   in one worktree shows up everywhere straight away.
 - **A diff view per worktree.** See what a worktree has changed relative to `main` (or any base you
   choose), with syntax highlighting.
-- **Sessions that outlive the window.** Terminals run in a [herdr](https://herdr.dev) server, so
-  closing Keitora doesn't end them. If that server goes down, Keitora brings your sessions back and
-  resumes their conversations.
+- **Sessions that outlive the window.** Terminals run in a
+  [rex](https://www.superlogical.com/rex/docs/what-is-rex) server, so closing Keitora doesn't end
+  them. If a session is lost, Keitora starts it again and resumes its conversation.
 - **More than one project.** Each repo you add becomes a group in the sidebar, and you can switch
   between them without losing anything.
 
@@ -45,32 +45,26 @@ them in some worktrees. Install the Antigravity CLI (`agy`) with its official in
 <https://antigravity.google/product/antigravity-cli/>. A fresh `agy` install is noticed without
 restarting Keitora.
 
-### 2. Install herdr
+### 2. Install rex
 
-[herdr](https://herdr.dev) is the terminal server Keitora runs every session in. It's what keeps
-your sessions alive when Keitora's window is closed. The
-[herdr install guide](https://herdr.dev/docs/install/) covers every option (Homebrew, mise, Nix,
-manual downloads). The quickest routes are:
+[rex](https://www.superlogical.com/rex/docs/what-is-rex) is the terminal server Keitora runs every
+session in. It's what keeps your sessions alive when Keitora's window is closed. Install it from
+that page, then start its server and check that it answers:
 
 ```sh
-# macOS
-curl -fsSL https://herdr.dev/install.sh | sh
+rex server start
+rex server status
 ```
 
-```powershell
-# Windows (PowerShell)
-powershell -ExecutionPolicy Bypass -c "irm https://herdr.dev/install.ps1 | iex"
-```
+Keitora connects to the rex server that is running for your user. It never installs, starts, stops
+or reconfigures rex: that server is yours. When no rex server answers, Keitora still opens (the
+sidebar, the board, the diff view and Settings all work); each session pane says that rex isn't
+running, and **Settings > Dependencies** shows the rex row as not running. Start the server and the
+panes connect.
 
-Open a new terminal and run `herdr --version` to check it's on your `PATH`. You don't need to start
-herdr yourself: Keitora starts its server when it opens.
-
-You can also let Keitora do it. When herdr is missing or too old, Keitora offers to install or
-upgrade it from the first-run screen, the sidebar card, and **Settings > Dependencies**. That works
-on Windows (x86_64) and macOS (Apple Silicon and Intel); elsewhere Keitora shows the commands to run
-yourself. Keitora needs herdr 0.9.5 or newer (protocol 22). A herdr that came from a package manager
-is left alone: Keitora shows that manager's upgrade command and offers to install its own copy
-instead.
+An earlier Keitora ran its sessions in a terminal server of its own. Installing this version over it
+stops that server, which ends the agents running in it; on the next start Keitora resumes their
+conversations on rex.
 
 ### 3. Install the build tools
 
@@ -89,19 +83,14 @@ You need:
 ```sh
 git clone https://github.com/rudoi/keitora.git
 cd keitora
-python scripts/herdr-fork-build.py     # builds keitora-herdr (see packaging/README.md)
-pwsh scripts/bundle.ps1 -SidecarDir target\keitora-herdr\<build id>\sidecar
+pwsh scripts/bundle.ps1
 ```
-
-On Windows, a bundle without keitora-herdr is refused. `-NoSidecar` skips it for development only:
-that installer has no terminal server and leaves an installed one alone.
 
 The first build compiles a lot of Rust and can take several minutes. When it finishes:
 
 - **Windows:** run the installer in `target/keitora-bundle/<version>/` (or the one you
   downloaded). It isn't code-signed, so SmartScreen may warn you; choose **More info**, then
-  **Run anyway**. [packaging/README.md](packaging/README.md) covers signing and bundling the
-  keitora-herdr build.
+  **Run anyway**. [packaging/README.md](packaging/README.md) covers signing and bundling.
 - **macOS:** download the DMG from the Releases page (or open the one the build made in
   `target/keitora-bundle/<version>/`) and drag Keitora to Applications. Intel Macs are not
   supported.
@@ -121,9 +110,8 @@ isn't by default.
 
 ### If something isn't working
 
-- **The sidebar says herdr wasn't found.** The card lists everywhere Keitora looked. Either fix your
-  `PATH` or point Keitora at the binary with `herdr_bin` under `[pty]` in `keitora.toml`, then
-  press **Restart** on that card.
+- **A pane says the rex server is not running.** Run `rex server start`, then `rex server status`
+  to check it answers. Keitora reconnects by itself.
 - **A session shows offline and never starts.** Check that the worktree's agent (`claude`, `codex` or `agy`) runs in a terminal opened in
   that worktree. If it does, look in Keitora's log at `~/.keitora/logs/keitora.log`.
 - **Something looks off and you don't know why.** Open **Settings → Health**, or run
@@ -216,10 +204,42 @@ When a `--wait` runs out first, the CLI withdraws the request and says which cas
 The app also publishes each project's pickup state (open in the window, watcher state, last pass,
 pending count) in its status DB, which is where these causes come from.
 
+## Lanes on other machines
+
+Keitora can open a lane on another machine that runs a rex server. This is a first version: it
+has only been run against a test server on the same machine, never against a real second
+machine.
+
+You make the machine reachable yourself, through rex: add it to your hosts with `rex hosts add`
+and check it with `rex hosts check`. Keitora never turns on Tailscale, never pairs a device and
+never opens a listener. It only connects to a host you already have.
+
+Then, in **Settings → Hosts**:
+
+- **Add…** a host rex lists. Adding it lets Keitora run programs on that machine, with
+  everything your account can do there, so Keitora asks first and adds nothing by itself.
+- **New lane…** on a connected host: type the folder on that machine and pick the agent. The
+  folder is a full path that is already there (the host is asked, and a folder it does not
+  have opens nothing); the agent is started by its name, so it has to be on that machine's
+  `PATH`.
+
+The host shows in the rail as a group of its own (`@<label>`) with its lanes. A remote lane is
+a terminal with an agent in it: you see it, type into it, see whether the agent is working or
+waiting, and end it. It is still there after you restart Keitora.
+
+What needs the other machine's disk is not available on a remote lane, and says so in one line
+when you try: worktrees, git and the branch, the diff, hook status, the task board and
+dispatch, resuming a conversation, and pasting images or dropping files.
+
+If a host stops answering, its group says so and its lanes stay as they were last seen. They
+are not shown as ended, because the agent may still be running there. If a host's address is
+answered by a different machine than the one you added, Keitora stops using it until you
+accept the new identity in Settings, where it shows the old and the new one.
+
 ## Health
 
 Keitora checks its own plumbing as it runs: whether each session's hooks report, whether the project's
-task DB is being watched, whether the link to herdr is up. What it finds shows in three places:
+task DB is being watched, whether the link to rex is up. What it finds shows in three places:
 
 - **The sidebar.** A small `!` badge next to a worktree (or a project) with a problem: amber for a
   warning, red for an error. Hover it for the message; click a worktree's badge to open the Health
@@ -235,17 +255,20 @@ the cause is gone. Some are fixed automatically: missing hooks are reinstalled, 
 entry is re-asserted, a stale managed `keitora` on `PATH` is
 refreshed. Keitora never edits Codex's own configuration.
 
+Some finding names say `herdr`, the terminal server Keitora used before rex. The names are stored,
+so they stay.
+
 | Finding | What it means | What to do |
 |---|---|---|
-| `hooks_vs_herdr` | herdr sees an agent, but its hooks haven't reported since it started. Keitora goes by herdr. | Check the worktree's hook setup (see `hooks_missing`); restart the agent. |
+| `hooks_vs_herdr` | rex sees an agent, but its hooks haven't reported since it started. Keitora goes by rex. | Check the worktree's hook setup (see `hooks_missing`); restart the agent. |
 | `hooks_missing` | The worktree's hooks aren't in place, or its last Codex launch ran without the hook-trust bypass. The worktree's session state may go unreported. | Keitora reinstalls them; restart the agent to pick them up. |
-| `agent_start_refused` | herdr couldn't start the agent, e.g. while Claude asks whether to trust a new folder. | Open the pane and answer the prompt. |
+| `agent_start_refused` | The agent couldn't be started, e.g. while Claude asks whether to trust a new folder. | Open the pane and answer the prompt. |
 | `codex_project_untrusted` | Codex's config doesn't trust this project, so a Codex started by hand may skip its hooks. | Trust the project in Codex. |
 | `agy_plumbing` | Antigravity's hook entry is missing or broken, or the app runs from a location that offers no CLI. | Keitora re-asserts the entry; move the app if it is translocated. |
 | `worktree_identity` | The worktree's folder name differs from its configured name, so `keitora` run there names itself after the folder. | Rename the folder or the worktree. |
 | `watcher_restarted` / `watcher_silent` | A project's task-DB watcher died, hung, or missed a request and was restarted. | Nothing, unless it keeps happening. |
-| `herdr_link` | Keitora has had no answer from herdr for a while; session states are stale. | Check the herdr card in the sidebar. |
-| `herdr_unknown` | herdr reports an agent's status as unknown; Keitora keeps the last known state. | Usually clears by itself. |
+| `herdr_link` | Keitora has had no answer from rex for a while; session states are stale. | Check that the rex server runs (`rex server status`); start it with `rex server start`. |
+| `herdr_unknown` | rex reports an agent's status as unknown; Keitora keeps the last known state. | Usually clears by itself. |
 | `status_writer` | Another Keitora instance owns the status file; this one is read-only. | Quit the other instance. |
 | `version_skew` | The `keitora` on `PATH` isn't the one shipped with the app. | Reinstall the CLI from the app, or update your copy. |
 | `unconfigured_sessions` | Hooks report from worktrees the project doesn't configure. | Add the worktrees, or ignore. |
@@ -259,17 +282,17 @@ keitora status --json    # the same as JSON
 ```
 
 `keitora status` reads what the running app publishes (its status file) and the project's task
-DB. It never talks to herdr and never changes anything. With the app running it shows the app's
-version and herdr link, whether the project is open and its watcher alive, each worktree's state
-as the app sees it (herdr's view, and the hook row when they disagree), and the findings. Without a
+DB. It never talks to rex and never changes anything. With the app running it shows the app's
+version and its link to rex, whether the project is open and its watcher alive, each worktree's state
+as the app sees it (rex's view, and the hook row when they disagree), and the findings. Without a
 running app it says so and shows the hook rows only (`"source": "legacy"` in `--json`).
 
 It exits 0 whenever it printed something, 1 when it can't work out the project, and 4 for an
 unknown worktree.
 
 **How the app decides a session's state.** The sidebar and `keitora status` read the same
-answer: herdr's agent list says whether an agent runs and whether it is idle; the agent's hooks
-add what herdr can't see (that it waits on a permission prompt). A hook row from an earlier
+answer: rex's record of each terminal says whether an agent runs and whether it is idle; the agent's hooks
+add what rex can't see (that it waits on a permission prompt). A hook row from an earlier
 session, or a hook that never ran, doesn't make a running agent look offline.
 
 ## Configuration

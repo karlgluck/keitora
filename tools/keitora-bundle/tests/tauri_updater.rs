@@ -458,13 +458,7 @@ fn the_tauri_apps_embedded_facts_are_the_facts_releases_are_checked_with() {
         repo: repo(),
         target: repo().join("target"),
     };
-    let config = plan::config(
-        Host::Windows,
-        &app_version(),
-        &paths,
-        &Signing::default(),
-        None,
-    );
+    let config = plan::config(Host::Windows, &app_version(), &paths, &Signing::default());
     // The installer lays down the exe a Tauri install already has, over it.
     assert_eq!(
         format!("{}.exe", plan::BINARY),

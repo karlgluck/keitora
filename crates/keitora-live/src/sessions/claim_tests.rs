@@ -12,10 +12,9 @@ use keitora_surfaces::{BackendError, Sessions as _};
 use super::fake::FakeHost;
 use super::flags::{Lanes, Why};
 use super::map::Holder;
-use super::moved::MovedChoice;
 use super::tests::{
     flags, key, lane_folder, on_transcripts, outcome, parts, resumable, resume_as_runner,
-    set_flags, test_home, LIVE, P, POLL, W, WAIT,
+    test_home, LIVE, P, POLL, W, WAIT,
 };
 use super::*;
 use crate::real::Live;
@@ -447,58 +446,28 @@ fn a_restart_stopped_after_close_old_closes_only_its_new_pane() {
     assert!(host.panes().is_empty(), "{:?}", host.panes());
 }
 
-// ---- a brought-over session's choice ---------------------------------------------------
+// ---- a launch an earlier version saved ---------------------------------------------------
 
-fn save_shell(se: &Sessions) {
+/// A launch an earlier version saved for a lane changes nothing: the lane resumes in its
+/// own conversation as any other does, and the launch clears what was saved.
+#[test]
+fn a_launch_saved_by_an_earlier_version_is_ignored_and_cleared_by_the_resume() {
+    let (_tmp, sb) = test_home();
+    let (b, host) = resumable(&sb, &[W]);
+    let (se, _) = parts(&b);
     se.write_flags(|f| {
         f.set("proj", W, LIVE);
         f.set_launch("proj", W, Some(SavedLaunch::Shell));
     })
     .unwrap();
-}
-
-/// A choice for a lane already running is refused with today's text, and the lane is
-/// released.
-#[test]
-fn moved_choose_refuses_a_running_lane() {
-    let (_tmp, sb) = test_home();
-    let (b, host) = on_transcripts(&sb);
-    block_on(b.session_launch(P, W, false)).unwrap();
-    let (se, _) = parts(&b);
-    save_shell(&se);
-    host.clear();
-    let r = se.moved_choose(b.state(), P, W, MovedChoice::Shell);
-    assert_eq!(r, Err(BackendError::Invalid(format!("@{W} already runs"))));
-    assert!(!b.session_map().unwrap().pending("proj", W));
-    assert!(host.attempts().is_empty(), "{:?}", host.attempts());
-}
-
-/// A choice made while a resume holds the lane is refused, and leaves the move as it was.
-#[test]
-fn moved_choose_refuses_while_a_resume_holds_the_lane() {
-    let (_tmp, sb) = test_home();
-    let (b, host) = resumable(&sb, &[W]);
-    let (se, _) = parts(&b);
-    save_shell(&se);
-    let map = b.session_map().unwrap();
-    let generation = se.generation();
-    let resume = map
-        .try_claim("proj", W, Holder::Resume { generation })
-        .unwrap();
-    let before = se.store.flags();
-    let r = se.moved_choose(b.state(), P, W, MovedChoice::Shell);
-    assert_eq!(
-        unavailable(r),
-        format!("{}: @{W} is being resumed", recovery::RECOVERING)
-    );
-    drop(resume);
-    assert_eq!(se.store.flags(), before);
-    assert_eq!(se.moved_result("proj", W), None);
-    assert!(host.attempts().is_empty(), "{:?}", host.attempts());
-    // With the lane free the same choice opens the shell.
-    set_flags(&b, &[("proj", W, LIVE)]);
-    se.moved_choose(b.state(), P, W, MovedChoice::Shell)
-        .unwrap();
-    assert!(map.get("proj", W).is_some());
+    let resumed = outcome(resume_as_runner(&b, W, ResumeMode::Stored)).0;
+    assert!(matches!(resumed, ResumeOutcomeKind::Resumed), "{resumed:?}");
+    assert!(b.session_map().unwrap().get("proj", W).is_some());
     assert_eq!(se.store.flags().launch("proj", W), None);
+    // The worktree's agent, not the plain shell the saved launch named.
+    let attempts = host.attempts();
+    assert!(
+        attempts.iter().any(|a| a.starts_with("run")),
+        "{attempts:?}"
+    );
 }

@@ -1,7 +1,7 @@
 //! `attribute` — pure attribution of OS processes to sessions, worktrees and the
 //! non-session buckets. No I/O: the sampler hands in plain [`ProcSample`]s.
 //!
-//! Order, per process: a session's pane tree; then the herdr server's subtree;
+//! Order, per process: a session's pane tree; then the rex server's subtree;
 //! then Keitora's own subtree; then (resolved elsewhere, from the cmdline / cwd
 //! read for unclaimed processes) a worktree inferred by path; otherwise Other.
 
@@ -30,7 +30,7 @@ pub struct ProcSample {
 }
 
 /// The root processes of one session workspace: the shell pid of each pane
-/// first, then the foreground pids herdr reported.
+/// first, then the foreground pids rex reported.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Root {
     pub workspace_id: String,
@@ -40,9 +40,9 @@ pub struct Root {
 /// Who a process was claimed by through the process tree.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum Owner {
-    /// A session, by its herdr workspace id.
+    /// A session, by its rex workspace id.
     Session(String),
-    Herdr,
+    Server,
     Keitora,
 }
 
@@ -66,15 +66,15 @@ impl WorktreeRoot {
 }
 
 /// Claim processes through the process tree: each session root's descendants
-/// (roots in ascending `workspace_id` order), then the herdr server's, then
-/// Keitora's own (herdr first, because the server may be Keitora's child). A
+/// (roots in ascending `workspace_id` order), then the rex server's, then
+/// Keitora's own (rex first, because the server may be Keitora's child). A
 /// process is claimed once. A parent link counts only when the parent is in the
 /// snapshot and started no later than the child: Windows keeps stale parent pids
 /// and reuses pids.
 pub fn claim_owners(
     procs: &[ProcSample],
     roots: &[Root],
-    herdr_pid: Option<u32>,
+    server_pid: Option<u32>,
     keitora_pid: u32,
 ) -> HashMap<u32, Owner> {
     let start_of: HashMap<u32, u64> = procs.iter().map(|p| (p.pid, p.start)).collect();
@@ -105,8 +105,8 @@ pub fn claim_owners(
             );
         }
     }
-    if let Some(pid) = herdr_pid {
-        claim_tree(pid, &Owner::Herdr, &start_of, &children, &mut owners);
+    if let Some(pid) = server_pid {
+        claim_tree(pid, &Owner::Server, &start_of, &children, &mut owners);
     }
     claim_tree(
         keitora_pid,
@@ -361,9 +361,9 @@ impl RowAccum {
 /// `inferred` holds the worktree inferred for an unclaimed `(pid, start)`; `resolving` the workspaces with a pane whose roots are not
 /// known yet. A worktree row is emitted when its session has a pane in `panes`
 /// or it received a process; a project row when it has a worktree row (its
-/// values are their sums, and it lists no processes); the `keitora`, `herdr` and
+/// values are their sums, and it lists no processes); the `keitora`, `server` and
 /// `other` rows always. Rows come out as each project (by name) followed by its
-/// worktrees (by name), then `keitora`, `herdr`, `other`.
+/// worktrees (by name), then `keitora`, `server`, `other`.
 pub fn rollup(
     procs: &[ProcSample],
     owners: &HashMap<u32, Owner>,
@@ -382,13 +382,13 @@ pub fn rollup(
         row.resolving |= resolving.contains(&pane.workspace_id);
     }
     let mut keitora = RowAccum::new("keitora".into(), PerfRowKind::Keitora);
-    let mut herdr = RowAccum::new("herdr".into(), PerfRowKind::Herdr);
+    let mut server = RowAccum::new("server".into(), PerfRowKind::Server);
     let mut other = RowAccum::new("other".into(), PerfRowKind::Other);
 
     for (idx, p) in procs.iter().enumerate() {
         match owners.get(&p.pid) {
-            Some(Owner::Herdr) => {
-                herdr.add(idx, p, false);
+            Some(Owner::Server) => {
+                server.add(idx, p, false);
                 continue;
             }
             Some(Owner::Keitora) => {
@@ -443,7 +443,7 @@ pub fn rollup(
         out.push(done);
         out.append(&mut pending);
     }
-    for mut row in [keitora, herdr, other] {
+    for mut row in [keitora, server, other] {
         row.finish_top_procs(procs);
         out.push(row);
     }
@@ -559,9 +559,9 @@ mod tests {
     }
 
     #[test]
-    fn pane_tree_beats_the_herdr_and_keitora_subtrees() {
-        // Keitora (1) → herdr server (5) → pane shell (10) → agent (11);
-        // herdr also has a ConPTY host (6).
+    fn pane_tree_beats_the_server_and_keitora_subtrees() {
+        // Keitora (1) → rex server (5) → pane shell (10) → agent (11);
+        // rex also has a ConPTY host (6).
         let procs = vec![
             proc_(KEITORA, None, 50),
             proc_(5, Some(KEITORA), 60),
@@ -572,30 +572,30 @@ mod tests {
         let owners = claim_owners(&procs, &[root("w1", &[10])], Some(5), KEITORA);
         assert_eq!(owners.get(&10), Some(&session("w1")));
         assert_eq!(owners.get(&11), Some(&session("w1")));
-        assert_eq!(owners.get(&5), Some(&Owner::Herdr));
-        assert_eq!(owners.get(&6), Some(&Owner::Herdr));
+        assert_eq!(owners.get(&5), Some(&Owner::Server));
+        assert_eq!(owners.get(&6), Some(&Owner::Server));
         assert_eq!(owners.get(&KEITORA), Some(&Owner::Keitora));
     }
 
     #[test]
-    fn herdr_subtree_beats_keitora_when_the_server_is_keitoras_child() {
+    fn server_subtree_beats_keitora_when_the_server_is_keitoras_child() {
         let procs = vec![
             proc_(KEITORA, None, 50),
             proc_(2, Some(KEITORA), 51), // a WebView child
             proc_(3, Some(KEITORA), 52), // a bridge
-            proc_(5, Some(KEITORA), 60), // the herdr server
+            proc_(5, Some(KEITORA), 60), // the rex server
             proc_(6, Some(5), 61),
         ];
         let owners = claim_owners(&procs, &[], Some(5), KEITORA);
-        assert_eq!(owners.get(&5), Some(&Owner::Herdr));
-        assert_eq!(owners.get(&6), Some(&Owner::Herdr));
+        assert_eq!(owners.get(&5), Some(&Owner::Server));
+        assert_eq!(owners.get(&6), Some(&Owner::Server));
         for pid in [KEITORA, 2, 3] {
             assert_eq!(owners.get(&pid), Some(&Owner::Keitora), "pid {pid}");
         }
     }
 
     #[test]
-    fn an_absent_herdr_pid_claims_nothing() {
+    fn an_absent_server_pid_claims_nothing() {
         let procs = vec![proc_(KEITORA, None, 50), proc_(7, None, 60)];
         let owners = claim_owners(&procs, &[], Some(5), KEITORA);
         assert_eq!(owners.get(&7), None);
@@ -606,7 +606,7 @@ mod tests {
     #[test]
     fn a_multi_root_workspace_claims_a_foreground_pid_outside_the_shell_tree() {
         // Shell 10; the agent 30 was started by something else (Git Bash), so
-        // only herdr's foreground list ties it to the pane.
+        // only rex's foreground list ties it to the pane.
         let procs = vec![
             proc_(10, None, 100),
             proc_(11, Some(10), 101),
@@ -897,7 +897,7 @@ mod tests {
             (10, session("w1")),
             (11, session("w1")),
             (20, session("w2")),
-            (5, Owner::Herdr),
+            (5, Owner::Server),
             (KEITORA, Owner::Keitora),
         ]);
         let rows = rollup(&procs, &owners, &HashMap::new(), &panes, &HashSet::new());
@@ -908,7 +908,7 @@ mod tests {
                 "worktree:proj/alpha",
                 "worktree:proj/bravo",
                 "keitora",
-                "herdr",
+                "server",
                 "other"
             ]
         );
@@ -937,12 +937,12 @@ mod tests {
             "project rows list no processes"
         );
 
-        let herdr = find(&rows, "herdr");
+        let server = find(&rows, "server");
         assert_eq!(
-            (herdr.cpu_percent, herdr.mem_bytes, herdr.proc_count),
+            (server.cpu_percent, server.mem_bytes, server.proc_count),
             (0.25, 200, 1)
         );
-        assert_eq!(herdr.project, None);
+        assert_eq!(server.project, None);
         let keitora = find(&rows, "keitora");
         assert_eq!((keitora.cpu_percent, keitora.proc_count), (1.0, 1));
 
@@ -1043,7 +1043,7 @@ mod tests {
     fn rollup_row_emission_rules() {
         // No panes, no processes: only the three fixed rows, zeroed.
         let rows = rollup(&[], &HashMap::new(), &HashMap::new(), &[], &HashSet::new());
-        assert_eq!(keys(&rows), vec!["keitora", "herdr", "other"]);
+        assert_eq!(keys(&rows), vec!["keitora", "server", "other"]);
         for row in &rows {
             assert_eq!(
                 (row.cpu_percent, row.mem_bytes, row.proc_count),
@@ -1069,7 +1069,7 @@ mod tests {
                 "project:proj",
                 "worktree:proj/alpha",
                 "keitora",
-                "herdr",
+                "server",
                 "other"
             ]
         );

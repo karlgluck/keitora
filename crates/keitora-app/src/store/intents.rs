@@ -6,7 +6,7 @@
 use keitora_surfaces::keys::transfer_key;
 use keitora_surfaces::CliKind;
 
-use super::{Changes, RailStore, Update};
+use super::{Changes, RailStore};
 use crate::dialog::copy::SessionKill;
 use crate::intent::Notice;
 use crate::rail::expand::forget;
@@ -34,8 +34,6 @@ pub struct Folded {
     pub follow: Vec<RailIntent>,
     /// Pane overlay store work.
     pub launch: Option<LaunchEffect>,
-    /// A restart's outcome: whether it went through.
-    pub restarted: Option<bool>,
 }
 
 /// What the pane overlay store hears about a session launch.
@@ -85,17 +83,6 @@ impl RailStore {
                 }),
                 ..run
             },
-            RailIntent::RestartDaemon { .. } => {
-                // A restart that can no longer help (one is under way) is dropped.
-                if !self.dock().can_restart {
-                    self.ui.restart_pending = false;
-                    return Begun::default();
-                }
-                Begun {
-                    changes: self.set_restart_requesting(true),
-                    ..run
-                }
-            }
             _ => run,
         }
     }
@@ -214,26 +201,6 @@ impl RailStore {
                 f.notices
                     .extend(done.error().map(|e| Notice::failure(None, e)));
             }
-            RailIntent::RestartDaemon { finish } => {
-                match &done {
-                    Done::Deps(Ok(deps)) => {
-                        f.changes = self.apply_all([Update::Deps((**deps).clone())]);
-                    }
-                    other => {
-                        if let Some(e) = other.error() {
-                            let prefix = if finish {
-                                "Could not restart herdr"
-                            } else {
-                                "Could not restart daemon"
-                            };
-                            f.notices.push(Notice::failure(Some(prefix), e));
-                        }
-                    }
-                }
-                self.ui.restart_pending = false;
-                f.changes.merge(self.set_restart_requesting(false));
-                f.restarted = Some(done.error().is_none());
-            }
         }
         f
     }
@@ -254,21 +221,6 @@ impl RailStore {
             message: message.to_string(),
             fresh,
         })
-    }
-
-    /// Ask for a restart: false when none can start (nothing to restart, or one is already
-    /// being asked about or run). Otherwise it is pending until it settles or is declined.
-    pub fn ask_restart(&mut self) -> bool {
-        if !self.dock().can_restart || self.ui.restart_pending {
-            return false;
-        }
-        self.ui.restart_pending = true;
-        true
-    }
-
-    /// The restart's confirm was declined.
-    pub fn drop_restart(&mut self) {
-        self.ui.restart_pending = false;
     }
 
     /// The last failed order save's message.

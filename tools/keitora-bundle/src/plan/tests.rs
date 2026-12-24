@@ -263,7 +263,7 @@ fn each_host_makes_only_its_own_formats_and_never_an_msi() {
 
 #[test]
 fn the_config_carries_absolute_paths() {
-    let c = config(Host::Windows, "0.1.0", &paths(), &Signing::default(), None);
+    let c = config(Host::Windows, "0.1.0", &paths(), &Signing::default());
     assert_eq!(c.product_name, "Keitora");
     assert_eq!(c.identifier.as_deref(), Some("com.keitora.dispatch"));
     assert_eq!(c.version, "0.1.0");
@@ -306,82 +306,13 @@ fn the_macos_build_targets_macos_12() {
         [("MACOSX_DEPLOYMENT_TARGET", "12.0")]
     );
     assert_eq!(build_env(Host::Windows), []);
-    let c = config(Host::MacOs, "0.1.0", &paths(), &Signing::default(), None);
+    let c = config(Host::MacOs, "0.1.0", &paths(), &Signing::default());
     assert_eq!(
         c.macos.unwrap().minimum_system_version.as_deref(),
         Some(MACOS_MINIMUM)
     );
 }
 
-/// A sidecar as `plan::sidecar` returns it, for the refusal rules (its fields aren't read).
-fn given_sidecar() -> Sidecar {
-    Sidecar {
-        dir: abs("sidecar"),
-        version: WANT.into(),
-        info: Default::default(),
-        fingerprint: String::new(),
-    }
-}
-
-#[test]
-fn a_macos_bundle_needs_the_helper() {
-    let e = require_sidecar(Host::MacOs, None, false).unwrap_err();
-    assert!(e.contains("--sidecar-dir"), "{e}");
-    let given = given_sidecar();
-    for host in [Host::MacOs, Host::Windows] {
-        assert_eq!(
-            require_sidecar(host, Some(given.clone()), false),
-            Ok(Some(given.clone()))
-        );
-    }
-}
-
-#[test]
-fn a_windows_bundle_without_a_sidecar_is_refused_unless_it_opts_out() {
-    let e = require_sidecar(Host::Windows, None, false).unwrap_err();
-    for says in [
-        "keitora-herdr",
-        "--sidecar-dir",
-        env::SIDECAR_DIR,
-        "--no-sidecar",
-    ] {
-        assert!(e.contains(says), "{says}: {e}");
-    }
-    assert_eq!(require_sidecar(Host::Windows, None, true), Ok(None));
-}
-
-#[test]
-fn a_macos_bundle_cannot_opt_out() {
-    let e = require_sidecar(Host::MacOs, None, true).unwrap_err();
-    assert!(e.contains("--sidecar-dir"), "{e}");
-    assert!(e.contains("Windows dry runs only"), "{e}");
-    // Without the flag the error doesn't mention it.
-    let e = require_sidecar(Host::MacOs, None, false).unwrap_err();
-    assert!(!e.contains("--no-sidecar"), "{e}");
-}
-
-#[test]
-fn opting_out_and_giving_a_sidecar_together_is_refused() {
-    for host in [Host::Windows, Host::MacOs] {
-        let e = require_sidecar(host, Some(given_sidecar()), true).unwrap_err();
-        assert!(e.contains("both given"), "{e}");
-    }
-}
-
-#[cfg(unix)]
-#[test]
-fn a_macos_helper_must_be_runnable() {
-    use std::os::unix::fs::PermissionsExt as _;
-    let mac = mac_sidecar_dir(WANT);
-    let exe = mac.path().join(Host::MacOs.sidecar_exe());
-    for (mode, ok) in [(0o755, true), (0o644, false)] {
-        std::fs::set_permissions(&exe, std::fs::Permissions::from_mode(mode)).unwrap();
-        let checked = sidecar(mac.path(), Host::MacOs, WANT);
-        assert_eq!(checked.is_ok(), ok, "{mode:o}: {checked:?}");
-    }
-}
-
-/// The icons the bundle packs, and the exe embeds, are the app's own: every one is in
 /// `packaging/icons` of this repo (the Tauri app's folder is never read).
 #[test]
 fn the_bundle_icons_are_in_the_packaging_folder() {
@@ -394,7 +325,6 @@ fn the_bundle_icons_are_in_the_packaging_folder() {
             target: repo.join("target"),
         },
         &Signing::default(),
-        None,
     );
     let icons = c.icons.unwrap();
     assert_eq!(icons.len(), 5);
@@ -410,7 +340,7 @@ fn the_bundle_icons_are_in_the_packaging_folder() {
 #[test]
 fn the_cli_ships_beside_the_app_under_the_tauri_sidecar_name() {
     for host in [Host::Windows, Host::MacOs] {
-        let c = config(host, "0.1.0", &paths(), &Signing::default(), None);
+        let c = config(host, "0.1.0", &paths(), &Signing::default());
         let names: Vec<(&str, bool)> = c
             .binaries
             .iter()
@@ -441,7 +371,7 @@ fn signing_settings_reach_the_config() {
         (env::APPLE_SIGNING_IDENTITY, "ID1"),
     ]))
     .unwrap();
-    let c = config(Host::Windows, "0.1.0", &paths(), &s, None);
+    let c = config(Host::Windows, "0.1.0", &paths(), &s);
     let w = c.windows.as_ref().unwrap();
     assert_eq!(w.certificate_thumbprint.as_deref(), Some(THUMB));
     assert_eq!(w.digest_algorithm.as_deref(), Some("sha256"));
@@ -453,278 +383,28 @@ fn signing_settings_reach_the_config() {
     );
 }
 
-const WANT: &str = "0.9.5-keitora.0123456789ab";
-
-/// The SHA-256 of an empty file: every fixture's herdr files are empty.
-const EMPTY_SHA256: &str = "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855";
-
-/// `build-info.json` as `scripts/herdr-fork-build.py` writes it, listing `files` (paths relative
-/// to the sidecar root) as empty files.
-fn build_info(version: &str, files: &[String]) -> String {
-    let files: serde_json::Map<String, serde_json::Value> = files
-        .iter()
-        .map(|f| (f.clone(), EMPTY_SHA256.into()))
-        .collect();
-    serde_json::to_string_pretty(&serde_json::json!({
-        "version": version,
-        "build_id": "0123456789ab",
-        "commit": "0123456789abcdef0123456789abcdef01234567",
-        "protocol": 3,
-        "zig": "0.14.1",
-        "files": files,
-    }))
-    .unwrap()
-}
-
-/// The herdr files of a Windows sidecar, relative to its root.
-fn windows_herdr_files() -> Vec<String> {
-    std::iter::once("herdr/keitora-herdr.exe".to_string())
-        .chain(CONPTY_SET.iter().map(|f| format!("herdr/{f}")))
-        .collect()
-}
-
-/// A sidecar folder as `scripts/herdr-fork-build.py` writes it.
-fn sidecar_dir(version: &str) -> tempfile::TempDir {
-    let tmp = tempfile::tempdir().unwrap();
-    let put = |rel: &str, body: &str| {
-        let p = tmp.path().join(rel);
-        std::fs::create_dir_all(p.parent().unwrap()).unwrap();
-        std::fs::write(p, body).unwrap();
-    };
-    for f in windows_herdr_files() {
-        put(&f, "");
-    }
-    put("licenses/keitora-herdr/LICENSE", "Apache-2.0");
-    put("licenses/keitora-herdr/NOTICE", "a fork");
-    put(
-        "build-info.json",
-        &build_info(version, &windows_herdr_files()),
-    );
-    tmp
-}
-
 #[test]
-fn a_sidecar_lists_its_files_and_a_fingerprint() {
-    let tmp = sidecar_dir(WANT);
-    let s = sidecar(tmp.path(), Host::Windows, WANT).unwrap();
-    let listed: Vec<String> = s.info.files.keys().cloned().collect();
-    let mut want = windows_herdr_files();
-    want.sort();
-    assert_eq!(listed, want);
-    assert!(s.info.files.values().all(|h| h == EMPTY_SHA256));
-    assert_eq!(s.info.version, WANT);
-    assert_eq!(s.info.protocol, 3);
-    assert_eq!(
-        s.fingerprint,
-        crate::fingerprint::fingerprint(&s.info, false)
-    );
-    assert_eq!(s.fingerprint.len(), 64);
-    // The same on macOS: the build alone.
-    let mac = mac_sidecar_dir(WANT);
-    let m = sidecar(mac.path(), Host::MacOs, WANT).unwrap();
-    assert_eq!(
-        m.info.files.keys().collect::<Vec<_>>(),
-        ["herdr/keitora-herdr"]
-    );
-    assert_ne!(m.fingerprint, s.fingerprint);
-}
-
-#[test]
-fn a_sidecar_whose_files_differ_from_its_build_info_is_refused() {
-    let refused = |tmp: &tempfile::TempDir| {
-        let e = sidecar(tmp.path(), Host::Windows, WANT).unwrap_err();
-        assert!(e.contains("doesn't match its files"), "{e}");
-    };
-    // A file whose bytes aren't the ones hashed.
-    let changed = sidecar_dir(WANT);
-    std::fs::write(changed.path().join("herdr/keitora-herdr.exe"), b"other").unwrap();
-    refused(&changed);
-    // A file the build info doesn't list.
-    let extra = sidecar_dir(WANT);
-    std::fs::write(extra.path().join("herdr/stray.dll"), "").unwrap();
-    refused(&extra);
-    // A file it lists that isn't there (outside the ConPTY set, which is checked first).
-    let missing = sidecar_dir(WANT);
-    let mut listed = windows_herdr_files();
-    listed.push("herdr/keitora-herdr.pdb".into());
-    std::fs::write(
-        missing.path().join("build-info.json"),
-        build_info(WANT, &listed),
-    )
-    .unwrap();
-    refused(&missing);
-    // A build info that lists nothing is refused too.
-    let none = sidecar_dir(WANT);
-    std::fs::write(none.path().join("build-info.json"), build_info(WANT, &[])).unwrap();
-    assert!(sidecar(none.path(), Host::Windows, WANT).is_err());
-    // An older build info (no files, no protocol) is no longer a sidecar.
-    let old = sidecar_dir(WANT);
-    std::fs::write(
-        old.path().join("build-info.json"),
-        format!(r#"{{"version":"{WANT}"}}"#),
-    )
-    .unwrap();
-    assert!(sidecar(old.path(), Host::Windows, WANT).is_err());
-}
-
-#[test]
-fn the_staged_sidecar_gets_a_fingerprint_file_and_the_source_does_not() {
-    let built = sidecar_dir(WANT);
-    let s = sidecar(built.path(), Host::Windows, WANT).unwrap();
-    let scratch = tempfile::tempdir().unwrap();
-    let to = scratch.path().join("sidecar");
-    let staged = crate::run::stage_sidecar(&s, &to, false).unwrap();
-    assert_eq!(staged.dir, to);
-    assert_eq!(staged.fingerprint, s.fingerprint);
-    let file = |dir: &Path| dir.join("herdr").join(crate::fingerprint::FILE);
-    assert_eq!(
-        std::fs::read_to_string(file(&to)).unwrap(),
-        format!("{}\n{WANT}", s.fingerprint)
-    );
-    // A bundle that signs keitora-herdr.exe ships another fingerprint for the same build, in
-    // its file and its installer block alike.
-    let signed = crate::run::stage_sidecar(&s, &to, true).unwrap();
-    assert_ne!(signed.fingerprint, s.fingerprint);
-    assert_eq!(
-        signed.fingerprint,
-        crate::fingerprint::fingerprint(&s.info, true)
-    );
-    assert_eq!(
-        std::fs::read_to_string(file(&to)).unwrap(),
-        format!("{}\n{WANT}", signed.fingerprint)
-    );
-    assert_eq!(
-        HerdrBlock::of_staged(&signed).fingerprint,
-        signed.fingerprint
-    );
-    assert!(
-        !file(built.path()).exists(),
-        "the build's folder is untouched"
-    );
-    // The source still checks out against its build info.
-    assert!(sidecar(built.path(), Host::Windows, WANT).is_ok());
-}
-
-#[test]
-fn a_sidecar_lands_in_the_install_s_herdr_folder_with_its_licenses() {
-    let tmp = sidecar_dir(WANT);
-    let s = sidecar(tmp.path(), Host::Windows, WANT).unwrap();
-    assert_eq!(s.version, WANT);
-    let c = config(
-        Host::Windows,
-        "0.1.0",
-        &paths(),
-        &Signing::default(),
-        Some(&s),
-    );
-    let resources = c.resources.unwrap();
-    let mapped: Vec<(String, PathBuf)> = resources
-        .into_iter()
-        .map(|r| match r {
-            Resource::Mapped { src, target } => (src, target),
+fn every_bundle_carries_the_installed_build_marker() {
+    for host in [Host::Windows, Host::MacOs] {
+        let c = config(host, "0.1.0", &paths(), &Signing::default());
+        let resources = c.resources.expect("resources");
+        assert_eq!(resources.len(), 1, "{host:?}: the marker and nothing else");
+        match &resources[0] {
+            Resource::Mapped { src, target } => {
+                assert_eq!(
+                    Path::new(src),
+                    abs("target/keitora-bundle/bin/installed-build")
+                );
+                assert_eq!(target, Path::new(INSTALLED_MARKER));
+            }
             other => panic!("{other:?}"),
-        })
-        .collect();
-    // `herdr\` is installed by the rendered template's own block (skipped for the same build);
-    // the licenses always land through the packager.
-    assert_eq!(
-        mapped,
-        [(
-            tmp.path().join("licenses").to_string_lossy().into_owned(),
-            PathBuf::from("licenses")
-        )]
-    );
-    assert_eq!(c.external_binaries, None, "never beside the app");
-    assert!(
-        config(Host::Windows, "0.1.0", &paths(), &Signing::default(), None)
-            .resources
-            .is_none()
-    );
-}
-
-#[test]
-fn a_sidecar_must_be_whole_and_the_pinned_build() {
-    let other = sidecar_dir("0.9.5");
-    let e = sidecar(other.path(), Host::Windows, WANT).unwrap_err();
-    assert!(e.contains("this app pins"), "{e}");
-    let extra = sidecar_dir(WANT);
-    std::fs::write(extra.path().join("herdr/conpty/stray.txt"), "").unwrap();
-    let e = sidecar(extra.path(), Host::Windows, WANT).unwrap_err();
-    assert!(e.contains("exactly"), "{e}");
-    let missing = sidecar_dir(WANT);
-    std::fs::remove_file(missing.path().join("herdr/conpty/herdr-conpty.json")).unwrap();
-    assert!(sidecar(missing.path(), Host::Windows, WANT).is_err());
-    let unlicensed = sidecar_dir(WANT);
-    std::fs::remove_file(unlicensed.path().join("licenses/keitora-herdr/NOTICE")).unwrap();
-    assert!(sidecar(unlicensed.path(), Host::Windows, WANT).is_err());
-    assert!(sidecar(sidecar_dir(WANT).path(), Host::MacOs, WANT).is_err());
-}
-
-/// A macOS sidecar: the build alone in `herdr/` (no ConPTY), its licenses and build info.
-fn mac_sidecar_dir(version: &str) -> tempfile::TempDir {
-    let tmp = tempfile::tempdir().unwrap();
-    let put = |rel: &str, body: &str| {
-        let p = tmp.path().join(rel);
-        std::fs::create_dir_all(p.parent().unwrap()).unwrap();
-        std::fs::write(p, body).unwrap();
-    };
-    put("herdr/keitora-herdr", "");
-    #[cfg(unix)]
-    {
-        use std::os::unix::fs::PermissionsExt as _;
-        let exe = tmp.path().join("herdr/keitora-herdr");
-        std::fs::set_permissions(exe, std::fs::Permissions::from_mode(0o755)).unwrap();
+        }
     }
-    put("licenses/keitora-herdr/LICENSE", "Apache-2.0");
-    put("licenses/keitora-herdr/NOTICE", "a fork");
-    put(
-        "build-info.json",
-        &build_info(version, &["herdr/keitora-herdr".to_string()]),
+    assert_eq!(
+        paths().staged_marker(),
+        abs("target/keitora-bundle/bin/installed-build")
     );
-    tmp
-}
-
-#[test]
-fn a_macos_sidecar_is_the_build_alone_and_lands_in_the_bundle_s_resources() {
-    assert_eq!(Host::Windows.sidecar_exe(), "herdr/keitora-herdr.exe");
-    assert_eq!(Host::MacOs.sidecar_exe(), "herdr/keitora-herdr");
-    let mac = mac_sidecar_dir(WANT);
-    let s = sidecar(mac.path(), Host::MacOs, WANT).unwrap();
-    assert_eq!(s.version, WANT);
-    // The packager puts resources under Contents/Resources: `herdr` lands in its own folder.
-    let c = config(
-        Host::MacOs,
-        "0.1.0",
-        &paths(),
-        &Signing::default(),
-        Some(&s),
-    );
-    let mapped: Vec<PathBuf> = c
-        .resources
-        .unwrap()
-        .into_iter()
-        .map(|r| match r {
-            Resource::Mapped { target, .. } => target,
-            other => panic!("{other:?}"),
-        })
-        .collect();
-    assert_eq!(mapped, [PathBuf::from("herdr"), PathBuf::from("licenses")]);
-    // A Windows sidecar (ConPTY beside the build) is never shipped in a macOS bundle.
-    std::fs::create_dir_all(mac.path().join("herdr/conpty")).unwrap();
-    std::fs::write(mac.path().join("herdr/conpty/conpty.dll"), "").unwrap();
-    let e = sidecar(mac.path(), Host::MacOs, WANT).unwrap_err();
-    assert!(e.contains("conpty"), "{e}");
-    // And a macOS one isn't a Windows sidecar.
-    assert!(sidecar(mac_sidecar_dir(WANT).path(), Host::Windows, WANT).is_err());
-}
-
-#[test]
-fn the_pinned_version_is_read_from_the_pin() {
-    let repo = Path::new(env!("CARGO_MANIFEST_DIR")).join("../..");
-    let pin = std::fs::read_to_string(repo.join("scripts/herdr-fork.json")).unwrap();
-    let v = pinned_version(&pin).unwrap();
-    assert!(v.starts_with("0.9.5-keitora."), "{v}");
-    assert!(pinned_version("{}").is_err());
+    assert_eq!(marker_text("0.1.0"), "Keitora 0.1.0\n");
 }
 
 #[test]
@@ -733,140 +413,50 @@ fn the_installer_template_is_upstream_plus_the_marked_additions() {
     let read = |rel: &str| std::fs::read_to_string(repo.join(rel)).unwrap();
     let (vendored, upstream) = (read(NSIS_TEMPLATE), read(NSIS_UPSTREAM));
     assert!(template_is_upstream_plus_additions(&vendored, &upstream));
-    // Only the uninstall section stops the server and clears herdr\ as written; the install
-    // section's stop is in the block that replaces the marker.
-    assert_eq!(vendored.matches("--stop-managed-server").count(), 1);
-    assert_eq!(vendored.matches(r#"RMDir /r "$INSTDIR\herdr""#).count(), 1);
-    assert_eq!(
-        vendored.lines().filter(|l| *l == NSIS_HERDR_MARKER).count(),
-        1
-    );
     // An unmarked change is caught.
     let drifted = vendored.replace("SetOutPath $INSTDIR", "SetOutPath $TEMP");
     assert!(!template_is_upstream_plus_additions(&drifted, &upstream));
     assert!(!template_is_upstream_plus_additions(&upstream, &upstream));
-    // The config uses the copy each bundle renders from it.
-    let c = config(Host::Windows, "0.1.0", &paths(), &Signing::default(), None);
+    // The packager compiles the vendored template as it is.
+    let c = config(Host::Windows, "0.1.0", &paths(), &Signing::default());
     assert_eq!(c.nsis.unwrap().template, Some(paths().nsis_template()));
-    assert_eq!(
-        paths().nsis_template(),
-        abs("target/keitora-bundle/installer.nsi")
-    );
+    assert_eq!(paths().nsis_template(), abs(NSIS_TEMPLATE));
 }
 
-/// A fingerprint and file list for rendering tests (the source folder is a placeholder).
-fn block() -> HerdrBlock {
-    HerdrBlock {
-        fingerprint: EMPTY_SHA256.into(),
-        files: vec![
-            "herdr/build-fingerprint".into(),
-            "herdr/keitora-herdr.exe".into(),
-        ],
-        source: abs("target/keitora-bundle/bin/sidecar"),
-    }
-}
-
+/// An older install's terminal server is stopped by that install's own app, before its folder
+/// is cleared and before any file is replaced.
 #[test]
-fn the_marker_must_occur_exactly_once() {
-    let once = format!("Section Install\n{NSIS_HERDR_MARKER}\nSectionEnd\n");
-    for herdr in [None, Some(&block())] {
-        let r = render_installer(&once, herdr).unwrap();
-        assert!(!r.contains(NSIS_HERDR_MARKER), "{r}");
-        assert!(
-            r.starts_with("Section Install\n") && r.ends_with("\nSectionEnd\n"),
-            "{r}"
-        );
-    }
-    let twice = format!("{NSIS_HERDR_MARKER}\n{once}");
-    let none = "Section Install\nSectionEnd\n";
-    // Indented otherwise, or with trailing text, it isn't the marker.
-    let other = once.replace(NSIS_HERDR_MARKER, &format!("  {NSIS_HERDR_MARKER} x"));
-    for bad in [twice.as_str(), none, other.as_str()] {
-        for herdr in [None, Some(&block())] {
-            let e = render_installer(bad, herdr).unwrap_err();
-            assert!(e.contains("once"), "{e}");
-        }
-    }
-    // A CRLF template keeps its line endings.
-    let crlf = once.replace('\n', "\r\n");
-    let r = render_installer(&crlf, Some(&block())).unwrap();
-    assert!(!r.replace("\r\n", "").contains('\n'), "{r:?}");
-}
-
-#[test]
-fn a_herdr_path_with_a_dollar_sign_or_quote_is_refused() {
-    let t = format!("{NSIS_HERDR_MARKER}\n");
-    for bad in [
-        "herdr/a$b.dll",
-        "herdr/a\"b.dll",
-        "herdr/{{x}}.dll",
-        "herdr\\keitora-herdr.exe",
-        "herdr/../keitora-app.exe",
-        "licenses/LICENSE",
-    ] {
-        let mut b = block();
-        b.files.push(bad.into());
-        assert!(render_installer(&t, Some(&b)).is_err(), "{bad}");
-    }
-    let mut b = block();
-    b.source = abs("$PLUGINSDIR/sidecar");
-    assert!(render_installer(&t, Some(&b)).is_err());
-    let mut b = block();
-    b.files.clear();
-    assert!(render_installer(&t, Some(&b)).is_err());
-    let mut b = block();
-    b.fingerprint = EMPTY_SHA256.to_uppercase();
-    assert!(render_installer(&t, Some(&b)).is_err());
-}
-
-#[test]
-fn the_rendered_check_needs_one_file_line_per_staged_file() {
-    let t = format!("Section Install\n{NSIS_HERDR_MARKER}\nSectionEnd\n");
-    let b = block();
-    let ok = render_installer(&t, Some(&b)).unwrap();
-    assert_eq!(check_rendered_installer(&ok, &b.files), Ok(()));
-    // A File line missing.
-    let missing: String = ok
-        .lines()
-        .filter(|l| !l.contains("/oname=herdr\\keitora-herdr.exe"))
-        .map(|l| format!("{l}\n"))
-        .collect();
-    assert!(check_rendered_installer(&missing, &b.files).is_err());
-    // A file staged that the script doesn't install.
-    let mut more = b.files.clone();
-    more.push("herdr/conpty/conpty.dll".into());
-    assert!(check_rendered_installer(&ok, &more).is_err());
-    // The marker left in.
-    assert!(check_rendered_installer(&t, &[]).is_err());
-    // Without a sidecar: nothing installed into herdr\, and HERDR_KEEP defined.
-    let keep = render_installer(&t, None).unwrap();
-    assert_eq!(check_rendered_installer(&keep, &[]), Ok(()));
-    assert!(check_rendered_installer(&keep, &b.files).is_err());
-    assert!(check_rendered_installer(&ok, &[]).is_err());
-}
-
-#[test]
-fn a_staged_sidecar_renders_an_installer_that_installs_every_staged_file() {
-    let built = sidecar_dir(WANT);
-    let s = sidecar(built.path(), Host::Windows, WANT).unwrap();
-    let scratch = tempfile::tempdir().unwrap();
-    let staged = crate::run::stage_sidecar(&s, &scratch.path().join("sidecar"), false).unwrap();
-    let b = HerdrBlock::of_staged(&staged);
-    let mut want = windows_herdr_files();
-    want.push("herdr/build-fingerprint".into());
-    want.sort();
-    assert_eq!(b.files, want);
-    assert_eq!(b.fingerprint, s.fingerprint);
+fn the_installer_stops_an_older_install_s_server_before_replacing_anything() {
     let repo = Path::new(env!("CARGO_MANIFEST_DIR")).join("../..");
     let vendored = std::fs::read_to_string(repo.join(NSIS_TEMPLATE)).unwrap();
-    let r = crate::run::render_installer_for(&vendored, Some(&staged)).unwrap();
-    assert!(r.contains(&format!("!define HERDR_FP \"{}\"", s.fingerprint)));
-    // A file appearing in the staged folder after rendering is caught by the check.
-    std::fs::write(staged.dir.join("herdr/late.dll"), "").unwrap();
-    assert!(check_rendered_installer(&r, &staged_herdr_files(&staged.dir)).is_err());
-    // No sidecar: the HERDR_KEEP variant, which installs nothing into herdr\.
-    let keep = crate::run::render_installer_for(&vendored, None).unwrap();
-    assert!(keep.contains("!define HERDR_KEEP"));
+    assert!(installer_stops_an_older_server(&vendored));
+    // The stop runs once in the script, in the install section; the uninstaller only clears.
+    assert_eq!(vendored.matches("--stop-managed-server").count(), 1);
+    assert_eq!(vendored.matches(r#"RMDir /r "$INSTDIR\herdr""#).count(), 2);
+    // Each part missing, or out of order, is caught.
+    let stop = "nsExec::Exec '\"$INSTDIR\\${MAINBINARYNAME}.exe\" --stop-managed-server'";
+    assert!(vendored.contains(stop));
+    assert!(!installer_stops_an_older_server(
+        &vendored.replace(stop, "")
+    ));
+    let abort = "Abort \"${PRODUCTNAME}'s terminal server";
+    assert!(!installer_stops_an_older_server(
+        &vendored.replace(abort, "DetailPrint \"")
+    ));
+    let clear = r#"RMDir /r "$INSTDIR\herdr""#;
+    assert!(!installer_stops_an_older_server(
+        &vendored.replace(clear, "")
+    ));
+    let copy = "; Copy main executable";
+    let (head, tail) = vendored.split_once(copy).unwrap();
+    let moved = format!(
+        "{}{copy}\n{}",
+        head.replacen("Section Install", "", 1),
+        tail
+    )
+    .replacen(copy, &format!("{copy}\nSection Install"), 1);
+    assert!(!installer_stops_an_older_server(&moved));
+    assert!(!installer_stops_an_older_server(""));
 }
 
 #[test]
@@ -938,49 +528,11 @@ fn the_updater_expects_what_is_published_and_bundled() {
 
 /// The bundle keeps its own copies (it doesn't link the app's core); they must be the app's.
 #[test]
-fn the_sidecar_layout_and_pin_are_the_app_s() {
-    use keitora_core::herdr_bundle;
-    assert_eq!(SIDECAR_DIR, herdr_bundle::BUNDLED_DIR);
-    assert_eq!(CONPTY_SET, herdr_bundle::CONPTY_FILES);
-    if cfg!(windows) {
-        assert_eq!(format!("{SIDECAR}.exe"), herdr_bundle::BUNDLED_EXE_NAME);
-    }
-    let repo = Path::new(env!("CARGO_MANIFEST_DIR")).join("../..");
-    let pin = std::fs::read_to_string(repo.join("scripts/herdr-fork.json")).unwrap();
+fn the_marker_is_the_one_the_app_and_the_updater_look_for() {
+    assert_eq!(INSTALLED_MARKER, keitora_core::run::INSTALLED_MARKER);
     assert_eq!(
-        pinned_version(&pin).unwrap(),
-        herdr_bundle::expected().version
+        keitora_updater::bundle::INSTALLED_MARKER,
+        format!("Contents/Resources/{INSTALLED_MARKER}")
     );
-}
-
-/// The fork's location is one value in the pin (its clone URL; empty until it is hosted).
-#[test]
-fn the_pin_names_the_fork_s_location() {
-    let repo = Path::new(env!("CARGO_MANIFEST_DIR")).join("../..");
-    let pin: serde_json::Value = serde_json::from_str(
-        &std::fs::read_to_string(repo.join("scripts/herdr-fork.json")).unwrap(),
-    )
-    .unwrap();
-    assert!(pin["repo"].is_string(), "{pin}");
-}
-
-#[test]
-fn a_sidecar_ships_from_a_copy_that_can_be_signed_in_place() {
-    let built = sidecar_dir(WANT);
-    let s = sidecar(built.path(), Host::Windows, WANT).unwrap();
-    let scratch = tempfile::tempdir().unwrap();
-    let to = scratch.path().join("sidecar");
-    std::fs::create_dir_all(to.join("stale")).unwrap();
-    let staged = stage_sidecar(&s, &to, false).unwrap();
-    assert_eq!(staged.dir, to);
-    assert_eq!(staged.version, WANT);
-    assert!(!to.join("stale").exists(), "a fresh copy");
-    // The whole layout, still a valid sidecar.
-    assert_eq!(sidecar(&to, Host::Windows, WANT).unwrap().dir, to);
-    // Signing the copy leaves the build untouched.
-    std::fs::write(to.join("herdr/keitora-herdr.exe"), b"signed").unwrap();
-    assert_eq!(
-        std::fs::read(built.path().join("herdr/keitora-herdr.exe")).unwrap(),
-        b""
-    );
+    assert!(keitora_updater::bundle::REQUIRED.contains(&keitora_updater::bundle::INSTALLED_MARKER));
 }

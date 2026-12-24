@@ -30,7 +30,9 @@ pub fn identity() -> (String, String) {
 /// `path`'s spellings (as given and canonical, without a verbatim prefix, back- and
 /// forward-slashed), each to be replaced with `placeholder`.
 fn push_path(pairs: &mut Vec<(String, &'static str)>, path: &Path, placeholder: &'static str) {
-    let canonical = keitora_live::server::scratch::canonical_root(path);
+    // The long, canonical spelling (an 8.3 short temp folder becomes its long form); the
+    // path as given when it does not exist yet.
+    let canonical = std::fs::canonicalize(path).unwrap_or_else(|_| path.to_path_buf());
     for r in [path, canonical.as_path()] {
         let raw = strip_verbatim(&r.to_string_lossy()).to_string();
         let forward = raw.replace('\\', "/");

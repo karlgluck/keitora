@@ -94,13 +94,23 @@ pub const REMOVE_ACTIVE_PROJECT: &str = "Switch to another project first";
 /// Why the project registered as `key` may not be removed while `active` is the active
 /// project's key: the active project stays registered.
 pub fn remove_project_refusal(key: &str, active: Option<&str>) -> Option<String> {
+    if crate::hosts::is_host_key(key) {
+        return Some(REMOVE_HOST_GROUP.to_string());
+    }
     (active == Some(key)).then(|| REMOVE_ACTIVE_PROJECT.to_string())
 }
 
-/// Why a herdr pin is refused: a blank path (`None` clears the pin and is no refusal).
-pub fn herdr_path_refusal(path: Option<&str>) -> Option<String> {
-    path.is_some_and(|p| p.trim().is_empty())
-        .then(|| "no herdr path given".to_string())
+/// Why a host's group cannot be removed as a project is.
+pub const REMOVE_HOST_GROUP: &str =
+    "This group is a host, not a project. Hosts are kept in Settings.";
+
+/// The keys among `keys` that name a project: a host's group has no repository, so nothing
+/// that picks a project (a task's project, the active project's settings) offers it.
+pub fn project_keys<'a>(keys: impl IntoIterator<Item = &'a str>) -> Vec<String> {
+    keys.into_iter()
+        .filter(|k| !crate::hosts::is_host_key(k))
+        .map(str::to_string)
+        .collect()
 }
 
 /// Why a transfer call is refused: a switch starts the new agent fresh, so it carries no
@@ -113,6 +123,26 @@ pub fn switch_with_transcript_refusal(mode: TransferMode, jsonl: Option<&str>) -
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    // A host's group is no project: it is never offered where a project is picked, and its
+    // menu says where hosts are kept instead of removing it.
+    #[test]
+    fn a_hosts_group_is_not_offered_as_a_project() {
+        let host = crate::hosts::host_key("host-a");
+        assert_eq!(
+            project_keys(["proj", host.as_str(), "other-proj"]),
+            ["proj", "other-proj"]
+        );
+        assert_eq!(
+            remove_project_refusal(&host, Some("proj")).as_deref(),
+            Some(REMOVE_HOST_GROUP)
+        );
+        assert_eq!(
+            remove_project_refusal(&host, Some(&host)).as_deref(),
+            Some(REMOVE_HOST_GROUP)
+        );
+        assert_eq!(remove_project_refusal("other-proj", Some("proj")), None);
+    }
 
     #[test]
     fn a_no_git_refusal_names_its_folder() {
@@ -264,19 +294,6 @@ mod tests {
             restart_terminated_refusal("proj", "alpha"),
             "proj/alpha is terminated; launch it instead"
         );
-    }
-
-    #[test]
-    fn a_blank_herdr_path_is_refused() {
-        for blank in ["", "  ", "\t"] {
-            assert_eq!(
-                herdr_path_refusal(Some(blank)).as_deref(),
-                Some("no herdr path given"),
-                "{blank:?}"
-            );
-        }
-        assert_eq!(herdr_path_refusal(Some("D:/tools/herdr.exe")), None);
-        assert_eq!(herdr_path_refusal(None), None);
     }
 
     #[test]

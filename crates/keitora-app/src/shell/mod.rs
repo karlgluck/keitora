@@ -18,7 +18,6 @@ pub mod first_run;
 pub mod home;
 pub mod identity;
 pub mod instance;
-pub mod migrate;
 pub mod notify;
 pub mod window_state;
 

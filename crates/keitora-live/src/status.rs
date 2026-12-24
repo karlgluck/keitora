@@ -14,7 +14,7 @@ use keitora_core::locks::lock;
 use keitora_core::session::SessionKey;
 use keitora_core::status::presence::PresenceBook;
 use keitora_core::status::publisher::{LeaseState, StatusPublisher};
-use keitora_core::status::HerdrLink;
+use keitora_core::status::ServerLink;
 use keitora_tasks::{AppProject, StatusSession};
 
 use crate::flows::lane_views::{LaneViews, Published};
@@ -38,10 +38,10 @@ pub(crate) struct StatusLink {
 /// is stuck never answers again, and the publisher's heartbeat then writes the link `down`.
 const STALE_READ_MS: i64 = 10_000;
 
-/// The herdr link a status link last published ([`StatusLink::link_facts`]).
+/// The rex link a status link last published ([`StatusLink::link_facts`]).
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) struct LinkFacts {
-    pub link: HerdrLink,
+    pub link: ServerLink,
     /// When the link last changed.
     pub since_ms: i64,
     /// The snapshot the views were last published from.
@@ -82,13 +82,13 @@ pub(crate) fn lane_row(
 
 impl StatusLink {
     /// Take the lease of `target`'s file when free (the heartbeat thread starts with it),
-    /// recreating it when it is unusable and no live writer holds it. The herdr link reads
+    /// recreating it when it is unusable and no live writer holds it. The rex link reads
     /// `unavailable` until the lane views' first read.
     pub(crate) fn start(target: StatusTarget) -> StatusLink {
         let StatusTarget { db, version } = target;
         let publisher = StatusPublisher::start(db.clone(), &version);
         let now = keitora_tasks::now_ms();
-        publisher.set_link(HerdrLink::Unavailable, now);
+        publisher.set_link(ServerLink::Unavailable, now);
         // The views come from a periodic pass: once it stops, the link reads down.
         publisher.set_snapshot_ttl(STALE_READ_MS);
         // The publisher logs through `log`, which this app doesn't print: say it here.
@@ -205,17 +205,17 @@ impl StatusLink {
         match snapshot {
             Some(at) => {
                 self.publisher.publish(rows, now_ms);
-                self.publisher.set_link(HerdrLink::Up, now_ms);
+                self.publisher.set_link(ServerLink::Up, now_ms);
                 self.publisher.set_last_snapshot(at);
             }
             None => {
-                self.publisher.set_link(HerdrLink::Down, now_ms);
+                self.publisher.set_link(ServerLink::Down, now_ms);
                 self.publisher.publish(rows, now_ms);
             }
         }
     }
 
-    /// The herdr link this link last published, while it holds the lease (`None` otherwise:
+    /// The rex link this link last published, while it holds the lease (`None` otherwise:
     /// another writer's file says nothing of this app). It stays `unavailable` before the
     /// lane views' first read.
     pub(crate) fn link_facts(&self) -> Option<LinkFacts> {
@@ -262,17 +262,17 @@ impl Drop for StatusLink {
     }
 }
 
-/// The [`HerdrLink`] spelled `s` (`unavailable` for anything else).
-fn link_named(s: &str) -> HerdrLink {
+/// The [`ServerLink`] spelled `s` (`unavailable` for anything else).
+fn link_named(s: &str) -> ServerLink {
     [
-        HerdrLink::Starting,
-        HerdrLink::Up,
-        HerdrLink::Recovering,
-        HerdrLink::Down,
+        ServerLink::Starting,
+        ServerLink::Up,
+        ServerLink::Recovering,
+        ServerLink::Down,
     ]
     .into_iter()
     .find(|l| l.as_str() == s)
-    .unwrap_or(HerdrLink::Unavailable)
+    .unwrap_or(ServerLink::Unavailable)
 }
 
 /// A configured worktree the app has no lane in: a stale row, so the CLI reads its hook rows.

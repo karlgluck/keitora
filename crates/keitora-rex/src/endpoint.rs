@@ -5,27 +5,106 @@ use std::io;
 use std::path::PathBuf;
 use std::process::{Command, Stdio};
 
+use tokio::io::{AsyncRead, AsyncWrite};
 use tokio_tungstenite::tungstenite::client::IntoClientRequest;
 use tokio_tungstenite::tungstenite::http::HeaderValue;
 use tokio_tungstenite::tungstenite::Error as WsError;
 use tokio_tungstenite::WebSocketStream;
 
-/// The byte stream a connection runs over.
-#[cfg(windows)]
-pub(crate) type Socket = tokio::net::windows::named_pipe::NamedPipeClient;
-#[cfg(unix)]
-pub(crate) type Socket = tokio::net::UnixStream;
+/// The byte stream a connection runs over, whatever it is made of.
+pub(crate) trait Wire: AsyncRead + AsyncWrite + Unpin + Send + 'static {}
+impl<T: AsyncRead + AsyncWrite + Unpin + Send + 'static> Wire for T {}
+pub(crate) type Socket = Box<dyn Wire>;
 
 pub(crate) type WebSocket = WebSocketStream<Socket>;
 
-/// The address of a local rex server.
+/// The address of a rex server.
 #[derive(Debug, Clone, PartialEq, Eq, Hash)]
 pub enum Endpoint {
     /// A Windows named pipe, by its full name (`\\.\pipe\…`).
     Pipe(String),
     /// A Unix socket.
     Unix(PathBuf),
+    /// A server on another machine, reached over TLS (`https://host[:port]`). The server's
+    /// certificate must be valid for `host`; nothing turns that check off.
+    Tls { host: String, port: u16 },
+    /// A plain connection to this machine's own loopback address (`http://127.0.0.1:port`):
+    /// the local end of a forward the user set up. Never another machine.
+    ///
+    /// No supported use yet. Rex 1.0.1 refuses to start a plain TCP listener unless it is
+    /// told to admit anonymous callers with full access (`--allow-anonymous`), because it
+    /// cannot tell who such a caller is, and Keitora never suggests that. Until rex can
+    /// identify a caller on such a listener, the form is kept for the tests' own servers.
+    Loopback { host: String, port: u16 },
 }
+
+/// Why an address is not one a server on another machine can be reached at.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum AddressError {
+    /// A plain `http://` address that is not this machine's loopback.
+    PlainOffLoopback(String),
+    /// Not a form this crate connects to.
+    Unrecognized(String),
+}
+
+impl fmt::Display for AddressError {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            AddressError::PlainOffLoopback(address) => write!(
+                f,
+                "{address} is a plain http address of another machine: only https reaches \
+                 another machine, and plain http only this machine's loopback"
+            ),
+            AddressError::Unrecognized(address) => {
+                write!(f, "{address} is no address a rex server can be reached at")
+            }
+        }
+    }
+}
+
+impl std::error::Error for AddressError {}
+
+/// The port of an `https://` address that names none.
+const HTTPS_PORT: u16 = 443;
+/// The port of an `http://` address that names none.
+const HTTP_PORT: u16 = 80;
+
+/// Splits `host[:port]` (an IPv6 literal in brackets), with nothing after it but a `/`.
+fn host_port(rest: &str, default_port: u16) -> Option<(String, u16)> {
+    let rest = rest.strip_suffix('/').unwrap_or(rest);
+    let (host, port) = match rest.strip_prefix('[') {
+        Some(v6) => {
+            let (host, after) = v6.split_once(']')?;
+            (host, after.strip_prefix(':'))
+        }
+        None => match rest.rsplit_once(':') {
+            Some((host, port)) => (host, Some(port)),
+            None => (rest, None),
+        },
+    };
+    let port = match port {
+        Some(text) => text.parse().ok().filter(|p| *p != 0)?,
+        None => default_port,
+    };
+    let ok = !host.is_empty()
+        && host.len() <= 253
+        && host
+            .chars()
+            .all(|c| c.is_ascii_alphanumeric() || matches!(c, '-' | '.' | ':' | '_'));
+    ok.then(|| (host.to_ascii_lowercase(), port))
+}
+
+/// Whether `host` is this machine's loopback: `localhost` or a loopback IP literal.
+fn is_loopback(host: &str) -> bool {
+    host == "localhost"
+        || host
+            .parse::<std::net::IpAddr>()
+            .is_ok_and(|ip| ip.is_loopback())
+}
+
+/// How a client keeps its connections to a server on another machine: a link that cannot
+/// reach its server keeps trying to resume for most of the minute the server keeps it.
+const NETWORK_RESUME_PATIENCE: std::time::Duration = std::time::Duration::from_secs(45);
 
 /// Why a local server's address could not be found.
 #[derive(Debug)]
@@ -53,6 +132,64 @@ impl fmt::Display for EndpointError {
 impl std::error::Error for EndpointError {}
 
 impl Endpoint {
+    /// Parses an address a host is listed with: every local form [`Endpoint::parse`] takes,
+    /// `https://host[:port]`, a bare `host[:port]` under `.ts.net` (rex lists a tailnet name
+    /// without its scheme; it is served over https), and `http://` for this machine's loopback
+    /// only (a form with no supported use yet: see [`Endpoint::Loopback`]).
+    pub fn parse_host(address: &str) -> Result<Endpoint, AddressError> {
+        let address = address.trim();
+        if let Some(local) = Endpoint::parse(address) {
+            return Ok(local);
+        }
+        let unrecognized = || AddressError::Unrecognized(address.to_owned());
+        if let Some(rest) = address.strip_prefix("https://") {
+            let (host, port) = host_port(rest, HTTPS_PORT).ok_or_else(unrecognized)?;
+            return Ok(Endpoint::Tls { host, port });
+        }
+        if let Some(rest) = address.strip_prefix("http://") {
+            let (host, port) = host_port(rest, HTTP_PORT).ok_or_else(unrecognized)?;
+            return match is_loopback(&host) {
+                true => Ok(Endpoint::Loopback { host, port }),
+                false => Err(AddressError::PlainOffLoopback(address.to_owned())),
+            };
+        }
+        if address.contains("://") {
+            return Err(unrecognized());
+        }
+        match host_port(address, HTTPS_PORT) {
+            Some((host, port)) if host.ends_with(".ts.net") => Ok(Endpoint::Tls { host, port }),
+            _ => Err(unrecognized()),
+        }
+    }
+
+    /// Whether the server is reached over a network or a forward, not this machine's own pipe
+    /// or socket.
+    pub fn is_network(&self) -> bool {
+        matches!(self, Endpoint::Tls { .. } | Endpoint::Loopback { .. })
+    }
+
+    /// How connections to this endpoint are kept up: a network one keeps trying to resume
+    /// while the server still holds its client, a local one tries once.
+    pub fn policy(&self) -> crate::LinkPolicy {
+        match self.is_network() {
+            true => crate::LinkPolicy {
+                resume_patience: NETWORK_RESUME_PATIENCE,
+                ..crate::LinkPolicy::LOCAL
+            },
+            false => crate::LinkPolicy::LOCAL,
+        }
+    }
+
+    /// The address as text [`Endpoint::parse_host`] reads back.
+    pub fn address(&self) -> String {
+        match self {
+            Endpoint::Pipe(name) => format!("npipe://{}", name.replace('\\', "/")),
+            Endpoint::Unix(path) => format!("unix://{}", path.display()),
+            Endpoint::Tls { host, port } => format!("https://{}", authority(host, *port)),
+            Endpoint::Loopback { host, port } => format!("http://{}", authority(host, *port)),
+        }
+    }
+
     /// Parses an address as rex prints it: `npipe:////./pipe/<name>`, `unix://<path>` or a bare
     /// absolute socket path. Anything else (a network address) is `None`.
     pub fn parse(address: &str) -> Option<Endpoint> {
@@ -96,8 +233,37 @@ impl Endpoint {
             .ok_or(EndpointError::Unrecognized)
     }
 
-    #[cfg(windows)]
     async fn connect(&self) -> io::Result<Socket> {
+        match self {
+            Endpoint::Pipe(_) | Endpoint::Unix(_) => self.connect_local().await,
+            Endpoint::Loopback { host, port } => {
+                // Checked again here: nothing built by hand reaches another machine in plain.
+                if !is_loopback(host) {
+                    return Err(io::Error::new(
+                        io::ErrorKind::InvalidInput,
+                        format!("{host} is not this machine's loopback"),
+                    ));
+                }
+                let tcp = tokio::net::TcpStream::connect((host.as_str(), *port)).await?;
+                let _ = tcp.set_nodelay(true);
+                Ok(Box::new(tcp))
+            }
+            Endpoint::Tls { host, port } => {
+                let name = rustls::pki_types::ServerName::try_from(host.clone())
+                    .map_err(|e| io::Error::new(io::ErrorKind::InvalidInput, e))?;
+                let config = crate::tls::client_config()?;
+                let tcp = tokio::net::TcpStream::connect((host.as_str(), *port)).await?;
+                let _ = tcp.set_nodelay(true);
+                let tls = tokio_rustls::TlsConnector::from(config)
+                    .connect(name, tcp)
+                    .await?;
+                Ok(Box::new(tls))
+            }
+        }
+    }
+
+    #[cfg(windows)]
+    async fn connect_local(&self) -> io::Result<Socket> {
         use tokio::net::windows::named_pipe::ClientOptions;
         /// `SECURITY_IDENTIFICATION`: the server may see who connects, and no more. Without it
         /// the server cannot tell who the caller is and refuses every request.
@@ -118,16 +284,16 @@ impl Endpoint {
                     // The caller's timeout bounds this.
                     tokio::time::sleep(std::time::Duration::from_millis(20)).await;
                 }
-                result => return result,
+                result => return result.map(|pipe| Box::new(pipe) as Socket),
             }
         }
     }
 
     #[cfg(unix)]
-    async fn connect(&self) -> io::Result<Socket> {
+    async fn connect_local(&self) -> io::Result<Socket> {
         match self {
-            Endpoint::Unix(path) => Socket::connect(path).await,
-            Endpoint::Pipe(_) => Err(unsupported(self)),
+            Endpoint::Unix(path) => Ok(Box::new(tokio::net::UnixStream::connect(path).await?)),
+            _ => Err(unsupported(self)),
         }
     }
 
@@ -139,14 +305,29 @@ impl Endpoint {
         subprotocol: &'static str,
     ) -> Result<WebSocket, WsError> {
         let socket = self.connect().await?;
-        // The server takes any host name over a local endpoint.
-        let mut request = format!("ws://localhost{path}").into_client_request()?;
+        // The server takes any host name over a local endpoint; over a network it is told
+        // the name it was reached by.
+        let name = match self {
+            Endpoint::Tls { host, port } | Endpoint::Loopback { host, port } => {
+                authority(host, *port)
+            }
+            Endpoint::Pipe(_) | Endpoint::Unix(_) => "localhost".to_owned(),
+        };
+        let mut request = format!("ws://{name}{path}").into_client_request()?;
         request.headers_mut().insert(
             "Sec-WebSocket-Protocol",
             HeaderValue::from_static(subprotocol),
         );
         let (ws, _) = tokio_tungstenite::client_async(request, socket).await?;
         Ok(ws)
+    }
+}
+
+/// `host:port` as a URL carries it, an IPv6 literal in brackets.
+fn authority(host: &str, port: u16) -> String {
+    match host.contains(':') {
+        true => format!("[{host}]:{port}"),
+        false => format!("{host}:{port}"),
     }
 }
 
@@ -160,6 +341,104 @@ fn unsupported(endpoint: &Endpoint) -> io::Error {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    // A host's address: https anywhere, a bare tailnet name as https, plain http only for
+    // this machine's loopback, and the local forms as before.
+    #[test]
+    fn parses_the_addresses_a_host_is_listed_with() {
+        let tls = |host: &str, port| Endpoint::Tls {
+            host: host.into(),
+            port,
+        };
+        let cases = [
+            ("https://host-a.example.com", tls("host-a.example.com", 443)),
+            (
+                "https://Host-A.example.com:8443/",
+                tls("host-a.example.com", 8443),
+            ),
+            ("host-a.tail0000.ts.net", tls("host-a.tail0000.ts.net", 443)),
+            ("https://[::1]:9000", tls("::1", 9000)),
+            (
+                "http://127.0.0.1:7000",
+                Endpoint::Loopback {
+                    host: "127.0.0.1".into(),
+                    port: 7000,
+                },
+            ),
+            (
+                "http://localhost:7000",
+                Endpoint::Loopback {
+                    host: "localhost".into(),
+                    port: 7000,
+                },
+            ),
+            (
+                "unix:///tmp/proj/rex.sock",
+                Endpoint::Unix("/tmp/proj/rex.sock".into()),
+            ),
+        ];
+        for (address, want) in cases {
+            let got = Endpoint::parse_host(address);
+            assert_eq!(got.as_ref(), Ok(&want), "{address}");
+            // What it prints is read back as itself.
+            assert_eq!(Endpoint::parse_host(&want.address()), Ok(want), "{address}");
+        }
+        assert_eq!(
+            Endpoint::parse_host("http://host-a.example.com:7000"),
+            Err(AddressError::PlainOffLoopback(
+                "http://host-a.example.com:7000".into()
+            ))
+        );
+        for bad in [
+            "",
+            "https://",
+            "https://host-a.example.com:0",
+            "https://host a",
+            "https://host-a.example.com/path",
+            "ssh://host-a",
+            "host-a.example.com",
+            "host-a",
+            "127.0.0.1:7000",
+        ] {
+            assert!(
+                matches!(
+                    Endpoint::parse_host(bad),
+                    Err(AddressError::Unrecognized(_))
+                ),
+                "{bad:?}"
+            );
+        }
+    }
+
+    // Only a network endpoint keeps trying to resume; the local policy is as it was.
+    #[test]
+    fn a_network_endpoint_keeps_trying_to_resume() {
+        let local = Endpoint::Pipe(r"\\.\pipe\rex-proj".into());
+        assert!(!local.is_network());
+        assert_eq!(local.policy(), crate::LinkPolicy::LOCAL);
+        let far = Endpoint::Tls {
+            host: "host-a.example.com".into(),
+            port: 443,
+        };
+        assert!(far.is_network());
+        assert_eq!(far.policy().resume_patience, NETWORK_RESUME_PATIENCE);
+        assert_eq!(far.policy().ping_every, crate::LinkPolicy::LOCAL.ping_every);
+    }
+
+    // A plain connection built by hand for another machine is refused before any socket.
+    #[test]
+    fn a_plain_connection_to_another_machine_is_refused() {
+        let rt = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .unwrap();
+        let far = Endpoint::Loopback {
+            host: "host-a.example.com".into(),
+            port: 7000,
+        };
+        let err = rt.block_on(far.connect()).err().expect("refused");
+        assert_eq!(err.kind(), io::ErrorKind::InvalidInput);
+    }
 
     // Both address forms become what the system's own connect call takes.
     #[test]

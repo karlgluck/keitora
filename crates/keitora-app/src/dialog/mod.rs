@@ -27,10 +27,10 @@ pub mod agent_update;
 pub mod confirm;
 pub mod copy;
 pub mod create_worktree;
-pub mod deps_upgrade;
 pub mod frame;
 pub mod path_picker;
 pub mod quit;
+pub mod remote_lane;
 pub mod task_form;
 pub mod worktree_picker;
 
@@ -219,23 +219,6 @@ impl Host {
         })
         .detach();
         host
-    }
-
-    /// The front window's host when it has one, else the oldest window's: where a dialog
-    /// no view asked for (the migration's question) opens. `None` before any window made one.
-    /// Only the macOS migration asks one.
-    #[cfg_attr(not(target_os = "macos"), allow(dead_code))]
-    pub fn active_or_any(cx: &App) -> Option<Host> {
-        let hosts = &cx.try_global::<Hosts>()?.0;
-        cx.active_window()
-            .and_then(|w| hosts.get(&w.window_id()))
-            .or_else(|| {
-                hosts
-                    .iter()
-                    .min_by_key(|(id, _)| id.as_u64())
-                    .map(|(_, h)| h)
-            })
-            .cloned()
     }
 
     /// Whether one of the app's dialogs is open (or about to open) in `window`.

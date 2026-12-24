@@ -18,10 +18,6 @@
 //!   session id.
 //!   Any failure is appended to `<name>.hooks` beside the fake; a hook never breaks its
 //!   agent.
-//! - Like an agent's herdr integration, it also reports its state to the terminal server
-//!   that runs its pane (`HERDR_BIN_PATH pane report-agent HERDR_PANE_ID`, from the pane's
-//!   own env, so never another server): idle, working, then idle again. That server's agent
-//!   prompt only types into an agent it sees idle.
 
 use std::path::{Path, PathBuf};
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
@@ -91,15 +87,9 @@ pub(crate) fn env_refusal(
     None
 }
 
-/// The longest a state report to the pane's server may take.
-const REPORT_DEADLINE: Duration = Duration::from_secs(3);
-
 /// The session rows of one pane launch: written to its lane's store, or (when they can't
 /// be written safely) nowhere.
 pub(crate) struct Hooks {
-    /// The pane's own terminal server's CLI and the pane, when the pane has them, and the
-    /// agent's name; where its state is reported.
-    herdr: Option<(PathBuf, String, String)>,
     root: PathBuf,
     /// The task store and the worktree's name.
     lane: Option<(PathBuf, String)>,
@@ -111,28 +101,12 @@ pub(crate) struct Hooks {
 impl Hooks {
     /// The hooks of the agent run in `cwd` inside the Test home at `root`; ones that write
     /// nothing (the reason logged) when its rows can't be written safely.
-    pub(crate) fn open(root: &Path, cwd: &Path, name: &str, log: HookLog) -> Hooks {
+    pub(crate) fn open(root: &Path, cwd: &Path, log: HookLog) -> Hooks {
         let lane = Self::lane(root, cwd);
         if let Err(why) = &lane {
             log.note(&format!("no hooks: {why}"));
         }
-        // Only the pane's own server, inside this Test home: never a server an inherited
-        // variable names elsewhere.
-        let socket_inside =
-            std::env::var_os("HERDR_SOCKET_PATH").is_some_and(|s| within(Path::new(&s), root));
-        let herdr = match (
-            std::env::var_os("HERDR_BIN_PATH"),
-            std::env::var("HERDR_PANE_ID"),
-        ) {
-            (Some(bin), Ok(pane))
-                if socket_inside && Path::new(&bin).is_file() && !pane.is_empty() =>
-            {
-                Some((PathBuf::from(bin), pane, name.to_string()))
-            }
-            _ => None,
-        };
         Hooks {
-            herdr,
             root: root.to_path_buf(),
             lane: lane.ok(),
             log,
@@ -163,60 +137,16 @@ impl Hooks {
     /// The session started: `idle`, as a session-start hook records it.
     pub(crate) fn start(&mut self) {
         self.idle();
-        self.report("idle");
-    }
-
-    /// Report `state` to the pane's terminal server, as an agent's herdr integration does;
-    /// a failure is logged, never raised.
-    fn report(&self, state: &str) {
-        let Some((bin, pane, agent)) = &self.herdr else {
-            return;
-        };
-        let out = std::process::Command::new(bin)
-            .args(["pane", "report-agent", pane])
-            .args([
-                "--source",
-                "keitora-fake-agents",
-                "--agent",
-                agent,
-                "--state",
-                state,
-            ])
-            .stdin(std::process::Stdio::null())
-            .stdout(std::process::Stdio::null())
-            .stderr(std::process::Stdio::null())
-            .spawn();
-        let mut child = match out {
-            Ok(c) => c,
-            Err(e) => return self.log.note(&format!("report {state}: {e}")),
-        };
-        // Bounded: a server that doesn't answer never holds up the agent.
-        let since = std::time::Instant::now();
-        loop {
-            match child.try_wait() {
-                Ok(Some(status)) if status.success() => return,
-                Ok(Some(status)) => return self.log.note(&format!("report {state}: {status}")),
-                Ok(None) if since.elapsed() >= REPORT_DEADLINE => {
-                    let _ = child.kill();
-                    let _ = child.wait();
-                    return self.log.note(&format!("report {state}: timed out"));
-                }
-                Ok(None) => std::thread::sleep(Duration::from_millis(20)),
-                Err(e) => return self.log.note(&format!("report {state}: {e}")),
-            }
-        }
     }
 
     /// A prompt was submitted: `busy`.
     pub(crate) fn prompt(&mut self) {
         self.write("busy", |local, me| record(local, me, &event("busy")));
-        self.report("working");
     }
 
     /// The turn ended: `idle`.
     pub(crate) fn stop(&mut self) {
         self.idle();
-        self.report("idle");
     }
 
     /// The agent exited: `offline`.
@@ -437,7 +367,6 @@ worktrees = [\"alpha\"]
         assert_eq!(claim(&cli_db, me), task);
 
         let mut hooks = Hooks {
-            herdr: None,
             root: root.clone(),
             lane: Some((fake_db.clone(), me.to_string())),
             log: HookLog::new(tmp.path(), "fake"),

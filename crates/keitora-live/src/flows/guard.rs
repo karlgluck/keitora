@@ -11,9 +11,9 @@ use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
 use crate::login_env::LoginPath;
-use crate::server::agent::{agent_pane_path, says_utf8, vet_live_agent, Flavor};
-use crate::server::herdr::lookup;
-use crate::server::platform::PlatformRules;
+use crate::sessions::rules::agent::{agent_pane_path, says_utf8, vet_live_agent, Flavor};
+use crate::sessions::rules::path::lookup;
+use crate::sessions::rules::platform::PlatformRules;
 use keitora_core::agent_updates::model::{
     cmd_safe, posix_safe, typed_update, typed_update_kind, InstallKind, UpdateCommand,
     CMD_METACHARS, SENTINEL,
@@ -749,7 +749,7 @@ mod tests {
     /// Where an agent update's pane may open is the injected rules' call, on every OS.
     #[test]
     fn update_home_follows_the_injected_rules() {
-        use crate::server::platform::{MacRules, WindowsRules};
+        use crate::sessions::rules::platform::{MacRules, WindowsRules};
         let at = |rules: &'static dyn PlatformRules, home: &str| {
             LiveFlows::new(
                 "/t/keitora.toml".into(),
@@ -848,7 +848,7 @@ mod tests {
                 f.outside.join("data").join("transfer"),
                 vec![f.root.clone()],
                 env.collect(),
-                &crate::server::platform::MacRules,
+                &crate::sessions::rules::platform::MacRules,
             )
         }
 
@@ -969,7 +969,7 @@ mod tests {
                     "/t/scratch".into(),
                     vec![],
                     vec![],
-                    &crate::server::platform::MacRules,
+                    &crate::sessions::rules::platform::MacRules,
                 );
                 live.update_home().map(Path::to_path_buf)
             };
@@ -1192,7 +1192,7 @@ mod tests {
                 f.outside.join("data").join("transfer"),
                 vec![f.root.clone()],
                 vec![("PATH".into(), r"D:\tools;D:\tools".into())],
-                &crate::server::platform::WindowsRules,
+                &crate::sessions::rules::platform::WindowsRules,
             );
             FlowGuard::new(system()).with_live(Some(live))
         }
@@ -1348,7 +1348,7 @@ mod tests {
             assert!(g.update_line(ok.split(" & ").next().unwrap()).is_err());
         }
 
-        /// The app runs inside a live herdr pane, so its environment holds herdr's, Keitora's
+        /// The app runs inside a live rex pane, so its environment holds rex's, Keitora's
         /// and Claude Code's own variables: a live flow's Codex gets none of them, only the
         /// user's own folders and the built `PATH`.
         #[test]
@@ -1372,7 +1372,7 @@ mod tests {
                 f.outside.join("data").join("transfer"),
                 vec![f.root.clone()],
                 app_env,
-                &crate::server::platform::WindowsRules,
+                &crate::sessions::rules::platform::WindowsRules,
             );
             let g = FlowGuard::new(system()).with_live(Some(live));
             let bin = f.outside.join("bin");

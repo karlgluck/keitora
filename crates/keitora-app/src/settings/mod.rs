@@ -37,6 +37,13 @@ pub mod dispatch;
 pub mod form;
 pub mod health;
 pub mod health_rows;
+pub mod hosts;
+
+/// The Project section's title and line while a host's group is the active one.
+pub const HOST_PROJECT_TITLE: &str = "Project";
+pub const HOST_PROJECT_NOTE: &str =
+    "The active group is another machine, not a project: it has no project settings. A \
+     project on that machine keeps its settings there.";
 pub mod intents;
 pub mod project;
 pub mod provider;
@@ -78,6 +85,7 @@ use daemon::DaemonSection;
 use deps::DepsSection;
 use form::SettingsForm;
 use health::HealthSection;
+use hosts::HostsSection;
 use project::ProjectSection;
 use provider::{ProviderGroup, RestartPrompt};
 use updates::UpdatesSection;
@@ -180,6 +188,8 @@ pub struct SettingsDrawer {
     section: SettingsSection,
     /// The section held at the body's top until the user scrolls.
     anchor: Option<SettingsScroll>,
+    /// The App model: whether the active group is a project or a host.
+    model: Entity<AppModel>,
     form: Entity<SettingsForm>,
     project: Entity<ProjectSection>,
     appearance: Entity<AppearanceSection>,
@@ -190,6 +200,7 @@ pub struct SettingsDrawer {
     updates: Entity<UpdatesSection>,
     agents: Entity<AgentsSection>,
     deps: Entity<DepsSection>,
+    hosts: Entity<HostsSection>,
     health: Entity<HealthSection>,
     _subs: Vec<Subscription>,
     /// Puts the keyboard back on the drawer when the control that had it went away.
@@ -253,6 +264,7 @@ impl SettingsDrawer {
         let agent_updates = Arc::clone(&keitora.agent_updates);
         let agents = cx.new(|cx| AgentsSection::new(agent_updates, &banners, &form, window, cx));
         let deps = cx.new(|cx| DepsSection::new(deps, cx));
+        let hosts = cx.new(|cx| HostsSection::new(&keitora, cx));
         let health = cx.new(|cx| HealthSection::new(model, cx));
         let emoji_model = model.downgrade();
         let subs = vec![
@@ -281,6 +293,7 @@ impl SettingsDrawer {
             form,
             project,
             appearance,
+            model: model.clone(),
             user,
             providers,
             restart,
@@ -288,6 +301,7 @@ impl SettingsDrawer {
             updates,
             agents,
             deps,
+            hosts,
             health,
             _subs: subs,
             _focus_lost: focus_lost,
@@ -340,11 +354,23 @@ impl SettingsDrawer {
         self.section
     }
 
+    /// Whether the active group is a host's: it has no project settings.
+    fn host_active(&self, cx: &App) -> bool {
+        (self.model.read(cx).store().active_key())
+            .is_some_and(|k| keitora_surfaces::hosts::is_host_key(&k))
+    }
+
     /// The settings read, and the active project the Project section was seeded from.
     #[cfg(test)]
     pub fn seeded(&self, cx: &App) -> (Load, Option<String>) {
         let f = self.form.read(cx);
         (f.load().clone(), f.seeded_key().map(str::to_string))
+    }
+
+    /// The Hosts section.
+    #[cfg(any(test, feature = "perf"))]
+    pub fn hosts(&self) -> &Entity<HostsSection> {
+        &self.hosts
     }
 
     #[cfg(test)]
@@ -648,6 +674,22 @@ impl Render for SettingsDrawer {
         let mut sections: Vec<gpui_kit::AnyElement> = Vec::new();
         match load {
             Some(line) => sections.push(line),
+            // A host's group is no project: there is nothing of its own to set here.
+            None if self.host_active(cx) => sections.push(
+                divided(
+                    true,
+                    section(ids::SETTINGS_HOST_PROJECT)
+                        .child(section_title(
+                            ids::SETTINGS_HOST_PROJECT,
+                            HOST_PROJECT_TITLE,
+                            &t,
+                        ))
+                        .child(note(HOST_PROJECT_NOTE, &t))
+                        .test_support(),
+                    &t,
+                )
+                .into_any_element(),
+            ),
             None => sections.push(divided(true, self.project.clone(), &t).into_any_element()),
         }
         // Something always precedes Appearance: Project, or the load line in its place.
@@ -669,6 +711,7 @@ impl Render for SettingsDrawer {
         sections.push(divided(false, self.agents.clone(), &t).into_any_element());
         let deps_at = sections.len();
         sections.push(divided(false, self.deps.clone(), &t).into_any_element());
+        sections.push(divided(false, self.hosts.clone(), &t).into_any_element());
         let health_at = sections.len();
         sections.push(divided(false, self.health.clone(), &t).into_any_element());
         // The providers come with the read: until then there is nothing to hold.

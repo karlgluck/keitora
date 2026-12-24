@@ -9,26 +9,15 @@
 //!   checks which modes and OSC 8 links survive the byte stream, and hovers a link
 //!   ([`select_search`]).
 //!
-//! On `--terminals isolated-patched` (the only real terminals: the pane needs
-//! keitora-herdr's byte stream) both run on the private server: the smoke then
-//! also checks its teardown (no private pane left, the Job empty, the live identity
-//! and shared state unchanged) and that the live server's `pane list` is the same
-//! before and after; the typing run can keep `--load-panes` extra private panes
-//! printing while it types, as the live server's other panes would.
+//! Both run on the mock terminals: scripted content, no server.
 //!
-//! On the mock, `--load-panes` keeps hidden panes redrawing like TUIs instead
+//! `--load-panes` keeps hidden panes redrawing like TUIs
 //! ([`crate::mock_load`]), and `--screen dense|dense-stream` fills the typed pane under its
 //! prompt (and keeps repainting its bottom rows), optionally with the pointer parked over
 //! it (`--pointer-over-pane`), so the hover's link rescan runs on every frame.
 //!
-//! With `--pane-agent fake-redraw` (the private server only) the typing run launches the
-//! fake agent in its redraw mode from the shown pane's shell before each repeat, from a
-//! throwaway Test home deleted at the end, and types into its frame instead of the shell
-//! ([`fake_agent`]). `--load-label` only names, in the report's `env.load_profile`, the load
-//! a runner keeps beside the run.
-//!
-//! Both only ever drive panes this process created. `pane list` (read-only) is the
-//! only call that sees anyone else's.
+//! `--load-label` only names, in the report's `env.load_profile`, the load a runner keeps
+//! beside the run.
 //!
 //! Every wait is woken by what it waits for ([`Wake`]: the shell's notifies and any
 //! pane's changes, shown or hidden) and bounded by a timeout on the executor's clock;
@@ -42,9 +31,6 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::{Duration, Instant};
 
 use gpui_kit::{AnyWindowHandle, App, AppContext, AsyncApp, Entity};
-use keitora_harness::isolated::{live_target, pane_diff, PaneDiff};
-use keitora_live::server::herdr::PaneInfo;
-use keitora_live::server::scratch::{canonical_root, scratch_root};
 use keitora_probe::inject::{self, Injected};
 use keitora_probe::round_ms;
 use keitora_probe::scrub::{identity, write_public_json, Scrubber};
@@ -56,7 +42,7 @@ use keitora_term::wheel::ScrollDirection;
 use keitora_terminal::source::{gate_cmd, gate_marker};
 use serde_json::{json, Value};
 
-use crate::cli::{value_name, InjectorChoice, PaneAgent, ScreenChoice, TerminalsChoice};
+use crate::cli::{value_name, InjectorChoice, ScreenChoice};
 use crate::mock_load::{dense_fill, Kind, MockLoad, PROMPT_ROWS};
 use crate::perf::{reset_counters, Since};
 use crate::stats::ms;
@@ -67,9 +53,7 @@ use keitora_app::harness::focus::probe::{
     Wake, START_TIMEOUT,
 };
 use keitora_app::harness::focus::FocusShell;
-use keitora_core::run::RunSettings;
 
-mod fake_agent;
 mod select_search;
 
 /// The spike's seed, so the keys typed are the same ones.
@@ -85,17 +69,6 @@ const SETTLE: Duration = Duration::from_millis(300);
 /// The ready gates between repeats use markers from here up (the source's own
 /// creation gates count from 1).
 const GATE_BASE: u32 = 9_000;
-/// The load loops' end markers count from here up.
-const LOAD_BASE: u32 = 20_000;
-/// The first line every load loop prints.
-const LOAD_FIRST_LINE: &str = "load 1.1";
-/// How long a load loop may take to print its first line.
-const LOAD_START_TIMEOUT: Duration = Duration::from_secs(10);
-/// How long one load round lasts, roughly (15 lines, then a 1 s ping).
-const LOAD_ROUND: Duration = Duration::from_millis(1050);
-/// How long past its computed end a load loop may run.
-const LOAD_GRACE: Duration = Duration::from_secs(15);
-
 /// Set when a drive fails; the process exits non-zero.
 static FAILED: AtomicBool = AtomicBool::new(false);
 
@@ -110,45 +83,27 @@ pub struct DriveOptions {
     pub runs: u32,
     pub injector: InjectorChoice,
     pub out: Option<PathBuf>,
-    /// The mock (a dry run), or Scratch panes on a private keitora-herdr server.
-    pub terminals: TerminalsChoice,
     /// Extra panes printing while the typing run types.
     pub load_panes: usize,
-    /// What the typed pane shows while keys are typed (the mock only).
+    /// What the typed pane shows while keys are typed.
     pub screen: ScreenChoice,
     /// Park the pointer over the dense screen before the first key.
     pub pointer_over_pane: bool,
     /// The Demo world's scenario, for the report's `env`.
     pub scenario: String,
-    /// What runs in the typed pane: its shell, or the fake agent's redraw mode.
-    pub pane_agent: PaneAgent,
     /// The load a runner keeps beside the run, for the report's `env.load_profile`.
     pub load_label: Option<String>,
 }
 
-impl DriveOptions {
-    /// Real herdr panes, on the private server.
-    fn herdr(&self) -> bool {
-        self.terminals.is_herdr()
-    }
-
-    fn terminals_name(&self) -> &'static str {
-        match self.terminals {
-            TerminalsChoice::Mock => "mock",
-            TerminalsChoice::IsolatedPatched => "isolated-patched (private patched server)",
-            // Refused for drive runs at parse time.
-            TerminalsChoice::Managed => "managed (refused for drive runs)",
-        }
-    }
-}
+/// The terminals every drive runs on, as its reports name them.
+const TERMINALS: &str = "mock";
 
 /// A scripted run of the focus view as a [`Scenario`]: `perf typing` (`typing`) or the
-/// smoke, on the terminals `opts` names (`pin`: the patched build for a private server).
+/// smoke, on the mock terminals.
 #[derive(Clone, Debug)]
 pub struct DriveRun {
     pub typing: bool,
     pub opts: DriveOptions,
-    pub pin: Option<PathBuf>,
 }
 
 impl Scenario for DriveRun {
@@ -158,11 +113,6 @@ impl Scenario for DriveRun {
 
     fn init(&self, cx: &mut App) {
         crate::platform_frames::record(cx);
-    }
-
-    fn terminals(&self, _: &RunSettings) -> Option<keitora_app::boot::Terminals> {
-        (self.opts.terminals == TerminalsChoice::IsolatedPatched)
-            .then(|| crate::patched::patched_terminals(self.pin.clone(), self.opts.out.clone()))
     }
 
     fn start(&self, ctx: ScenarioCtx, cx: &mut App) {
@@ -177,28 +127,6 @@ impl Scenario for DriveRun {
     fn exit_code(&self) -> i32 {
         i32::from(failed())
     }
-}
-
-/// A bounded cmd loop for a load pane: `rounds` rounds of 15 `echo`ed lines and a
-/// one-second `ping` to the loopback, then the end marker
-/// ([`load_done_marker`]`(n)`, escaped so the echoed command line never shows it).
-/// It ends on its own: Ctrl+C does not reliably break an interactive `for /l`
-/// whose body runs a child process. It names no path and touches no file.
-pub fn load_cmd(rounds: u32, n: u32) -> String {
-    format!(
-        "(for /l %i in (1,1,{rounds}) do @((for /l %j in (1,1,15) do @echo load %i.%j) & ping -n 2 127.0.0.1 >nul)) & echo LOAD_DONE_^{n}\r"
-    )
-}
-
-pub fn load_done_marker(n: u32) -> String {
-    format!("LOAD_DONE_{n}")
-}
-
-/// Rounds that cover a typing run of `keys` keys (about 58 ms each, the injector's
-/// 50 ms base plus its mean offset) and two seconds of lead-in.
-pub fn load_rounds(keys: usize) -> u32 {
-    let typing_ms = keys as u64 * 58;
-    u32::try_from(typing_ms / 1000 + 2).unwrap_or(u32::MAX)
 }
 
 async fn sleep(cx: &AsyncApp, d: Duration) {
@@ -225,91 +153,15 @@ pub fn no_pane_note(why: &NoPane) -> Option<String> {
     }
 }
 
-/// Whether the private server's guards recorded a stock live server at its start: the
-/// `stock_absent` its start report carries (`start`, [`FocusShell::server_start`]). The one
-/// decision the run's stock pane accounting follows, so it can never disagree with the
-/// guards; a start that records none fails closed.
-pub fn stock_recorded(start: Option<&Value>) -> Result<bool, String> {
-    match start
-        .and_then(|v| v.get("stock_absent"))
-        .and_then(Value::as_bool)
-    {
-        Some(absent) => Ok(!absent),
-        None => Err("the private server's start records no stock server decision".into()),
-    }
-}
-
-/// The stock live server's `pane list`, read-only, when the guards recorded one (`stock`,
-/// [`stock_recorded`]); `None` otherwise (then nothing is called on it).
-async fn pane_list(cx: &AsyncApp, stock: bool) -> Result<Option<Vec<PaneInfo>>, String> {
-    if !stock {
-        return Ok(None);
-    }
-    cx.background_executor()
-        .spawn(async move {
-            let vars: Vec<_> = std::env::vars_os().collect();
-            live_target(&vars)
-                .map_err(|e| e.to_string())?
-                .client()
-                .pane_list()
-                .map(Some)
-                .map_err(|e| e.to_string())
-        })
-        .await
-}
-
-/// The stock live server's panes before and after a run, as the report's
-/// `live_accounting`, and whether they show it untouched. `None` on either side: no stock
-/// server ran then. A stock server that appears or goes during the run is not clean.
-pub fn live_accounting(before: Option<&[PaneInfo]>, after: Option<&[PaneInfo]>) -> (Value, bool) {
-    let d = match (before, after) {
-        (Some(before), Some(after)) => Some(pane_diff(before, after)),
-        (None, None) => None,
-        (before, after) => {
-            return (
-                json!({
-                    "live_panes_before": before.map(<[PaneInfo]>::len),
-                    "live_panes_after": after.map(<[PaneInfo]>::len),
-                    "stock_absent": false,
-                    "stock_changed": if before.is_none() {
-                        "a stock server appeared during the run"
-                    } else {
-                        "the stock server went during the run"
-                    },
-                }),
-                false,
-            )
-        }
-    };
-    // With no stock server, nothing ran to be touched: the smoke's pass rule still reads it.
-    let untouched = d.as_ref().is_none_or(PaneDiff::untouched);
-    let json = json!({
-        "live_panes_before": before.map(<[PaneInfo]>::len),
-        "live_panes_after": after.map(<[PaneInfo]>::len),
-        "missing": d.as_ref().map(|d| d.missing.len()),
-        "changed": d.as_ref().map(|d| d.changed.len()),
-        "new": d.as_ref().map(|d| d.new.len()),
-        "identical": d.as_ref().map(PaneDiff::identical),
-        "untouched": untouched,
-        "stock_absent": d.is_none(),
-    });
-    (json, untouched)
-}
-
-/// The root the run's panes live under: every isolated run's private home sits in the
-/// perf root, the mock's Scratch panes in the Scratch root.
-fn run_root(terminals: TerminalsChoice) -> PathBuf {
-    match terminals {
-        TerminalsChoice::IsolatedPatched => std::env::temp_dir().join(PERF_DIR),
-        // Refused for drive runs at parse time; the mock's root keeps the match whole.
-        TerminalsChoice::Mock | TerminalsChoice::Managed => scratch_root(),
-    }
+/// The root a report's paths are scrubbed under: the perf runs' temp folder.
+fn run_root() -> PathBuf {
+    std::env::temp_dir().join(PERF_DIR)
 }
 
 /// Scrubs the run root, the username and the machine name.
-fn report_scrubber(terminals: TerminalsChoice) -> Scrubber {
+fn report_scrubber() -> Scrubber {
     let (user, host) = identity();
-    Scrubber::new(&run_root(terminals), &user, &host)
+    Scrubber::new(&run_root(), &user, &host)
 }
 
 /// Write a report: scrubbed of the run root, the username and the machine name.
@@ -323,7 +175,7 @@ fn write_report(opts: &DriveOptions, value: &Value, since: Since) {
         v
     };
     let path = opts.out.as_ref();
-    let scrubber = report_scrubber(opts.terminals);
+    let scrubber = report_scrubber();
     match keitora_probe::scrub::scrubbed_pretty(value, &scrubber) {
         Ok(text) => println!("{text}"),
         Err(e) => eprintln!("keitora-harness: could not render the report: {e}"),
@@ -332,55 +184,6 @@ fn write_report(opts: &DriveOptions, value: &Value, since: Since) {
         if let Err(e) = write_public_json(path, value, &scrubber) {
             eprintln!("keitora-harness: could not write the report: {e}");
         }
-    }
-}
-
-/// Start a load loop in every load pane, sized to cover `keys` keys, and wait for
-/// each to print its first line. Returns when the loops should end.
-async fn start_load(
-    load: &[Entity<TerminalPane>],
-    keys: usize,
-    repeat: u32,
-    wake: &Wake,
-    cx: &mut AsyncApp,
-) -> Result<Instant, String> {
-    let rounds = load_rounds(keys);
-    for (i, p) in load.iter().enumerate() {
-        let n = LOAD_BASE + repeat * 10 + i as u32;
-        p.update(cx, |p, cx| p.send_text(&load_cmd(rounds, n), cx));
-    }
-    let ends = Instant::now() + LOAD_ROUND * rounds;
-    let started = wait_for(cx, wake, LOAD_START_TIMEOUT, |cx| {
-        load.iter().all(|p| has_row(p, cx, LOAD_FIRST_LINE))
-    })
-    .await;
-    if started {
-        Ok(ends)
-    } else {
-        Err("a load loop never printed its first line".into())
-    }
-}
-
-/// Wait for every load loop's end marker, up to [`LOAD_GRACE`] past `ends`.
-async fn wait_load(
-    load: &[Entity<TerminalPane>],
-    ends: Instant,
-    repeat: u32,
-    wake: &Wake,
-    cx: &mut AsyncApp,
-) -> Result<(), String> {
-    let timeout = ends.saturating_duration_since(Instant::now()) + LOAD_GRACE;
-    let markers: Vec<String> = (0..load.len())
-        .map(|i| load_done_marker(LOAD_BASE + repeat * 10 + i as u32))
-        .collect();
-    let done = wait_for(cx, wake, timeout, |cx| {
-        load.iter().zip(&markers).all(|(p, m)| has_row(p, cx, m))
-    })
-    .await;
-    if done {
-        Ok(())
-    } else {
-        Err("a load loop was still running after its grace".into())
     }
 }
 
@@ -525,8 +328,6 @@ pub fn start_typing(
         let mut extra = ExtraValues::default();
         let wake = Wake::new(&shell, cx);
         let stage_error = shell.read_with(cx, |s, _| s.stage_error().map(str::to_string));
-        // The fake agent's Test home, kept until the panes are closed, then deleted.
-        let mut fake_home = None;
         let load = match (&stage_error, opts.load_panes) {
             (None, n) if n > 0 => match open_load_panes(&shell, n, &wake, cx).await {
                 Ok(panes) => Ok(panes),
@@ -557,32 +358,13 @@ pub fn start_typing(
                 extra.load_panes = load.len();
                 let mock = shell.read_with(cx, |s, _| s.mock().cloned());
                 let mut parked = false;
-                // No repeat runs without the fake agent it was asked to type into.
-                let mut repeats_to_run = opts.runs;
-                if opts.pane_agent == PaneAgent::FakeRedraw {
-                    match fake_agent::FakeHome::create() {
-                        Ok(home) => fake_home = Some(home),
-                        Err(e) => {
-                            notes.push(format!("the fake agent's Test home: {e}"));
-                            FAILED.store(true, Ordering::SeqCst);
-                            repeats_to_run = 0;
-                        }
-                    }
-                }
-                for r in 1..=repeats_to_run {
+                for r in 1..=opts.runs {
                     if let Err(screen) = gate(&pane, &wake, cx, GATE_BASE + r).await {
                         notes.push(format!(
                             "repeat {r}: the ready gate never passed; screen tail {screen}"
                         ));
                         repeats.push((true, BTreeMap::new()));
                         continue;
-                    }
-                    if let Some(home) = &fake_home {
-                        if let Err(e) = fake_agent::launch(home, &pane, &wake, cx).await {
-                            notes.push(format!("repeat {r}: {e}"));
-                            repeats.push((true, BTreeMap::new()));
-                            continue;
-                        }
                     }
                     if opts.screen != ScreenChoice::Normal {
                         let filled = match &mock {
@@ -605,23 +387,12 @@ pub fn start_typing(
                             notes.push("the pointer could not be parked over the pane".into());
                         }
                     }
-                    // On the mock, the load panes redraw like TUIs; on the private server
-                    // they run a bounded loop.
-                    let mut mock_load = None;
-                    let ends = match (&mock, load.is_empty()) {
-                        (_, true) => None,
+                    // The load panes redraw like TUIs.
+                    let mock_load = match (&mock, load.is_empty()) {
                         (Some(m), false) => {
-                            mock_load =
-                                Some(MockLoad::start(m, Kind::Tui, lane_sizes(&load, cx), cx));
-                            None
+                            Some(MockLoad::start(m, Kind::Tui, lane_sizes(&load, cx), cx))
                         }
-                        (None, false) => match start_load(&load, keys.len(), r, &wake, cx).await {
-                            Ok(ends) => Some(ends),
-                            Err(e) => {
-                                notes.push(format!("repeat {r}: {e}"));
-                                None
-                            }
-                        },
+                        _ => None,
                     };
                     let stream = match (&mock, opts.screen) {
                         (Some(m), ScreenChoice::DenseStream) => Some(MockLoad::start(
@@ -645,12 +416,6 @@ pub fn start_typing(
                     let (mut result, samples) =
                         typing_once(&pane, &wake, cx, &opts, r, &keys).await;
                     extra.seconds += t0.elapsed().as_secs_f64();
-                    // Back to the shell for the next gate: the agent ends on a typed `exit`.
-                    if fake_home.is_some() {
-                        if let Err(e) = fake_agent::quit(&pane, &wake, cx).await {
-                            result.notes.push(e);
-                        }
-                    }
                     extra.keys += keys.len() as u64;
                     extra.rows_rebuilt += counter("rows_rebuilt").saturating_sub(rebuilt);
                     extra.link_row_scans += counter("link_row_scans").saturating_sub(scans);
@@ -661,11 +426,6 @@ pub fn start_typing(
                         let frames = l.stop();
                         extra.load_frames += frames;
                         result.values.insert("load_frames".into(), frames as f64);
-                    }
-                    if let Some(ends) = ends {
-                        if let Err(e) = wait_load(&load, ends, r, &wake, cx).await {
-                            result.notes.push(e);
-                        }
                     }
                     result.values.insert("load_panes".into(), load.len() as f64);
                     repeats.push((result.flagged.is_some(), samples));
@@ -679,36 +439,13 @@ pub fn start_typing(
             r.notes.append(&mut notes);
             r.values.extend(extra.values());
         }
-        let mut env = typing_env(handle, &opts, &grid, &shell, cx).await;
-        // Close the panes now, so a private server's teardown goes in the report.
+        let env = typing_env(handle, &opts, &grid, &shell, cx).await;
         shell.update(cx, |s, cx| s.shutdown(cx));
-        if let Some(report) = shell.read_with(cx, |s, _| s.server_report()) {
-            env.insert("private_server_teardown".into(), report.summary.clone());
-            if !report.clean {
-                FAILED.store(true, Ordering::SeqCst);
-            }
-        }
-        if let Some(home) = fake_home {
-            if let Err(e) = home.remove(cx).await {
-                eprintln!("keitora-harness: {e}");
-            }
-        }
-        let processes = match opts.terminals {
-            // The panes read the private server's byte stream directly: no
-            // control-client processes.
-            TerminalsChoice::IsolatedPatched => vec![
-                "keitora-harness.exe".into(),
-                "keitora-herdr.exe (private server, in its own Job)".into(),
-            ],
-            TerminalsChoice::Mock | TerminalsChoice::Managed => vec!["keitora-harness.exe".into()],
-        };
         let results = Results {
             app: "keitora-harness".into(),
             host: identity().1,
-            run_root: canonical_root(&run_root(opts.terminals))
-                .to_string_lossy()
-                .into_owned(),
-            processes,
+            run_root: run_root().to_string_lossy().into_owned(),
+            processes: vec!["keitora-harness.exe".into()],
             env,
             runs,
         };
@@ -918,29 +655,7 @@ async fn typing_env(
         env.insert("gpu_driver".into(), g.driver_name);
         env.insert("gpu_software".into(), g.is_software_emulated.to_string());
     }
-    match opts.terminals {
-        TerminalsChoice::Mock | TerminalsChoice::Managed => {}
-        TerminalsChoice::IsolatedPatched => {
-            let start = shell.read_with(cx, |s, _| s.server_start());
-            let field = |k: &str| {
-                start
-                    .as_ref()
-                    .and_then(|v| v.get(k))
-                    .map(|v| match v {
-                        Value::String(s) => s.clone(),
-                        other => other.to_string(),
-                    })
-                    .unwrap_or_else(|| "?".into())
-            };
-            env.insert(
-                "herdr_version".into(),
-                format!("{} (patched)", field("version")),
-            );
-            env.insert("herdr_server_vars".into(), field("server_vars"));
-        }
-    }
     env.insert("load_panes".into(), opts.load_panes.to_string());
-    env.insert("pane_agent".into(), value_name(opts.pane_agent));
     env.insert("scenario".into(), opts.scenario.clone());
     let rail = shell.read_with(cx, |s, _| s.rail().clone());
     let expanded = rail.read_with(cx, |r, cx| {
@@ -954,7 +669,7 @@ async fn typing_env(
     });
     env.insert("expanded_groups".into(), expanded.to_string());
     env.insert("screen".into(), value_name(opts.screen));
-    env.insert("terminals".into(), opts.terminals_name().into());
+    env.insert("terminals".into(), TERMINALS.into());
     env.insert("injector".into(), value_name(opts.injector));
     if let Some((current, finest, coarsest)) = inject::timer_resolution() {
         env.insert(
@@ -1003,8 +718,7 @@ async fn smoke_lane(
     // The first lane also selects, searches, hovers a link and checks the modes.
     if n == 1 && report["ready"] == json!(true) {
         if let Some(pane) = ready_pane(shell, wake, cx, START_TIMEOUT).await {
-            let real = shell.read_with(cx, |s, _| s.mock().is_none());
-            report["select_search"] = select_search::run(handle, real, &pane, wake, cx).await;
+            report["select_search"] = select_search::run(handle, &pane, wake, cx).await;
         } else {
             report["select_search"] = json!({ "ok": false, "why": "no prompt" });
         }
@@ -1091,38 +805,12 @@ pub fn start_smoke(
             FAILED.store(true, Ordering::SeqCst);
             write_report(
                 &opts,
-                &json!({ "terminals": opts.terminals_name(), "stage_error": e, "clean": false }),
+                &json!({ "terminals": TERMINALS, "stage_error": e, "clean": false }),
                 Since::ProcessStart,
             );
             finish(&shell, cx);
             return;
         }
-        let stock = if opts.herdr() {
-            match stock_recorded(shell.read_with(cx, |s, _| s.server_start()).as_ref()) {
-                Ok(stock) => stock,
-                Err(e) => {
-                    eprintln!("keitora-harness: smoke: {e}");
-                    FAILED.store(true, Ordering::SeqCst);
-                    finish(&shell, cx);
-                    return;
-                }
-            }
-        } else {
-            false
-        };
-        let before = if opts.herdr() {
-            match pane_list(cx, stock).await {
-                Ok(l) => Some(l),
-                Err(e) => {
-                    eprintln!("keitora-harness: smoke: no pane list before the run: {e}");
-                    FAILED.store(true, Ordering::SeqCst);
-                    finish(&shell, cx);
-                    return;
-                }
-            }
-        } else {
-            None
-        };
         let wake = Wake::new(&shell, cx);
         let mut lanes = Vec::new();
         for n in 1..=2 {
@@ -1133,7 +821,6 @@ pub fn start_smoke(
             lanes.push(smoke_lane(handle, &shell, n, &wake, cx).await);
         }
         let opened = shell.read_with(cx, |s, _| s.lanes().len());
-        // Closing the panes drops the source, which closes every Scratch pane.
         shell.update(cx, |s, cx| s.shutdown(cx));
         let extras_ok = lanes.iter().all(|l| {
             l.get("select_search")
@@ -1153,38 +840,12 @@ pub fn start_smoke(
                 .all(|k| l[*k] == json!(true))
             });
         let mut report = json!({
-            "terminals": opts.terminals_name(),
+            "terminals": TERMINALS,
             "lanes": lanes,
             "panes_opened": opened,
             "steps_ok": steps_ok,
         });
-        let mut clean = steps_ok;
-        if opts.terminals == TerminalsChoice::IsolatedPatched {
-            // The panes ran on the private server: the shutdown above tore it down.
-            match shell.read_with(cx, |s, _| s.server_report()) {
-                Some(r) => {
-                    clean &= r.clean;
-                    report["private_server"] = r.json;
-                }
-                None => {
-                    clean = false;
-                    report["private_server"] = json!("no teardown report");
-                }
-            }
-            match (before, pane_list(cx, stock).await) {
-                (Some(before), Ok(after)) => {
-                    let (accounting, untouched) =
-                        live_accounting(before.as_deref(), after.as_deref());
-                    clean &= untouched;
-                    report["live_accounting"] = accounting;
-                }
-                (_, after) => {
-                    clean = false;
-                    report["accounting_error"] =
-                        json!(format!("live pane list after: {:?}", after.err()));
-                }
-            }
-        }
+        let clean = steps_ok;
         report["clean"] = json!(clean);
         if !clean {
             FAILED.store(true, Ordering::SeqCst);
@@ -1199,64 +860,17 @@ pub fn start_smoke(
 mod tests {
     use super::*;
 
-    /// An isolated run's panes live under the private servers' perf root, never the
-    /// Scratch root: the report names that root and scrubs paths under it.
+    /// A report names the perf runs' temp folder as its root and scrubs paths under it.
     #[test]
-    fn the_run_root_follows_the_terminals() {
-        let iso = run_root(TerminalsChoice::IsolatedPatched);
-        assert_eq!(iso, std::env::temp_dir().join(keitora_probe::PERF_DIR));
-        assert_eq!(run_root(TerminalsChoice::Mock), scratch_root());
-        let scrubber = report_scrubber(TerminalsChoice::IsolatedPatched);
-        let pane = iso.join("1700000000-42").join("scratch").join("1");
-        let text = scrubber.scrub_str(&pane.to_string_lossy());
+    fn the_report_scrubs_paths_under_the_run_root() {
+        let root = run_root();
+        assert_eq!(root, std::env::temp_dir().join(keitora_probe::PERF_DIR));
+        let pane = root.join("1700000000-42").join("scratch").join("1");
+        let text = report_scrubber().scrub_str(&pane.to_string_lossy());
         assert!(
             text.starts_with(keitora_probe::scrub::ROOT_PLACEHOLDER),
             "{text}"
         );
-    }
-
-    #[test]
-    fn live_accounting_reports_an_absent_stock_server_and_fails_one_that_comes_or_goes() {
-        let pane = |id: &str| PaneInfo {
-            workspace_id: format!("w{id}"),
-            pane_id: id.into(),
-            terminal_id: format!("t{id}"),
-            cwd: Some(r"D:\repos\proj".into()),
-        };
-        let panes = vec![pane("1"), pane("2")];
-        // No stock server either side: nulls, stock_absent, clean.
-        let (json, clean) = live_accounting(None, None);
-        assert!(clean);
-        assert_eq!(json["stock_absent"], json!(true));
-        assert_eq!(json["live_panes_before"], Value::Null);
-        assert_eq!(json["live_panes_after"], Value::Null);
-        assert_eq!(json["untouched"], json!(true));
-        // A stock server both sides: the pane diff decides.
-        let (json, clean) = live_accounting(Some(&panes), Some(&panes));
-        assert!(clean);
-        assert_eq!(json["stock_absent"], json!(false));
-        assert_eq!(json["live_panes_before"], json!(2));
-        let (json, clean) = live_accounting(Some(&panes), Some(&panes[..1]));
-        assert!(!clean);
-        assert_eq!(json["missing"], json!(1));
-        // A stock server that appears or goes during the run is not clean.
-        let (json, clean) = live_accounting(None, Some(&panes));
-        assert!(!clean, "{json}");
-        let (json, clean) = live_accounting(Some(&panes), None);
-        assert!(!clean, "{json}");
-    }
-
-    /// The smoke's stock pane accounting follows the guards' own stock decision, as the
-    /// private server's start records it; a start that records none fails closed.
-    #[test]
-    fn the_stock_pane_accounting_follows_the_guards_recorded_decision() {
-        let start =
-            |absent: Value| json!({ "server": "private patched herdr", "stock_absent": absent });
-        assert_eq!(stock_recorded(Some(&start(json!(false)))), Ok(true));
-        assert_eq!(stock_recorded(Some(&start(json!(true)))), Ok(false));
-        for doubtful in [None, Some(json!({})), Some(start(json!("no")))] {
-            assert!(stock_recorded(doubtful.as_ref()).is_err(), "{doubtful:?}");
-        }
     }
 
     #[test]
@@ -1322,27 +936,5 @@ mod tests {
         let env = without["env"].as_object().unwrap();
         assert!(env.contains_key("load_profile"), "{without}");
         assert!(env["load_profile"].is_null(), "{without}");
-    }
-
-    #[test]
-    fn load_cmd_is_a_bounded_plain_cmd_loop() {
-        let c = load_cmd(31, 20_004);
-        assert!(c.ends_with('\r'));
-        assert_eq!(c.matches('\r').count(), 1);
-        assert!(c.starts_with("(for /l %i in (1,1,31) do "));
-        // The end marker runs once, after the parenthesised loop, and the echoed
-        // command line never shows the marker itself.
-        assert!(c.ends_with(")) & echo LOAD_DONE_^20004\r"));
-        assert!(!c.contains(&load_done_marker(20_004)));
-        assert_eq!(c.matches('(').count(), c.matches(')').count());
-        assert_eq!(load_done_marker(7), "LOAD_DONE_7");
-        assert!(!c.contains('\\') && !c.contains(':'));
-        assert!(c.contains(&format!(
-            "@echo {}",
-            LOAD_FIRST_LINE.replace("1.1", "%i.%j")
-        )));
-        // 500 keys type in about 29 s; the loop covers that plus the lead-in.
-        assert_eq!(load_rounds(500), 31);
-        assert_eq!(load_rounds(0), 2);
     }
 }

@@ -126,7 +126,7 @@ fn a_drag_extends_only_while_the_button_is_down() {
 
 #[test]
 fn a_long_line_repainted_without_wrap_flags_is_rejoined_on_copy() {
-    // herdr paints a 16-character line into a 10-column screen as two rows.
+    // The server paints a 16-character line into a 10-column screen as two rows.
     let buf = screen(10, &["abcdefghij", "klmnop", "next"], 4);
     assert!(!buf.wrapped(1), "a repaint marks nothing wrapped");
     let mut m = SelectionModel::new(10, 4);

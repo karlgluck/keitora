@@ -1,5 +1,5 @@
 //! The terminal pane's status and how it reacts to daemon connectivity and
-//! herdr server recovery, ported from the earlier TypeScript `paneStatus`. Pure, so the
+//! the terminal server's recovery, ported from the earlier TypeScript `paneStatus`. Pure, so the
 //! reaction is unit-testable. Panes never restart themselves: recovery is
 //! owned elsewhere.
 
@@ -14,7 +14,7 @@ pub enum Status {
     DetachedAlive,
     /// The daemon is unreachable; the pane is frozen (not ended).
     DaemonDown,
-    /// herdr is recovering; the session resumes on its own.
+    /// The server is recovering; the session resumes on its own.
     Recovering,
     /// Recovery parked this session; it resumes when the pane is focused.
     Suspended,
@@ -110,7 +110,7 @@ pub fn input_blocked(status: Status) -> bool {
 
 /// React to the daemon state and the pane's recovery state. A terminated pane
 /// stays terminated (only a launch brings it back). A suspended session shows
-/// as suspended whatever the pane was doing; while herdr recovers, a live or
+/// as suspended whatever the pane was doing; while the server recovers, a live or
 /// frozen pane goes quiet; ended and failed panes keep their state. Once
 /// recovery lets go and the daemon is connected, a waiting pane re-attaches; a
 /// daemon that drops while recovery is idle freezes the pane. Nothing here
@@ -142,7 +142,7 @@ pub fn next_pane_status(status: Status, daemon: DaemonState, rec: PaneRecovery) 
     PaneReaction::stay(status)
 }
 
-/// What a pane does after it was refused because herdr is recovering: a pane
+/// What a pane does after it was refused because the server is recovering: a pane
 /// recovery no longer holds tries again at once.
 pub fn after_recovering_refusal(daemon: DaemonState, rec: PaneRecovery) -> PaneReaction {
     next_pane_status(Status::Recovering, daemon, rec)
@@ -157,7 +157,7 @@ pub struct StreamEnd {
 }
 
 /// The pane's reaction to its stream ending. A takeover, an exit, a pane
-/// gone from herdr and a detach end the session ([`Status::Ended`], Kill &
+/// gone from the server and a detach end the session ([`Status::Ended`], Kill &
 /// Restart); a server that cannot stream the pane, or cannot be reached, is a
 /// failed start ([`Status::SpawnFailed`]) whose buttons retry.
 pub fn stream_end(reason: &keitora_term::stream::EndReason) -> StreamEnd {
@@ -168,15 +168,15 @@ pub fn stream_end(reason: &keitora_term::stream::EndReason) -> StreamEnd {
             "another client took control of this pane".to_string(),
         ),
         R::PaneExited => (Status::Ended, "the shell exited".to_string()),
-        R::PaneGone => (Status::Ended, "herdr no longer has this pane".to_string()),
-        R::Detached => (Status::Ended, "herdr closed the pane's stream".to_string()),
+        R::PaneGone => (Status::Ended, "rex no longer has this pane".to_string()),
+        R::Detached => (Status::Ended, "rex closed the pane's stream".to_string()),
         R::Incompatible(msg) => (
             Status::SpawnFailed,
-            format!("herdr cannot stream this pane: {msg}"),
+            format!("rex cannot stream this pane: {msg}"),
         ),
         R::Unreachable => (
             Status::SpawnFailed,
-            "herdr's stream could not be reached; restart to reconnect".to_string(),
+            "rex's stream could not be reached; restart to reconnect".to_string(),
         ),
     };
     StreamEnd { status, text }
@@ -230,7 +230,7 @@ mod tests {
     }
 
     #[test]
-    fn parks_a_running_pane_while_herdr_is_recovering() {
+    fn parks_a_running_pane_while_the_server_is_recovering() {
         assert_eq!(
             next_pane_status(Status::Running, Connected, PaneRecovery::Recovering),
             r(Status::Recovering, false)

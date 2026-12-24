@@ -107,7 +107,6 @@ fn normal_reads_serve_the_active_project() {
     assert_eq!(m.user_home().as_deref(), Some("C:/Users/x"));
     let av = block_on(m.available_providers()).unwrap();
     assert!(av.claude && av.codex && !av.antigravity);
-    assert_eq!(block_on(m.deps_status()).unwrap().floor, FloorState::Ok);
 }
 
 // ── Ticks ────────────────────────────────────────────────────────────────────
@@ -633,16 +632,11 @@ fn os_actions_are_only_recorded() {
 fn the_log_records_calls_in_order_even_when_they_fail() {
     let (m, _) = mock("normal");
     let _ = block_on(m.set_active_project("nope"));
-    let _ = block_on(m.daemon_restart());
-    let _ = block_on(m.deps_restart_to_finish());
+    let _ = block_on(m.daemon_shutdown());
     let kinds: Vec<ActionKind> = m.action_log().iter().map(|l| l.action.kind()).collect();
     assert_eq!(
         kinds,
-        [
-            ActionKind::SetActiveProject,
-            ActionKind::DaemonRestart,
-            ActionKind::DepsRestartToFinish
-        ]
+        [ActionKind::SetActiveProject, ActionKind::DaemonShutdown]
     );
     assert!(m.action_log().iter().all(|l| !l.failed));
 }
@@ -656,85 +650,11 @@ fn restart_advice_is_told_only_while_connected_and_any_stop_clears_it() {
     let d = block_on(m.daemon_status()).unwrap();
     assert!(d.restart_advised && d.state == DaemonState::Connected);
     assert!(matches!(&drain(&mut rx)[..], [Event::DaemonStatus(d)] if d.restart_advised));
-    // A user restart stops the server: nothing is left to apply.
-    block_on(m.daemon_restart()).unwrap();
-    assert!(!block_on(m.daemon_status()).unwrap().restart_advised);
-    // Nor after a shutdown; and a stopped server is never told.
-    m.tick();
-    m.set_restart_advised(true);
+    // A shutdown stops the server: nothing is left to apply. A stopped server is never told.
     block_on(m.daemon_shutdown()).unwrap();
     assert!(!block_on(m.daemon_status()).unwrap().restart_advised);
     m.set_restart_advised(true);
     assert!(!block_on(m.daemon_status()).unwrap().restart_advised);
-}
-
-#[test]
-fn daemon_restart_walks_through_recovery() {
-    let (m, _) = mock("offline");
-    let mut rx = m.subscribe();
-    assert_eq!(
-        block_on(m.daemon_status()).unwrap().state,
-        DaemonState::Disconnected
-    );
-    assert!(block_on(m.daemon_list_sessions()).unwrap().is_empty());
-    block_on(m.daemon_restart()).unwrap();
-    let rec = block_on(m.daemon_recovery()).unwrap();
-    assert_eq!(rec.phase, RecoveryPhase::Restarting);
-    let ev = drain(&mut rx);
-    assert!(matches!(ev[0], Event::DaemonStatus(_)));
-    assert!(matches!(&ev[1], Event::DaemonRecovery(r) if r.phase == RecoveryPhase::Restarting));
-
-    m.tick();
-    let d = block_on(m.daemon_status()).unwrap();
-    assert_eq!(d.state, DaemonState::Connected);
-    assert!(!d.restartable && d.pid.is_some());
-    let rec = block_on(m.daemon_recovery()).unwrap();
-    assert_eq!(rec.phase, RecoveryPhase::Resuming);
-    assert!(rec
-        .queue
-        .iter()
-        .all(|q| q.state == RecoveryItemState::Resuming));
-    drain(&mut rx);
-
-    m.tick();
-    let rec = block_on(m.daemon_recovery()).unwrap();
-    assert_eq!(rec.phase, RecoveryPhase::Healthy);
-    assert_eq!((rec.resumed, rec.failed, rec.settled.len()), (2, 0, 2));
-    assert!(rec.queue.is_empty());
-    assert_eq!(session(&m, "proj", "main").state, SessionState::Idle);
-    assert_eq!(block_on(m.daemon_status()).unwrap().session_count, 2);
-    assert!(block_on(m.health_list()).unwrap().is_empty());
-    let ev = drain(&mut rx);
-    assert!(ev
-        .iter()
-        .any(|e| matches!(e, Event::HealthChanged(h) if h.is_empty())));
-    assert!(ev.contains(&Event::SessionsChanged));
-    assert!(ev
-        .iter()
-        .any(|e| matches!(e, Event::DaemonStats(s) if s.running)));
-}
-
-#[test]
-fn restarting_a_connected_daemon_takes_its_sessions_down_and_back() {
-    let (m, _) = mock("normal");
-    let live = block_on(m.daemon_list_sessions()).unwrap().len();
-    block_on(m.daemon_restart()).unwrap();
-    assert_eq!(session(&m, "my-game", "main").state, SessionState::Offline);
-    assert_eq!(block_on(m.daemon_recovery()).unwrap().total as usize, live);
-    m.tick();
-    m.tick();
-    assert_eq!(block_on(m.daemon_list_sessions()).unwrap().len(), live);
-}
-
-#[test]
-fn deps_restart_to_finish_settles_the_floor() {
-    let (m, _) = mock("offline");
-    let d = block_on(m.deps_restart_to_finish()).unwrap();
-    assert_eq!((d.floor, d.run), (FloorState::Ok, DepsRunState::Idle));
-    assert!(matches!(
-        block_on(m.deps_restart_to_finish()),
-        Err(BackendError::Invalid(_))
-    ));
 }
 
 #[test]
@@ -1364,10 +1284,7 @@ mod deps_and_agent_flows {
     use keitora_surfaces::agent_updates::{
         AgentSessionsEvent, AgentUpdateEntry, AgentUpdateState, StoppedSession,
     };
-    use keitora_surfaces::{
-        DepsProgressEvent, DepsStage, DepsTier, DoctorAction, DoctorStatus, UpgradePrompt,
-        UpgradePromptKind, UpgradeRoute,
-    };
+    use keitora_surfaces::DoctorStatus;
 
     use super::*;
 
@@ -1375,176 +1292,28 @@ mod deps_and_agent_flows {
         m.action_log().into_iter().map(|l| l.action).collect()
     }
 
-    fn deps_events(events: &[Event]) -> Vec<DepsStatus> {
-        events
-            .iter()
-            .filter_map(|e| match e {
-                Event::DepsStatus(s) => Some(s.clone()),
-                _ => None,
-            })
-            .collect()
-    }
-
-    fn missing(m: &Demo) {
-        m.set_deps(DepsStatus {
-            herdr_installed: false,
-            platform: Some("windows-x86_64".into()),
-            ..DepsStatus::default()
-        });
-    }
-
-    #[test]
-    fn restart_to_finish_and_recheck_tell_the_snapshot() {
-        let (m, _) = mock("offline");
-        let mut rx = m.subscribe();
-        let d = block_on(m.deps_restart_to_finish()).unwrap();
-        assert_eq!(deps_events(&drain(&mut rx)), std::slice::from_ref(&d));
-        let again = block_on(m.deps_recheck()).unwrap();
-        assert_eq!(again, d);
-        assert_eq!(deps_events(&drain(&mut rx)), [d]);
-        assert_eq!(
-            logged(&m),
-            [Action::DepsRestartToFinish, Action::DepsRecheck]
-        );
-    }
-
-    /// A fresh install reports Checking then Done, pins the managed herdr and tells the
-    /// snapshot once.
-    #[test]
-    fn an_install_runs_to_the_end_and_pins_the_managed_herdr() {
-        let (m, _) = mock("normal");
-        missing(&m);
-        let mut rx = m.subscribe();
-        block_on(m.deps_install(None, false)).unwrap();
-        let events = drain(&mut rx);
-        let stages: Vec<DepsStage> = events
-            .iter()
-            .filter_map(|e| match e {
-                Event::DepsProgress(DepsProgressEvent {
-                    run_id: 1, stage, ..
-                }) => Some(*stage),
-                _ => None,
-            })
-            .collect();
-        assert_eq!(stages, [DepsStage::Checking, DepsStage::Done]);
-        let d = block_on(m.deps_status()).unwrap();
-        assert_eq!(deps_events(&events), std::slice::from_ref(&d));
-        assert!(d.herdr_installed);
-        assert_eq!(d.floor, FloorState::Ok);
-        assert_eq!(d.pinned_bin.as_deref(), Some(MOCK_MANAGED_HERDR));
-        assert!(matches!(d.run, DepsRunState::Done { run_id: 1, .. }));
-        assert_eq!(
-            logged(&m),
-            [Action::DepsInstall {
-                tier: None,
-                confirm_overwrite: false
-            }]
-        );
-    }
-
-    /// The refusals: the manual tier, an external install's own route, an
-    /// unconfirmed overwrite; a refusal tells nothing.
-    #[test]
-    fn an_install_refuses_manual_external_and_an_unconfirmed_overwrite() {
-        let (m, _) = mock("normal");
-        let mut rx = m.subscribe();
-        let invalid = |r: BackendResult<()>| matches!(r, Err(BackendError::Invalid(_)));
-        assert!(invalid(block_on(
-            m.deps_install(Some(DepsTier::Manual), false)
-        )));
-        m.set_deps(DepsStatus {
-            route: Some(UpgradeRoute::External {
-                instruction: "brew upgrade herdr".into(),
-            }),
-            ..block_on(m.deps_status()).unwrap()
-        });
-        assert_eq!(
-            block_on(m.deps_install(None, false)),
-            Err(BackendError::Invalid("brew upgrade herdr".into()))
-        );
-        m.set_deps(DepsStatus {
-            route: None,
-            overwrite_target: Some("/Users/me/.local/bin/herdr".into()),
-            ..block_on(m.deps_status()).unwrap()
-        });
-        assert!(invalid(block_on(
-            m.deps_install(Some(DepsTier::Script), false)
-        )));
-        assert!(drain(&mut rx).is_empty());
-        block_on(m.deps_install(Some(DepsTier::Script), true)).unwrap();
-        assert_eq!(block_on(m.deps_status()).unwrap().overwrite_target, None);
-    }
-
-    #[test]
-    fn snooze_clears_a_soft_prompt_and_keeps_a_hard_one() {
-        let (m, _) = mock("normal");
-        let prompt = |hard| UpgradePrompt {
-            kind: UpgradePromptKind::TooOld,
-            found: "0.9.1".into(),
-            hard,
-        };
-        let base = block_on(m.deps_status()).unwrap();
-        m.set_deps(DepsStatus {
-            prompt: Some(prompt(true)),
-            ..base.clone()
-        });
-        let mut rx = m.subscribe();
-        block_on(m.deps_snooze_upgrade()).unwrap();
-        assert_eq!(
-            block_on(m.deps_status()).unwrap().prompt,
-            Some(prompt(true))
-        );
-        assert!(drain(&mut rx).is_empty());
-        m.set_deps(DepsStatus {
-            prompt: Some(prompt(false)),
-            ..base
-        });
-        block_on(m.deps_snooze_upgrade()).unwrap();
-        assert_eq!(block_on(m.deps_status()).unwrap().prompt, None);
-        assert_eq!(deps_events(&drain(&mut rx)).len(), 1);
-    }
-
-    #[test]
-    fn set_herdr_bin_pins_clears_and_refuses_a_blank_path() {
-        let (m, _) = mock("normal");
-        let d = block_on(m.deps_set_herdr_bin(Some("D:/scratch/herdr.exe".into()))).unwrap();
-        assert_eq!(d.pinned_bin.as_deref(), Some("D:/scratch/herdr.exe"));
-        assert_eq!(
-            block_on(m.deps_set_herdr_bin(None)).unwrap().pinned_bin,
-            None
-        );
-        assert!(matches!(
-            block_on(m.deps_set_herdr_bin(Some("  ".into()))),
-            Err(BackendError::Invalid(_))
-        ));
-    }
-
-    /// herdr's row follows the snapshot, git is found, and each provider follows the
-    /// availability (a missing Antigravity carries its install hint).
+    /// The rex row says whether the server answers (with how to start it when it doesn't),
+    /// git is found, and each provider follows the availability (a missing Antigravity
+    /// carries its install hint).
     #[test]
     fn the_doctor_rows_follow_the_world() {
         let (m, _) = mock("normal");
         let rows = block_on(m.deps_doctor()).unwrap();
         let tools: Vec<&str> = rows.iter().map(|r| r.tool.as_str()).collect();
-        assert_eq!(tools, ["herdr", "git", "claude", "codex", "antigravity"]);
+        assert_eq!(tools, ["rex", "git", "claude", "codex", "antigravity"]);
         assert_eq!(rows[0].status, DoctorStatus::Ok);
-        assert_eq!(rows[0].floor, Some(HERDR_FLOOR.to_string()));
-        missing(&m);
+        assert_eq!(rows[0].version.as_deref(), Some("API revision 31"));
+        assert_eq!(rows[0].hint, None);
+        block_on(m.daemon_shutdown()).unwrap();
         let rows = block_on(m.deps_doctor()).unwrap();
         assert_eq!(
-            (rows[0].status, rows[0].action),
-            (DoctorStatus::Missing, Some(DoctorAction::Install))
+            (rows[0].status, rows[0].version.as_deref()),
+            (DoctorStatus::Missing, None)
         );
-        m.set_deps(DepsStatus {
-            herdr_installed: true,
-            floor: FloorState::TooOld {
-                found: "0.9.1".into(),
-            },
-            ..DepsStatus::default()
-        });
-        let rows = block_on(m.deps_doctor()).unwrap();
-        assert_eq!(rows[0].version.as_deref(), Some("0.9.1"));
-        assert_eq!(rows[0].action, Some(DoctorAction::Upgrade));
+        assert_eq!(
+            rows[0].hint.as_deref(),
+            Some("start it with `rex server start`")
+        );
         let providers = block_on(m.available_providers()).unwrap();
         for r in &rows[2..] {
             let cli = keitora_surfaces::CLI_KINDS
@@ -1561,7 +1330,10 @@ mod deps_and_agent_flows {
             );
         }
         let details = block_on(m.deps_details()).unwrap();
-        assert!(details.contains("herdr: TooOld 0.9.1"), "{details}");
+        assert!(
+            details.contains("rex: Missing - npipe:////./pipe/rex-x"),
+            "{details}"
+        );
         assert!(details.contains("git: Ok 2.43.0"), "{details}");
     }
 
@@ -2334,7 +2106,7 @@ mod banners_and_overlays {
                 "worktree:proj-core/alpha",
                 "worktree:proj-core/bravo",
                 "keitora",
-                "herdr",
+                "server",
                 "other",
             ]
         );

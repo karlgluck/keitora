@@ -1,8 +1,6 @@
 //! What a terminal pane does with a failed attach, ported from the earlier TypeScript
 //! `attachErrors`. TS matched tokens in an error string; here the failure is a
-//! typed [`AttachError`], read from such a string or from a [`HerdrError`].
-
-use crate::herdr::HerdrError;
+//! typed [`AttachError`], read from such a string.
 
 /// Why an attach failed.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -39,20 +37,6 @@ impl AttachError {
             AttachError::NoLiveSession
         } else {
             AttachError::Internal(msg.to_string())
-        }
-    }
-}
-
-impl From<&HerdrError> for AttachError {
-    /// A herdr call's failure: a down server or one that could not be reached
-    /// is `NotConnected`, a vanished pane is `NoLiveSession`, the rest internal.
-    fn from(e: &HerdrError) -> Self {
-        match e {
-            HerdrError::Down(_) | HerdrError::Spawn(_) | HerdrError::Timeout { .. } => {
-                AttachError::NotConnected
-            }
-            HerdrError::Api { code, .. } if code == "pane_not_found" => AttachError::NoLiveSession,
-            other => AttachError::Internal(other.to_string()),
         }
     }
 }
@@ -134,27 +118,5 @@ mod tests {
     fn reports_a_session_that_ended_while_away() {
         assert_eq!(classify("EndedWhileAway", NOW, BEFORE), A::EndedWhileAway);
         assert_eq!(classify("ended-while-away", NOW, AFTER), A::EndedWhileAway);
-    }
-
-    #[test]
-    fn herdr_failures_map_to_attach_errors() {
-        let down = HerdrError::Down("x".into());
-        assert_eq!(AttachError::from(&down), AttachError::NotConnected);
-        let timeout = HerdrError::Timeout { args: "a".into() };
-        assert_eq!(AttachError::from(&timeout), AttachError::NotConnected);
-        let gone = HerdrError::Api {
-            code: "pane_not_found".into(),
-            message: "m".into(),
-        };
-        assert_eq!(AttachError::from(&gone), AttachError::NoLiveSession);
-        let refused = HerdrError::Refused("no".into());
-        assert!(matches!(
-            AttachError::from(&refused),
-            AttachError::Internal(_)
-        ));
-        assert_eq!(
-            classify_attach_error(&AttachError::from(&refused), NOW, BEFORE),
-            A::Spawn
-        );
     }
 }

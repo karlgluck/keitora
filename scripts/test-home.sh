@@ -1,21 +1,25 @@
 #!/usr/bin/env bash
 # Build a Test home on a Mac: placeholder projects as real git repos with their own registry,
-# Keitora home, herdr home, fake agent CLIs and the `keitora` CLI its hooks run, under
+# Keitora home, fake agent CLIs and the `keitora` CLI its hooks run, under
 # $TMPDIR/keitora-test-home by default. The Windows twin is scripts/test-home.ps1.
 #
 #   scripts/test-home.sh                          # build it (or refresh the existing one)
 #   scripts/test-home.sh --reset                  # delete and rebuild it
 #   scripts/test-home.sh --dir ~/scratch/th
-#   scripts/test-home.sh --launch app --herdr-bin ~/scratch/keitora-herdr/keitora-herdr
+#   scripts/test-home.sh --launch app             # sessions on your running rex server
 #   scripts/test-home.sh --launch harness screenshot out.png --view rail
 #
 # --launch starts the exe with an environment built only from `keitora-test-home env --lines`
 # (nothing else of this shell's) and `--home <the Test home>`, passes every further argument
 # on, and prints its PID. It never touches a process it did not start. A harness launch also
-# sets KEITORA_SERVER_LIFE=kill-on-close, so its terminal server ends with the run.
+# sets KEITORA_SERVER_LIFE=kill-on-close, so the sessions it started end with the run.
 #
-# A debug build has no bundled keitora-herdr beside it, so `--launch app` needs
-# `--herdr-bin <path to a keitora-herdr build at the commit scripts/herdr-fork.json pins>`.
+# The sessions of a launch run on the rex server that already runs on this machine: the script
+# asks `rex server status` where it listens and hands that address on (KEITORA_REX_ENDPOINT; a
+# Test home never looks for the machine's rex by itself). It never starts a server: with none
+# running it only warns (the launch then has no terminal server, which a screenshot does not
+# need). The Test home's sessions are labelled keitora/<its tag>/<worktree>, apart from every
+# other session on the server.
 #
 # This script never deletes anything itself: the keitora-test-home binary deletes a folder
 # only when it holds the Test home marker and lies clear of every real Keitora, herdr or
@@ -133,17 +137,23 @@ target="${CARGO_TARGET_DIR:-$repo/target}"
 exe="$target/debug/$name"
 [[ -f "$exe" && -x "$exe" ]] || die "no $exe after the build"
 
+# Where the running rex server listens, when one does.
+rex_endpoint=""
+if command -v rex >/dev/null 2>&1; then
+  rex_endpoint="$(rex --autostart=false server status 2>/dev/null |
+    sed -n 's/^[[:space:]]*endpoint:[[:space:]]*//p' | head -n 1)" || rex_endpoint=""
+fi
+if [[ -n "$rex_endpoint" ]]; then
+  pairs+=(KEITORA_REX_ENDPOINT="$rex_endpoint")
+else
+  # A launch that starts no terminals (a rail screenshot) needs none.
+  printf '%s\n' "test-home.sh: no rex server runs, so this launch has no terminal server: start one with \`rex server start\`" >&2
+fi
+
 if [[ "$launch" == app ]]; then
-  herdr_flag=""
-  for arg in ${rest[@]+"${rest[@]}"}; do
-    case "$arg" in --herdr-bin | --herdr-patched-bin) herdr_flag=1 ;; esac
-  done
-  if [[ -z "$herdr_flag" && ! -f "$target/debug/herdr/keitora-herdr" ]]; then
-    die "no bundled keitora-herdr beside the app: pass --herdr-bin <path to a keitora-herdr build at the commit scripts/herdr-fork.json pins>"
-  fi
   argv=(--home "$root" ${rest[@]+"${rest[@]}"})
 else
-  # A harness run's server ends with the run; the app's stays, so its next launch adopts it.
+  # A harness run's sessions end with the run; the app's stay, so its next launch adopts them.
   pairs+=(KEITORA_SERVER_LIFE=kill-on-close)
   # The harness's command comes first: its Run settings' flags follow the command's name.
   argv=(${rest[@]+"${rest[@]}"} --home "$root")

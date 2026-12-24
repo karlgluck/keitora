@@ -1,6 +1,6 @@
 name: Release check
 
-# The app's release build on Windows and on a Mac (an unsigned bundle with the terminal helper),
+# The app's release build on Windows and on a Mac (an unsigned bundle),
 # plus an opportunistic perf-harness smoke on Windows. A workflow of its own so its long cold
 # builds never hold ci.yml's concurrency group. Never gating: it runs on pushes to main that touch
 # the app or its build inputs, and by hand; never on PRs, and a job may fail without failing the run. Only GitHub-authored actions
@@ -67,7 +67,7 @@ jobs:
       # and a failure only warns. It records into a throwaway baselines file instead of comparing
       # against tools/keitora-perf/baselines.json, which belongs to one machine; it can still exit 2 when
       # GPUI can't report the display's refresh rate. Perf gating stays local
-      # (scripts/perf.ps1). Nothing here touches herdr.
+      # (scripts/perf.ps1). Nothing here starts a terminal server.
       - name: Perf smoke (mock suites, one run, informational)
         shell: pwsh
         run: |
@@ -99,8 +99,8 @@ jobs:
             target/release/.fingerprint/keitora* target/release/keitora* target/release/keitora-perf*
             target/release/deps/keitora_perf* target/release/keitora_perf* target/release/.fingerprint/keitora-perf*
 
-  # The Mac app and its DMG, with the helper and a throwaway updater key; nothing is signed by
-  # Apple's tools or published. The bundle itself refuses a missing helper, a file that can't run
+  # The Mac app and its DMG, with a throwaway updater key; nothing is signed by
+  # Apple's tools or published. The bundle itself refuses a missing part, a file that can't run
   # and a wrong macOS target, in the packaged app, the DMG's and the update archive's.
   mac-bundle:
     runs-on: macos-latest
@@ -115,57 +115,15 @@ jobs:
         with:
           key-prefix: cargo-release-check
 
-      - name: Read the fork pin
-        id: pin
-        run: |
-          python3 - <<'PY' | tee -a "$GITHUB_OUTPUT"
-          import json
-          pin = json.load(open("scripts/herdr-fork.json"))
-          print(f"hosted={'true' if pin['repo'].strip() else 'false'}")
-          print(f"id={pin['build_id']}")
-          PY
-
-      - name: Say the fork is not hosted
-        if: ${{ steps.pin.outputs.hosted != 'true' }}
-        run: echo "The keitora-herdr fork is not hosted, so the helper isn't built and the bundle is refused." >> "$GITHUB_STEP_SUMMARY"
-
-      # The same paths and key as release.yml's, for this runner's OS.
-      - name: Restore the fork build cache
-        if: ${{ steps.pin.outputs.hosted == 'true' }}
-        id: fork-cache
-        uses: actions/cache/restore@v6
-        with:
-          path: |
-            target/keitora-herdr/${{ steps.pin.outputs.id }}/work/zig
-            target/keitora-herdr/${{ steps.pin.outputs.id }}/work/zig-cache
-            target/keitora-herdr/${{ steps.pin.outputs.id }}/work/target
-          key: keitora-herdr-${{ runner.os }}-${{ hashFiles('scripts/herdr-fork.json') }}
-
-      - name: Build the helper
-        if: ${{ steps.pin.outputs.hosted == 'true' }}
-        run: python3 scripts/herdr-fork-build.py --jobs 4
-
-      - name: Save the fork build cache
-        if: ${{ steps.pin.outputs.hosted == 'true' && github.ref == 'refs/heads/main' && steps.fork-cache.outputs.cache-hit != 'true' }}
-        uses: actions/cache/save@v6
-        with:
-          path: |
-            target/keitora-herdr/${{ steps.pin.outputs.id }}/work/zig
-            target/keitora-herdr/${{ steps.pin.outputs.id }}/work/zig-cache
-            target/keitora-herdr/${{ steps.pin.outputs.id }}/work/target
-          key: keitora-herdr-${{ runner.os }}-${{ hashFiles('scripts/herdr-fork.json') }}
-
       - name: Make a throwaway updater key
         run: cargo run -q --release --locked -j 4 -p keitora-bundle -- keygen --out "$RUNNER_TEMP/dry-key"
 
       - name: Bundle, unsigned
         env:
           TAURI_SIGNING_PRIVATE_KEY_PASSWORD: dry-run
-          HERDR_BUILD_ID: ${{ steps.pin.outputs.id }}
         run: |
           export TAURI_SIGNING_PRIVATE_KEY="$RUNNER_TEMP/dry-key/updater.key"
           cargo run --release --locked -j 4 -p keitora-bundle -- --jobs 4 \
-            --sidecar-dir "target/keitora-herdr/$HERDR_BUILD_ID/sidecar" \
             --updater-pubkey "$RUNNER_TEMP/dry-key/updater.pub"
 
       - uses: actions/upload-artifact@v7
@@ -178,7 +136,7 @@ jobs:
           if-no-files-found: error
           retention-days: 14
 
-      # Last: the trim deletes the binaries, and the helper's build, which has its own cache.
+      # Last: the trim deletes the binaries.
       - name: Save cargo cache
         if: github.ref == 'refs/heads/main' && steps.cargo-cache.outputs.cache-hit != 'true'
         uses: ./.github/actions/save-rust-cache
@@ -187,4 +145,4 @@ jobs:
           trim: >-
             target/release/build/keitora-* target/release/deps/keitora* target/release/deps/libkeitora*
             target/release/.fingerprint/keitora* target/release/keitora* target/release/libkeitora*
-            target/keitora-herdr target/keitora-bundle
+            target/keitora-bundle

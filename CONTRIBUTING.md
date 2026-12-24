@@ -22,12 +22,13 @@ Keitora is one Rust workspace; [docs/architecture.md](docs/architecture.md) has 
 - `crates/keitora-app` is the app: a GPUI window whose views reach Keitora only through the
   Surfaces in `crates/keitora-surfaces`, one trait per thing acted on, bundled in the `Keitora`
   handle.
-- `crates/keitora-live` implements every Surface on a real home: sessions on its herdr server, the
+- `crates/keitora-live` implements every Surface on a real home: sessions on a rex server, the
   registry and the task stores.
 - `crates/keitora-demo` is the Demo world, an in-memory stand-in for demos, screenshots and UI
   tests. A shared contract suite runs against both worlds.
-- `crates/keitora-term` is the general terminal crate: the terminal model, keitora-herdr's byte-stream
-  client, keys, selection and links. `crates/keitora-terminal` is the app's pane crate on top of it.
+- `crates/keitora-term` is the general terminal crate: the terminal model, the stream seam a
+  terminal server's client plugs into, keys, selection and links. `crates/keitora-rex` is the rex
+  client. `crates/keitora-terminal` is the app's pane crate on top of it.
 - `crates/keitora-core` holds the domain logic. Task logic lives in one place,
   `crates/keitora-tasks`, which both the app and the `keitora` CLI (`crates/keitora-cli`) use, so
   the two always agree on how tasks behave.
@@ -44,61 +45,46 @@ pwsh scripts/test-home.ps1 -Reset         # delete and rebuild it first
 ```
 
 A Test home is a throwaway home under one folder (`%TEMP%\keitora-test-home` by default; `-Dir`
-moves it): placeholder git projects with their own registry, Keitora home, herdr server and fake
+moves it): placeholder git projects with their own registry, Keitora home and fake
 agent CLIs. The app runs its real code there, and nothing it does reaches your real projects,
 `~/.claude` or `~/.codex`. You can also name a home yourself with `--home DIR` (or one flag per
 path; `cargo run -p keitora-app -- --help` lists them). Pointing those flags at your real folders
 gets your real home.
 
+A launch's sessions run on a [rex](https://www.superlogical.com/rex/docs/what-is-rex) server. The script hands the
+Test home the address of the one running on your machine (`rex server status`), where its sessions
+are labelled `keitora/<tag>/<worktree>`, apart from your own. `-Terminal fake-rex` starts the test
+server instead (no rex needed). A home named with `--home` never looks for your rex by itself: set
+`KEITORA_REX_ENDPOINT` to the address it should use.
+
 The demo, screenshots and perf runs live in the harness: `cargo run -p keitora-harness` shows the
 Demo world, and `pwsh scripts/test-home.ps1 -Launch harness screenshot out.png --view rail` takes a
 screenshot on a Test home.
 
-If you ever have to stop a stray Keitora or herdr process, stop it by PID. Killing by image name
+If you ever have to stop a stray Keitora process, stop it by PID. Killing by image name
 also takes down any copy of Keitora you're actually using.
 
-## How Keitora finds herdr
+## How Keitora finds rex
 
-Keitora uses the first of these that is an executable file:
+Keitora asks `rex server status` (with rex's autostart off) for the address of the server running
+for your user and connects to it. It never installs, starts, stops or reconfigures rex.
+`KEITORA_REX_ENDPOINT` names an address instead; a home named with `--home` needs it, so a
+development run never reaches your rex unasked. Keitora's sessions are labelled
+`keitora/<home tag>/<worktree>`, and it only ever closes sessions carrying its own home's tag.
 
-1. `[pty] herdr_bin` in `keitora.toml`
-2. `KEITORA_HERDR_BIN`
-3. `herdr` (`herdr.exe`) on Keitora's own process `PATH`
-4. macOS and Linux: `/opt/homebrew/bin/herdr`, `/usr/local/bin/herdr`, then `~/.local/bin/herdr`
-5. the newest `~/.herdr/packages/standalone/releases/<version>-<triple>/herdr`, chosen by version
-6. macOS and Linux: the first `herdr` on your login-shell `PATH`. An app launched from the Dock or
-   Finder gets a minimal `PATH`, so this is how installs in places like `~/.cargo/bin` are found.
-   It only runs when steps 1 to 5 found nothing, and it runs in the background so a slow shell
-   doesn't delay the window.
+When no server answers, the app still opens: each pane says that rex isn't running, and
+**Settings > Dependencies** shows the rex row as not running. Start it with `rex server start`.
 
-If none of these exist, Keitora still tries a bare `herdr` when it starts the server. A herdr server
-that's already running is recognised by name, not path, so it stays recognised when herdr updates
-itself into a new directory.
+Panes get the rex server's environment, so an agent CLI must be on the `PATH` the server was
+started with.
 
-Panes get your login-shell `PATH` first (so asdf, mise, nvm or pyenv shims still win), then the
-step 4 directories, then Keitora's own `PATH`.
+### Upgrading from the bundled terminal server
 
-If herdr can't be found, the app still opens and the sidebar shows where it looked (the full list is
-in `keitora.log`). Install herdr (the card's **Install herdr** does it for you) or set `herdr_bin`,
-then press **Restart** on that card.
-
-Every install or upgrade Keitora runs, and every herdr picked with **Browse**, writes the binary's
-path to `[pty] herdr_bin`. That is step 1 above, so the new herdr wins over an older one still on
-`PATH`. **Settings > Dependencies > Clear (use discovery)** removes the pin and goes back to steps 2
-to 6. If the herdr server is still running the old version when the pin changes, the sidebar offers
-**Restart to finish**.
-
-Keitora picks how to install herdr itself: the vendor script (which installs into `~/.herdr` and
-`~/.local/bin`) when it can, which is only ever on a release build, otherwise a direct download of
-a checksummed release into `<KEITORA_HOME>/bin/herdr/<version>/`. A dev home (`KEITORA_HOME` or `KEITORA_HERDR_BIN` set, as
-a Test home (`scripts/test-home.ps1`) does) never runs the vendor script, so it never touches your
-real herdr. The
-dependency tests use fakes and temp directories only: they never touch the real home directory,
-spawn a shell, download anything, or talk to a running herdr.
-
-On macOS and Linux herdr's sockets live under `$KEITORA_HOME/herdr/config/herdr/`, and unix socket
-paths are capped at 103 bytes on macOS (107 on Linux). A `KEITORA_HOME` long
-enough to exceed that is rejected at startup with a message naming the path and the limit.
+Earlier builds shipped and ran their own terminal server (keitora-herdr). The installer stops it and
+removes the install's `herdr` folder; the agents it ran end, and the app resumes their
+conversations on rex. The folders it kept its state in (`<data folder>/live-herdr`, apart from the
+`herdr` folder inside it, which still holds the session records) are no longer read and can be
+deleted. `[pty] herdr_bin` in `keitora.toml` is ignored.
 
 ### Upgrading from ptyd
 
@@ -111,7 +97,7 @@ still running, stop it by PID.
 | Command | What it does |
 | --- | --- |
 | `pwsh scripts/test-home.ps1` | Create a Test home (see above) |
-| `pwsh scripts/bundle.ps1 -SidecarDir <sidecar>` | Build the installer (Windows needs the keitora-herdr sidecar or `-NoSidecar`) |
+| `pwsh scripts/bundle.ps1` | Build the installer |
 | `pwsh scripts/perf.ps1` | Perf regression gate |
 | `cargo test --workspace` | Rust tests |
 | `yarn test` | Release-script tests (Vitest) |
@@ -171,8 +157,7 @@ If the push fails nothing reaches the remote, and the script undoes the local co
 admins can run it: `main`'s ruleset requires pull requests from everyone else.
 
 `release.yml` builds Windows and Mac (Apple silicon). Its `version` job checks the tag against the
-app crate. `sidecar` and `sidecar-macos` build keitora-herdr from the fork `scripts/herdr-fork.json`
-pins; the Mac one hands it on as a tar file, which keeps its "can run" permission. On a tag,
+app crate. On a tag,
 `windows-release` bundles and signs `Keitora_<v>_x64-setup.exe` and its updater signature (`.sig`),
 and `macos-release` bundles, signs and notarizes `Keitora_<v>_aarch64.dmg`, `Keitora.app.tar.gz` and
 its `.sig`. Then `publish` checks all five files together and makes the release on the repo's
@@ -285,7 +270,7 @@ remove that rule when the trial is done.
 
 Keitora checks `https://api.github.com/repos/rudoi/keitora/releases/latest` (30 s after launch, then
 every 6 h, unless *Automatically check for updates* is off in Settings) and installs a newer release
-in place. herdr is left running, so sessions survive. The app installs only files signed with the
+in place. The rex server is not touched, so sessions survive. The app installs only files signed with the
 updater key whose **public** half is committed in `crates/keitora-updater/updater-key.pub` (the app
 embeds it).
 

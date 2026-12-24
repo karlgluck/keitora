@@ -700,14 +700,14 @@ mod tests {
             classify_dispatch(
                 &outcome(
                     false,
-                    Some("could not send to @wt-a (herdr unreachable); it stays pending"),
+                    Some("could not send to @wt-a (rex unreachable); it stays pending"),
                     Some("wt-a")
                 ),
                 3,
                 "wt-a"
             ),
             DispatchEffect::Failed {
-                toast: "Send failed: #3 → @wt-a — could not send to @wt-a (herdr unreachable); \
+                toast: "Send failed: #3 → @wt-a — could not send to @wt-a (rex unreachable); \
                         it stays pending"
                     .into()
             }

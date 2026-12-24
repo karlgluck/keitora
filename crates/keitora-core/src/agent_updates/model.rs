@@ -199,7 +199,7 @@ fn classify_path(cli: CliKind, exe_path: &str, home: Option<&str>) -> InstallKin
         return InstallKind::Brew;
     }
     if let Some(home) = home.map(normalize).filter(|h| !h.is_empty()) {
-        let local_bin = format!("{home}/.local/bin/{}", cli.spec().herdr_kind);
+        let local_bin = format!("{home}/.local/bin/{}", cli.spec().agent_name);
         if let Some(rest) = path.strip_prefix(&local_bin) {
             if rest.is_empty() || rest == ".exe" {
                 return InstallKind::Native;
@@ -398,7 +398,7 @@ impl ShellFamily {
     }
 
     /// The family assumed when the pane's shell cannot be told: PowerShell on Windows
-    /// (herdr's own choice there without `SHELL`), POSIX elsewhere.
+    /// (rex's own choice there without `SHELL`), POSIX elsewhere.
     pub fn fallback(windows: bool) -> ShellFamily {
         if windows {
             ShellFamily::PowerShell

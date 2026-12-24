@@ -13,7 +13,6 @@ use std::sync::Arc;
 use keitora_app::boot::{run_app, Launch};
 
 mod cli;
-mod patched;
 
 #[cfg(feature = "perf")]
 mod board_perf;
@@ -29,6 +28,8 @@ mod mock_load;
 mod perf;
 #[cfg(feature = "perf")]
 mod platform_frames;
+#[cfg(feature = "perf")]
+mod remote_smoke;
 #[cfg(feature = "perf")]
 mod resume_perf;
 #[cfg(feature = "perf")]

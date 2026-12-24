@@ -283,7 +283,7 @@ impl ToolEnv {
         found.map(|p| p.to_string_lossy().into_owned())
     }
 
-    /// The `PATH` herdr, its panes and a spawned CLI run with on unix: the login shell's
+    /// The `PATH` rex, its panes and a spawned CLI run with on unix: the login shell's
     /// `PATH`, then the usual extra folders (Homebrew, `/usr/local/bin`, `~/.local/bin`),
     /// then the given `PATH`, without duplicates. A Dock-launched app has only a short
     /// `PATH`, which would leave `gh`, `claude` and friends unfindable. Asks the login
@@ -1111,7 +1111,7 @@ mod tests {
     fn executable_predicate_rejects_a_directory_and_a_plain_file() {
         use std::os::unix::fs::PermissionsExt;
         let tmp = TempDir::new().unwrap();
-        let dir = tmp.path().join("herdr");
+        let dir = tmp.path().join("tool");
         std::fs::create_dir_all(&dir).unwrap();
         let plain = tmp.path().join("plain");
         std::fs::write(&plain, b"x").unwrap();

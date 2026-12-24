@@ -75,6 +75,19 @@ pub fn ago_title(ago: &str) -> &'static str {
     }
 }
 
+/// A host group's subtitle, where a project's shows its folder: that the group is another
+/// machine, and how the connection to it stands. Kept short: the rail cuts a long subtitle
+/// from its start. The time that follows an unreachable host's is when it last answered.
+pub fn host_subtitle(link: &keitora_surfaces::HostLink) -> String {
+    use keitora_surfaces::HostLink;
+    match link {
+        HostLink::Connected => "remote · connected".into(),
+        HostLink::Reconnecting => "remote · reconnecting…".into(),
+        HostLink::Unreachable => "unreachable, last seen".into(),
+        HostLink::IdentityChanged { .. } => "identity changed".into(),
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -161,5 +174,23 @@ mod tests {
             stage_title(&bad).as_deref(),
             Some("state file unreadable — showing last good value")
         );
+    }
+
+    #[test]
+    fn a_host_group_says_how_the_host_stands() {
+        use keitora_surfaces::HostLink;
+        let all = [
+            HostLink::Connected,
+            HostLink::Reconnecting,
+            HostLink::Unreachable,
+            HostLink::IdentityChanged { found: None },
+        ];
+        let said: Vec<String> = all.iter().map(host_subtitle).collect();
+        assert_eq!(said[0], "remote · connected");
+        assert!(said[1].contains("reconnecting"));
+        assert!(said[2].contains("unreachable") && said[2].contains("last seen"));
+        assert!(said[3].contains("identity changed"));
+        // Short enough for the rail's subtitle, which cuts from the start.
+        assert!(said.iter().all(|s| s.chars().count() <= 24), "{said:?}");
     }
 }

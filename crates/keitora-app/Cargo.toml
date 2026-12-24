@@ -51,7 +51,7 @@ keitora-probe-counters = { path = "../keitora-probe-counters" }
 # Process CPU time and memory for the perf reports (the perf feature); the same version and
 # features keitora-core uses.
 sysinfo = { version = "0.37", default-features = false, features = ["system"], optional = true }
-# The bundled keitora-herdr build and its discovery.
+# Run settings, the registry and the domain logic.
 keitora-core = { path = "../keitora-core" }
 # The byte stream a terminal pane is fed by.
 keitora-term = { path = "../keitora-term" }

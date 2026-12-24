@@ -18,7 +18,6 @@ use futures::future::join_all;
 
 pub mod intents;
 
-use crate::banners::recovery::{can_restart_now, show_rail_restart};
 use crate::board::lane_state::{PendingAction, WorktreeMenuItem};
 use crate::board::store::{board_inputs, BoardInputs};
 use crate::drag::{track, DragState, DropGeometry};
@@ -43,7 +42,6 @@ use crate::rail::order::{apply_order, move_to_slot, settle_override, LatestWins}
 use crate::rail::worktree_order::{
     board_worktree_order, move_worktree, settle_worktree_orders, RailViewPrefs, WorktreeSort,
 };
-use crate::settings::deps_copy::{card_model, CardModel};
 use crate::settings::health_rows::{glyph_view, GlyphView, HealthIndex};
 use keitora_surfaces::clock::Clock;
 use keitora_surfaces::format::{
@@ -52,9 +50,9 @@ use keitora_surfaces::format::{
 use keitora_surfaces::keys::activity_key;
 use keitora_surfaces::providers::{initial_availability, with_claude_available, ByCli};
 use keitora_surfaces::{
-    ActiveTask, AttentionKind, DaemonInfo, DaemonRecovery, DaemonState, DaemonStats,
-    DepsProgressEvent, DepsStatus, HealthFinding, ProjectOverview, ProjectSummary, RecoveryPhase,
-    SessionHint, TaskRef, WorktreeActivity, WorktreeSession, WorktreeStatus,
+    ActiveTask, AttentionKind, DaemonInfo, DaemonRecovery, DaemonState, DaemonStats, HealthFinding,
+    ProjectOverview, ProjectSummary, SessionHint, TaskRef, WorktreeActivity, WorktreeSession,
+    WorktreeStatus,
 };
 use keitora_surfaces::{BackendError, Event, Keitora, ProjectWorktrees};
 
@@ -127,7 +125,6 @@ reads! {
     Recovery => sessions.daemon_recovery as "read_recovery",
     Hints => sessions.daemon_list_sessions as "read_hints",
     Health => settings.health_list as "read_health",
-    Deps => settings.deps_status as "read_deps",
     Providers => settings.available_providers as "read_providers",
     ActiveTasks => tasks.active_tasks as "read_active_tasks",
 }
@@ -155,10 +152,6 @@ pub enum Update {
     Recovery(DaemonRecovery),
     Hints(Vec<SessionHint>),
     Health(Vec<HealthFinding>),
-    Deps(DepsStatus),
-    /// `deps://progress`: the running install's latest step (the settings drawer and the
-    /// upgrade dialog show its download progress; the rail's line does not).
-    DepsProgress(DepsProgressEvent),
     Providers(ByCli<bool>),
     ActiveTasks(Vec<ActiveTask>),
 }
@@ -179,15 +172,13 @@ pub enum Slot {
     Recovery,
     Hints,
     Health,
-    Deps,
-    DepsProgress,
     Providers,
     ActiveTasks,
 }
 
 impl Slot {
     #[cfg(test)]
-    pub const ALL: [Slot; 15] = [
+    pub const ALL: [Slot; 13] = [
         Slot::Projects,
         Slot::Current,
         Slot::Overview,
@@ -199,8 +190,6 @@ impl Slot {
         Slot::Recovery,
         Slot::Hints,
         Slot::Health,
-        Slot::Deps,
-        Slot::DepsProgress,
         Slot::Providers,
         Slot::ActiveTasks,
     ];
@@ -212,12 +201,7 @@ impl Slot {
     pub fn feeds_groups(self) -> bool {
         !matches!(
             self,
-            Slot::Daemon
-                | Slot::Stats
-                | Slot::Recovery
-                | Slot::Deps
-                | Slot::DepsProgress
-                | Slot::Providers
+            Slot::Daemon | Slot::Stats | Slot::Recovery | Slot::Providers
         )
     }
 
@@ -256,8 +240,6 @@ impl Update {
             Update::Recovery(_) => Slot::Recovery,
             Update::Hints(_) => Slot::Hints,
             Update::Health(_) => Slot::Health,
-            Update::Deps(_) => Slot::Deps,
-            Update::DepsProgress(_) => Slot::DepsProgress,
             Update::Providers(_) => Slot::Providers,
             Update::ActiveTasks(_) => Slot::ActiveTasks,
         }
@@ -297,8 +279,6 @@ pub fn route_event(event: Event) -> (Vec<Update>, Vec<Read>) {
         Event::DaemonStatus(info) => (vec![Update::Daemon(info)], vec![]),
         Event::DaemonStats(stats) => (vec![Update::Stats(stats)], vec![]),
         Event::DaemonRecovery(r) => (vec![Update::Recovery(r)], vec![]),
-        Event::DepsStatus(s) => (vec![Update::Deps(s)], vec![]),
-        Event::DepsProgress(p) => (vec![Update::DepsProgress(p)], vec![]),
         // A background workflow discovery changed a selection: the stage rows read again.
         // The rail takes this event before routing, to run the read off its event loop and
         // coalesce a burst of them into one.
@@ -309,7 +289,10 @@ pub fn route_event(event: Event) -> (Vec<Update>, Vec<Read>) {
         Event::DiffBaseChanged { .. } => (vec![], vec![]),
         // The banners, the updater store, the perf overlay and the pane overlay store read
         // these themselves.
-        Event::AgentUpdatesStatus(_)
+        // The hosts section reads its list itself; a host's group carries its state in
+        // the project list, which `ProjectsChanged` repeats.
+        Event::HostsChanged
+        | Event::AgentUpdatesStatus(_)
         | Event::AgentUpdateRun(_)
         | Event::AgentUpdateStop(_)
         | Event::AgentUpdateRestart(_)
@@ -357,8 +340,6 @@ pub struct Snapshot {
     pub recovery: Option<DaemonRecovery>,
     pub hints: Vec<SessionHint>,
     pub health: Vec<HealthFinding>,
-    pub deps: Option<DepsStatus>,
-    pub deps_progress: Option<DepsProgressEvent>,
     pub home: Option<String>,
     pub providers: ByCli<bool>,
     pub active_tasks: Vec<ActiveTask>,
@@ -422,11 +403,6 @@ pub struct UiState {
     pub pending: Option<Pending>,
     /// The Ctrl-held lane numbers are showing.
     pub hints: bool,
-    /// Our daemon restart request is in flight.
-    pub restart_requesting: bool,
-    /// A restart is being asked about or run: further clicks wait (the dock reads
-    /// "Restarting…" only once it is confirmed, `restart_requesting`).
-    pub restart_pending: bool,
     /// A dropped order the backend has not reported back yet. Transient: never persisted,
     /// and dropped once the backend's order catches up or its projects change.
     pub order: Option<Vec<String>>,
@@ -522,32 +498,20 @@ pub enum DaemonView {
         mem: String,
         count: u32,
     },
-    /// Disconnected: the reason, and the Restart button (`Some(enabled)`) when it helps.
-    Offline {
-        reason: Option<String>,
-        restart: Option<bool>,
-    },
+    /// Disconnected: the reason.
+    Offline { reason: Option<String> },
 }
 
-/// The dock: the daemon readout and the dependency line.
+/// The dock: the terminal server's readout.
 #[derive(Clone, Debug, PartialEq)]
 pub struct DockModel {
     pub daemon: DaemonView,
-    pub deps: Option<CardModel>,
-    /// A restart can start now (not while one runs or ours is in flight).
-    pub can_restart: bool,
-    /// Live sessions; "Restart to finish" asks first when there are any.
+    /// Live sessions; closing the window asks first when there are any.
     pub session_count: u32,
 }
 
-/// The dock from a snapshot (`DaemonStatusBadge`, `DaemonCard`, `OfflineCard`);
-/// `requesting` is our own restart request in flight.
-pub fn dock_model(s: &Snapshot, requesting: bool) -> DockModel {
-    let phase = s
-        .recovery
-        .as_ref()
-        .map_or(RecoveryPhase::Healthy, |r| r.phase);
-    let can_restart = can_restart_now(phase, requesting);
+/// The dock from a snapshot (`DaemonStatusBadge`, `DaemonCard`, `OfflineCard`).
+pub fn dock_model(s: &Snapshot) -> DockModel {
     let daemon = match &s.daemon {
         None => DaemonView::Hidden,
         Some(info) => match info.state {
@@ -570,16 +534,11 @@ pub fn dock_model(s: &Snapshot, requesting: bool) -> DockModel {
             },
             DaemonState::Disconnected => DaemonView::Offline {
                 reason: info.reason.clone(),
-                // Only a server Keitora manages has a restart.
-                restart: (show_rail_restart(info) && crate::terminal::managed())
-                    .then_some(can_restart),
             },
         },
     };
     DockModel {
         daemon,
-        deps: card_model(s.deps.as_ref()),
-        can_restart,
         session_count: s.daemon.as_ref().map_or(0, |d| d.session_count),
     }
 }
@@ -663,8 +622,6 @@ pub struct Slices {
     pub board: bool,
     /// The health findings.
     pub health: bool,
-    /// The deps snapshot or its install progress.
-    pub deps: bool,
     /// The daemon's status, or whether a watched restart is under way.
     pub daemon: bool,
     /// The recovery snapshot.
@@ -675,13 +632,7 @@ pub struct Slices {
 
 impl Slices {
     pub fn any(&self) -> bool {
-        self.focus
-            || self.board
-            || self.health
-            || self.deps
-            || self.daemon
-            || self.recovery
-            || self.badge
+        self.focus || self.board || self.health || self.daemon || self.recovery || self.badge
     }
 }
 
@@ -718,8 +669,6 @@ pub struct RailStore {
     board_dirty: bool,
     /// The health findings changed since the view last asked.
     health_dirty: bool,
-    /// The deps snapshot or its progress changed since the view last asked.
-    deps_dirty: bool,
     /// The open groups changed since the last recompute reported it.
     expanded_dirty: bool,
     /// Pending actions whose project became ready, for the view to run.
@@ -842,7 +791,7 @@ impl RailStore {
             home,
             ..Snapshot::default()
         };
-        let dock = dock_model(&snap, false);
+        let dock = dock_model(&snap);
         RailStore {
             snap,
             ui: UiState::default(),
@@ -857,7 +806,6 @@ impl RailStore {
             focus_dirty: true,
             board_dirty: true,
             health_dirty: false,
-            deps_dirty: false,
             expanded_dirty: false,
             ready: Vec::new(),
             geom: DropGeometry::default(),
@@ -1290,15 +1238,6 @@ impl RailStore {
         Some((self.active_key()?, name))
     }
 
-    /// Our restart request started or finished: only the dock reads it.
-    pub fn set_restart_requesting(&mut self, on: bool) -> Changes {
-        self.ui.restart_requesting = on;
-        Changes {
-            dock_changed: self.redock(),
-            ..Changes::default()
-        }
-    }
-
     /// The fork's dispatch workflow is off (as the active project's worktree list last
     /// said): the rail offers no dispatch pool toggle.
     pub fn dispatch_workflow_off(&self) -> bool {
@@ -1451,7 +1390,6 @@ impl RailStore {
             }
         }
         s.health = self.take_health_dirty();
-        s.deps = self.take_deps_dirty();
         if self.daemon() != self.emitted.daemon.as_ref() {
             self.emitted.daemon = self.daemon().cloned();
             s.daemon = true;
@@ -1472,22 +1410,6 @@ impl RailStore {
     /// Whether the health findings changed since the last call.
     pub fn take_health_dirty(&mut self) -> bool {
         std::mem::take(&mut self.health_dirty)
-    }
-
-    /// Whether the deps snapshot or its progress changed since the last call.
-    pub fn take_deps_dirty(&mut self) -> bool {
-        std::mem::take(&mut self.deps_dirty)
-    }
-
-    /// The deps snapshot, once read (the rail's line, the drawer and the upgrade dialog
-    /// all read this one).
-    pub fn deps(&self) -> Option<&DepsStatus> {
-        self.snap.deps.as_ref()
-    }
-
-    /// The running install's latest progress event.
-    pub fn deps_progress(&self) -> Option<&DepsProgressEvent> {
-        self.snap.deps_progress.as_ref()
     }
 
     /// Every health finding, active and recently cleared (the settings drawer's Health).
@@ -1534,7 +1456,6 @@ impl RailStore {
                 self.focus_dirty |= slot.feeds_focus();
                 self.board_dirty |= slot.feeds_board();
                 self.health_dirty |= slot == Slot::Health;
-                self.deps_dirty |= matches!(slot, Slot::Deps | Slot::DepsProgress);
             }
         }
         if groups || self.clock.now_ms() >= self.labels_until {
@@ -1590,8 +1511,6 @@ impl RailStore {
             Update::Recovery(v) => put(&mut s.recovery, Some(v)),
             Update::Hints(v) => put(&mut s.hints, v),
             Update::Health(v) => put(&mut s.health, v),
-            Update::Deps(v) => put(&mut s.deps, Some(v)),
-            Update::DepsProgress(v) => put(&mut s.deps_progress, Some(v)),
             Update::Providers(v) => put(&mut s.providers, with_claude_available(v)),
             Update::ActiveTasks(v) => put(&mut s.active_tasks, v),
         }
@@ -1781,7 +1700,11 @@ impl RailStore {
         Subtitle {
             group: Arc::clone(g),
             home: home.map(str::to_string),
-            path: tail_path(&short_path(&g.summary.root, home), TAIL_LEVELS),
+            // A host's group has no folder here: its subtitle is how the host stands.
+            path: match &g.summary.host {
+                Some(link) => crate::rail::titles::host_subtitle(link),
+                None => tail_path(&short_path(&g.summary.root, home), TAIL_LEVELS),
+            },
             ago,
             ago_until,
         }
@@ -2141,7 +2064,7 @@ impl RailStore {
 
     /// The dock from the snapshot; true when it changed.
     fn redock(&mut self) -> bool {
-        let dock = dock_model(&self.snap, self.ui.restart_requesting);
+        let dock = dock_model(&self.snap);
         let changed = dock != self.dock;
         if changed {
             self.dock = dock;
@@ -2582,10 +2505,10 @@ mod tests {
         m.fail_next_activity_read();
         let ups = block_on(load_all(
             &m.keitora(),
-            vec![Read::Deps, Read::Activity, Read::Daemon],
+            vec![Read::Stats, Read::Activity, Read::Daemon],
         ));
         assert!(
-            matches!(ups[..], [Update::Deps(_), Update::Daemon(_)]),
+            matches!(ups[..], [Update::Stats(_), Update::Daemon(_)]),
             "{ups:?}"
         );
     }
@@ -2736,46 +2659,6 @@ mod tests {
         assert_eq!((ups, reads), (vec![], vec![]));
     }
 
-    /// `deps://status` replaces the rail's deps snapshot with no re-read.
-    #[test]
-    fn a_deps_status_event_replaces_the_deps_line() {
-        let s = keitora_surfaces::DepsStatus::default();
-        let (ups, reads) = route_event(Event::DepsStatus(s.clone()));
-        assert!(reads.is_empty());
-        assert!(matches!(ups.as_slice(), [Update::Deps(d)] if *d == s));
-    }
-
-    /// `deps://progress` folds into its own slot, which marks the deps dirty (the drawer
-    /// and the upgrade dialog follow it) but rebuilds no group and leaves the dock alone.
-    #[test]
-    fn deps_progress_folds_into_the_store() {
-        let p = keitora_surfaces::DepsProgressEvent {
-            run_id: 1,
-            stage: keitora_surfaces::DepsStage::Downloading,
-            downloaded: 10,
-            total: Some(100),
-            line: None,
-        };
-        let (ups, reads) = route_event(Event::DepsProgress(p.clone()));
-        assert!(reads.is_empty());
-        assert!(matches!(ups.as_slice(), [Update::DepsProgress(e)] if *e == p));
-        assert!(!Slot::DepsProgress.feeds_groups());
-        assert!(!Slot::DepsProgress.feeds_focus());
-        assert!(!Slot::DepsProgress.feeds_board());
-        let mut store = RailStore::new(Arc::new(FixedClock::new(0)), None);
-        store.take_deps_dirty();
-        let ch = store.apply(Update::DepsProgress(p.clone()));
-        assert!(!ch.dock_changed);
-        assert_eq!(store.deps_progress(), Some(&p));
-        assert!(store.take_deps_dirty());
-        assert!(!store.take_deps_dirty());
-        // The same event again changes nothing.
-        store.apply(Update::DepsProgress(p));
-        assert!(!store.take_deps_dirty());
-        store.apply(Update::Deps(keitora_surfaces::DepsStatus::default()));
-        assert!(store.take_deps_dirty());
-    }
-
     /// The banner and overlay events are someone else's: the rail neither updates nor
     /// re-reads anything on them.
     #[test]
@@ -2822,7 +2705,6 @@ mod tests {
             }
             other => panic!("expected the card, got {other:?}"),
         }
-        assert_eq!(store.dock().deps, None);
     }
 
     #[test]
@@ -3360,25 +3242,6 @@ mod tests {
         ));
     }
 
-    #[test]
-    fn a_restart_request_disables_restart() {
-        let m = mock("offline");
-        let (mut store, _) = loaded(&m);
-        assert!(store.dock().can_restart);
-        let ch = store.set_restart_requesting(true);
-        assert!(ch.dock_changed);
-        assert!(matches!(
-            store.dock().daemon,
-            DaemonView::Offline {
-                restart: Some(false),
-                ..
-            }
-        ));
-        store.set_restart_requesting(false);
-        assert!(store.dock().can_restart);
-        assert_eq!(store.dock().session_count, 0);
-    }
-
     // ── Drag reorder (store level, over recorded fake bounds) ──────────────────
 
     fn v(keys: &[&str]) -> Vec<String> {
@@ -3616,8 +3479,6 @@ mod tests {
             (Recovery, false, false, false),
             (Hints, true, false, false),
             (Health, true, false, false),
-            (Deps, false, false, false),
-            (DepsProgress, false, false, false),
             (Providers, false, false, false),
             (ActiveTasks, true, false, false),
         ];
@@ -3628,15 +3489,7 @@ mod tests {
         }
         // Every update writes the slot of its own name.
         let m = mock("normal");
-        let mut ups = block_on(load_all(&m.keitora(), initial_reads()));
-        // The install progress has no read: it only arrives as `deps://progress`.
-        ups.push(Update::DepsProgress(keitora_surfaces::DepsProgressEvent {
-            run_id: 1,
-            stage: keitora_surfaces::DepsStage::Checking,
-            downloaded: 0,
-            total: None,
-            line: None,
-        }));
+        let ups = block_on(load_all(&m.keitora(), initial_reads()));
         // One update of each variant, and each writes its own slot: every variant
         // maps to a slot, and no two share one.
         assert_eq!(ups.len(), Slot::ALL.len());
@@ -3652,7 +3505,7 @@ mod tests {
     }
 
     /// The classification against a full rebuild: what the groups don't read (the
-    /// offline scenario's daemon, stats, recovery, deps and providers) moves no group.
+    /// offline scenario's daemon, stats, recovery and providers) moves no group.
     #[test]
     fn what_the_groups_dont_read_never_moves_a_group() {
         let m = mock("normal");
@@ -3662,7 +3515,7 @@ mod tests {
             .into_iter()
             .filter(|u| !u.slot().feeds_groups())
             .collect();
-        assert_eq!(other.len(), 5);
+        assert_eq!(other.len(), 4);
         let ch = store.apply_all(other);
         assert_eq!(
             ch,
@@ -3717,23 +3570,6 @@ mod tests {
             let old = before.iter().find(|b| b.group.key == p.group.key).unwrap();
             assert_eq!(ch.changed.contains(&p.group.key), old.ago != p.ago);
         }
-    }
-
-    #[test]
-    fn a_restart_request_redraws_only_the_dock() {
-        let m = mock("offline");
-        let (mut store, _) = loaded(&m);
-        let runs = store.recomputes;
-        let ch = store.set_restart_requesting(true);
-        assert_eq!(
-            ch,
-            Changes {
-                dock_changed: true,
-                ..Changes::default()
-            }
-        );
-        assert_eq!(store.recomputes, runs);
-        assert!(!store.dock().can_restart);
     }
 
     #[test]

@@ -21,14 +21,10 @@ pub fn applies(plain: bool, installed: bool) -> bool {
     plain && installed
 }
 
-/// Whether this process is the installed build: a release build with the bundled
-/// keitora-herdr beside it (never a `cargo run`, which is a debug build without one).
+/// Whether this process is the installed build: a release build with the bundle's marker beside
+/// it (never a `cargo run`, which is a debug build without one).
 pub fn installed() -> bool {
-    !cfg!(debug_assertions)
-        && std::env::current_exe()
-            .ok()
-            .and_then(|exe| keitora_core::herdr_bundle::bundled_herdr_dir(&exe))
-            .is_some()
+    keitora_core::run::installed_build(std::env::current_exe().ok().as_deref())
 }
 
 /// Open this run's home: its data folder first (the installed app's own made if it isn't
@@ -123,7 +119,7 @@ mod tests {
         assert!(!server.lanes.is_empty());
         assert!(server.lanes.iter().all(|l| l.dir.starts_with(th.root())));
         // The flags live in the home's own server home, never the machine's.
-        assert_eq!(server.herdr_home, th.herdr_home());
+        assert_eq!(server.sessions_dir, th.sessions_dir());
         assert!(open(&DataDir::None(None), false, &settings).is_err());
     }
 

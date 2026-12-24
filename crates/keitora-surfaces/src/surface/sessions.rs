@@ -31,10 +31,9 @@ pub trait Sessions: Send + Sync {
     fn session_park(&self, project: &str, worktree: &str) -> BackendFuture<()>;
     /// Stop every session the server holds (quit's "Stop all & quit").
     fn stop_all_sessions(&self) -> BackendFuture<()>;
-    fn daemon_restart(&self) -> BackendFuture<()>;
     /// Stop the terminal server itself, with every session on it (the settings drawer's
     /// "shut down"). Refused (`Unavailable`) when no server of this world's own runs; a
-    /// world never stops a server it doesn't own. `daemon_restart` brings it back.
+    /// world never stops a server it doesn't own. Nothing here starts it again.
     fn daemon_shutdown(&self) -> BackendFuture<()>;
     /// Show the server's log file in the OS file manager.
     fn reveal_daemon_log(&self) -> BackendFuture<()>;

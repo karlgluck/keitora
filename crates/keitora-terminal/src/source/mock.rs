@@ -1180,7 +1180,7 @@ mod tests {
         );
     }
 
-    // The history arrives as output, so the model scrolls it itself; herdr's
+    // The history arrives as output, so the model scrolls it itself; the server's
     // scroll is only recorded and its offset stays at the live tail.
     #[test]
     fn the_model_holds_the_history() {

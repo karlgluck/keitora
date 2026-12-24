@@ -86,15 +86,11 @@ fn only_two_files_send_to_panes() {
         "sessions/pane_io.rs",
         "sessions/fake.rs",
         "flows/agent_update.rs",
-        // The home's host: the server's verbs as `pane_io`'s, and the host contract.
-        "host.rs",
-        "host_tests.rs",
         // The host over a rex server: the same verbs, as rex's terminal writes.
         "rex_host.rs",
         "rex_host_tests.rs",
-        // A gated test, typing as the user does to start an agent in a shell of its own
-        // server's (the backend itself still types only through `pane_io`).
-        "home_dispatch_gated.rs",
+        // The router is a host: it hands the same verbs on to the host a pane names.
+        "remote/mod.rs",
     ];
     let needles = [concat!("send_", "text("), concat!("send_", "keys(")];
     let mut files = Vec::new();
@@ -106,8 +102,7 @@ fn only_two_files_send_to_panes() {
             .unwrap()
             .to_string_lossy()
             .replace('\\', "/");
-        // The server module defines the verbs every other file sends through.
-        if allowed.contains(&rel.as_str()) || rel.starts_with("server/") {
+        if allowed.contains(&rel.as_str()) {
             continue;
         }
         let text = std::fs::read_to_string(&file).unwrap();
@@ -178,14 +173,6 @@ fn ungated_tests_never_name_a_real_server() {
         (
             "sessions/live_flow_tests.rs",
             include_str!("../sessions/live_flow_tests.rs"),
-        ),
-        (
-            "sessions/hold_tests.rs",
-            include_str!("../sessions/hold_tests.rs"),
-        ),
-        (
-            "sessions/moved_tests.rs",
-            include_str!("../sessions/moved_tests.rs"),
         ),
         (
             "sessions/actor_tests.rs",
@@ -1352,7 +1339,7 @@ mod on_the_home {
             host.calls()
         );
         assert!(b.session_map().unwrap().get("proj", MAIN).is_none());
-        let flags = crate::sessions::FlagStore::open(&f.sb.herdr_home())
+        let flags = crate::sessions::FlagStore::open(&f.sb.sessions_dir())
             .0
             .load()
             .unwrap();

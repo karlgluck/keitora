@@ -19,8 +19,6 @@ keitora-probe = { path = "../keitora-probe" }
 keitora-demo = { path = "../../crates/keitora-demo" }
 # --live scale-home: the Test home's rails, registry and launch environment.
 keitora-test-home = { path = "../keitora-test-home" }
-# The fork build's ConPTY set, checked beside the server binary.
-keitora-core = { path = "../../crates/keitora-core" }
 
 [dev-dependencies]
 keitora-surfaces = { path = "../../crates/keitora-surfaces" }

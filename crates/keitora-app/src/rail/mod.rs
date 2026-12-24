@@ -46,7 +46,7 @@ use crate::rail::group_view::{clamp_view_top, reveal_target};
 use crate::rail::menus::{view_menu_rows, MenuRow, ProjectMenuItem, ViewMenuItem};
 use crate::rail::modifier_hint::{hint_reducer, HintAction, HintState, HINT_DELAY};
 use crate::rail::worktree_order::{emoji_choices, toggle_hidden, RailViewPrefs};
-use crate::settings::deps_copy::{CardActionKind, CardModel, CardTone};
+use crate::settings::deps_copy::TERMINAL_SERVER;
 use crate::theme::color::{Rgba, TRANSPARENT};
 use futures::future::BoxFuture;
 use futures::FutureExt;
@@ -263,7 +263,6 @@ pub enum DockStop {
     Perf,
     Shortcuts,
     Offline,
-    Restart,
 }
 
 /// A rail stop F6 comes back to: the top row's +, a dock button, or a group's header
@@ -334,9 +333,6 @@ pub enum RailEvent {
     /// The footer's settings button (`General`) or a lane's health glyph (`Health`): open
     /// the settings drawer there.
     OpenSettings(SettingsSection),
-    /// The deps line's Install, Try direct download or Upgrade: the shell's deps
-    /// controller runs it. "Restart to finish" stays the rail's own restart.
-    DepsAction(CardActionKind),
     /// A project menu's "New task…": open the New task form on project `key` (registry
     /// key), without switching to it.
     NewTask { key: String },
@@ -477,14 +473,10 @@ impl RailView {
             RailStop::View => Some(self.view_focus.clone()),
             RailStop::Dock(d) => {
                 let dock = self.dock.read(cx);
-                let offline = match &dock.model.daemon {
-                    DaemonView::Offline { restart, .. } => Some(restart.is_some()),
-                    _ => None,
-                };
+                let offline = matches!(&dock.model.daemon, DaemonView::Offline { .. });
                 let drawn = match d {
                     DockStop::Settings | DockStop::Perf | DockStop::Shortcuts => true,
-                    DockStop::Offline => offline.is_some(),
-                    DockStop::Restart => offline == Some(true),
+                    DockStop::Offline => offline,
                 };
                 if !drawn {
                     return None;
@@ -581,9 +573,9 @@ impl RailView {
     }
 
     /// The top row's worktree view button and + handles, and the dock's buttons'
-    /// (settings, perf, shortcuts, the offline badge, restart).
+    /// (settings, perf, shortcuts, the offline badge).
     #[cfg(test)]
-    pub fn chrome_focus(&self, cx: &App) -> ([FocusHandle; 2], [FocusHandle; 5]) {
+    pub fn chrome_focus(&self, cx: &App) -> ([FocusHandle; 2], [FocusHandle; 4]) {
         let d = &self.dock.read(cx).focus;
         (
             [self.view_focus.clone(), self.add_focus.clone()],
@@ -592,7 +584,6 @@ impl RailView {
                 d.perf.clone(),
                 d.shortcuts.clone(),
                 d.offline.clone(),
-                d.restart.clone(),
             ],
         )
     }
@@ -1251,18 +1242,6 @@ impl RailView {
 
     // ── Dock ─────────────────────────────────────────────────────────────────
 
-    /// The deps line's button: "Restart to finish" restarts here; the others go to the
-    /// shell's deps controller.
-    fn deps_action(&mut self, kind: CardActionKind, cx: &mut Context<Self>) {
-        if kind == CardActionKind::RestartToFinish {
-            if let Some(t) = self.model.update(cx, |m, cx| m.restart_to_finish(cx)) {
-                t.detach();
-            }
-            return;
-        }
-        cx.emit(RailEvent::DepsAction(kind));
-    }
-
     /// Whether the perf overlay is open (the perf button reads pressed).
     #[cfg(test)]
     pub fn perf_open(&self) -> bool {
@@ -1686,79 +1665,14 @@ fn status_dot(color: Rgba, glowing: bool) -> Div {
         })
 }
 
-/// The dock's outlined button (`.rail-daemon-restart`).
-fn dock_button(label: &str, enabled: bool, t: &RailTheme) -> Div {
-    div()
-        .flex_none()
-        .mx(px(2.))
-        .mb(px(4.))
-        .px(px(10.))
-        .py(px(2.))
-        .rounded(px(6.))
-        .border_1()
-        .border_color(hsla(t.busy))
-        .text_size(px(11.))
-        .font_weight(FontWeight::SEMIBOLD)
-        .text_color(hsla(t.tx1))
-        .when(enabled, |d| d.cursor_pointer())
-        .when(!enabled, |d| d.opacity(0.6))
-        .child(label.to_string())
-}
-
-/// The deps line (`DepsRailLine`): its text when asked or when it matters, and its button.
-fn deps_line(
-    model: &CardModel,
-    with_text: bool,
-    can_restart: bool,
-    t: &RailTheme,
-    rail: &WeakEntity<RailView>,
-) -> Div {
-    let color = match model.tone {
-        CardTone::Info => t.tx3,
-        CardTone::Warn => t.busy,
-        CardTone::Error => t.urgent,
-    };
-    let show_text = with_text
-        || model.busy
-        || (model.tone == CardTone::Error
-            && model
-                .action
-                .as_ref()
-                .is_none_or(|a| a.kind != CardActionKind::Install));
-    let button = model.action.as_ref().map(|a| {
-        let kind = a.kind;
-        // "Restart to finish" waits out a restart the same way the offline card does.
-        let blocked = kind == CardActionKind::RestartToFinish && !can_restart;
-        let label = if blocked {
-            "Restarting…"
-        } else {
-            a.label.as_str()
-        };
-        div()
-            .id(ids::DEPS_ACTION)
-            .when(!blocked, |d| {
-                d.on_click(on_rail(rail, move |r, cx| r.deps_action(kind, cx)))
-            })
-            .child(dock_button(label, !blocked, t))
-            .test_support()
-    });
-    div()
-        .flex()
-        .flex_wrap()
-        .items_center()
-        .gap(px(4.))
-        .px(px(6.))
-        .pb(px(2.))
-        .text_size(px(11.))
-        .when(show_text, |d| {
-            d.child(
-                div()
-                    .w_full()
-                    .text_color(hsla(color))
-                    .child(model.text.clone()),
-            )
-        })
-        .children(button)
+/// The dock card's name for the terminal server with the `version` it reports: the rex
+/// host already names itself in it, and anything else is a bare version.
+pub fn card_name(version: Option<&str>) -> String {
+    match version {
+        Some(v) if v.starts_with(TERMINAL_SERVER) => v.to_string(),
+        Some(v) => format!("{TERMINAL_SERVER} {v}"),
+        None => TERMINAL_SERVER.to_string(),
+    }
 }
 
 fn metric(label: &str, value: &str, t: &RailTheme) -> Div {
@@ -1806,7 +1720,7 @@ fn daemon(
             mem,
             count,
         } => {
-            let name = crate::terminal::card_name(crate::terminal::backend(), version.as_deref());
+            let name = card_name(version.as_deref());
             let row = || {
                 div()
                     .flex()
@@ -1815,60 +1729,53 @@ fn daemon(
                     .min_w_0()
                     .h(px(14.3))
             };
-            div()
-                .flex()
-                .flex_col()
-                .px(px(4.))
-                .child(
-                    div()
-                        .id(ids::DAEMON_CARD)
-                        .flex()
-                        .flex_col()
-                        .gap(px(4.))
-                        .py(px(6.))
-                        .px(px(2.))
-                        .text_size(px(11.))
-                        .line_height(px(14.3))
-                        .text_color(hsla(t.tx2))
-                        .child(
-                            row()
-                                .child(status_dot(t.idle, true))
-                                .child(
-                                    div()
-                                        .flex_1()
-                                        .min_w_0()
-                                        .truncate()
-                                        .text_color(hsla(t.tx1))
-                                        .font_weight(FontWeight::SEMIBOLD)
-                                        .child(name),
-                                )
-                                .child(
-                                    div()
-                                        .flex_none()
-                                        .text_color(hsla(t.tx3))
-                                        .child(format!("up {uptime}")),
-                                ),
-                        )
-                        .child(
-                            row()
-                                .gap(px(10.))
-                                .child(metric("CPU", cpu, t))
-                                .child(metric("MEM", mem, t))
-                                .child(
-                                    div()
-                                        .flex_none()
-                                        .ml_auto()
-                                        .text_color(hsla(t.tx3))
-                                        .child(format!("{count} sess")),
-                                ),
-                        )
-                        .test_support(),
-                )
-                .when_some(model.deps.as_ref(), |d, m| {
-                    d.child(deps_line(m, true, model.can_restart, t, rail))
-                })
+            div().flex().flex_col().px(px(4.)).child(
+                div()
+                    .id(ids::DAEMON_CARD)
+                    .flex()
+                    .flex_col()
+                    .gap(px(4.))
+                    .py(px(6.))
+                    .px(px(2.))
+                    .text_size(px(11.))
+                    .line_height(px(14.3))
+                    .text_color(hsla(t.tx2))
+                    .child(
+                        row()
+                            .child(status_dot(t.idle, true))
+                            .child(
+                                div()
+                                    .flex_1()
+                                    .min_w_0()
+                                    .truncate()
+                                    .text_color(hsla(t.tx1))
+                                    .font_weight(FontWeight::SEMIBOLD)
+                                    .child(name),
+                            )
+                            .child(
+                                div()
+                                    .flex_none()
+                                    .text_color(hsla(t.tx3))
+                                    .child(format!("up {uptime}")),
+                            ),
+                    )
+                    .child(
+                        row()
+                            .gap(px(10.))
+                            .child(metric("CPU", cpu, t))
+                            .child(metric("MEM", mem, t))
+                            .child(
+                                div()
+                                    .flex_none()
+                                    .ml_auto()
+                                    .text_color(hsla(t.tx3))
+                                    .child(format!("{count} sess")),
+                            ),
+                    )
+                    .test_support(),
+            )
         }
-        DaemonView::Offline { reason, restart } => {
+        DaemonView::Offline { reason } => {
             let label = reason.clone().unwrap_or_else(|| "Daemon offline".into());
             let title: SharedString = reason
                 .clone()
@@ -1902,36 +1809,6 @@ fn daemon(
                     &focus.offline,
                     hsla(t.accent_text),
                 ))
-                .child(
-                    div()
-                        .flex()
-                        .flex_wrap()
-                        .items_center()
-                        .gap(px(6.))
-                        .when_some(model.deps.as_ref(), |d, m| {
-                            d.child(deps_line(m, false, model.can_restart, t, rail))
-                        })
-                        .when_some(*restart, |d, enabled| {
-                            let name = if enabled { "Restart" } else { "Restarting…" };
-                            d.child(crate::a11y::tab_stop(
-                                div()
-                                    .id(ids::DAEMON_RESTART)
-                                    .role(Role::Button)
-                                    .aria_label(name)
-                                    .rounded(px(6.))
-                                    .when(enabled, |d| {
-                                        d.on_click(on_rail(rail, |r, cx| {
-                                            r.model.update(cx, |m, cx| m.restart_daemon(false, cx))
-                                        }))
-                                    })
-                                    .child(dock_button(name, enabled, t))
-                                    .a11y_disabled(!enabled)
-                                    .test_support(),
-                                &focus.restart,
-                                hsla(t.accent_text),
-                            ))
-                        }),
-                )
         }
     })
 }
@@ -2070,18 +1947,16 @@ struct DockFocus {
     perf: FocusHandle,
     shortcuts: FocusHandle,
     offline: FocusHandle,
-    restart: FocusHandle,
 }
 
 impl DockFocus {
     /// The dock's stops by name: the one table both directions read.
-    fn stops(&self) -> [(DockStop, &FocusHandle); 5] {
+    fn stops(&self) -> [(DockStop, &FocusHandle); 4] {
         [
             (DockStop::Settings, &self.settings),
             (DockStop::Perf, &self.perf),
             (DockStop::Shortcuts, &self.shortcuts),
             (DockStop::Offline, &self.offline),
-            (DockStop::Restart, &self.restart),
         ]
     }
 }
@@ -2164,7 +2039,6 @@ impl RailDock {
                 perf: stop(),
                 shortcuts: stop(),
                 offline: stop(),
-                restart: stop(),
             },
             model,
             perf_open: false,

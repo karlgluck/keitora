@@ -68,6 +68,14 @@ id_fns! {
     /// A default CLI button.
     settings_default_cli(cli) => "settings-default-cli";
     /// A registered project's Remove, and its Confirm and Cancel.
+    /// A host's row in the Hosts section (by its label) and the row's actions.
+    settings_host(label) => "settings-host";
+    settings_host_add(label) => "settings-host-add";
+    settings_host_remove(label) => "settings-host-remove";
+    settings_host_accept(label) => "settings-host-accept";
+    settings_host_lane(label) => "settings-host-lane";
+    /// The new-lane dialog's agent choice (by provider).
+    remote_lane_agent(cli) => "remote-lane-agent";
     settings_remove(name) => "settings-remove";
     settings_remove_confirm(name) => "settings-remove-confirm";
     settings_remove_cancel(name) => "settings-remove-cancel";
@@ -77,8 +85,6 @@ id_fns! {
     settings_step_remove(cli, id) => "settings-step-remove";
     /// A provider's `+ Add line`.
     settings_step_add(cli) => "settings-step-add";
-    /// A Dependencies row's action button (Install, Upgrade, Browse…, Restart to finish).
-    settings_deps_action(tool) => "settings-deps-action";
     /// An agent CLI's lines in the Agent CLI updates section.
     settings_agent(cli) => "settings-agent";
     /// A drawer section's heading, by the section's id.
@@ -269,6 +275,8 @@ pub const TOPBAR: &str = "topbar";
 pub const VIEW_SWITCH: &str = "view-switch";
 /// The TopBar's `project / worktree` breadcrumb.
 pub const CRUMB: &str = "topbar-crumb";
+/// The crumb's line for a lane on another machine.
+pub const CRUMB_REMOTE: &str = "crumb-remote";
 /// The stage the selected lane's pane is drawn in.
 pub const STAGE: &str = "stage";
 /// The frame (`.pane`) around the stage's pane.
@@ -343,8 +351,6 @@ pub const EMOJI_REMOVE: &str = "emoji-remove";
 pub const DAEMON_CARD: &str = "daemon-card";
 pub const DAEMON_PENDING: &str = "daemon-pending";
 pub const DAEMON_OFFLINE: &str = "daemon-offline";
-pub const DAEMON_RESTART: &str = "daemon-restart";
-pub const DEPS_ACTION: &str = "deps-action";
 pub const FOOTER_SETTINGS: &str = "footer-settings";
 pub const FOOTER_PERF: &str = "footer-perf";
 pub const FOOTER_SHORTCUTS: &str = "footer-shortcuts";
@@ -375,10 +381,6 @@ pub const RECOVERY_COUNT: &str = "recovery-count";
 pub const RECOVERY_RESUME: &str = "recovery-resume";
 /// The restart strip (the adopted server's start inputs changed), its text, its Restart
 /// button and its dismiss.
-pub const RESTART_ADVISED_BANNER: &str = "restart-advised-banner";
-pub const RESTART_ADVISED_TEXT: &str = "restart-advised-text";
-pub const RESTART_ADVISED: &str = "restart-advised";
-pub const RESTART_ADVISED_DISMISS: &str = "restart-advised-dismiss";
 /// The app update banner, its text, its buttons and its busy spinner.
 pub const UPDATE_BANNER: &str = "update-banner";
 pub const UPDATE_TEXT: &str = "update-text";
@@ -518,29 +520,27 @@ pub const SETTINGS_DEFAULT_CLI: &str = "settings-default-cli-group";
 /// The Active project select's wrapper.
 pub const SETTINGS_ACTIVE_PROJECT: &str = "settings-active-project";
 pub const SETTINGS_ADD_PROJECT: &str = "settings-add-project";
-/// The shared restart prompt and its buttons.
+/// The shared restart prompt and its button.
 pub const SETTINGS_RESTART_PROMPT: &str = "settings-restart-prompt";
-pub const SETTINGS_RESTART: &str = "settings-restart";
 pub const SETTINGS_RESTART_LATER: &str = "settings-restart-later";
 /// The Dependencies section and its controls.
+/// The Hosts section: the other machines the home opens lanes on.
+pub const SETTINGS_HOSTS: &str = "settings-hosts";
+pub const SETTINGS_HOST_PROJECT: &str = "settings-host-project";
+pub const BOARD_REMOTE: &str = "board-remote";
+pub const SETTINGS_HOSTS_REFRESH: &str = "settings-hosts-refresh";
+pub const SETTINGS_HOSTS_ERROR: &str = "settings-hosts-error";
+/// The new-lane-on-a-host dialog.
+pub const REMOTE_LANE_FOLDER: &str = "remote-lane-folder";
+pub const REMOTE_LANE_ERROR: &str = "remote-lane-error";
+pub const REMOTE_LANE_CANCEL: &str = "remote-lane-cancel";
+pub const REMOTE_LANE_OK: &str = "remote-lane-ok";
 pub const SETTINGS_DEPS: &str = "settings-deps";
-/// The `Browse…` beside the herdr row's own action.
-pub const SETTINGS_DEPS_BROWSE: &str = "settings-deps-browse";
-pub const SETTINGS_DEPS_SPINNER: &str = "settings-deps-spinner";
-/// The running install's line (a polite live region).
-pub const SETTINGS_DEPS_RUNNING: &str = "settings-deps-running";
-pub const SETTINGS_DEPS_TRY_DIRECT: &str = "settings-deps-try-direct";
 pub const SETTINGS_DEPS_COPY: &str = "settings-deps-copy";
-pub const SETTINGS_DEPS_GUIDE: &str = "settings-deps-guide";
-pub const SETTINGS_DEPS_CLEAR: &str = "settings-deps-clear";
 pub const SETTINGS_DEPS_RECHECK: &str = "settings-deps-recheck";
 /// The Daemon section and its controls.
 pub const SETTINGS_DAEMON: &str = "settings-daemon";
 pub const SETTINGS_DAEMON_REVEAL: &str = "settings-daemon-reveal";
-pub const SETTINGS_DAEMON_RESTART: &str = "settings-daemon-restart";
-pub const SETTINGS_DAEMON_STOP: &str = "settings-daemon-stop";
-pub const SETTINGS_DAEMON_STOP_CONFIRM: &str = "settings-daemon-stop-confirm";
-pub const SETTINGS_DAEMON_STOP_CANCEL: &str = "settings-daemon-stop-cancel";
 /// The Updates section and its controls.
 pub const SETTINGS_UPDATES: &str = "settings-updates";
 pub const SETTINGS_UPDATES_AUTO: &str = "settings-updates-auto";
@@ -554,16 +554,6 @@ pub const SETTINGS_AGENTS: &str = "settings-agents";
 /// The check interval input's wrapper.
 pub const SETTINGS_AGENTS_HOURS: &str = "settings-agents-hours";
 pub const SETTINGS_AGENTS_CHECK: &str = "settings-agents-check";
-
-// The herdr upgrade dialog (its questions reuse the confirm's button ids).
-pub const DEPS_UPGRADE_EXTERNAL: &str = "deps-upgrade-external";
-pub const DEPS_UPGRADE_SPINNER: &str = "deps-upgrade-spinner";
-/// The running install's line (a polite live region).
-pub const DEPS_UPGRADE_RUNNING: &str = "deps-upgrade-running";
-pub const DEPS_UPGRADE_COPY: &str = "deps-upgrade-copy";
-pub const DEPS_UPGRADE_RECHECK: &str = "deps-upgrade-recheck";
-pub const DEPS_UPGRADE_LATER: &str = "deps-upgrade-later";
-pub const DEPS_UPGRADE_PRIMARY: &str = "deps-upgrade-primary";
 
 // The agent CLI update dialog.
 pub const AGENT_UPDATE_BODY: &str = "agent-update-body";

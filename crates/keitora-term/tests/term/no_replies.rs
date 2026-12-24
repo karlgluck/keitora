@@ -1,6 +1,6 @@
 //! The client parser answers nothing: terminal queries in a Pane's output reach
 //! the pane's model through its byte stream, and nothing goes back to the PTY.
-//! herdr owns every reply (cursor reports, device attributes, colour queries,
+//! The terminal server owns every reply (cursor reports, device attributes, colour queries,
 //! the clipboard, the title and the bell).
 
 use std::sync::Arc;

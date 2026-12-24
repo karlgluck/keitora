@@ -1,4 +1,4 @@
-//! Small string and clock helpers shared by the herdr client and the scratch
+//! Small string and clock helpers shared by the server side and the scratch
 //! lifecycle.
 
 use std::path::{Component, Path, PathBuf};

@@ -30,11 +30,11 @@ use keitora_terminal::source::mock::{MockCall, MockFailure, MockSource};
 use keitora_terminal::source::{PaneSize, TerminalSource};
 use keitora_terminal::themes::theme_or_default;
 
-use super::isolated::{self, fakes::FakeBoot, fakes::FakeServer};
 use super::metrics::{Metrics, MetricsSource};
 use super::overlay::{OverlayButton, REATTACHED_PILL, SPINNER_DELAY};
 use super::pane::{PaneObserver, TerminalPane};
 use super::probe::{eligible_lanes, open_load_panes, typing_start, TypingProbe, Wake};
+use super::served::fakes::{served, FakeServer};
 use super::{FocusOptions, FocusShell, Terminals, HUD_TIME, MAX_PANES};
 use crate::ids;
 use crate::model::AppModel;
@@ -65,7 +65,7 @@ struct Rig {
     timer: ManualTimer,
     term: MockSource,
     /// The mock whose shell the panes' streams talk to, when the rig knows it: the shell's
-    /// own mock, or [`Rig::term`] behind a live or isolated source. Their stream threads run
+    /// own mock, or [`Rig::term`] behind a live or served source. Their stream threads run
     /// outside the test executor, so [`Rig::catch_up`] waits on it.
     streams: Option<MockSource>,
     clip: TempDir,
@@ -596,7 +596,7 @@ fn the_attach_waits_for_a_stable_size_then_paints_the_snapshot(cx: &mut TestAppC
         )
     );
     assert_eq!(r.status(cx), Some(Status::Running));
-    // What herdr shows is what was painted, row for row.
+    // What rex shows is what was painted, row for row.
     let shown: Vec<String> = r
         .term
         .visible_text(MAIN)
@@ -1118,7 +1118,7 @@ fn a_pane_recovery_holds_stays_closed_while_the_daemon_is_down(cx: &mut TestAppC
     let texts = r.texts(cx);
     assert!(texts.contains(&"Waiting for its turn to resume…".to_string()));
     // The recovery banner shows the fixture's Down state under the TopBar.
-    assert!(texts.contains(&"herdr server exited".to_string()));
+    assert!(texts.contains(&"rex server exited".to_string()));
     assert!(texts.contains(&"Resume now".to_string()));
     assert!(
         r.term.calls(&lane).is_empty(),
@@ -1993,7 +1993,7 @@ fn shift_page_keys_page_the_views_history_and_the_alternate_screen_gets_page_key
     assert_eq!(r.view_offset(cx), page);
     assert!(
         r.calls_since(MAIN, from).is_empty(),
-        "the view is the pane's: nothing reaches the shell or herdr"
+        "the view is the pane's: nothing reaches the shell or the server"
     );
     // A bare PageUp is the app's key.
     r.press(cx, "end");
@@ -2512,27 +2512,31 @@ fn a_timed_out_switch_goes_back_to_the_typed_lane_before_the_next(cx: &mut TestA
     );
 }
 
-// ── The private patched server ───────────────────────────────────────────────
+// ── Served terminals ─────────────────────────────────────────────────────────
 
-fn open_isolated(cx: &mut TestAppContext, server: &FakeServer, refuse: Option<&str>) -> Rig {
+/// A shell whose panes are served by a run on `server`; with `refuse`, one whose server
+/// never started.
+fn open_served(cx: &mut TestAppContext, server: &FakeServer, refuse: Option<&str>) -> Rig {
     let server = server.clone();
     let refuse = refuse.map(str::to_string);
-    let mut r = open_terminals(cx, "normal", StateFile::memory(), move |term| {
-        isolated::start(&FakeBoot {
-            server,
-            source: term.clone(),
-            refuse,
-        })
-    });
+    let mut r = open_terminals(
+        cx,
+        "normal",
+        StateFile::memory(),
+        move |term| match refuse {
+            Some(why) => Terminals::Failed(format!("The terminal server did not start: {why}")),
+            None => served(&server, term),
+        },
+    );
     r.streams = Some(r.term.clone());
     r.frame(cx);
     r
 }
 
 #[gpui::test]
-fn a_started_private_server_runs_the_panes_and_is_torn_down_on_shutdown(cx: &mut TestAppContext) {
+fn a_started_server_run_serves_the_panes_and_is_torn_down_on_shutdown(cx: &mut TestAppContext) {
     let server = FakeServer::default();
-    let r = open_isolated(cx, &server, None);
+    let r = open_served(cx, &server, None);
     r.settle(cx);
     assert_eq!(r.status(cx), Some(Status::Running));
     assert!(!r.exists(cx, ids::STAGE_ERROR));
@@ -2571,16 +2575,15 @@ fn a_started_private_server_runs_the_panes_and_is_torn_down_on_shutdown(cx: &mut
 #[gpui::test]
 fn a_refused_start_is_the_stage_error_and_opens_no_pane(cx: &mut TestAppContext) {
     let server = FakeServer::default();
-    let r = open_isolated(cx, &server, Some("isolated pipe in use"));
+    let r = open_served(cx, &server, Some("endpoint in use"));
     assert!(r.exists(cx, ids::STAGE_ERROR));
     assert!(r
         .texts(cx)
         .iter()
-        .any(|t| t.contains("did not start") && t.contains("isolated pipe in use")));
+        .any(|t| t.contains("did not start") && t.contains("endpoint in use")));
     assert!(r.visible(cx).is_none());
     assert!(!r.exists(cx, ids::STAGE_PANE));
-    // Selecting another lane still opens nothing: there is no server, and never a
-    // fallback to the live one.
+    // Selecting another lane still opens nothing: there is no server.
     r.click(cx, ids::lane("my-game", "alpha"));
     r.frame(cx);
     assert!(r.visible(cx).is_none());
@@ -2592,11 +2595,11 @@ fn a_refused_start_is_the_stage_error_and_opens_no_pane(cx: &mut TestAppContext)
 #[gpui::test]
 fn a_failed_server_check_shows_the_error_closes_the_panes_and_tears_down(cx: &mut TestAppContext) {
     let server = FakeServer::default();
-    let r = open_isolated(cx, &server, None);
+    let r = open_served(cx, &server, None);
     r.settle(cx);
     assert_eq!(r.status(cx), Some(Status::Running));
     // The exit message arrives: no clock has to pass.
-    server.kill("isolated server exited (Some(1))");
+    server.kill("the server exited (Some(1))");
     cx.run_until_parked();
     r.frame(cx);
     assert_eq!(server.teardowns(), 1);
@@ -2617,7 +2620,7 @@ fn a_failed_server_check_shows_the_error_closes_the_panes_and_tears_down(cx: &mu
 #[gpui::test]
 fn closing_the_window_without_a_shutdown_still_tears_down(cx: &mut TestAppContext) {
     let server = FakeServer::default();
-    let r = open_isolated(cx, &server, None);
+    let r = open_served(cx, &server, None);
     r.settle(cx);
     let Rig { handle, shell, .. } = r;
     drop(shell);
@@ -3185,6 +3188,7 @@ mod demos;
 mod deps;
 mod diff;
 mod help;
+mod hosts;
 mod keymap;
 mod launch_failure;
 mod pane_overlays;

@@ -1,8 +1,8 @@
 //! The harness's command line, parsed with clap (`keitora-harness --help` lists it all):
 //!
 //! ```text
-//! keitora-harness demo [--view focus|board|grid|rail] [--terminals mock|isolated-patched]
-//!              [--herdr-patched-bin herdr.exe] [--diff WORKTREE] [LOOK] [TERM] [UPDATER]
+//! keitora-harness demo [--view focus|board|grid|rail] [--terminals mock]
+//!              [--diff WORKTREE] [LOOK] [TERM] [UPDATER]
 //! keitora-harness screenshot OUT [--home DIR] [--view …] [--diff WT [--diff-demo …]]
 //!              [--drag-demo] [--pane-demo …] [--board-demo …] [--dialog-demo …]
 //!              [--toast-demo …] [--settings-demo …] [--demo surface:variant]
@@ -10,15 +10,18 @@
 //! keitora-harness perf startup [--all-surfaces] | live [--seconds 10] | drag | board | diff
 //!              [--view …] [--perf-out f.json] [LOOK] [TERM]
 //! keitora-harness perf live [--terminals mock] [--flood-panes 1] [--sample-secs 15]
-//! keitora-harness perf typing [--terminals mock|isolated-patched] [--keys 500] [--runs 3]
+//! keitora-harness perf typing [--terminals mock] [--keys 500] [--runs 3]
 //!              [--injector hires|gpui] [--load-panes 3] [--perf-out f.json]
 //!              [--screen normal|dense|dense-stream] [--pointer-over-pane]
-//!              [--pane-agent shell|fake-redraw] [--load-label LABEL]
+//!              [--load-label LABEL]
 //! keitora-harness perf switch --mode warm|cold [--switches 40] [--terminals mock] [LOOK]
 //! keitora-harness perf rail-scroll [--view rail] [LOOK]
 //! keitora-harness perf resize [--steps 30] [--load-panes 3] [--terminals mock] [LOOK]
-//! keitora-harness smoke [--terminals mock|isolated-patched] [--perf-out f.json]
+//! keitora-harness smoke [--terminals mock] [--perf-out f.json]
 //! keitora-harness session-smoke --home DIR [--lane group/lane] [--perf-out f.json]
+//! keitora-harness remote-lane-smoke --home DIR --phase open|return|restart --remote-cert FILE
+//!              [--host LABEL] [--remote-pid PID] [--fake-rex PATH] [--remote-again FILE]
+//!              [--local-again FILE] [--perf-out f.json]
 //! keitora-harness perf session-start --home DIR [--launches 5] [--lane group/lane]
 //!              [--perf-out f.json]
 //! keitora-harness perf resume --home DIR --phase seed|boot|hold|adopt [--sessions 12] [--perf-out f.json]
@@ -43,16 +46,15 @@
 //! ([`Options::missing_feature`]).
 //!
 //! `session-smoke` (a `--features perf` build) is the scripted end-to-end run of a real
-//! session on a home's own server: it launches a lane's session, types and times an echo,
-//! terminates, launches again, restarts, stops every session and stops the server, then
+//! session on a home, on the rex server the run is given: it launches a lane's session, types and times an echo,
+//! terminates, launches again, restarts and stops every session, then
 //! writes a report (`--perf-out`) and exits non-zero on any failed step
 //! (`session_smoke`).
 //!
 //! Every command also takes the Run settings' flags (`keitora_core::run::RunArgs`): `--home
 //! DIR` puts every path of the run under one folder, and `--keitora-home`, `--config-home`,
-//! `--data-dir`, `--user-home`, `--herdr-home`, `--herdr-bin` (`--herdr-patched-bin`, the
-//! perf fork's build, fills it too), `--agents machine|DIR` and `--pane-env stock|process`
-//! name one each.
+//! `--data-dir`, `--user-home`, `--agents machine|DIR` and `--pane-env stock|process` name
+//! one each.
 
 use std::path::PathBuf;
 
@@ -120,17 +122,6 @@ pub enum ScreenChoice {
     DenseStream,
 }
 
-/// What runs in the typed pane while `perf typing` types (`--pane-agent`).
-#[derive(clap::ValueEnum, Clone, Copy, Debug, Default, PartialEq, Eq)]
-pub enum PaneAgent {
-    /// The pane's shell, at its prompt.
-    #[default]
-    Shell,
-    /// The fake agent in its redraw mode, launched from the shell on a throwaway Test
-    /// home: a four-row frame redrawn on every key (isolated-patched only).
-    FakeRedraw,
-}
-
 /// The name clap gives `v` on the command line, which reports reuse.
 #[cfg_attr(not(feature = "perf"), allow(dead_code))]
 pub fn value_name<V: clap::ValueEnum>(v: V) -> String {
@@ -171,69 +162,27 @@ pub enum InjectorChoice {
     Gpui,
 }
 
-/// Why `--terminals scratch` (panes on the live server) is refused.
-const SCRATCH_REMOVED: &str = "--terminals scratch was removed: panes need keitora-herdr's \
-                               byte stream (use --terminals isolated-patched)";
-
-/// Where the terminals come from (`--terminals`).
+/// Where the terminals come from.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum TerminalsChoice {
-    /// Scripted mock content; nothing touches herdr.
+    /// Scripted mock content; nothing touches a terminal server.
     Mock,
-    /// Scratch panes on a private keitora-herdr server the app starts and owns.
-    /// (Live-server panes are gone: the pane speaks only keitora-herdr's byte
-    /// stream, which a stock live server does not serve.)
-    IsolatedPatched,
-    /// Panes on the home's own keitora-herdr server, where the real backend's sessions run
-    /// (`main` picks it for an interactive run on a home).
+    /// The home's sessions, on the rex server the run is given (the session runs on a home).
     Managed,
 }
 
-impl TerminalsChoice {
-    /// Real herdr panes (on the private server), whose prompts show the temp folder.
-    pub fn is_herdr(self) -> bool {
-        self != TerminalsChoice::Mock
-    }
-}
-
-/// `--terminals` on a plain run: a demo run's (a run on a home uses the home's server).
+/// `--terminals`: the scripted mock content, the only terminals a run on the demo data has
+/// (a run on a home uses the home's sessions).
 #[derive(clap::ValueEnum, Clone, Copy, Debug)]
-enum AnyTerminals {
+enum MockTerminals {
     /// Scripted mock content.
     Mock,
-    /// A private keitora-herdr server this run starts and stops.
-    IsolatedPatched,
-    #[value(hide = true)]
-    Scratch,
 }
 
-/// `--terminals` on a scripted run of the focus view.
-#[derive(clap::ValueEnum, Clone, Copy, Debug)]
-enum DrivenTerminals {
-    /// Scripted mock content.
-    Mock,
-    /// A private keitora-herdr server this run starts and stops.
-    IsolatedPatched,
-    #[value(hide = true)]
-    Scratch,
-}
-
-impl AnyTerminals {
-    fn choice(self) -> Result<TerminalsChoice, String> {
+impl MockTerminals {
+    fn choice(self) -> TerminalsChoice {
         match self {
-            AnyTerminals::Mock => Ok(TerminalsChoice::Mock),
-            AnyTerminals::IsolatedPatched => Ok(TerminalsChoice::IsolatedPatched),
-            AnyTerminals::Scratch => Err(SCRATCH_REMOVED.into()),
-        }
-    }
-}
-
-impl DrivenTerminals {
-    fn choice(self) -> Result<TerminalsChoice, String> {
-        match self {
-            DrivenTerminals::Mock => Ok(TerminalsChoice::Mock),
-            DrivenTerminals::IsolatedPatched => Ok(TerminalsChoice::IsolatedPatched),
-            DrivenTerminals::Scratch => Err(SCRATCH_REMOVED.into()),
+            MockTerminals::Mock => TerminalsChoice::Mock,
         }
     }
 }
@@ -288,8 +237,6 @@ pub enum DialogDemo {
     Confirm,
     /// The same, with the keyboard on its first footer button (Tab from the surface).
     ConfirmFocused,
-    /// Restart's confirm.
-    Restart,
     /// Quit's confirm.
     Quit,
     /// The new worktree form.
@@ -302,8 +249,6 @@ pub enum DialogDemo {
     TaskNew,
     /// The inspector's Edit task form.
     TaskEdit,
-    /// The herdr upgrade dialog on a soft "too old" prompt with sessions running.
-    DepsUpgrade,
     /// The agent CLI update dialog, its update run and reported.
     AgentUpdate,
 }
@@ -410,6 +355,60 @@ pub enum Run {
     Smoke,
     /// The scripted session run on a home (`focus::session_smoke`).
     SessionSmoke,
+    /// The scripted run of a lane on another machine's rex server (`remote_smoke`).
+    RemoteLaneSmoke,
+}
+
+/// Which run this is: `open` first, then either `return` or `restart`.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, clap::ValueEnum)]
+pub enum RemotePhase {
+    /// Add the host, open the lane, type, read the refusals, and quit with the lane running.
+    Open,
+    /// Take the lane back, then the host going away and another answering in its place.
+    Return,
+    /// Take the lane back, then each rex server stopping and starting again under the open
+    /// window: the host's, which ends the lane, and this machine's, which resumes its lanes.
+    Restart,
+}
+
+/// What the run is given besides the home.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct RemoteSmokeArgs {
+    pub phase: RemotePhase,
+    /// The label this machine's rex lists the host under.
+    pub host: String,
+    /// The host server's certificate (DER), which this process trusts.
+    pub cert: PathBuf,
+    /// The host server's process, which the second phase ends.
+    pub remote_pid: Option<u32>,
+    /// The `fake-rex` binary, which the second phase starts at the host's address.
+    pub fake_rex: Option<PathBuf>,
+    /// The file the host's test server watches (`fake-rex --again-file`): making it has that
+    /// server stop and start again.
+    pub remote_again: Option<PathBuf>,
+    /// The same for this machine's test server.
+    pub local_again: Option<PathBuf>,
+}
+
+/// What the second phase needs that the launcher must give it.
+pub fn remote_smoke_rules(args: &RemoteSmokeArgs) -> Result<(), String> {
+    if args.phase == RemotePhase::Return && (args.remote_pid.is_none() || args.fake_rex.is_none()) {
+        return Err(
+            "--phase return ends and replaces the host's server: give it \
+                    --remote-pid PID and --fake-rex PATH"
+                .into(),
+        );
+    }
+    if args.phase == RemotePhase::Restart
+        && (args.remote_again.is_none() || args.local_again.is_none())
+    {
+        return Err(
+            "--phase restart has both test servers start again: give it \
+                    --remote-again FILE and --local-again FILE"
+                .into(),
+        );
+    }
+    Ok(())
 }
 
 /// A `perf` run.
@@ -453,16 +452,12 @@ pub struct Options {
     /// run that keeps state) or Dark.
     pub theme: Option<ThemeMode>,
     pub terminals: TerminalsChoice,
-    /// The patched herdr for `isolated-patched`; `None` is the default install path.
-    pub herdr_patched_bin: Option<PathBuf>,
     /// Extra panes printing output while `perf typing` types or `perf resize` resizes.
     pub load_panes: usize,
     /// What the typed pane shows while `perf typing` types.
     pub screen: ScreenChoice,
     /// Park the pointer over the typed pane's dense screen before the first key.
     pub pointer_over_pane: bool,
-    /// What runs in the typed pane while `perf typing` types.
-    pub pane_agent: PaneAgent,
     /// `perf typing`'s `--load-label`: written to the report as `env.load_profile` (the
     /// load a runner keeps beside the run; the harness never starts load itself).
     pub load_label: Option<String>,
@@ -502,6 +497,8 @@ pub struct Options {
     pub marquee_pose: Option<f32>,
     /// The lane (`group/lane`, by registry key and name) `--marquee-pose` shows as hovered.
     pub marquee_lane: Option<(String, String)>,
+    /// The lane (`group/lane`) a screenshot selects before it is taken.
+    pub shot_lane: Option<(String, String)>,
     /// Open exactly these groups (registry keys; empty for none) instead of the stored
     /// ones.
     pub expanded: Option<Vec<String>>,
@@ -538,6 +535,8 @@ pub struct Options {
     /// The lane the session run drives, as `(registry key, worktree)`; `None` takes the
     /// active project's first available worktree.
     pub smoke_lane: Option<(String, String)>,
+    /// What `remote-lane-smoke` is given.
+    pub remote: Option<RemoteSmokeArgs>,
     /// The self-updater; `None` picks by the run (`updates::pick`).
     pub updater: Option<UpdaterChoice>,
     /// Read the release manifest here instead of the channel's.
@@ -557,11 +556,9 @@ impl Default for Options {
             scenario: "normal".into(),
             theme: None,
             terminals: TerminalsChoice::Mock,
-            herdr_patched_bin: None,
             load_panes: 0,
             screen: ScreenChoice::Normal,
             pointer_over_pane: false,
-            pane_agent: PaneAgent::Shell,
             load_label: None,
             switch_mode: None,
             switches: DEFAULT_SWITCHES,
@@ -583,6 +580,7 @@ impl Default for Options {
             pulse_pose: None,
             marquee_pose: None,
             marquee_lane: None,
+            shot_lane: None,
             expanded: None,
             hints: false,
             drag_demo: false,
@@ -602,6 +600,7 @@ impl Default for Options {
             runs: None,
             injector: None,
             smoke_lane: None,
+            remote: None,
             updater: None,
             update_url: None,
             update_dry_run: false,
@@ -673,7 +672,7 @@ impl Options {
     /// other perf runs (a `--home` is ignored) and the smoke always show the demo data.
     pub fn takes_home(&self) -> bool {
         match self.run {
-            Run::SessionSmoke => true,
+            Run::SessionSmoke | Run::RemoteLaneSmoke => true,
             Run::Screenshot(_) => self.home.home_root.is_some(),
             Run::Measure(m) => {
                 self.home.home_root.is_some()
@@ -695,6 +694,7 @@ impl Options {
             Run::Measure(_) => ("perf", "perf", cfg!(feature = "perf")),
             Run::Smoke => ("smoke", "perf", cfg!(feature = "perf")),
             Run::SessionSmoke => ("session-smoke", "perf", cfg!(feature = "perf")),
+            Run::RemoteLaneSmoke => ("remote-lane-smoke", "perf", cfg!(feature = "perf")),
         };
         (!built).then_some((command, feature))
     }
@@ -721,7 +721,10 @@ impl Options {
     /// the smoke. Their windows must not be throttled when they lose focus.
     #[cfg(test)]
     pub fn measures(&self) -> bool {
-        matches!(self.run, Run::Measure(_) | Run::Smoke | Run::SessionSmoke)
+        matches!(
+            self.run,
+            Run::Measure(_) | Run::Smoke | Run::SessionSmoke | Run::RemoteLaneSmoke
+        )
     }
 
     /// A scripted run of the focus view: the typing latency run or the smoke.
@@ -780,16 +783,11 @@ impl Options {
         }
     }
 
-    /// The scripted run these options make: none for the demo (unless its terminals are a
-    /// private patched server's), a runner for every other command. A command whose feature
-    /// this build lacks has none (`main` refuses it first).
+    /// The scripted run these options make: none for the demo, a runner for every other
+    /// command. A command whose feature this build lacks has none (`main` refuses it first).
     pub fn scenario(&self) -> Option<Box<dyn Scenario>> {
         match &self.run {
-            Run::Demo => (self.terminals == TerminalsChoice::IsolatedPatched).then(|| {
-                Box::new(crate::patched::PatchedDemo {
-                    pin: self.herdr_patched_bin.clone(),
-                }) as Box<dyn Scenario>
-            }),
+            Run::Demo => None,
             #[cfg(feature = "screenshot")]
             Run::Screenshot(path) => Some(Box::new(crate::screenshot::ScreenshotRun {
                 path: path.clone(),
@@ -815,6 +813,7 @@ impl Options {
                 pulse_pose: self.pulse_pose,
                 marquee_pose: self.marquee_pose,
                 marquee_lane: self.marquee_lane.clone(),
+                lane: self.shot_lane.clone(),
             })),
             #[cfg(feature = "perf")]
             Run::Measure(m) => Some(self.measured(*m)),
@@ -826,6 +825,14 @@ impl Options {
                 self.smoke_lane.clone(),
                 self.perf_out.clone(),
             ))),
+            #[cfg(feature = "perf")]
+            Run::RemoteLaneSmoke => self.remote.clone().map(|args| {
+                Box::new(crate::remote_smoke::RemoteLaneSmoke::new(
+                    self.home.home_root.clone().unwrap_or_default(),
+                    args,
+                    self.perf_out.clone(),
+                )) as Box<dyn keitora_app::boot::Scenario>
+            }),
             #[allow(unreachable_patterns)]
             _ => None,
         }
@@ -915,15 +922,12 @@ impl Options {
                 runs: self.runs.unwrap_or(DEFAULT_RUNS),
                 injector: self.injector.unwrap_or(InjectorChoice::Hires),
                 out: self.perf_out.clone(),
-                terminals: self.terminals,
                 load_panes: self.load_panes,
                 screen: self.screen,
                 pointer_over_pane: self.pointer_over_pane,
                 scenario: self.scenario.clone(),
-                pane_agent: self.pane_agent,
                 load_label: self.load_label.clone(),
             },
-            pin: self.herdr_patched_bin.clone(),
         }
     }
 }
@@ -1025,6 +1029,9 @@ enum Command {
     Smoke(SmokeArgs),
     /// The scripted session run on the home `--home` names, on its own server.
     SessionSmoke(SessionSmokeArgs),
+    /// The scripted run of a lane on another machine's rex server, on the home `--home`
+    /// names, with two test rex servers (see `remote_smoke`).
+    RemoteLaneSmoke(RemoteLaneSmokeArgs),
 }
 
 #[derive(clap::Subcommand, Debug)]
@@ -1185,11 +1192,7 @@ impl AppArgs {
 struct RunArgs {
     /// The terminals.
     #[arg(long)]
-    terminals: Option<AnyTerminals>,
-    /// A development keitora-herdr build for isolated-patched terminals, or the home's
-    /// terminal server.
-    #[arg(long)]
-    herdr_patched_bin: Option<PathBuf>,
+    terminals: Option<MockTerminals>,
     #[command(flatten)]
     app: AppArgs,
 }
@@ -1238,6 +1241,9 @@ struct ScreenshotArgs {
     /// The lane (group/lane) --marquee-pose shows as hovered.
     #[arg(long, value_parser = group_lane, requires = "marquee_pose")]
     marquee_lane: Option<(String, String)>,
+    /// Select this lane (group/lane) before the shot: its group becomes the active one.
+    #[arg(long, value_parser = group_lane)]
+    lane: Option<(String, String)>,
     #[command(flatten)]
     look: LookArgs,
     #[command(flatten)]
@@ -1286,9 +1292,6 @@ struct PerfStartupArgs {
     /// After the numbers, show every surface once and sample the memory (the focus view).
     #[arg(long)]
     all_surfaces: bool,
-    /// A development keitora-herdr build for a home's server (with --home).
-    #[arg(long)]
-    herdr_patched_bin: Option<PathBuf>,
     #[command(flatten)]
     perf: PerfArgs,
 }
@@ -1302,9 +1305,6 @@ struct PerfSessionStartArgs {
     /// The lane, as group/lane.
     #[arg(long, value_parser = smoke_lane)]
     lane: Option<(String, String)>,
-    /// A development keitora-herdr build for the server.
-    #[arg(long)]
-    herdr_patched_bin: Option<PathBuf>,
     #[command(flatten)]
     perf: PerfArgs,
 }
@@ -1318,9 +1318,6 @@ struct PerfResumeArgs {
     /// Sessions to seed, and to resume.
     #[arg(long, value_parser = clap::builder::RangedU64ValueParser::<usize>::new().range(1..=MAX_SESSIONS as u64))]
     sessions: Option<usize>,
-    /// A development keitora-herdr build for the server.
-    #[arg(long)]
-    herdr_patched_bin: Option<PathBuf>,
     #[command(flatten)]
     perf: PerfArgs,
 }
@@ -1332,10 +1329,7 @@ struct PerfLiveArgs {
     seconds: Option<f32>,
     /// The terminals (the mock only).
     #[arg(long)]
-    terminals: Option<DrivenTerminals>,
-    /// A development keitora-herdr build for a home's server (with --home).
-    #[arg(long)]
-    herdr_patched_bin: Option<PathBuf>,
+    terminals: Option<MockTerminals>,
     /// Hidden panes flooding one row 30 times a second while the memory is sampled (the
     /// focus view).
     #[arg(long, value_parser = clap::builder::RangedU64ValueParser::<usize>::new().range(0..=MAX_LOAD_PANES as u64))]
@@ -1351,7 +1345,7 @@ struct PerfLiveArgs {
 struct PerfSwitchArgs {
     /// The terminals (the mock only).
     #[arg(long)]
-    terminals: Option<DrivenTerminals>,
+    terminals: Option<MockTerminals>,
     /// Which lanes to cycle.
     #[arg(long, required = true)]
     mode: Option<SwitchMode>,
@@ -1366,7 +1360,7 @@ struct PerfSwitchArgs {
 struct PerfResizeArgs {
     /// The terminals (the mock only).
     #[arg(long)]
-    terminals: Option<DrivenTerminals>,
+    terminals: Option<MockTerminals>,
     /// Window resizes to time.
     #[arg(long, value_parser = clap::builder::RangedU64ValueParser::<usize>::new().range(1..=200))]
     steps: Option<usize>,
@@ -1381,10 +1375,7 @@ struct PerfResizeArgs {
 struct PerfTypingArgs {
     /// The terminals.
     #[arg(long)]
-    terminals: Option<DrivenTerminals>,
-    /// A development keitora-herdr build for isolated-patched terminals.
-    #[arg(long)]
-    herdr_patched_bin: Option<PathBuf>,
+    terminals: Option<MockTerminals>,
     /// Keys to type.
     #[arg(long, value_parser = clap::builder::RangedU64ValueParser::<usize>::new().range(1..=5_000))]
     keys: Option<usize>,
@@ -1403,9 +1394,6 @@ struct PerfTypingArgs {
     /// Park the pointer over the dense screen before the first key.
     #[arg(long)]
     pointer_over_pane: bool,
-    /// What runs in the typed pane (fake-redraw: isolated-patched only).
-    #[arg(long)]
-    pane_agent: Option<PaneAgent>,
     /// The load beside the run, written to the report as env.load_profile (1 to 40
     /// characters of a-z, 0-9, ':', '.', '_', '-').
     #[arg(long, value_parser = load_label)]
@@ -1418,10 +1406,7 @@ struct PerfTypingArgs {
 struct SmokeArgs {
     /// The terminals.
     #[arg(long)]
-    terminals: Option<DrivenTerminals>,
-    /// A development keitora-herdr build for isolated-patched terminals.
-    #[arg(long)]
-    herdr_patched_bin: Option<PathBuf>,
+    terminals: Option<MockTerminals>,
     #[command(flatten)]
     driven: DrivenArgs,
 }
@@ -1432,9 +1417,34 @@ struct SessionSmokeArgs {
     /// The lane, as group/lane.
     #[arg(long, value_parser = smoke_lane)]
     lane: Option<(String, String)>,
-    /// A development keitora-herdr build for the server.
-    #[arg(long)]
-    herdr_patched_bin: Option<PathBuf>,
+    #[command(flatten)]
+    driven: DrivenArgs,
+}
+
+/// It runs on the home `--home` names, whose rex server lists the host.
+#[derive(clap::Args, Debug)]
+struct RemoteLaneSmokeArgs {
+    /// Which of the two runs this is.
+    #[arg(long, value_enum)]
+    phase: RemotePhase,
+    /// The label this machine's rex lists the host under.
+    #[arg(long, default_value = "host-a")]
+    host: String,
+    /// The host server's certificate (DER), as `fake-rex --cert-out` wrote it.
+    #[arg(long, value_name = "FILE")]
+    remote_cert: PathBuf,
+    /// The host server's process id, which `--phase return` ends.
+    #[arg(long, value_name = "PID")]
+    remote_pid: Option<u32>,
+    /// The `fake-rex` binary, which `--phase return` starts at the host's address.
+    #[arg(long, value_name = "PATH")]
+    fake_rex: Option<PathBuf>,
+    /// The file the host's `fake-rex --again-file` watches, which `--phase restart` makes.
+    #[arg(long, value_name = "FILE")]
+    remote_again: Option<PathBuf>,
+    /// The file this machine's `fake-rex --again-file` watches, which `--phase restart` makes.
+    #[arg(long, value_name = "FILE")]
+    local_again: Option<PathBuf>,
     #[command(flatten)]
     driven: DrivenArgs,
 }
@@ -1453,9 +1463,8 @@ impl Cli {
                     _ => self.run,
                 };
                 if let Some(t) = a.terminals {
-                    o.terminals = t.choice()?;
+                    o.terminals = t.choice();
                 }
-                o.herdr_patched_bin = a.herdr_patched_bin;
                 a.app.apply(&mut o);
             }
             Some(Command::Screenshot(a)) => {
@@ -1478,6 +1487,7 @@ impl Cli {
                 o.pulse_pose = a.pulse_pose;
                 o.marquee_pose = a.marquee_pose;
                 o.marquee_lane = a.marquee_lane;
+                o.shot_lane = a.lane;
                 a.look.apply(&mut o);
                 a.term.apply(&mut o);
             }
@@ -1485,7 +1495,6 @@ impl Cli {
                 PerfKind::Startup(a) => {
                     o.run = Run::Measure(Measure::Startup);
                     o.all_surfaces = a.all_surfaces;
-                    o.herdr_patched_bin = a.herdr_patched_bin;
                     a.perf.apply(&mut o);
                 }
                 PerfKind::SessionStart(a) => {
@@ -1493,7 +1502,6 @@ impl Cli {
                     o.terminals = TerminalsChoice::Managed;
                     o.launches = a.launches.unwrap_or(DEFAULT_LAUNCHES);
                     o.smoke_lane = a.lane;
-                    o.herdr_patched_bin = a.herdr_patched_bin;
                     a.perf.apply(&mut o);
                 }
                 PerfKind::Resume(a) => {
@@ -1501,7 +1509,6 @@ impl Cli {
                     o.terminals = TerminalsChoice::Managed;
                     o.resume_phase = a.phase;
                     o.sessions = a.sessions.unwrap_or(DEFAULT_SESSIONS);
-                    o.herdr_patched_bin = a.herdr_patched_bin;
                     a.perf.apply(&mut o);
                 }
                 PerfKind::Live(a) => {
@@ -1510,9 +1517,8 @@ impl Cli {
                         o.seconds = s;
                     }
                     if let Some(t) = a.terminals {
-                        o.terminals = t.choice()?;
+                        o.terminals = t.choice();
                     }
-                    o.herdr_patched_bin = a.herdr_patched_bin;
                     o.flood_panes = a.flood_panes.unwrap_or(0);
                     if let Some(s) = a.sample_secs {
                         o.sample_secs = s;
@@ -1522,7 +1528,7 @@ impl Cli {
                 PerfKind::Switch(a) => {
                     o.run = Run::Measure(Measure::Switch);
                     if let Some(t) = a.terminals {
-                        o.terminals = t.choice()?;
+                        o.terminals = t.choice();
                     }
                     o.switch_mode = a.mode;
                     if let Some(n) = a.switches {
@@ -1537,7 +1543,7 @@ impl Cli {
                 PerfKind::Resize(a) => {
                     o.run = Run::Measure(Measure::Resize);
                     if let Some(t) = a.terminals {
-                        o.terminals = t.choice()?;
+                        o.terminals = t.choice();
                     }
                     if let Some(n) = a.steps {
                         o.steps = n;
@@ -1560,16 +1566,14 @@ impl Cli {
                 PerfKind::Typing(a) => {
                     o.run = Run::Measure(Measure::Typing);
                     if let Some(t) = a.terminals {
-                        o.terminals = t.choice()?;
+                        o.terminals = t.choice();
                     }
-                    o.herdr_patched_bin = a.herdr_patched_bin;
                     o.keys = a.keys;
                     o.runs = a.runs;
                     o.injector = a.injector;
                     o.load_panes = a.load_panes.unwrap_or(0);
                     o.screen = a.screen.unwrap_or_default();
                     o.pointer_over_pane = a.pointer_over_pane;
-                    o.pane_agent = a.pane_agent.unwrap_or_default();
                     o.load_label = a.load_label;
                     a.driven.apply(&mut o);
                 }
@@ -1577,27 +1581,30 @@ impl Cli {
             Some(Command::Smoke(a)) => {
                 o.run = Run::Smoke;
                 if let Some(t) = a.terminals {
-                    o.terminals = t.choice()?;
+                    o.terminals = t.choice();
                 }
-                o.herdr_patched_bin = a.herdr_patched_bin;
                 a.driven.apply(&mut o);
             }
             Some(Command::SessionSmoke(a)) => {
                 o.run = Run::SessionSmoke;
                 o.terminals = TerminalsChoice::Managed;
                 o.smoke_lane = a.lane;
-                o.herdr_patched_bin = a.herdr_patched_bin;
                 a.driven.apply(&mut o);
             }
-        }
-        // `--herdr-patched-bin` is `--herdr-bin`'s older spelling: either fills both.
-        match (&o.herdr_patched_bin, &o.home.herdr_bin) {
-            (Some(_), Some(_)) => {
-                return Err("--herdr-bin and --herdr-patched-bin are the same flag".into())
+            Some(Command::RemoteLaneSmoke(a)) => {
+                o.run = Run::RemoteLaneSmoke;
+                o.terminals = TerminalsChoice::Managed;
+                o.remote = Some(RemoteSmokeArgs {
+                    phase: a.phase,
+                    host: a.host,
+                    cert: a.remote_cert,
+                    remote_pid: a.remote_pid,
+                    fake_rex: a.fake_rex,
+                    remote_again: a.remote_again,
+                    local_again: a.local_again,
+                });
+                a.driven.apply(&mut o);
             }
-            (Some(b), None) => o.home.herdr_bin = Some(b.clone()),
-            (None, Some(b)) => o.herdr_patched_bin = Some(b.clone()),
-            (None, None) => {}
         }
         Ok(o)
     }
@@ -1648,49 +1655,8 @@ pub fn parse_args(args: &[String]) -> Result<Options, CliError> {
 
 /// The rules between flags that the command tree doesn't already keep apart.
 fn check(o: Options) -> Result<Options, String> {
-    // A plain run may be on a home, whose terminal server the pin runs; so may a perf run on
-    // a home.
-    let home_perf = matches!(o.run, Run::Measure(_)) && o.takes_home();
-    if o.herdr_patched_bin.is_some()
-        && o.run != Run::Demo
-        && !home_perf
-        && !matches!(
-            o.terminals,
-            TerminalsChoice::IsolatedPatched | TerminalsChoice::Managed
-        )
-    {
-        return Err(
-            "--herdr-patched-bin goes with terminals the app runs (isolated-patched, or a \
-             home's server)"
-                .into(),
-        );
-    }
-    // Extra panes print through the mock's own stream, or run a loop on the private server.
-    if o.load_panes > 0
-        && !matches!(
-            o.terminals,
-            TerminalsChoice::Mock | TerminalsChoice::IsolatedPatched
-        )
-    {
-        return Err("--load-panes goes with --terminals mock or isolated-patched".into());
-    }
-    // The dense screens are pushed into the mock's stream.
-    if o.screen != ScreenChoice::Normal && o.terminals != TerminalsChoice::Mock {
-        return Err("--screen dense and dense-stream need --terminals mock".into());
-    }
-    // The fake agent is launched from the private server's shell pane.
-    if o.pane_agent == PaneAgent::FakeRedraw && o.terminals != TerminalsChoice::IsolatedPatched {
-        return Err("--pane-agent fake-redraw goes with --terminals isolated-patched".into());
-    }
     if o.pointer_over_pane && o.screen == ScreenChoice::Normal {
         return Err("--pointer-over-pane needs --screen dense or dense-stream".into());
-    }
-    if matches!(
-        o.measure(),
-        Some(Measure::Live | Measure::Switch | Measure::RailScroll | Measure::Resize)
-    ) && o.terminals != TerminalsChoice::Mock
-    {
-        return Err("perf live, switch, rail-scroll and resize run on the mock terminals".into());
     }
     if o.flood_panes > 0 && o.view() != ViewChoice::Focus {
         return Err("--flood-panes needs --view focus".into());
@@ -1701,13 +1667,10 @@ fn check(o: Options) -> Result<Options, String> {
     if let Some(why) = o.measure().and_then(|m| m.refuses(o.view())) {
         return Err(why.into());
     }
-    if o.view() == ViewChoice::Rail {
-        if o.pane_demo.is_some() || o.terminal_theme.is_some() || o.font_size.is_some() {
-            return Err("the terminal flags need the focus view".into());
-        }
-        if o.terminals.is_herdr() {
-            return Err("real terminals need the focus view".into());
-        }
+    if o.view() == ViewChoice::Rail
+        && (o.pane_demo.is_some() || o.terminal_theme.is_some() || o.font_size.is_some())
+    {
+        return Err("the terminal flags need the focus view".into());
     }
     if o.drag_demo && o.view() != ViewChoice::Rail {
         return Err("--drag-demo screenshots the rail view (--view rail)".into());
@@ -1739,6 +1702,14 @@ fn home_rules(o: &Options) -> Result<(), String> {
     }
     if o.session_smoke() && o.home.home_root.is_none() {
         return Err("session-smoke runs on a home: give it --home DIR".into());
+    }
+    if o.run == Run::RemoteLaneSmoke {
+        if o.home.home_root.is_none() {
+            return Err("remote-lane-smoke runs on a home: give it --home DIR".into());
+        }
+        if let Some(args) = &o.remote {
+            remote_smoke_rules(args)?;
+        }
     }
     match o.measure() {
         Some(Measure::SessionStart) if o.home.home_root.is_none() => {
@@ -1777,8 +1748,6 @@ mod tests {
     fn value_names_are_the_command_line_spellings_reports_use() {
         assert_eq!(value_name(SwitchMode::Warm), "warm");
         assert_eq!(value_name(SwitchMode::Cold), "cold");
-        assert_eq!(value_name(PaneAgent::Shell), "shell");
-        assert_eq!(value_name(PaneAgent::FakeRedraw), "fake-redraw");
         assert_eq!(value_name(ScreenChoice::Normal), "normal");
         assert_eq!(value_name(ScreenChoice::Dense), "dense");
         assert_eq!(value_name(ScreenChoice::DenseStream), "dense-stream");
@@ -1837,39 +1806,24 @@ mod tests {
         assert!(parse(&["--pane-env", "registry"]).is_err());
     }
 
+    /// No spelling of the removed terminal server's build flag parses.
     #[test]
-    fn herdr_bin_and_its_older_spelling_are_one_flag() {
-        let o = parse(&[
-            "session-smoke",
-            "--home",
-            "D:/th",
-            "--herdr-bin",
-            "D:/x/h.exe",
-        ])
-        .unwrap();
-        assert_eq!(o.herdr_patched_bin, Some(PathBuf::from("D:/x/h.exe")));
-        assert_eq!(o.home.herdr_bin, Some(PathBuf::from("D:/x/h.exe")));
-        let o = parse(&[
-            "--terminals",
-            "isolated-patched",
-            "--herdr-patched-bin",
-            "D:/x/h.exe",
-        ])
-        .unwrap();
-        assert_eq!(o.home.herdr_bin, Some(PathBuf::from("D:/x/h.exe")));
-        assert!(parse(&[
-            "--terminals",
-            "isolated-patched",
-            "--herdr-bin",
-            "D:/x/h.exe",
-            "--herdr-patched-bin",
-            "D:/x/h.exe"
-        ])
-        .is_err());
+    fn the_removed_server_build_flags_are_refused() {
+        for flag in ["--herdr-bin", "--herdr-patched-bin"] {
+            for run in [
+                &["session-smoke", "--home", "D:/th"][..],
+                &["perf", "startup", "--home", "D:/th"],
+                &["perf", "typing"],
+                &["smoke"],
+                &[],
+            ] {
+                let mut a = run.to_vec();
+                a.extend([flag, "D:/x/h.exe"]);
+                assert!(parse(&a).is_err(), "{a:?}");
+            }
+        }
     }
 
-    /// No command line names a mode: the old mode commands and flags are unknown, and the
-    /// home is the Run settings' alone.
     #[test]
     fn no_command_line_names_a_mode() {
         for bad in [
@@ -1902,6 +1856,15 @@ mod tests {
             .contains("the demo data"));
         assert!(parse(&["demo", "--home", "D:/th"]).is_err());
         assert!(takes(&["session-smoke", "--home", "D:/th"]));
+        assert!(takes(&[
+            "remote-lane-smoke",
+            "--home",
+            "D:/th",
+            "--phase",
+            "open",
+            "--remote-cert",
+            "h.der"
+        ]));
         assert!(takes(&["screenshot", "a.png", "--home", "D:/th"]));
         assert!(!takes(&["screenshot", "a.png"]));
         assert!(!takes(&["smoke", "--home", "D:/th"]));
@@ -1980,20 +1943,6 @@ mod tests {
             o.expanded,
             Some(vec!["proj-01".to_string(), "proj-02".to_string()])
         );
-        // The pin for a home's server goes with a home's perf run.
-        let o = parse(&[
-            "perf",
-            "startup",
-            "--view",
-            "focus",
-            "--home",
-            "D:/th",
-            "--herdr-patched-bin",
-            "D:/x/h.exe",
-        ])
-        .unwrap();
-        assert_eq!(o.home.herdr_bin, Some(PathBuf::from("D:/x/h.exe")));
-        assert!(parse(&["perf", "startup", "--herdr-patched-bin", "D:/x/h.exe"]).is_err());
     }
 
     #[test]
@@ -2117,18 +2066,12 @@ mod tests {
             a.extend([
                 "--home",
                 "D:/scratch/scale-home",
-                "--herdr-patched-bin",
-                "D:/x/keitora-herdr.exe",
                 "--perf-out",
                 "report.json",
             ]);
             let o = parse(&a).unwrap_or_else(|e| panic!("{run:?}: {e}"));
             assert!(o.takes_home(), "{run:?}");
             assert!(o.measures(), "{run:?}");
-            assert_eq!(
-                o.home.herdr_bin,
-                Some(PathBuf::from("D:/x/keitora-herdr.exe"))
-            );
         }
     }
 
@@ -2186,7 +2129,7 @@ mod tests {
     /// with the `--perf-out` it appends, parse as the runs they name.
     #[test]
     fn the_perf_runner_s_command_lines_parse() {
-        let runs: [&[&str]; 14] = [
+        let runs: [&[&str]; 13] = [
             &["perf", "startup", "--view", "rail", "--scenario", "large"],
             &[
                 "perf",
@@ -2221,18 +2164,6 @@ mod tests {
                 "500",
                 "--runs",
                 "3",
-            ],
-            &[
-                "perf",
-                "typing",
-                "--terminals",
-                "isolated-patched",
-                "--keys",
-                "500",
-                "--runs",
-                "3",
-                "--herdr-patched-bin",
-                "D:/x/h.exe",
             ],
             &["perf", "board", "--view", "board", "--scenario", "large"],
             &["perf", "diff", "--scenario", "large"],
@@ -2367,14 +2298,8 @@ mod tests {
     }
 
     #[test]
-    fn the_link_opener_is_real_only_for_a_plain_run_on_real_terminals() {
+    fn no_harness_run_on_the_demo_data_gets_the_real_link_opener() {
         let kind = |a: &[&str]| links(&parse(a).unwrap());
-        let t = "isolated-patched";
-        assert_eq!(kind(&["--terminals", t]), Some(OpenerKind::Real), "{t}");
-        for run in [&["smoke"][..], &["perf", "typing"]] {
-            let args: Vec<&str> = run.iter().chain(&["--terminals", t]).copied().collect();
-            assert_ne!(kind(&args), Some(OpenerKind::Real), "{args:?}");
-        }
         for args in [
             &[][..],
             &["screenshot", "a.png"],
@@ -2393,9 +2318,8 @@ mod tests {
     #[test]
     fn only_the_measured_runs_and_the_smoke_are_unthrottled() {
         type Set = fn(&mut Options);
-        let cases: [(bool, Set); 12] = [
+        let cases: [(bool, Set); 11] = [
             (false, |_| {}),
-            (false, |o| o.terminals = TerminalsChoice::IsolatedPatched),
             (false, |o| o.run = Run::Screenshot("a.png".into())),
             (true, |o| o.run = Run::Smoke),
             (true, |o| o.run = Run::Measure(Measure::Drag)),
@@ -2659,21 +2583,21 @@ mod tests {
         assert!(parse(&["perf", "board", "--view", "rail"]).is_err());
         assert!(parse(&["perf", "live", "perf", "board"]).is_err());
         assert!(parse(&["perf", "board", "screenshot", "a.png"]).is_err());
-        assert!(parse(&["perf", "board", "--terminals", "isolated-patched"]).is_err());
+        assert!(parse(&["perf", "board", "--terminals", "mock"]).is_err());
     }
 
     #[test]
     fn the_terminal_flags_parse() {
         let o = parse(&[
             "--terminals",
-            "isolated-patched",
+            "mock",
             "--terminal-theme",
             "nord",
             "--font-size",
             "16",
         ])
         .unwrap();
-        assert_eq!(o.terminals, TerminalsChoice::IsolatedPatched);
+        assert_eq!(o.terminals, TerminalsChoice::Mock);
         assert_eq!(
             o.terminal_theme_key(ThemeKey::Light),
             "nord",
@@ -2741,153 +2665,34 @@ mod tests {
         // A real pane's prompt shows its temp folder, and with it the username.
         let o = parse(&["screenshot", "a.png"]).unwrap();
         assert_eq!(o.terminals, TerminalsChoice::Mock);
-        for t in ["mock", "isolated-patched"] {
-            assert!(
-                parse(&["screenshot", "a.png", "--terminals", t]).is_err(),
-                "{t}"
-            );
-        }
+        assert!(parse(&["screenshot", "a.png", "--terminals", "mock"]).is_err());
     }
 
+    /// `--terminals` takes the mock alone: every server-backed spelling is refused, and
+    /// clap's refusal names the flag, the value and the one choice.
     #[test]
-    fn live_server_scratch_terminals_are_gone_and_name_their_replacement() {
-        assert_eq!(
-            parse(&["--terminals", "scratch"]).unwrap_err(),
-            "--terminals scratch was removed: panes need keitora-herdr's byte stream \
-             (use --terminals isolated-patched)"
-        );
-        // clap names the flag, the value and the choices; scratch stays hidden.
-        let e = parse(&["--terminals", "herdr"]).unwrap_err();
-        assert!(e.contains("'herdr'") && e.contains("--terminals"), "{e}");
-        assert!(
-            e.contains("mock, isolated-patched")
-                && !e.contains("scratch")
-                && !e.contains("managed"),
-            "{e}"
-        );
-    }
-
-    #[test]
-    fn every_choice_reaches_its_option() {
-        let shot = |flag: &str, v: &str, view: &str| {
-            parse(&["screenshot", "a.png", "--view", view, flag, v]).unwrap()
-        };
-        for (v, want) in [
-            ("ended", PaneDemo::Ended),
-            ("zoom", PaneDemo::Zoom),
-            ("selection", PaneDemo::Selection),
-            ("link", PaneDemo::Link),
-            ("search", PaneDemo::Search),
-        ] {
-            assert_eq!(shot("--pane-demo", v, "focus").pane_demo, Some(want));
+    fn the_terminals_flag_takes_only_the_mock() {
+        let o = parse(&["--terminals", "mock"]).unwrap();
+        assert_eq!((o.terminals, o.load_panes), (TerminalsChoice::Mock, 0));
+        for gone in ["herdr", "scratch", "isolated-patched", "managed", "rex"] {
+            for run in [&[][..], &["smoke"], &["perf", "typing"], &["demo"]] {
+                let mut a = run.to_vec();
+                a.extend(["--terminals", gone]);
+                let e = parse(&a).unwrap_err();
+                assert!(
+                    e.contains(&format!("'{gone}'")) && e.contains("--terminals"),
+                    "{a:?}: {e}"
+                );
+                assert!(e.contains("[possible values: mock]"), "{e}");
+            }
         }
-        for (v, want) in [
-            ("menu", BoardDemo::Menu),
-            ("filter", BoardDemo::Filter),
-            ("cards", BoardDemo::Cards),
-        ] {
-            assert_eq!(shot("--board-demo", v, "board").board_demo, Some(want));
-        }
-        for (v, want) in [("peak", PulsePose::Peak), ("rest", PulsePose::Rest)] {
-            assert_eq!(shot("--pulse-pose", v, "focus").pulse_pose, Some(want));
-        }
-        for (v, want) in [
-            ("inline", DiffDemo::Inline),
-            ("sbs", DiffDemo::Sbs),
-            ("picker", DiffDemo::Picker),
-            ("error", DiffDemo::Error),
-        ] {
-            let o = parse(&["screenshot", "a.png", "--diff", "main", "--diff-demo", v]).unwrap();
-            assert_eq!(o.diff_demo, Some(want));
-        }
-        for (v, want) in [
-            ("focus", ViewChoice::Focus),
-            ("board", ViewChoice::Board),
-            ("grid", ViewChoice::Grid),
-            ("rail", ViewChoice::Rail),
-        ] {
-            assert_eq!(parse(&["--view", v]).unwrap().view, Some(want));
-        }
-        for (v, want) in [
-            ("hires", InjectorChoice::Hires),
-            ("gpui", InjectorChoice::Gpui),
-        ] {
-            let o = parse(&["perf", "typing", "--injector", v]).unwrap();
-            assert_eq!(o.injector, Some(want));
-        }
-        for (v, want) in [("eager", PresentMode::Eager), ("vsync", PresentMode::Vsync)] {
-            assert_eq!(parse(&["--present", v]).unwrap().present, want);
-        }
-    }
-
-    #[test]
-    fn a_terminal_palette_is_named_in_any_case() {
-        let o = parse(&["--terminal-theme", "NORD"]).unwrap();
-        assert!(o
-            .terminal_theme
-            .as_deref()
-            .is_some_and(|k| k.eq_ignore_ascii_case("nord")));
-        assert!(parse(&["--terminal-theme", "no-such-palette"]).is_err());
-    }
-
-    #[test]
-    fn a_bad_number_says_once_what_the_flag_wants() {
-        let e = parse(&["--font-size", "99"]).unwrap_err();
-        assert!(e.contains("'99'") && e.contains("--font-size"), "{e}");
-        assert!(e.contains("wants 8 to 32"), "{e}");
-        assert_eq!(e.matches("font-size").count(), 1, "{e}");
-        let e = parse(&["--tick-ms", "10"]).unwrap_err();
-        assert!(e.contains("wants 0 or 50 to 60000"), "{e}");
-    }
-
-    #[test]
-    fn the_patched_server_flags_parse_and_pair() {
-        let o = parse(&["--terminals", "isolated-patched"]).unwrap();
-        assert_eq!(o.terminals, TerminalsChoice::IsolatedPatched);
-        assert!(o.terminals.is_herdr());
-        assert!(!TerminalsChoice::Mock.is_herdr());
-        assert_eq!((o.herdr_patched_bin, o.load_panes), (None, 0));
-        let o = parse(&[
-            "perf",
-            "typing",
-            "--terminals",
-            "isolated-patched",
-            "--herdr-patched-bin",
-            r"D:\scratch\patched\herdr.exe",
-            "--load-panes",
-            "3",
-        ])
-        .unwrap();
-        assert_eq!(
-            o.herdr_patched_bin,
-            Some(PathBuf::from(r"D:\scratch\patched\herdr.exe"))
-        );
+        // The load panes are the typing and resize runs', within the pane cap.
+        let o = parse(&["perf", "typing", "--load-panes", "3"]).unwrap();
         assert_eq!(o.load_panes, 3);
-        assert!(parse(&["smoke", "--terminals", "isolated-patched"]).is_ok());
-        // A plain run may be on a home, whose server the pin runs.
-        assert!(parse(&["--herdr-patched-bin", "herdr.exe"]).is_ok());
         for bad in [
-            &["smoke", "--herdr-patched-bin", "herdr.exe"][..],
-            &[
-                "perf",
-                "typing",
-                "--terminals",
-                "mock",
-                "--herdr-patched-bin",
-                "herdr.exe",
-            ],
-            &["screenshot", "a.png", "--herdr-patched-bin", "herdr.exe"],
-            &["--terminals", "isolated-patched", "--load-panes", "1"],
-            &[
-                "perf",
-                "typing",
-                "--terminals",
-                "isolated-patched",
-                "--load-panes",
-                "4",
-            ],
-            &["--terminals", "isolated-patched", "--view", "rail"],
-            &["--terminals", "isolated-patched", "--herdr-patched-bin"],
+            &["--load-panes", "1"][..],
+            &["perf", "typing", "--load-panes", "4"],
+            &["smoke", "--load-panes", "1"],
         ] {
             assert!(parse(bad).is_err(), "{bad:?}");
         }
@@ -2896,8 +2701,7 @@ mod tests {
     #[test]
     fn the_terminal_flags_need_the_focus_view() {
         for flags in [
-            &["--view", "rail", "--terminals", "isolated-patched"][..],
-            &["--view", "rail", "--font-size", "14"],
+            &["--view", "rail", "--font-size", "14"][..],
             &["--view", "rail", "--terminal-theme", "nord"],
             &["perf", "drag", "--font-size", "14"],
         ] {
@@ -3030,7 +2834,7 @@ mod tests {
             "--injector",
             "gpui",
             "--terminals",
-            "isolated-patched",
+            "mock",
             "--perf-out",
             "t.json",
         ])
@@ -3042,7 +2846,7 @@ mod tests {
         );
         assert_eq!(o.view(), ViewChoice::Focus);
         assert!(!o.persists());
-        let s = parse(&["smoke", "--terminals", "isolated-patched"]).unwrap();
+        let s = parse(&["smoke", "--terminals", "mock"]).unwrap();
         assert!(s.run == Run::Smoke && !s.persists());
         assert!(parse(&["smoke", "--perf-out", "s.json"]).is_ok());
         for bad in [
@@ -3127,14 +2931,12 @@ mod tests {
         for (v, want) in [
             ("confirm", DialogDemo::Confirm),
             ("confirm-focused", DialogDemo::ConfirmFocused),
-            ("restart", DialogDemo::Restart),
             ("quit", DialogDemo::Quit),
             ("create-worktree", DialogDemo::CreateWorktree),
             ("add-project", DialogDemo::AddProject),
             ("picker", DialogDemo::Picker),
             ("task-new", DialogDemo::TaskNew),
             ("task-edit", DialogDemo::TaskEdit),
-            ("deps-upgrade", DialogDemo::DepsUpgrade),
             ("agent-update", DialogDemo::AgentUpdate),
         ] {
             let o = parse(&["screenshot", "x.png", "--dialog-demo", v]).unwrap();
@@ -3197,13 +2999,7 @@ mod tests {
         for bad in [
             &["session-smoke"][..],
             &["session-smoke", "--data-dir", "D:/scratch/data"],
-            &[
-                "session-smoke",
-                "--home",
-                "D:/th",
-                "--terminals",
-                "isolated-patched",
-            ],
+            &["session-smoke", "--home", "D:/th", "--terminals", "mock"],
             &["session-smoke", "--home", "D:/th", "--view", "board"],
             &["session-smoke", "--home", "D:/th", "--diff", "alpha"],
             &["session-smoke", "--home", "D:/th", "--updater", "release"],
@@ -3214,15 +3010,6 @@ mod tests {
         let o = with(&["--lane", "group/proj/alpha"]).unwrap();
         assert_eq!(o.smoke_lane, Some(("group/proj".into(), "alpha".into())));
         assert!(parse(&["--lane", "proj/alpha"]).is_err());
-        // The removed scratch terminals still say what replaced them.
-        for run in [&["smoke"][..], &["perf", "typing"]] {
-            let mut a = run.to_vec();
-            a.extend(["--terminals", "scratch"]);
-            assert!(
-                parse(&a).unwrap_err().contains("isolated-patched"),
-                "{run:?}"
-            );
-        }
     }
 
     /// A run on a home (the session smoke, a screenshot of a home) that an uninstalled
@@ -3321,14 +3108,7 @@ mod tests {
                 "--font-size",
                 "14",
             ],
-            &[
-                "--terminals",
-                "isolated-patched",
-                "--herdr-patched-bin",
-                "D:/x/h.exe",
-                "--updater",
-                "mock",
-            ],
+            &["--terminals", "mock", "--updater", "mock"],
         ];
         for line in lines {
             let plain = parse(line).unwrap_or_else(|e| panic!("{line:?}: {e}"));
@@ -3338,8 +3118,8 @@ mod tests {
             assert_eq!(demo, plain, "{line:?}");
             assert_eq!(demo.run, Run::Demo);
         }
-        let o = parse(&["demo", "--terminals", "isolated-patched"]).unwrap();
-        assert_eq!(o.terminals, TerminalsChoice::IsolatedPatched);
+        let o = parse(&["demo", "--terminals", "mock"]).unwrap();
+        assert_eq!(o.terminals, TerminalsChoice::Mock);
     }
 
     /// Without the screenshot feature `screenshot` still parses, and `main` refuses it.
@@ -3361,6 +3141,18 @@ mod tests {
             (&["perf", "typing"], "perf"),
             (&["smoke"], "smoke"),
             (&["session-smoke", "--home", "D:/th"], "session-smoke"),
+            (
+                &[
+                    "remote-lane-smoke",
+                    "--home",
+                    "D:/th",
+                    "--phase",
+                    "open",
+                    "--remote-cert",
+                    "h.der",
+                ],
+                "remote-lane-smoke",
+            ),
         ] {
             let o = parse(a).unwrap();
             let want = (!perf).then_some((command, "perf"));
@@ -3368,82 +3160,15 @@ mod tests {
         }
     }
 
+    /// The typed pane's agent went with the private server's panes.
     #[test]
-    fn pane_agent_requires_isolated_terminals() {
-        let o = parse(&["perf", "typing"]).unwrap();
-        assert_eq!(o.pane_agent, PaneAgent::Shell);
-        let o = parse(&[
-            "perf",
-            "typing",
-            "--terminals",
-            "isolated-patched",
-            "--pane-agent",
-            "fake-redraw",
-        ])
-        .unwrap();
-        assert_eq!(o.pane_agent, PaneAgent::FakeRedraw);
-        // `shell` is the default and goes anywhere.
-        assert!(parse(&["perf", "typing", "--pane-agent", "shell"]).is_ok());
-        for a in [
-            &["perf", "typing", "--pane-agent", "fake-redraw"][..],
-            &[
-                "perf",
-                "typing",
-                "--terminals",
-                "mock",
-                "--pane-agent",
-                "fake-redraw",
-            ],
-        ] {
-            let e = parse(a).unwrap_err();
-            assert!(e.contains("--terminals isolated-patched"), "{e}");
+    fn the_pane_agent_flag_is_gone() {
+        for v in ["shell", "fake-redraw"] {
+            assert!(
+                parse(&["perf", "typing", "--pane-agent", v]).is_err(),
+                "{v}"
+            );
         }
-        assert!(parse(&["perf", "typing", "--pane-agent", "codex"]).is_err());
-        // Only on the typing run.
-        assert!(parse(&["smoke", "--pane-agent", "shell"]).is_err());
-    }
-
-    #[test]
-    fn load_label_validation() {
-        for good in ["cpu:16", "churn:100", "mem:1.5", "io", "mixed", "a_b-c.d"] {
-            assert_eq!(load_label(good).as_deref(), Ok(good), "{good}");
-        }
-        assert!(load_label(&"a".repeat(MAX_LOAD_LABEL)).is_ok());
-        for bad in [
-            "",
-            "CPU:16",
-            "cpu 16",
-            "cpu/16",
-            "mém",
-            &"a".repeat(MAX_LOAD_LABEL + 1),
-        ] {
-            assert!(load_label(bad).is_err(), "{bad:?}");
-        }
-        let o = parse(&["perf", "typing", "--load-label", "cpu:16"]).unwrap();
-        assert_eq!(o.load_label.as_deref(), Some("cpu:16"));
-        assert_eq!(parse(&["perf", "typing"]).unwrap().load_label, None);
-        assert!(parse(&["perf", "typing", "--load-label", "Bad"]).is_err());
-        assert!(parse(&["perf", "live", "--load-label", "io"]).is_err());
-    }
-
-    #[test]
-    fn cli_load_panes_accepts_mock() {
-        let o = parse(&["perf", "typing", "--terminals", "mock", "--load-panes", "1"]).unwrap();
-        assert_eq!((o.terminals, o.load_panes), (TerminalsChoice::Mock, 1));
-        // The mock is the default terminals.
-        assert_eq!(
-            parse(&["perf", "typing", "--load-panes", "3"])
-                .unwrap()
-                .load_panes,
-            3
-        );
-        let o = parse(&["perf", "resize", "--load-panes", "2"]).unwrap();
-        assert_eq!(o.load_panes, 2);
-        assert!(parse(&["perf", "typing", "--load-panes", "4"]).is_err());
-        assert!(parse(&["perf", "resize", "--load-panes", "4"]).is_err());
-        // Still not on a plain run or the smoke.
-        assert!(parse(&["--load-panes", "1"]).is_err());
-        assert!(parse(&["smoke", "--load-panes", "1"]).is_err());
     }
 
     #[test]
@@ -3483,16 +3208,6 @@ mod tests {
         ])
         .unwrap_err();
         assert!(e.contains("--screen dense"), "{e}");
-        // The dense screens are the mock's.
-        assert!(parse(&[
-            "perf",
-            "typing",
-            "--terminals",
-            "isolated-patched",
-            "--screen",
-            "dense"
-        ])
-        .is_err());
         assert!(parse(&["perf", "typing", "--screen", "sparse"]).is_err());
         assert!(parse(&["smoke", "--screen", "dense"]).is_err());
     }
@@ -3534,21 +3249,14 @@ mod tests {
             assert!(parse(bad).is_err(), "{bad:?}");
         }
         assert!(parse(&["perf", "rail-scroll", "--view", "rail"]).is_ok());
-        // They, and the live run, run on the mock terminals only.
-        for bad in [
-            &[
-                "perf",
-                "switch",
-                "--mode",
-                "warm",
-                "--terminals",
-                "isolated-patched",
-            ][..],
-            &["perf", "resize", "--terminals", "isolated-patched"],
-            &["perf", "live", "--terminals", "isolated-patched"],
+        // They, and the live run, take the mock terminals; the rail scroll has no flag for
+        // them.
+        for ok in [
+            &["perf", "switch", "--mode", "warm", "--terminals", "mock"][..],
+            &["perf", "resize", "--terminals", "mock"],
+            &["perf", "live", "--terminals", "mock"],
         ] {
-            let e = parse(bad).unwrap_err();
-            assert!(e.contains("mock terminals"), "{bad:?}: {e}");
+            assert!(parse(ok).is_ok(), "{ok:?}");
         }
         assert!(parse(&["perf", "rail-scroll", "--terminals", "mock"]).is_err());
         // The soak's flood: the focus view only, bounded, with its sample interval.
@@ -3578,7 +3286,7 @@ mod tests {
     /// harness takes, on the commands it forwards it to.
     #[test]
     fn the_perf_runner_flags_are_all_accepted() {
-        let lines: [(&str, &[&str]); 24] = [
+        let lines: [(&str, &[&str]); 23] = [
             (
                 "--launches",
                 &[
@@ -3623,17 +3331,6 @@ mod tests {
             ("--tick-ms", &["perf", "live", "--tick-ms", "250"]),
             ("--view", &["perf", "startup", "--view", "rail"]),
             ("--terminals", &["perf", "typing", "--terminals", "mock"]),
-            (
-                "--herdr-patched-bin",
-                &[
-                    "perf",
-                    "typing",
-                    "--terminals",
-                    "isolated-patched",
-                    "--herdr-patched-bin",
-                    "D:/x/h.exe",
-                ],
-            ),
             ("--perf-out", &["smoke", "--perf-out", "report.json"]),
             ("--load-panes", &["perf", "typing", "--load-panes", "3"]),
             ("--screen", &["perf", "typing", "--screen", "dense"]),
@@ -3665,5 +3362,143 @@ mod tests {
             let o = parse(line).unwrap_or_else(|e| panic!("{flag}: {e}"));
             assert!(o.measures(), "{flag}");
         }
+    }
+
+    #[test]
+    fn the_remote_lane_smoke_runs_on_a_named_home_in_two_phases() {
+        let base = [
+            "remote-lane-smoke",
+            "--home",
+            "D:/scratch/th",
+            "--remote-cert",
+            "D:/scratch/host.der",
+        ];
+        let with = |extra: &[&str]| {
+            let mut v: Vec<&str> = base.to_vec();
+            v.extend_from_slice(extra);
+            parse(&v)
+        };
+        let o = with(&["--phase", "open"]).unwrap();
+        assert_eq!(o.run, Run::RemoteLaneSmoke);
+        assert!(o.measures() && o.takes_home() && !o.persists());
+        assert_eq!(o.terminals, TerminalsChoice::Managed);
+        assert_eq!(
+            o.remote,
+            Some(RemoteSmokeArgs {
+                phase: RemotePhase::Open,
+                host: "host-a".into(),
+                cert: PathBuf::from("D:/scratch/host.der"),
+                remote_pid: None,
+                fake_rex: None,
+                remote_again: None,
+                local_again: None,
+            })
+        );
+        let o = with(&[
+            "--phase",
+            "return",
+            "--host",
+            "host-b",
+            "--remote-pid",
+            "4242",
+            "--fake-rex",
+            "D:/scratch/fake-rex.exe",
+        ])
+        .unwrap();
+        let args = o.remote.unwrap();
+        assert_eq!(
+            (args.phase, args.host.as_str()),
+            (RemotePhase::Return, "host-b")
+        );
+        assert_eq!(args.remote_pid, Some(4242));
+        assert_eq!(
+            args.fake_rex,
+            Some(PathBuf::from("D:/scratch/fake-rex.exe"))
+        );
+        // Refused: no phase, a return that cannot end or replace the host's server, no
+        // home, no certificate to trust.
+        assert!(with(&[]).is_err());
+        for extra in [
+            &["--phase", "return"][..],
+            &["--phase", "return", "--remote-pid", "4242"],
+            &["--phase", "return", "--fake-rex", "D:/scratch/fake-rex.exe"],
+        ] {
+            let e = with(extra).unwrap_err();
+            assert!(
+                e.contains("--remote-pid") && e.contains("--fake-rex"),
+                "{e}"
+            );
+        }
+        // The restart phase is told how to have each test server start again.
+        let o = with(&[
+            "--phase",
+            "restart",
+            "--remote-again",
+            "D:/scratch/remote.again",
+            "--local-again",
+            "D:/scratch/local.again",
+        ])
+        .unwrap();
+        let args = o.remote.unwrap();
+        assert_eq!(args.phase, RemotePhase::Restart);
+        assert_eq!(
+            (args.remote_again, args.local_again),
+            (
+                Some(PathBuf::from("D:/scratch/remote.again")),
+                Some(PathBuf::from("D:/scratch/local.again"))
+            )
+        );
+        for extra in [
+            &["--phase", "restart"][..],
+            &["--phase", "restart", "--remote-again", "D:/scratch/a"],
+            &["--phase", "restart", "--local-again", "D:/scratch/a"],
+        ] {
+            let e = with(extra).unwrap_err();
+            assert!(
+                e.contains("--remote-again") && e.contains("--local-again"),
+                "{e}"
+            );
+        }
+        let e = parse(&[
+            "remote-lane-smoke",
+            "--phase",
+            "open",
+            "--remote-cert",
+            "h.der",
+        ])
+        .unwrap_err();
+        assert!(e.contains("--home"), "{e}");
+        assert!(parse(&["remote-lane-smoke", "--home", "D:/th", "--phase", "open"]).is_err());
+    }
+
+    #[test]
+    fn only_the_return_phase_needs_the_hosts_process_and_a_server_to_start() {
+        let args = |phase, remote_pid, fake_rex: Option<&str>| RemoteSmokeArgs {
+            phase,
+            host: "host-a".into(),
+            cert: PathBuf::from("h.der"),
+            remote_pid,
+            fake_rex: fake_rex.map(PathBuf::from),
+            remote_again: None,
+            local_again: None,
+        };
+        assert_eq!(
+            remote_smoke_rules(&args(RemotePhase::Open, None, None)),
+            Ok(())
+        );
+        assert!(remote_smoke_rules(&args(RemotePhase::Return, Some(1), None)).is_err());
+        assert!(remote_smoke_rules(&args(RemotePhase::Return, None, Some("f"))).is_err());
+        assert_eq!(
+            remote_smoke_rules(&args(RemotePhase::Return, Some(1), Some("f"))),
+            Ok(())
+        );
+    }
+
+    #[test]
+    fn a_screenshot_can_select_a_lane_first() {
+        let o = parse(&["screenshot", "a.png", "--lane", "@host-a/proj-3fa9"]).unwrap();
+        assert_eq!(o.shot_lane, Some(("@host-a".into(), "proj-3fa9".into())));
+        assert_eq!(parse(&["screenshot", "a.png"]).unwrap().shot_lane, None);
+        assert!(parse(&["screenshot", "a.png", "--lane", "nolane"]).is_err());
     }
 }

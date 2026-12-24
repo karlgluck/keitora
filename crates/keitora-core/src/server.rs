@@ -1,4 +1,4 @@
-//! What the app knows about a herdr server process: its identity, its
+//! What the app knows about a rex server process: its identity, its
 //! generation, how it started, how it died, and what reconciling its panes did. Plain
 //! values, shared by the recovery policy and the runtime that drives it.
 
@@ -9,7 +9,7 @@ use serde::{Deserialize, Serialize};
 use crate::headroom::HeadroomSnapshot;
 use crate::session::SessionKey;
 
-/// Identity of one running herdr server process. `start_time` is seconds since
+/// Identity of one running rex server process. `start_time` is seconds since
 /// the epoch (as sysinfo reports it); 0 when it could not be read (and a pid of
 /// 0 means nothing is known).
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
@@ -111,7 +111,7 @@ pub enum ReconcileOutcome {
     NewGeneration { to_resume: Vec<SessionKey> },
 }
 
-/// The subset of `herdr status server --json` the backend surfaces.
+/// What the backend surfaces of a server's status.
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct ServerStatus {
     pub running: bool,

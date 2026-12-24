@@ -1,7 +1,7 @@
 //! The app's health monitor: the repair gate and its wording, the monitor over a
 //! Test home (a finding reported, repaired, cleared and written to the Test home's status
 //! file) and over live-shaped temp homes (findings reported, refused repairs leaving
-//! their files as they were). No herdr, no real home: every home is a temp Test home,
+//! their files as they were). No rex, no real home: every home is a temp Test home,
 //! its registry standing in for the user's on the live-shaped ones.
 
 use std::collections::BTreeMap;
@@ -558,7 +558,7 @@ fn a_live_launchs_record_reaches_the_hook_facts_as_the_desktop_app_reads_them() 
     let f = alpha_finding(&m, AGENT_START_REFUSED).expect("agent_start_refused");
     assert_eq!(
         f.message,
-        "@alpha: herdr could not start its codex agent (never_ran); open its pane to see why"
+        "@alpha: rex could not start its codex agent (never_ran); open its pane to see why"
     );
     assert_eq!(f.severity, keitora_surfaces::Severity::Warn);
     // A later launch that came up: missing once, then cleared.
@@ -649,7 +649,7 @@ fn evaluate_at(
     evaluate_fed(m, b, rec, views, None, now_ms);
 }
 
-/// [`evaluate_at`] with `link` as the status file's last published herdr link.
+/// [`evaluate_at`] with `link` as the status file's last published rex link.
 fn evaluate_fed(
     m: &mut HealthMonitor,
     b: &Live,
@@ -667,7 +667,7 @@ fn evaluate_fed(
     m.evaluate(b.state(), Instant::now(), now_ms, feeds);
 }
 
-/// `alpha`'s lane as a pass leaves it: herdr's `status` for a Claude agent present since
+/// `alpha`'s lane as a pass leaves it: rex's `status` for a Claude agent present since
 /// `present_since_ms` (absent when `None`) in pane `p1`, running session `s1`, unknown since
 /// `unknown_since_ms`.
 fn lane(status: &str, present_since_ms: Option<i64>, unknown_since_ms: Option<i64>) -> KeyMemory {
@@ -692,7 +692,7 @@ fn lane(status: &str, present_since_ms: Option<i64>, unknown_since_ms: Option<i6
             last_change_at_ms: 0,
         },
         idle_first: None,
-        herdr_changed: (Instant::now(), 0),
+        status_changed: (Instant::now(), 0),
         last_scs: None,
         unknown_since: None,
         unknown_since_ms,
@@ -729,8 +729,7 @@ fn core_hooks_vs_herdr(engine: &LaneViews, hook: Option<HookEvidence>, now_ms: i
         name: "proj-core".into(),
         ..ProjectInputs::default()
     };
-    keitora_core::health::hooks_vs_herdr(&p, &w, now_ms, Default::default())
-        .expect("core's finding")
+    keitora_core::health::hooks_vs_herdr(&p, &w, now_ms).expect("core's finding")
 }
 
 #[test]
@@ -744,11 +743,11 @@ fn a_present_agent_whose_hooks_stay_silent_is_reported_in_cores_words() {
     let f = alpha_finding(&m, HOOKS_VS_HERDR).expect("hooks_vs_herdr");
     assert!(
         f.message.starts_with(
-            "@alpha: herdr sees a claude agent (idle) but its hooks have not reported since \
+            "@alpha: rex sees a claude agent (idle) but its hooks have not reported since \
              the agent appeared (last hook write "
         ) && f
             .message
-            .ends_with(", state offline). Keitora is using herdr's view."),
+            .ends_with(", state offline). Keitora is using rex's view."),
         "{}",
         f.message
     );
@@ -791,7 +790,7 @@ fn a_present_agent_whose_hooks_stay_silent_is_reported_in_cores_words() {
 }
 
 #[test]
-fn an_agent_herdr_reports_unknown_past_30_s_is_reported_and_a_status_change_clears_it_at_once() {
+fn an_agent_server_reports_unknown_past_30_s_is_reported_and_a_status_change_clears_it_at_once() {
     let (_tmp, sb, b, mut m) = lane_monitor(keitora_tasks::CliKind::Claude);
     // Its hooks report, so only the unknown status is wrong.
     hook_row(&sb, "alpha", "idle", Some("s1"));
@@ -801,12 +800,12 @@ fn an_agent_herdr_reports_unknown_past_30_s_is_reported_and_a_status_change_clea
     let f = alpha_finding(&m, HERDR_UNKNOWN).expect("herdr_unknown");
     assert_eq!(
         f.message,
-        "@alpha: herdr reports the agent status as unknown for 45s; Keitora keeps the last \
+        "@alpha: rex reports the agent status as unknown for 45s; Keitora keeps the last \
          known state"
     );
     assert_eq!(f.severity, keitora_surfaces::Severity::Warn);
     assert!(alpha_finding(&m, HOOKS_VS_HERDR).is_none());
-    // herdr reads it again: cleared on the next evaluation.
+    // rex reads it again: cleared on the next evaluation.
     engine.remember_lane(alpha_key(), lane("idle", Some(now - 60_000), None));
     evaluate_at(&mut m, &b, None, Some(&engine), now);
     let f = alpha_finding(&m, HERDR_UNKNOWN).unwrap();
@@ -820,7 +819,7 @@ fn an_agent_herdr_reports_unknown_past_30_s_is_reported_and_a_status_change_clea
 }
 
 /// A lane that raises both view checks over a fresh view at `now` (its hook row offline):
-/// present a minute, herdr's status unknown for 45 s.
+/// present a minute, rex's status unknown for 45 s.
 fn both_checks(now: i64) -> KeyMemory {
     lane("unknown", Some(now - 60_000), Some(now - 45_000))
 }
@@ -881,7 +880,7 @@ fn a_refused_start_clears_once_the_agent_is_present_since_the_launch() {
     let f = alpha_finding(&m, AGENT_START_REFUSED).expect("agent_start_refused");
     assert_eq!(
         f.message,
-        "@alpha: herdr could not start its claude agent (never_ran); open its pane to see why"
+        "@alpha: rex could not start its claude agent (never_ran); open its pane to see why"
     );
     // Present since after it: the agent came up after all, cleared after two evaluations.
     engine.remember_lane(alpha_key(), lane("idle", Some(now - 5_000), None));
@@ -905,11 +904,11 @@ fn hook_rows_of_unconfigured_worktrees_are_read_from_the_project_db() {
     assert_eq!(f.detail["worktrees"], json!(["gone-wt"]));
 }
 
-// ── The herdr link ──────────────────────────────────────────────────────────
+// ── The rex link ──────────────────────────────────────────────────────────
 
 /// The status file's link: `link` since `since_ms`, its last snapshot at `snapshot`.
 fn linked(
-    link: keitora_core::status::HerdrLink,
+    link: keitora_core::status::ServerLink,
     since_ms: i64,
     snapshot: Option<i64>,
 ) -> Option<crate::status::LinkFacts> {
@@ -941,32 +940,33 @@ fn core_link(link: Option<crate::status::LinkFacts>, now_ms: i64) -> Option<Find
 
 #[test]
 fn a_down_link_warns_after_15_s_errors_after_120_s_and_an_up_read_clears_it_at_once() {
-    use keitora_core::status::HerdrLink;
+    use keitora_core::status::ServerLink;
     let (_tmp, _sb, b, mut m) = lane_monitor(keitora_tasks::CliKind::Claude);
     let now = keitora_tasks::now_ms();
     // Down for 14 s: nothing yet.
-    let short = linked(HerdrLink::Down, now - 14_000, Some(now - 20_000));
+    let short = linked(ServerLink::Down, now - 14_000, Some(now - 20_000));
     evaluate_fed(&mut m, &b, None, None, short, now);
     assert!(link_finding(&m).is_none());
     // Down for 16 s: a warning, in core's words.
-    let down = linked(HerdrLink::Down, now - 16_000, Some(now - 20_000));
+    let down = linked(ServerLink::Down, now - 16_000, Some(now - 20_000));
     evaluate_fed(&mut m, &b, None, None, down, now);
     let f = link_finding(&m).expect("herdr_link");
     assert_eq!(
         f.message,
-        "herdr unavailable for 16s (down); status is stale (last snapshot 20s ago)"
+        "rex unavailable for 16s (down); status is stale (last snapshot 20s ago); start it \
+         with `rex server start`"
     );
     assert_eq!(f.message, core_link(down, now).unwrap().message);
     assert_eq!(f.severity, keitora_surfaces::Severity::Warn);
     // Down for over two minutes, never read: an error.
-    let long = linked(HerdrLink::Down, now - 121_000, None);
+    let long = linked(ServerLink::Down, now - 121_000, None);
     evaluate_fed(&mut m, &b, None, None, long, now);
     let f = link_finding(&m).unwrap();
     assert_eq!(f.severity, keitora_surfaces::Severity::Error);
     assert_eq!(f.message, core_link(long, now).unwrap().message);
-    assert!(f.message.ends_with("(no snapshot yet)"), "{}", f.message);
+    assert!(f.message.contains("(no snapshot yet)"), "{}", f.message);
     // Read again: cleared on the next evaluation.
-    let up = linked(HerdrLink::Up, now, Some(now));
+    let up = linked(ServerLink::Up, now, Some(now));
     evaluate_fed(&mut m, &b, None, None, up, now);
     let f = link_finding(&m).unwrap();
     assert!(f.cleared_at.is_some(), "{f:#?}");
@@ -974,19 +974,19 @@ fn a_down_link_warns_after_15_s_errors_after_120_s_and_an_up_read_clears_it_at_o
 
 #[test]
 fn a_link_that_is_not_up_silences_the_view_checks() {
-    use keitora_core::status::HerdrLink;
+    use keitora_core::status::ServerLink;
     let (_tmp, sb, b, mut m) = lane_monitor(keitora_tasks::CliKind::Claude);
     hook_row(&sb, "alpha", "offline", Some("s1"));
     let now = keitora_tasks::now_ms();
     let engine = hosting(both_checks(now), now);
     // Up: both fire.
-    let up = linked(HerdrLink::Up, now - 60_000, Some(now));
+    let up = linked(ServerLink::Up, now - 60_000, Some(now));
     evaluate_fed(&mut m, &b, None, Some(&engine), up, now);
     assert!(alpha_finding(&m, HOOKS_VS_HERDR).is_some());
     // Down just now (no herdr_link yet): neither runs.
     let (_tmp, sb, b, mut m) = lane_monitor(keitora_tasks::CliKind::Claude);
     hook_row(&sb, "alpha", "offline", Some("s1"));
-    let down = linked(HerdrLink::Down, now - 1_000, Some(now));
+    let down = linked(ServerLink::Down, now - 1_000, Some(now));
     evaluate_fed(&mut m, &b, None, Some(&engine), down, now);
     for check in [HOOKS_VS_HERDR, HERDR_UNKNOWN, HERDR_LINK] {
         assert!(alpha_finding(&m, check).is_none(), "{check}");
@@ -996,11 +996,11 @@ fn a_link_that_is_not_up_silences_the_view_checks() {
 
 #[test]
 fn an_unavailable_link_a_test_home_and_a_standby_never_report_the_link() {
-    use keitora_core::status::HerdrLink;
+    use keitora_core::status::ServerLink;
     let now = keitora_tasks::now_ms();
     // The status file's own "no link" (a Test home's, or before the first read), however old.
     let (_tmp, _sb, b, mut m) = lane_monitor(keitora_tasks::CliKind::Claude);
-    let unavailable = linked(HerdrLink::Unavailable, now - 600_000, None);
+    let unavailable = linked(ServerLink::Unavailable, now - 600_000, None);
     assert_eq!(unavailable.and_then(link_input), None);
     evaluate_fed(&mut m, &b, None, None, unavailable, now);
     evaluate_fed(&mut m, &b, None, None, None, now);
@@ -1011,7 +1011,7 @@ fn an_unavailable_link_a_test_home_and_a_standby_never_report_the_link() {
     let db = sb.home().join("status.db");
     let own = crate::status::StatusLink::start(crate::real::StatusTarget::at(db.clone()));
     let facts = own.link_facts().expect("its own lease");
-    assert_eq!(facts.link, HerdrLink::Unavailable);
+    assert_eq!(facts.link, ServerLink::Unavailable);
     assert_eq!(link_input(facts), None);
     let standby = crate::status::StatusLink::start(crate::real::StatusTarget::at(db));
     assert_eq!(standby.link_facts(), None);

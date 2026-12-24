@@ -1,4 +1,4 @@
-//! The status engine's data model: what herdr reported for a worktree's pane
+//! The status engine's data model: what rex reported for a worktree's pane
 //! ([`AgentObs`]), what the hooks wrote ([`HookEvidence`]), the derived per-worktree
 //! [`View`], and the per-key [`KeyMemory`] carried between snapshots.
 
@@ -8,16 +8,16 @@ use std::time::Instant;
 
 use serde::Serialize;
 
-use crate::herdr_agents::{AgentInfo, AgentSessionKind};
+use crate::agent_list::{AgentInfo, AgentSessionKind};
 use crate::server::Generation;
 use crate::session::SessionKey;
 
-/// One `herdr agent list` entry matched to a worktree's key.
+/// One agent the terminal server lists, matched to a worktree's key.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct AgentObs {
     pub pane_id: String,
     pub terminal_id: String,
-    /// herdr's agent label (`"claude"`, `"codex"`, `"agy"`, ...); `None` for a bare shell.
+    /// rex's agent label (`"claude"`, `"codex"`, `"agy"`, ...); `None` for a bare shell.
     pub agent: Option<String>,
     pub agent_status: String,
     pub launch_pending: bool,
@@ -26,7 +26,7 @@ pub struct AgentObs {
     /// A server-wide stamp of the latest completed-work idle; nullable, never a counter.
     pub completion_seq: Option<u64>,
     pub state_change_seq: u64,
-    /// The agent session id or transcript path herdr recorded.
+    /// The agent session id or transcript path rex recorded.
     pub agent_session: Option<String>,
     /// `"id"` or `"path"`: what [`AgentObs::agent_session`] holds.
     pub agent_session_kind: Option<String>,
@@ -165,11 +165,11 @@ pub struct View {
     pub state: &'static str,
     pub agent: Presence,
     pub agent_kind: Option<String>,
-    /// herdr's raw `agent_status`.
+    /// rex's raw `agent_status`.
     pub herdr_status: Option<String>,
     /// Idle confirmed by the settled-idle rule.
     pub settled: bool,
-    /// No fresh herdr snapshot backs this view.
+    /// No fresh rex snapshot backs this view.
     pub stale: bool,
     pub interactive_ready: Option<bool>,
     pub pane_id: Option<String>,
@@ -223,7 +223,7 @@ pub struct KeyMemory {
     /// The first idle/done snapshot of the current idle run and its `state_change_seq`.
     pub idle_first: Option<(Instant, u64)>,
     /// When the current `state_change_seq` was first seen (monotonic, wall ms).
-    pub herdr_changed: (Instant, i64),
+    pub status_changed: (Instant, i64),
     pub last_scs: Option<u64>,
     pub unknown_since: Option<Instant>,
     /// Wall-ms twin of [`KeyMemory::unknown_since`].
@@ -309,7 +309,7 @@ pub fn obs(pane: &str, status: &str, scs: u64, cs: Option<u64>) -> AgentObs {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::herdr_agents::AgentSession;
+    use crate::agent_list::AgentSession;
 
     fn view() -> View {
         View {

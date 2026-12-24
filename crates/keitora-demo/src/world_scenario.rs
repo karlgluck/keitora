@@ -114,8 +114,6 @@ impl Scenario {
             "cold_ticks": 0,
             "daemon": daemon,
             "stats": stats,
-            "deps": { "herdr_installed": true, "floor": { "type": "ok" },
-                      "platform": "windows-x86_64", "run": { "type": "idle" } },
             "projects": projects,
         });
         Scenario::from_json(&world.to_string()).expect("the contract world is a valid scenario")

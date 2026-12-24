@@ -420,6 +420,7 @@ mod tests {
             backend: "sqlite".into(),
             worktree_order: v(order),
             worktree_emoji: Default::default(),
+            host: None,
         };
         let overrides: HashMap<String, Vec<String>> = [
             ("proj".to_string(), v(&["bravo", "alpha"])),

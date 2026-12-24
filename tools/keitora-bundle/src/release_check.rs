@@ -2,14 +2,14 @@
 //! publishes on a tag, with the updater's own code. For Windows, `Keitora_<v>_x64-setup.exe` and
 //! its `.sig`. For macOS, `Keitora_<v>_aarch64.dmg`, `Keitora.app.tar.gz` and its `.sig`; the
 //! archive is also unpacked the way an in-app update unpacks it and must hold the whole app,
-//! runnable, with the terminal helper. There is no `latest.json`: the updater, like the Tauri
+//! runnable, with the installed-build marker. There is no `latest.json`: the updater, like the Tauri
 //! one, reads GitHub's latest release.
 
 use std::path::Path;
 
 use keitora_updater::verify::UpdateKey;
 
-use crate::plan::{publish_name, Host, SIDECAR, SIDECAR_DIR};
+use crate::plan::{publish_name, Host};
 use crate::release::check_signature;
 
 /// Which platform's files a check covers.
@@ -70,7 +70,7 @@ fn check_windows(dir: &Path, version: &str, key: &UpdateKey) -> Result<Vec<Strin
 }
 
 /// The Mac files: present, the archive's signature good for its name and `version`, and the
-/// archive unpacked by the updater's own code into a whole, runnable app with the helper.
+/// archive unpacked by the updater's own code into a whole, runnable app.
 fn check_mac(dir: &Path, version: &str, key: &UpdateKey) -> Result<Vec<String>, String> {
     let name = |file: &str| {
         publish_name(Host::MacOs, version, "aarch64", Path::new(file))
@@ -96,15 +96,6 @@ fn check_mac(dir: &Path, version: &str, key: &UpdateKey) -> Result<Vec<String>, 
     std::fs::create_dir(&installed).map_err(|e| e.to_string())?;
     keitora_updater::bundle::stage(&dir.join(&tarball), &staged, &installed)
         .map_err(|e| format!("{tarball}: {e}"))?;
-    let helper = Path::new("Contents/Resources")
-        .join(SIDECAR_DIR)
-        .join(SIDECAR);
-    if !staged.join(&helper).is_file() {
-        return Err(format!(
-            "{tarball} has no terminal helper {}",
-            helper.display()
-        ));
-    }
     crate::mac::check_whole(&staged).map_err(|e| format!("{tarball}: {e}"))?;
     Ok(vec![dmg, tarball, sig_name])
 }
@@ -186,7 +177,7 @@ mod tests {
         assert_eq!(Platforms::default(), Platforms::All);
     }
 
-    const HELPER: &str = "Contents/Resources/herdr/keitora-herdr";
+    const MARKER: &str = "Contents/Resources/installed-build";
 
     /// The files of a whole app, each with its mode.
     fn whole_app() -> Vec<(&'static str, u32)> {
@@ -194,7 +185,7 @@ mod tests {
             ("Contents/Info.plist", 0o644),
             ("Contents/MacOS/keitora-app", 0o755),
             ("Contents/MacOS/keitora-cli", 0o755),
-            (HELPER, 0o755),
+            (MARKER, 0o644),
         ]
     }
 
@@ -289,23 +280,11 @@ mod tests {
     }
 
     #[test]
-    fn a_mac_archive_without_the_helper_is_refused_by_name() {
-        let files: Vec<_> = whole_app().into_iter().filter(|f| f.0 != HELPER).collect();
+    fn a_mac_archive_without_the_installed_marker_is_refused_by_name() {
+        let files: Vec<_> = whole_app().into_iter().filter(|f| f.0 != MARKER).collect();
         let (dir, key, _) = mac_folder("0.6.0", "0.6.0", &files);
         let e = check_release(dir.path(), "0.6.0", &key, Platforms::MacOs).unwrap_err();
-        assert!(e.contains("keitora-herdr"), "{e}");
-    }
-
-    #[cfg(unix)]
-    #[test]
-    fn a_mac_archive_whose_helper_cannot_run_is_refused() {
-        let files: Vec<_> = whole_app()
-            .into_iter()
-            .map(|(n, m)| (n, if n == HELPER { 0o644 } else { m }))
-            .collect();
-        let (dir, key, _) = mac_folder("0.6.0", "0.6.0", &files);
-        let e = check_release(dir.path(), "0.6.0", &key, Platforms::MacOs).unwrap_err();
-        assert!(e.contains("keitora-herdr"), "{e}");
+        assert!(e.contains("installed-build"), "{e}");
     }
 
     #[test]

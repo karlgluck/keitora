@@ -1,4 +1,4 @@
-//! Authenticode-signing one file outside the packager (the bundle's copy of keitora-herdr,
+//! Authenticode-signing one file outside the packager (the bundled `keitora` CLI,
 //! which cargo-packager doesn't sign), with the same choice the bundle makes: a certificate in the
 //! user's store by thumbprint, through the Windows SDK's `signtool`, or the configured command
 //! with `%1` standing for the file.
@@ -109,14 +109,14 @@ mod tests {
             &Authenticode::Thumbprint("ab".repeat(20)),
             "http://timestamp.example.com",
             Path::new("C:/kits/signtool.exe"),
-            Path::new("D:/out/herdr/keitora-herdr.exe"),
+            Path::new("D:/out/bin/keitora-cli.exe"),
         );
         assert_eq!(program, Path::new("C:/kits/signtool.exe"));
         assert_eq!(args[..3], ["sign", "/sha1", &"ab".repeat(20)]);
         assert!(args
             .windows(2)
             .any(|w| w == ["/tr", "http://timestamp.example.com"]));
-        assert_eq!(args.last().unwrap(), "D:/out/herdr/keitora-herdr.exe");
+        assert_eq!(args.last().unwrap(), "D:/out/bin/keitora-cli.exe");
     }
 
     #[test]

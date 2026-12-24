@@ -1,14 +1,14 @@
 //! Replacing the macOS app bundle with a verified update.
 //!
 //! The update is `Keitora.app.tar.gz`: one root folder (the bundle) holding everything
-//! shipped together (the app, and the managed server and its files once the app bundles them).
+//! shipped together (the app, its CLI and its resources).
 //! It is extracted next to the installed bundle (same volume, so the swap is a rename), its
 //! root component stripped, with every path checked to stay inside (no absolute paths, no `..`,
 //! links that only point down from their own folder, so no chain of them can climb out; no hard
 //! links or devices). The staged bundle must be
-//! **whole**: the files in [`REQUIRED`] (the terminal helper among them) and every file the installed bundle has in
-//! `Contents/MacOS` and in the bundled server's `Contents/Resources/herdr` (so an update can never
-//! drop the server the app runs). The programs in it must be files that can run
+//! **whole**: the files in [`REQUIRED`] (the installed-build marker among them) and every file the
+//! installed bundle has in `Contents/MacOS` (so an update can never drop a program the app
+//! runs). The programs in it must be files that can run
 //! ([`EXECUTABLE`] and whatever the installed bundle has in `Contents/MacOS`). Then the two are
 //! swapped (`renamex_np(RENAME_SWAP)` on macOS; elsewhere, and as its fallback, two renames
 //! with the old bundle restored when the second fails) and the old one is removed.
@@ -22,24 +22,21 @@ use std::path::{Component, Path, PathBuf};
 
 use crate::UpdateError;
 
+/// The file that tells the app it is the installed build (`keitora_core::run::INSTALLED_MARKER`
+/// under `Contents/Resources`). An update without it would refuse to start on the real home.
+pub const INSTALLED_MARKER: &str = "Contents/Resources/installed-build";
 /// What every app bundle holds.
 pub const REQUIRED: &[&str] = &[
     "Contents/Info.plist",
     "Contents/MacOS/keitora-app",
-    "Contents/Resources/herdr/keitora-herdr",
+    INSTALLED_MARKER,
 ];
 /// The programs an update must be able to run.
-pub const EXECUTABLE: &[&str] = &[
-    "Contents/MacOS/keitora-app",
-    "Contents/Resources/herdr/keitora-herdr",
-];
+pub const EXECUTABLE: &[&str] = &["Contents/MacOS/keitora-app"];
 /// Where a bundle keeps its programs.
 const PROGRAMS_DIR: &str = "Contents/MacOS";
-/// Where a bundle keeps its bundled keitora-herdr (and that build's `build-fingerprint`).
-pub const HERDR_DIR: &str = "Contents/Resources/herdr";
-/// The folders whose every installed file an update must carry: the app's executables and the
-/// bundled keitora-herdr's folder.
-const KEPT_DIRS: [&str; 2] = [PROGRAMS_DIR, HERDR_DIR];
+/// The folders whose every installed file an update must carry: the app's executables.
+const KEPT_DIRS: [&str; 1] = [PROGRAMS_DIR];
 
 /// The bundle `exe` runs from (`<X>.app/Contents/MacOS/<exe>` → `<X>.app`).
 pub fn bundle_of(exe: &Path) -> Option<PathBuf> {
@@ -352,27 +349,31 @@ mod tests {
         ("Keitora.app/Contents/Info.plist", Some(b"plist v2")),
         ("Keitora.app/Contents/MacOS/keitora-app", Some(b"app v2")),
         (
-            "Keitora.app/Contents/Resources/herdr/keitora-herdr",
-            Some(b"server v2"),
+            "Keitora.app/Contents/Resources/installed-build",
+            Some(b"Keitora v2"),
         ),
         ("Keitora.app/Contents/Resources/conpty/x.dll", Some(b"dll")),
     ];
 
-    /// An installed bundle with the app and (optionally) the server.
-    fn installed(dir: &Path, with_server: bool) -> PathBuf {
+    /// An installed bundle with the app and (optionally) its CLI.
+    fn installed(dir: &Path, with_cli: bool) -> PathBuf {
         let app = dir.join("Keitora.app");
         fs::create_dir_all(app.join("Contents/MacOS")).unwrap();
+        fs::create_dir_all(app.join("Contents/Resources")).unwrap();
         fs::write(app.join("Contents/Info.plist"), b"plist v1").unwrap();
         fs::write(app.join("Contents/MacOS/keitora-app"), b"app v1").unwrap();
-        if with_server {
-            fs::create_dir_all(app.join("Contents/Resources/herdr")).unwrap();
-            fs::write(
-                app.join("Contents/Resources/herdr/keitora-herdr"),
-                b"server v1",
-            )
-            .unwrap();
+        fs::write(app.join(INSTALLED_MARKER), b"Keitora v1").unwrap();
+        if with_cli {
+            fs::write(app.join("Contents/MacOS/keitora-cli"), b"cli v1").unwrap();
         }
         app
+    }
+
+    /// [`GOOD`] with the CLI an installed bundle may hold.
+    fn good_with_cli() -> Vec<Entry<'static>> {
+        let mut e = GOOD.to_vec();
+        e.push(("Keitora.app/Contents/MacOS/keitora-cli", Some(b"cli v2")));
+        e
     }
 
     #[test]
@@ -403,14 +404,15 @@ mod tests {
     fn an_update_replaces_the_whole_bundle() {
         let tmp = tempfile::tempdir().unwrap();
         let app = installed(tmp.path(), true);
-        let ar = archive(tmp.path(), GOOD);
+        let ar = archive(tmp.path(), &good_with_cli());
         let staged = staging_path(&app);
         assert_eq!(staged, tmp.path().join(".Keitora.app.update"));
         stage(&ar, &staged, &app).unwrap();
         swap(&app, &staged).unwrap();
         let read = |p: &str| fs::read(app.join(p)).unwrap();
         assert_eq!(read("Contents/MacOS/keitora-app"), b"app v2");
-        assert_eq!(read("Contents/Resources/herdr/keitora-herdr"), b"server v2");
+        assert_eq!(read("Contents/MacOS/keitora-cli"), b"cli v2");
+        assert_eq!(read(INSTALLED_MARKER), b"Keitora v2");
         assert_eq!(read("Contents/Resources/conpty/x.dll"), b"dll");
         // Only the bundle and the archive remain: no staging or old copy.
         let mut left: Vec<_> = fs::read_dir(tmp.path())
@@ -425,11 +427,11 @@ mod tests {
     fn an_update_missing_a_part_the_installed_bundle_has_is_refused() {
         let tmp = tempfile::tempdir().unwrap();
         let app = installed(tmp.path(), true);
-        // The server is missing.
-        let ar = archive(tmp.path(), &[GOOD[0], GOOD[1], GOOD[2]]);
+        // The CLI is missing.
+        let ar = archive(tmp.path(), GOOD);
         let staged = staging_path(&app);
         let e = stage(&ar, &staged, &app).unwrap_err();
-        assert!(e.to_string().contains("keitora-herdr"), "{e}");
+        assert!(e.to_string().contains("keitora-cli"), "{e}");
         assert!(!staged.exists());
         assert_eq!(
             fs::read(app.join("Contents/MacOS/keitora-app")).unwrap(),
@@ -443,14 +445,30 @@ mod tests {
     }
 
     #[test]
-    fn an_update_without_the_helper_is_refused_even_when_none_is_installed() {
+    fn an_update_without_the_installed_marker_is_refused() {
         let tmp = tempfile::tempdir().unwrap();
         let app = installed(tmp.path(), false);
         let ar = archive(tmp.path(), &[GOOD[0], GOOD[1], GOOD[2]]);
         let staged = staging_path(&app);
         let e = stage(&ar, &staged, &app).unwrap_err();
-        assert!(e.to_string().contains("keitora-herdr"), "{e}");
+        assert!(e.to_string().contains("installed-build"), "{e}");
         assert!(!staged.exists());
+    }
+
+    /// An installed bundle from before Keitora ran on rex still holds its terminal server's
+    /// folder; an update without one replaces it, and the folder goes with the old bundle.
+    #[test]
+    fn an_update_replaces_a_bundle_that_held_an_older_terminal_server() {
+        let tmp = tempfile::tempdir().unwrap();
+        let app = installed(tmp.path(), false);
+        fs::create_dir_all(app.join("Contents/Resources/herdr")).unwrap();
+        fs::write(app.join("Contents/Resources/herdr/server"), b"old").unwrap();
+        let ar = archive(tmp.path(), GOOD);
+        let staged = staging_path(&app);
+        stage(&ar, &staged, &app).unwrap();
+        swap(&app, &staged).unwrap();
+        assert!(!app.join("Contents/Resources/herdr").exists());
+        assert_eq!(fs::read(app.join(INSTALLED_MARKER)).unwrap(), b"Keitora v2");
     }
 
     /// Staging [`GOOD`] (and `extra`) with `path` at mode 0644 is refused, naming it, and
@@ -483,23 +501,15 @@ mod tests {
     #[test]
     fn an_update_whose_app_cannot_run_is_refused() {
         let tmp = tempfile::tempdir().unwrap();
-        let app = installed(tmp.path(), true);
-        assert_non_runnable_is_refused(&app, None, "Contents/MacOS/keitora-app");
-    }
-
-    #[cfg(unix)]
-    #[test]
-    fn an_update_whose_helper_cannot_run_is_refused() {
-        let tmp = tempfile::tempdir().unwrap();
         let app = installed(tmp.path(), false);
-        assert_non_runnable_is_refused(&app, None, "Contents/Resources/herdr/keitora-herdr");
+        assert_non_runnable_is_refused(&app, None, "Contents/MacOS/keitora-app");
     }
 
     #[cfg(unix)]
     #[test]
     fn a_non_runnable_extra_file_in_macos_is_refused() {
         let tmp = tempfile::tempdir().unwrap();
-        let app = installed(tmp.path(), true);
+        let app = installed(tmp.path(), false);
         let cli = "Contents/MacOS/keitora";
         fs::write(app.join(cli), b"cli v1").unwrap();
         assert_non_runnable_is_refused(&app, Some(cli), cli);
@@ -509,7 +519,7 @@ mod tests {
     #[test]
     fn a_folder_where_a_program_belongs_is_refused() {
         let tmp = tempfile::tempdir().unwrap();
-        let app = installed(tmp.path(), true);
+        let app = installed(tmp.path(), false);
         let folder = ("Keitora.app/Contents/MacOS/keitora-app/", None);
         let ar = archive(tmp.path(), &[GOOD[0], GOOD[1], folder, GOOD[3]]);
         let e = stage(&ar, &staging_path(&app), &app).unwrap_err();

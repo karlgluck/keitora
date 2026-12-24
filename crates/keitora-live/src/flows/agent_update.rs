@@ -29,7 +29,7 @@ use crate::sessions::{Binding, HostPane, PaneIo, SessionHost};
 pub(crate) type PaneCell = Arc<OnceLock<Arc<dyn UpdatePane>>>;
 
 /// Why a run can't start before the update pane is wired in.
-pub const NO_PANE: &str = "running an agent update needs the home's herdr server";
+pub const NO_PANE: &str = "running an agent update needs the home's rex server";
 
 /// A refused start, as the rail's error: no command or no home is the user's to fix
 /// (`Invalid`), the guard's refusal is `Unavailable`, and a pane that failed is `Failed`.

@@ -3,9 +3,7 @@
 use futures::future::{self, FutureExt};
 use keitora_surfaces::providers::ByCli;
 use keitora_surfaces::settings::{ProjectSettingsSave, SettingsSnapshot, UserSettingsSave};
-use keitora_surfaces::{
-    BackendFuture, CliKind, DepsStatus, DepsTier, DoctorRow, HealthFinding, Settings,
-};
+use keitora_surfaces::{BackendFuture, CliKind, DoctorRow, HealthFinding, Settings};
 
 use crate::mock::{Action, Demo, State};
 
@@ -59,18 +57,6 @@ impl Settings for Demo {
         self.read(|st| st.health.clone())
     }
 
-    fn deps_status(&self) -> BackendFuture<DepsStatus> {
-        self.read(|st| st.deps.clone())
-    }
-
-    fn deps_restart_to_finish(&self) -> BackendFuture<DepsStatus> {
-        self.act(Action::DepsRestartToFinish, State::deps_restart_to_finish)
-    }
-
-    fn deps_recheck(&self) -> BackendFuture<DepsStatus> {
-        self.act(Action::DepsRecheck, |st| Ok(st.emit_deps()))
-    }
-
     fn deps_doctor(&self) -> BackendFuture<Vec<DoctorRow>> {
         let v = {
             let mut st = self.inner.lock();
@@ -82,28 +68,5 @@ impl Settings for Demo {
 
     fn deps_details(&self) -> BackendFuture<String> {
         self.read(|st| st.deps_details())
-    }
-
-    fn deps_install(&self, tier: Option<DepsTier>, confirm_overwrite: bool) -> BackendFuture<()> {
-        self.act(
-            Action::DepsInstall {
-                tier,
-                confirm_overwrite,
-            },
-            move |st| st.deps_install(tier, confirm_overwrite),
-        )
-    }
-
-    fn deps_snooze_upgrade(&self) -> BackendFuture<()> {
-        self.act(Action::DepsSnoozeUpgrade, |st| {
-            st.deps_snooze();
-            Ok(())
-        })
-    }
-
-    fn deps_set_herdr_bin(&self, path: Option<String>) -> BackendFuture<DepsStatus> {
-        self.act(Action::DepsSetHerdrBin { path: path.clone() }, move |st| {
-            st.deps_set_herdr_bin(path)
-        })
     }
 }

@@ -168,8 +168,8 @@ describe("release.yml", () => {
 
   it("checks the tag against the app crate before anything builds", () => {
     expect(job(yml, "version")).toContain("scripts/release-version.ts --ref");
-    expect(job(yml, "windows-release")).toMatch(/needs: \[version, sidecar\]/);
-    expect(job(yml, "macos-release")).toMatch(/needs: \[version, sidecar-macos\]/);
+    expect(job(yml, "windows-release")).toMatch(/needs: version\n/);
+    expect(job(yml, "macos-release")).toMatch(/needs: version\n/);
     expect(job(yml, "publish")).toMatch(/needs: \[version, windows-release, macos-release\]/);
   });
 
@@ -215,7 +215,7 @@ describe("release.yml", () => {
 
   it("the Mac release job fails on a missing setting, never caches and keeps its time limits", () => {
     const mac = job(yml, "macos-release");
-    expect(mac).toContain("needs: [version, sidecar-macos]");
+    expect(mac).toContain("needs: version\n");
     expect(mac).toContain("timeout-minutes: 150");
     expect(mac).toMatch(/- name: Import the signing identity\n\s+timeout-minutes: 5\n/);
     expect(mac).toMatch(
@@ -228,7 +228,6 @@ describe("release.yml", () => {
     // Only an Apple-issued Developer ID certificate: no step trusts a self-signed one.
     expect(mac).not.toContain("add-trusted-cert");
     expect(mac).toContain("Unsupported certificate issuer");
-    expect(mac).toContain("keitora-macos-sidecar.tar");
   });
 
   it("the signed trial is started by hand and never tags or publishes", () => {
@@ -249,8 +248,6 @@ describe("release.yml", () => {
     // Nothing but publish creates, uploads or tags a release.
     for (const name of [
       "version",
-      "sidecar",
-      "sidecar-macos",
       "windows-build",
       "macos-build",
       "windows-release",
@@ -262,36 +259,22 @@ describe("release.yml", () => {
 
   it("runs only on the expected runners and only GitHub's own or the repo's actions", () => {
     const labels = new Set([...yml.matchAll(/runs-on: (\S+)/g)].map((m) => m[1]));
-    expect([...labels].sort()).toEqual([
-      "macos-latest",
-      "ubuntu-latest",
-      "windows-2022",
-      "windows-latest",
-    ]);
+    expect([...labels].sort()).toEqual(["macos-latest", "ubuntu-latest", "windows-latest"]);
     for (const m of yml.matchAll(/uses: (\S+)/g)) expect(m[1]).toMatch(/^(actions\/|\.\/)/);
   });
 
-  it("moves the Mac helper only as a tar, never as a folder", () => {
-    for (const name of ["sidecar-macos", "macos-build", "macos-release"]) {
-      expect(job(yml, name)).toContain("keitora-macos-sidecar.tar");
-    }
-    for (const name of ["sidecar-macos", "macos-build", "macos-release"]) {
-      const uploads = job(yml, name).split("uses: actions/upload-artifact").slice(1);
-      expect(uploads.length).toBeGreaterThan(0);
-      for (const u of uploads) {
-        const path = /path: (.+)/.exec(u)?.[1] ?? "";
-        expect(path).not.toMatch(/keitora-herdr|sidecar$/);
-      }
+  it("builds no terminal server and passes none to a bundle", () => {
+    expect(yml).not.toMatch(/sidecar|herdr/i);
+    for (const name of ["windows-build", "macos-build", "windows-release", "macos-release"]) {
+      expect(job(yml, name)).not.toContain("actions/download-artifact");
     }
   });
 
   it("builds the Mac app unsigned on other runs, checked with a throwaway key", () => {
     const build = job(yml, "macos-build");
-    expect(build).toContain("needs: sidecar-macos");
+    expect(build).not.toContain("needs:");
     expect(build).toContain('"$(uname -m)" != "arm64"');
-    expect(build).toContain("keitora-macos-sidecar.tar");
     expect(build).toContain("keygen --out");
-    expect(build).toContain("--sidecar-dir sidecar");
     expect(build).toContain("check-release");
     expect(build).toContain("--platform macos");
     expect(build).toContain("release-version.ts --app-version");
@@ -304,28 +287,9 @@ describe("release.yml", () => {
     for (const gone of ["route", "build-macos", "build-macos-release", "build-windows-release"]) {
       expect(yml).not.toContain(`\n  ${gone}:\n`);
     }
-    for (const name of [
-      "sidecar",
-      "sidecar-macos",
-      "windows-build",
-      "windows-release",
-      "macos-build",
-    ]) {
+    for (const name of ["windows-build", "windows-release", "macos-build"]) {
       expect(yml).toContain(`\n  ${name}:\n`);
     }
-  });
-
-  it("builds the Mac helper on Apple silicon and hands it on as a tar", () => {
-    const helper = job(yml, "sidecar-macos");
-    expect(helper).toContain("runs-on: macos-latest");
-    expect(helper).toContain('"$(uname -m)" != "arm64"');
-    // No skip: a fork that isn't hosted fails the job on every run.
-    expect(helper).not.toMatch(/^\s+if:.*hosted/m);
-    expect(helper).toContain("python3 scripts/herdr-fork-build.py");
-    expect(helper).toContain("keitora-macos-sidecar.tar");
-    expect(helper).toContain("-rwx*)");
-    expect(helper).toContain("runner.temp }}/keitora-macos-sidecar.tar");
-    expect(helper).not.toContain("secrets.");
   });
 
   it("publishes all five files as the latest release, only when both platforms built", () => {

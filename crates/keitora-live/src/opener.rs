@@ -197,7 +197,7 @@ mod mac {
 }
 
 /// The inherited variables a shell started from the app must not keep: the app's own
-/// herdr connection (`HERDR_*`) and the pane identity a herdr pane gives its process.
+/// rex connection (`HERDR_*`) and the pane identity a rex pane gives its process.
 /// A `keitora` run in that shell would otherwise reach the server the app was started
 /// from.
 pub fn server_vars(names: &[String]) -> Vec<String> {

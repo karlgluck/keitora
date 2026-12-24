@@ -6,8 +6,8 @@ use std::path::{Path, PathBuf};
 
 use super::guard::{self, Guard};
 use super::{
-    env_names, AgentDiscovery, HerdrSettings, HomePath, Homes, Knobs, Origins, OsDirs, PaneEnv,
-    ProcessEnv, RunArgs, RunError, RunSettings, ServerLife, TerminalBackend, UserDirs,
+    env_names, AgentDiscovery, HomePath, Homes, Knobs, Origins, OsDirs, PaneEnv, ProcessEnv,
+    RunArgs, RunError, RunSettings, ServerLife, UserDirs,
 };
 
 /// The Run settings for `args` over the process environment `env` and this user's OS
@@ -58,16 +58,12 @@ pub fn resolve_with(
 
 impl Origins {
     fn all_explicit(self) -> bool {
-        self.keitora_home && self.config_home && self.data_dir && self.user_home && self.herdr_home
+        self.keitora_home && self.config_home && self.data_dir && self.user_home
     }
 
     /// Every path is the OS default: the run is on the user's own home.
     fn all_default(self) -> bool {
-        !(self.keitora_home
-            || self.config_home
-            || self.data_dir
-            || self.user_home
-            || self.herdr_home)
+        !(self.keitora_home || self.config_home || self.data_dir || self.user_home)
     }
 }
 
@@ -172,20 +168,9 @@ fn homes(
         home: user_home,
     };
 
-    // The default server home keeps the installed app's frozen layout under its data
-    // folder, and is as explicit as that folder.
-    let (herdr_home, h_explicit) = match (&args.herdr_home, under("herdr")) {
-        (Some(p), _) => (p.clone(), true),
-        (None, Some(p)) => (p, true),
-        (None, None) => (super::DataLayout::new(&data_dir).herdr_home, d_explicit),
-    };
-    let herdr = HerdrSettings {
-        bin: args.herdr_bin.clone(),
-        stock_bin: usable(env, env_names::HERDR_BIN),
-        home: herdr_home,
-        api_socket: None,
-        client_socket: None,
-    };
+    // The sessions' records keep the installed app's frozen layout under its data folder.
+    let sessions_dir =
+        under("herdr").unwrap_or_else(|| super::DataLayout::new(&data_dir).sessions_dir);
 
     let agents = match (&args.agents, root) {
         (Some(a), _) => a.clone(),
@@ -215,14 +200,15 @@ fn homes(
         }
     };
 
-    // Read under a `--home` root too, so a Test home can run on either.
-    let terminal = match env(env_names::TERMINAL) {
-        None => TerminalBackend::default(),
-        Some(v) => {
-            let text = v.to_string_lossy().into_owned();
-            TerminalBackend::parse(&text).ok_or(RunError::BadTerminal(text))?
+    // The sessions run on rex. A script that still asks for herdr fails loudly instead of
+    // quietly running on rex; read under a `--home` root too.
+    if let Some(v) = env(env_names::TERMINAL) {
+        match v.to_string_lossy().trim() {
+            "rex" | "" => {}
+            "herdr" => return Err(RunError::RemovedTerminal),
+            other => return Err(RunError::BadTerminal(other.to_owned())),
         }
-    };
+    }
     let rex_endpoint = env(env_names::REX_ENDPOINT)
         .map(|v| v.to_string_lossy().trim().to_owned())
         .filter(|v| !v.is_empty());
@@ -232,7 +218,6 @@ fn homes(
         config_home: c_explicit,
         data_dir: d_explicit,
         user_home: u_explicit,
-        herdr_home: h_explicit,
     };
     // What only a run on the user's own home does: import the desktop app's data, leave
     // attention to another Keitora on the same hook rows, use the user's managed CLI copy
@@ -245,12 +230,12 @@ fn homes(
         data_dir,
         os_local_data,
         user,
-        herdr,
+        sessions_dir,
         agents,
         pane_env,
         server_life,
-        terminal,
         rex_endpoint,
+        rex_lookup: root.is_none(),
         scan_processes: root.is_none(),
         first_run_import: own_home,
         defer_attention: own_home,

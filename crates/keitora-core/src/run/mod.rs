@@ -26,7 +26,7 @@ pub use env::{parse_after_pid, OsDirs, ProcessEnv, SpawnEnv};
 pub use guard::{real_homes, refuse_real_homes, Guard};
 pub use layout::{DataLayout, SERVER_DIR};
 pub use resolve::{resolve, resolve_with};
-pub use server::{ServerLife, ServerSettings, TerminalBackend};
+pub use server::ServerLife;
 pub use tools::ToolEnv;
 
 /// One value, resolved once in `main`, that every path, home, server name and knob comes from.
@@ -82,15 +82,19 @@ pub struct Homes {
     /// sources); `None` under a `--home` root.
     pub os_local_data: Option<PathBuf>,
     pub user: UserDirs,
-    pub herdr: HerdrSettings,
+    /// Where the sessions' records are kept (their flags, the resume records):
+    /// `<data_dir>/live-herdr/herdr` by default, `<root>/herdr` under a `--home` root. The
+    /// folder names are an earlier version's, kept so its records are still found.
+    pub sessions_dir: PathBuf,
     pub agents: AgentDiscovery,
     pub pane_env: PaneEnv,
     /// How long the terminal server lives (`KEITORA_SERVER_LIFE`; detached by default).
     pub server_life: ServerLife,
-    /// The terminal server the sessions run on (`KEITORA_TERMINAL`; herdr by default).
-    pub terminal: TerminalBackend,
     /// Where the rex server listens (`KEITORA_REX_ENDPOINT`); `None` asks `rex` itself.
     pub rex_endpoint: Option<String>,
+    /// Whether a run that names no rex server may ask the machine's `rex` for its own; off
+    /// under a `--home` root, whose sessions go only to a server its launch names.
+    pub rex_lookup: bool,
     /// Whether the activity engine may scan the process list for running builds; off
     /// under a `--home` root.
     pub scan_processes: bool,
@@ -166,24 +170,6 @@ impl UserDirs {
     }
 }
 
-/// The herdr binaries and the server's home.
-#[derive(Clone, Debug, PartialEq, Eq)]
-pub struct HerdrSettings {
-    /// The keitora-herdr build to run (`--herdr-bin`); `None` is the bundled build beside
-    /// the exe.
-    pub bin: Option<PathBuf>,
-    /// `KEITORA_HERDR_BIN`: the user's own stock herdr (deps and the read-only live
-    /// client); never the server's binary.
-    pub stock_bin: Option<PathBuf>,
-    /// The server's home: `<data_dir>/live-herdr/herdr` by default, `<root>/herdr` under a
-    /// `--home` root.
-    pub home: PathBuf,
-    /// `None`: derived from `home` by the server's owner.
-    pub api_socket: Option<PathBuf>,
-    /// `None`: derived from the API socket.
-    pub client_socket: Option<PathBuf>,
-}
-
 /// Where the agent CLIs are found.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum AgentDiscovery {
@@ -255,8 +241,6 @@ pub struct RunArgs {
     pub config_home: Option<PathBuf>,
     pub data_dir: Option<PathBuf>,
     pub user_home: Option<PathBuf>,
-    pub herdr_home: Option<PathBuf>,
-    pub herdr_bin: Option<PathBuf>,
     pub agents: Option<AgentDiscovery>,
     pub pane_env: Option<PaneEnv>,
     /// The installed build ([`installed_build`]): only it may default to the real homes.
@@ -275,7 +259,6 @@ struct Origins {
     config_home: bool,
     data_dir: bool,
     user_home: bool,
-    herdr_home: bool,
 }
 
 impl Origins {
@@ -286,7 +269,6 @@ impl Origins {
             (self.config_home, HomePath::CONFIG_HOME),
             (self.data_dir, HomePath::DATA_DIR),
             (self.user_home, HomePath::USER_HOME),
-            (self.herdr_home, HomePath::HERDR_HOME),
         ]
         .into_iter()
         .filter(|(explicit, _)| !explicit)
@@ -325,11 +307,6 @@ impl HomePath {
         what: "the user home",
         var: Some(env_names::USER_HOME),
     };
-    pub const HERDR_HOME: HomePath = HomePath {
-        flag: "--herdr-home",
-        what: "the herdr home",
-        var: None,
-    };
 }
 
 /// How a defaulted path reads in [`RunError::NeedsHome`]'s message.
@@ -354,8 +331,10 @@ pub enum RunError {
     BadPaneEnv(String),
     /// `KEITORA_SERVER_LIFE` is neither `detached` nor `kill-on-close`.
     BadServerLife(String),
-    /// `KEITORA_TERMINAL` is neither `herdr` nor `rex`.
+    /// `KEITORA_TERMINAL` names a terminal server that is not rex.
     BadTerminal(String),
+    /// `KEITORA_TERMINAL=herdr`: the server Keitora no longer runs on.
+    RemovedTerminal,
     /// A guarded test build was pointed at (or around) one of the user's real homes.
     RealHome { path: PathBuf, home: PathBuf },
     /// The OS has no default for this path, and none was given.
@@ -394,7 +373,13 @@ impl fmt::Display for RunError {
             ),
             RunError::BadTerminal(v) => write!(
                 f,
-                "{} must be `herdr` or `rex`, got {v:?}",
+                "{} must be `rex` (or unset), got {v:?}",
+                env_names::TERMINAL
+            ),
+            RunError::RemovedTerminal => write!(
+                f,
+                "{}=herdr asks for the herdr terminal server, which Keitora no longer runs \
+                 on: it runs its sessions on rex (unset {0}, or set it to rex)",
                 env_names::TERMINAL
             ),
             RunError::RealHome { path, home } => write!(
@@ -415,13 +400,40 @@ impl fmt::Display for RunError {
 
 impl std::error::Error for RunError {}
 
+/// The file a bundle carries to say it is the installed build. The bundler writes it
+/// (`keitora-bundle`); a `cargo` build has none.
+pub const INSTALLED_MARKER: &str = "installed-build";
+
+/// Where the installed-build marker is for an app whose executable is `current_exe`: beside the
+/// executable, or in `Contents/Resources` when the executable sits in a macOS app bundle's
+/// `Contents/MacOS`.
+pub fn installed_marker_path(current_exe: &Path) -> Option<PathBuf> {
+    let exe_dir = current_exe.parent()?;
+    let named = |p: &Path, n: &str| p.file_name().is_some_and(|f| f == n);
+    let contents = Some(exe_dir)
+        .filter(|d| named(d, "MacOS"))
+        .and_then(Path::parent)
+        .filter(|c| named(c, "Contents"))
+        .filter(|c| {
+            c.parent()
+                .and_then(Path::extension)
+                .is_some_and(|e| e == "app")
+        });
+    Some(match contents {
+        Some(contents) => contents.join("Resources").join(INSTALLED_MARKER),
+        None => exe_dir.join(INSTALLED_MARKER),
+    })
+}
+
+/// Whether a bundle's marker is in place for `current_exe`.
+pub fn has_installed_marker(current_exe: &Path) -> bool {
+    installed_marker_path(current_exe).is_some_and(|p| p.is_file())
+}
+
 /// Whether the executable `current_exe` is the installed build: a release build with the
-/// bundled keitora-herdr beside it (never a `cargo run` or the harness).
+/// bundle's marker beside it (never a `cargo run` or the harness).
 pub fn installed_build(current_exe: Option<&Path>) -> bool {
-    !cfg!(debug_assertions)
-        && current_exe
-            .and_then(crate::herdr_bundle::bundled_herdr_dir)
-            .is_some()
+    !cfg!(debug_assertions) && current_exe.is_some_and(has_installed_marker)
 }
 
 #[cfg(test)]

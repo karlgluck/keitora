@@ -2,7 +2,7 @@
 //!
 //! A [`HeadroomSnapshot`] carries the two resources that matter before starting
 //! more sessions: memory the system could still *commit* (exhausting it is what
-//! kills the herdr server) and *physical* memory immediately available (with
+//! kills the rex server) and *physical* memory immediately available (with
 //! plenty of commit but no free RAM the machine is thrashing). Values are
 //! absolute bytes, never percentages: a growable pagefile moves the commit limit.
 //!

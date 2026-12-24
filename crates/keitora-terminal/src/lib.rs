@@ -2,8 +2,7 @@
 //!
 //! It starts no process and talks to no server: a pane's output and input travel on its
 //! byte stream ([`keitora_term::stream`]), and the pane sources ([`source`]) are the seam the
-//! server side (`keitora-live`'s server module) implements. [`herdr::HerdrError`] is what a
-//! herdr call reported, for the sources and the attach errors.
+//! server side (`keitora-live`) implements.
 //!
 //! The rest is the app's pane policy, with its tests: the pane's status and keys, the Claude
 //! Code and Codex prompt chrome, themes and the font size, clipboard chords, file drops and
@@ -16,7 +15,6 @@ pub mod clipboard_keys;
 pub mod file_drop;
 pub mod file_validation;
 pub mod font_size;
-pub mod herdr;
 pub mod opener;
 pub mod pane_keys;
 pub mod pane_status;
@@ -30,8 +28,8 @@ pub mod themes;
 
 #[cfg(test)]
 mod no_processes {
-    //! The terminal crate starts no process: every herdr call and server lives in
-    //! `keitora-live`'s server module.
+    //! The terminal crate starts no process: every call to a server lives in
+    //! `keitora-live`.
 
     use std::path::{Path, PathBuf};
 

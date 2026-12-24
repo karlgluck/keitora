@@ -1,13 +1,11 @@
 //! What the app reads from the desktop (Tauri) app it replaces, on its first
-//! start: the resume rows, the webview's UI preferences and whether the desktop app's herdr
-//! server may still be running. Every reader is read only on the desktop app's files: a
+//! start: the resume rows and the webview's UI preferences. Every reader is read only on the desktop app's files: a
 //! file is read with the shared default mode, or copied into a scratch folder and read
 //! there. Paths are always passed in, so tests run on temp folders. The app's
 //! `shell::first_run` drives these; the hook rewrite is `crate::hooks::rewrite_all`.
 //! [`record`] holds the first run's own writes: its marker, its log and the resume rows it
 //! imports into the run's resume store.
 
-pub mod herdr;
 mod leveldb;
 pub mod local_storage;
 pub mod record;

@@ -9,7 +9,7 @@ use keitora_surfaces::{BackendFuture, PerfLease};
 
 use crate::real::{map_one, start_perf, Exec};
 impl keitora_surfaces::Perf for Exec {
-    /// Keep the sampler running (with no herdr panes: machine, Keitora, the worktrees by
+    /// Keep the sampler running (with no rex panes: machine, Keitora, the worktrees by
     /// path, and Other) while the lease lives: the poll renews the sampler's lease on each
     /// tick while any lease is held, and the last drop releases it at once.
     fn perf_watch(&self) -> PerfLease {

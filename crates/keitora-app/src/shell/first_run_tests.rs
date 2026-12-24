@@ -136,8 +136,7 @@ impl World {
     }
 
     fn run(&self) -> Option<Started> {
-        let probe = SocketProbe::for_keitora_home(&self.sb.home());
-        run(&self.data(), &self.sources(), Some(&probe))
+        run(&self.data(), &self.sources(), &|| true)
     }
 
     fn rewrite(&self) -> Result<HookRewrite, String> {
@@ -261,9 +260,9 @@ fn a_first_run_carries_everything_over_and_a_second_is_a_no_op() {
     // A plain launch of the installed build opens the projects by itself.
     assert!(crate::shell::home::applies(true, true));
 
-    // The pane map is not bindings; the herdr server is left alone.
+    // The pane map is not bindings; with a rex server answering there is nothing to say.
     assert!(step(&started, "keymap").contains("pane map"));
-    assert!(step(&started, "herdr").contains("left alone"));
+    assert!(started.steps.iter().all(|(n, _)| n != "rex"));
 
     // The hooks, in the second phase.
     let outcome = started.finish_hooks(|| w.rewrite()).unwrap();
@@ -444,11 +443,11 @@ fn sources_come_from_the_keitora_overrides_and_the_user_folders() {
 fn only_a_plain_launch_of_the_installed_build_migrates() {
     let w = World::new();
     for (plain, installed) in [(false, true), (true, false), (false, false)] {
-        assert!(at_start(&w.data_dir(), plain, installed, &w.env()).is_none());
+        assert!(at_start(&w.data_dir(), plain, installed, &w.env(), &|| true).is_none());
     }
-    assert!(at_start(&DataDir::None(None), true, true, &w.env()).is_none());
+    assert!(at_start(&DataDir::None(None), true, true, &w.env(), &|| true).is_none());
     // A throwaway data folder never migrates (it would write real hooks).
-    assert!(at_start(&DataDir::Given(w.data()), true, true, &w.env()).is_none());
+    assert!(at_start(&DataDir::Given(w.data()), true, true, &w.env(), &|| true).is_none());
     // The data folder holds only the webview's own folder: nothing was written.
     let names: Vec<_> = std::fs::read_dir(w.data())
         .unwrap()
@@ -462,7 +461,7 @@ fn only_a_plain_launch_of_the_installed_build_migrates() {
 #[test]
 fn a_plain_launch_of_the_installed_build_migrates_at_start() {
     let w = World::new();
-    let started = at_start(&w.data_dir(), true, true, &w.env()).expect("it runs");
+    let started = at_start(&w.data_dir(), true, true, &w.env(), &|| true).expect("it runs");
     assert!(started.hooks_pending);
     assert!(w.data().join(MARKER).is_file());
     // The desktop app's prefs live in WebView2, which only a Windows launch reads.
@@ -490,8 +489,7 @@ fn a_mac_webviews_settings_come_over() {
     let mut sources = w.sources();
     sources.webview2 = None;
     sources.webkit = Some(webkit.clone());
-    let probe = SocketProbe::for_keitora_home(&w.sb.home());
-    let started = run(&w.data(), &sources, Some(&probe)).expect("the first run runs");
+    let started = run(&w.data(), &sources, &|| true).expect("the first run runs");
     for name in [state_file::LIVE_FILE_NAME, state_file::FILE_NAME] {
         let v = json_at(&w.data().join(name));
         assert_eq!(v["theme"], "gruvbox", "{name}: {v}");
@@ -502,4 +500,29 @@ fn a_mac_webviews_settings_come_over() {
     let mut after = BTreeMap::new();
     files(&webkit, &mut after);
     assert_eq!(before, after, "the webview's files are left as they were");
+}
+
+/// With no rex server answering, the first run says once that the sessions run on rex,
+/// where to get it and how to start it; the line is logged and kept in the marker. A
+/// probe that panics reads as no answer.
+#[test]
+fn a_first_run_with_no_rex_says_where_to_get_it() {
+    for probe in [
+        &(|| false) as &dyn Fn() -> bool,
+        &(|| panic!("the probe broke")),
+    ] {
+        let w = World::new();
+        let started = run(&w.data(), &w.sources(), probe).expect("the first run runs");
+        let line = step(&started, "rex");
+        assert_eq!(line, rex_line());
+        assert!(line.contains("runs its sessions on rex"), "{line}");
+        assert!(line.contains(REX_INSTALL_PAGE), "{line}");
+        assert!(line.contains("`rex server start`"), "{line}");
+        let log = std::fs::read_to_string(w.data().join(LOG)).unwrap();
+        assert!(log.contains(&format!("rex: {line}")), "{log}");
+        assert_eq!(json_at(&w.data().join(MARKER))["steps"]["rex"], json!(line));
+        // The marker is written: the next start asks nothing and says nothing.
+        let later = run(&w.data(), &w.sources(), &|| panic!("asked again"));
+        assert!(later.expect("only the hooks are left").steps.is_empty());
+    }
 }

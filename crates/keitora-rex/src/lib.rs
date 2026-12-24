@@ -11,20 +11,32 @@
 //! connection opens with a binary snapshot only rex's own terminal emulator reads, so this
 //! crate skips it and builds the first [`Snapshot`](keitora_term::stream::Snapshot) from the
 //! server's escape-sequence rendering of the screen instead.
+//!
+//! Connections are expected to drop, as they do over a network. Each one pings the server and
+//! counts as down after a silence ([`LinkPolicy`]); it is then left without a close frame, so
+//! the server keeps its client and its streams for a while. The next control connection sends
+//! the reconnect token of the one before and is the same client again, still attached to its
+//! sessions, having missed only the events in between. A terminal's link takes its stream up
+//! again on a new data connection from the first byte it has not received. When the server
+//! no longer keeps either (it restarted, or the client was away too long) the link ends and
+//! is opened afresh, with a new Snapshot.
 
 mod client;
 mod control;
 mod data;
 mod endpoint;
+#[cfg(any(test, feature = "test-support"))]
+pub mod fake;
 mod port;
 mod reseed;
 mod seed;
 #[cfg(test)]
 mod tests;
+mod tls;
 
 pub use client::{ClientEvent, RexClient};
-pub use control::{ApiError, Control, ControlError, ControlEvent};
-pub use endpoint::{Endpoint, EndpointError};
+pub use control::{ApiError, Control, ControlError, ControlEvent, LinkPolicy};
+pub use endpoint::{AddressError, Endpoint, EndpointError};
 pub use port::{RexDiagnostics, RexPane, RexPort};
 
 use std::sync::{Mutex, MutexGuard};

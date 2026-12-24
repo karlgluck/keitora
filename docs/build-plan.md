@@ -168,6 +168,9 @@ de-risks "beautiful" before any Rust/PTY work.
   **2026-10-06 note:** `keitora-ptyd` and `keitora-pty-proto` have since been removed. **herdr is now the only PTY
   backend** (a herdr server owns the PTYs and outlives the GUI; if it can't start the app shows an unavailable
   backend and the rail says why). The daemon text above is kept as history.
+  **Later note (rex):** herdr has since been replaced too. Sessions run on the user's own rex server,
+  which Keitora connects to and never starts, stops or bundles (`crates/keitora-rex`,
+  `keitora_live::rex_host`); the herdr notes below are history.
   **2026-10-17 note (scrollback model):** herdr streams rendered viewport frames, not raw PTY bytes, so
   xterm keeps almost no history of its own. **herdr owns each pane's history** (`[pty]
   herdr_scrollback_limit_bytes`, default 16 MB of ghostty page memory, about 9k rows at 200 columns), and

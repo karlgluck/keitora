@@ -62,7 +62,7 @@ fn pane_env(v: &str) -> Result<PaneEnv, String> {
 /// The Run settings' flags, taken by every command.
 #[derive(clap::Args, Debug, Default)]
 pub struct RunFlags {
-    /// Every path of this run under DIR: DIR/{home,config,data,user,bin,herdr}.
+    /// Every path of this run under DIR: DIR/{home,config,data,user,bin}.
     #[arg(long, global = true, value_name = "DIR")]
     pub home: Option<PathBuf>,
     /// Keitora's home (status.db, the hook log).
@@ -77,12 +77,6 @@ pub struct RunFlags {
     /// The user's profile folder (the agent CLIs' folders follow it).
     #[arg(long, global = true, value_name = "DIR")]
     pub user_home: Option<PathBuf>,
-    /// The terminal server's home.
-    #[arg(long, global = true, value_name = "DIR")]
-    pub herdr_home: Option<PathBuf>,
-    /// The keitora-herdr build the app's terminal server runs.
-    #[arg(long, global = true, value_name = "EXE")]
-    pub herdr_bin: Option<PathBuf>,
     /// Where the agent CLIs are found: `machine`, or a folder that holds them.
     #[arg(long, global = true, value_name = "machine|DIR", value_parser = agents)]
     pub agents: Option<AgentDiscovery>,
@@ -100,8 +94,6 @@ impl RunFlags {
             config_home: self.config_home,
             data_dir: self.data_dir,
             user_home: self.user_home,
-            herdr_home: self.herdr_home,
-            herdr_bin: self.herdr_bin,
             agents: self.agents,
             pane_env: self.pane_env,
             ..keitora_core::run::RunArgs::default()

@@ -8,13 +8,11 @@
 #
 # Runs under pwsh on Windows, macOS and Linux. Builds the harness (release, perf feature),
 # the perf runner and the load generator in one cargo call (with keitora-test-home when
-# --churn is given, and the fake agents when --load is), then runs the runner (keitora-perf,
-# with .exe on Windows only) with these arguments, passed through unchanged (a --load
-# profile's `:` included). keitora-perf, never this script, starts and stops the load.
-# On Windows a --live run is bracketed by scripts/live-snapshot.ps1 before and after; a
-# failed before snapshot (or one with no live herdr server) stops it, and a dirty compare
-# fails it. Exit: 0 pass, 1 regression or a dirty compare, 2 broken run or bad usage; a
-# failed build passes cargo's code through.
+# --churn is given), and for a --live run the test rex server (keitora-rex's fake-rex
+# example), then runs the runner (keitora-perf, with .exe on Windows only) with these
+# arguments, passed through unchanged (a --load profile's `:` included). keitora-perf, never
+# this script, starts and stops the load and the test rex server. Exit: 0 pass, 1
+# regression, 2 broken run or bad usage; a failed build passes cargo's code through.
 
 $ErrorActionPreference = 'Stop'
 $root = Split-Path -Parent $PSScriptRoot
@@ -36,72 +34,28 @@ $passed = @(foreach ($a in $args) {
     if ($a -is [array]) { $a -join ',' } else { "$a" }
 })
 
-# --churn runs keitora-test-home beside every app run: build it too. --load's isolated
-# redraw suite launches the fake agents from a throwaway Test home: build them beside it.
+# --churn runs keitora-test-home beside every app run: build it too.
 $packages = @('-p', 'keitora-harness', '-p', 'keitora-perf', '-p', 'keitora-loadgen')
 if (@($passed | Where-Object { $_ -eq '--churn' -or $_ -like '--churn=*' }).Count -gt 0) {
     $packages += @('-p', 'keitora-test-home')
 }
-if (@($passed | Where-Object { $_ -eq '--load' -or $_ -like '--load=*' }).Count -gt 0) {
-    $packages += @('-p', 'keitora-fake-agents')
-}
 
-# A --live run (`--live X` or `--live=X`) on Windows is bracketed by a live snapshot: the
-# live herdr server and the Keitora home are recorded before, the runner is told it is
-# bracketed (KEITORA_PERF_BRACKETED is set here and nowhere else), and the after snapshot
-# must compare clean. macOS and Linux have no snapshot; runs without --live are not
-# bracketed.
+# A --live run (`--live X` or `--live=X`) puts its sessions on the test rex server unless
+# --rex-endpoint names a running one: build it beside the runner, where it is looked for.
 $live = @($passed | Where-Object { $_ -eq '--live' -or $_ -like '--live=*' }).Count -gt 0
-$bracket = $live -and $env:OS -eq 'Windows_NT'
 
 $code = 0
 Push-Location $root
 try {
     cargo build --release @packages --features keitora-harness/perf
     $code = $LASTEXITCODE
-    if ($code -eq 0 -and -not $bracket) {
+    if ($code -eq 0 -and $live) {
+        cargo build --release -p keitora-rex --features test-support --example fake-rex
+        $code = $LASTEXITCODE
+    }
+    if ($code -eq 0) {
         & (Join-Path $root "target/release/keitora-perf$exe") @passed
         $code = $LASTEXITCODE
-    } elseif ($code -eq 0) {
-        $snap = Join-Path $PSScriptRoot 'live-snapshot.ps1'
-        $dir = Join-Path $env:TEMP "keitora-perf-bracket-$PID-$([DateTime]::UtcNow.ToString('yyyyMMddHHmmss'))"
-        New-Item -ItemType Directory -Path $dir | Out-Null
-        $before = Join-Path $dir 'before.json'
-        $after = Join-Path $dir 'after.json'
-        & pwsh -NoProfile -File $snap -Out $before
-        if ($LASTEXITCODE -ne 0) {
-            Write-Error "the live snapshot before the run failed (exit $LASTEXITCODE); not running" -ErrorAction Continue
-            exit 2
-        }
-        $servers = @((Get-Content -LiteralPath $before -Raw | ConvertFrom-Json).processes |
-            Where-Object { $_.server })
-        if ($servers.Count -eq 0) {
-            Write-Error 'no live herdr server in the before snapshot: nothing to check the run against; not running' -ErrorAction Continue
-            exit 2
-        }
-        $compare = 0
-        try {
-            $env:KEITORA_PERF_BRACKETED = '1'
-            & (Join-Path $root "target/release/keitora-perf$exe") @passed
-            $code = $LASTEXITCODE
-        }
-        finally {
-            Remove-Item Env:KEITORA_PERF_BRACKETED -ErrorAction SilentlyContinue
-            & pwsh -NoProfile -File $snap -Out $after
-            if ($LASTEXITCODE -ne 0) {
-                $compare = 1
-            } else {
-                & pwsh -NoProfile -File $snap -Compare $before $after
-                $compare = $LASTEXITCODE
-            }
-            Write-Output "keitora-perf bracket: snapshots in $dir"
-        }
-        # A dirty compare fails the run even when keitora-perf passed; a keitora-perf
-        # failure keeps its own code.
-        if ($compare -ne 0) {
-            Write-Error "the live snapshot compare failed (exit $compare): see the findings above" -ErrorAction Continue
-            if ($code -eq 0) { $code = 1 }
-        }
     }
 }
 finally {

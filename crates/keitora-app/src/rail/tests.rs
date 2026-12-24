@@ -8,10 +8,7 @@ use std::rc::Rc;
 
 use super::*;
 use crate::dialog::copy::SessionKill;
-use crate::model::{
-    kill_confirm, restart_toast, transfer_confirm, AppModel, ModelEvent, View, RESTARTED,
-    RESTART_SLOW,
-};
+use crate::model::{kill_confirm, transfer_confirm, AppModel, ModelEvent, View};
 use crate::rail::menus::MenuRow;
 use crate::rail::worktree_order::WorktreeSort;
 use crate::rail_controller::RailIntent;
@@ -2648,7 +2645,7 @@ fn when_settled_runs_once_after_the_first_activity_apply(cx: &mut TestAppContext
 // ── Dock ─────────────────────────────────────────────────────────────────────
 
 #[gpui::test]
-fn the_dock_restart_flow_and_stubs(cx: &mut TestAppContext) {
+fn the_dock_s_offline_card_retries_and_offers_no_restart(cx: &mut TestAppContext) {
     let r = open(cx, "offline");
     r.mock.clear_log();
 
@@ -2657,59 +2654,12 @@ fn the_dock_restart_flow_and_stubs(cx: &mut TestAppContext) {
     r.click(cx, ids::DAEMON_OFFLINE);
     assert_eq!(r.mock.daemon_status_reads(), reads + 1);
 
-    // Restart asks first; the button doesn't read "Restarting…" while it asks.
+    // Keitora restarts no terminal server: the card has no Restart.
     let dock = r.m(cx, |v| v.store().dock().clone());
-    assert!(matches!(
-        dock.daemon,
-        DaemonView::Offline {
-            restart: Some(true),
-            ..
-        }
-    ));
-    let sessions = dock.session_count;
-    r.click(cx, ids::DAEMON_RESTART);
-    assert_eq!(r.actions(), []);
-    assert!(!r.m(cx, |v| v.store().ui.restart_requesting));
-    let copy = crate::dialog::copy::RestartCopy::daemon(sessions);
+    assert!(matches!(dock.daemon, DaemonView::Offline { .. }));
     let texts = r.painted_texts(cx);
-    for t in [&copy.title, &copy.description, "Restart", "Cancel"] {
-        assert!(texts.iter().any(|x| x == t), "{t} in {texts:?}");
-    }
-    // Confirmed: the restart runs and the button waits it out.
-    r.click(cx, ids::CONFIRM_OK);
-    assert_eq!(r.actions(), [Action::DaemonRestart]);
-    let dock = r.m(cx, |v| v.store().dock().clone());
-    assert!(
-        matches!(
-            dock.daemon,
-            DaemonView::Offline {
-                restart: Some(false),
-                ..
-            }
-        ),
-        "{:?}",
-        dock.daemon
-    );
-    // "Restarting…" ignores clicks: nothing asks.
-    r.click(cx, ids::DAEMON_RESTART);
-    assert!(!r.exists(cx, ids::CONFIRM_OK));
-    assert_eq!(r.actions().len(), 1);
-
-    // The mock walks Restarting → Resuming → Healthy: the card comes back.
-    r.mock.tick();
-    cx.run_until_parked();
-    r.mock.tick();
-    cx.run_until_parked();
-    let dock = r.m(cx, |v| v.store().dock().clone());
-    assert!(
-        matches!(
-            dock.daemon,
-            DaemonView::Card { .. } | DaemonView::Pending { .. }
-        ),
-        "{:?}",
-        dock.daemon
-    );
-    assert!(dock.can_restart);
+    assert!(!texts.iter().any(|t| t.contains("Restart")), "{texts:?}");
+    assert_eq!(r.actions(), []);
 
     // Settings, perf and shortcuts are events for the shell; nothing reaches the backend.
     r.mock.clear_log();
@@ -2822,115 +2772,6 @@ fn the_perf_button_shows_its_pressed_state(cx: &mut TestAppContext) {
     assert_eq!(footer_tone(true, &t), hsla(t.accent_text));
     cx.update(|cx| r.rail.update(cx, |v, cx| v.set_perf_open(false, cx)));
     assert!(!r.read(cx, |v| v.perf_open()));
-}
-
-#[gpui::test]
-fn a_declined_restart_confirmation_restarts_nothing(cx: &mut TestAppContext) {
-    let r = open(cx, "offline");
-    r.mock.clear_log();
-    r.click(cx, ids::DAEMON_RESTART);
-    r.click(cx, ids::CONFIRM_CANCEL);
-    // The restart never ran.
-    assert_eq!(r.actions(), []);
-    // The button is back, enabled: the request is no longer in flight.
-    let dock = r.m(cx, |v| v.store().dock().clone());
-    assert!(dock.can_restart);
-    assert!(!r.m(cx, |v| v.store().ui.restart_requesting));
-    assert!(matches!(
-        dock.daemon,
-        DaemonView::Offline {
-            restart: Some(true),
-            ..
-        }
-    ));
-    // A second click while it asks queues no second confirm.
-    r.click(cx, ids::DAEMON_RESTART);
-    r.model.update(cx, |v, cx| v.restart_daemon(false, cx));
-    cx.run_until_parked();
-    r.click(cx, ids::CONFIRM_CANCEL);
-    assert!(!r.exists(cx, ids::CONFIRM_OK), "one confirm only");
-    // Escape and Enter decline too (Enter presses Cancel, the first button).
-    for key in ["escape", "enter"] {
-        r.click(cx, ids::DAEMON_RESTART);
-        r.press(cx, key);
-        assert!(!r.exists(cx, ids::CONFIRM_OK), "{key}");
-        assert_eq!(r.actions(), [], "{key}");
-    }
-    // A confirmed one goes through.
-    r.click(cx, ids::DAEMON_RESTART);
-    r.click(cx, ids::CONFIRM_OK);
-    assert_eq!(r.actions().last(), Some(&Action::DaemonRestart));
-}
-
-#[gpui::test]
-fn the_deps_line_restarts_to_finish(cx: &mut TestAppContext) {
-    let r = open(cx, "offline");
-    r.mock.clear_log();
-    // The fixture's install finished; with nothing running, the line offers the restart.
-    let mut deps = r.m(cx, |v| v.store().snap.deps.clone()).unwrap();
-    deps.run = keitora_surfaces::DepsRunState::Idle;
-    r.model
-        .update(cx, |v, cx| v.apply(vec![Update::Deps(deps)], cx));
-    cx.run_until_parked();
-    assert!(r.m(cx, |v| v.store().dock().deps.is_some()));
-    // No live sessions: no confirmation, straight to the restart.
-    r.click(cx, ids::DEPS_ACTION);
-    assert!(!r.exists(cx, ids::CONFIRM_OK));
-    assert_eq!(r.actions(), [Action::DepsRestartToFinish]);
-}
-
-/// The deps line's Upgrade goes up to the shell's deps controller and records nothing.
-#[gpui::test]
-fn the_deps_line_hands_its_buttons_up(cx: &mut TestAppContext) {
-    let r = open(cx, "normal");
-    let mut deps = r.m(cx, |v| v.store().snap.deps.clone()).unwrap();
-    deps.floor = keitora_surfaces::types::FloorState::TooOld {
-        found: "0.9.2".into(),
-    };
-    r.model
-        .update(cx, |v, cx| v.apply(vec![Update::Deps(deps)], cx));
-    cx.run_until_parked();
-    let heard = std::rc::Rc::new(std::cell::RefCell::new(Vec::new()));
-    let sink = heard.clone();
-    let _sub = cx.update(|cx| {
-        cx.subscribe(&r.rail, move |_, ev: &RailEvent, _| {
-            if let RailEvent::DepsAction(kind) = ev {
-                sink.borrow_mut().push(*kind);
-            }
-        })
-    });
-    r.mock.clear_log();
-    r.click(cx, ids::DEPS_ACTION);
-    assert_eq!(r.actions(), []);
-    assert_eq!(
-        *heard.borrow(),
-        [crate::settings::deps_copy::CardActionKind::Upgrade]
-    );
-}
-
-#[gpui::test]
-fn restarting_to_finish_over_live_sessions_asks_first(cx: &mut TestAppContext) {
-    let r = open(cx, "normal");
-    r.mock.clear_log();
-    let sessions = r.m(cx, |v| v.store().dock().session_count);
-    assert!(sessions > 0, "the fixture has live sessions");
-    let mut deps = r.m(cx, |v| v.store().snap.deps.clone()).unwrap();
-    deps.floor = keitora_surfaces::types::FloorState::RestartToFinish {
-        binary: "0.9.6".into(),
-        server: "0.9.1".into(),
-    };
-    deps.run = keitora_surfaces::DepsRunState::Idle;
-    r.model
-        .update(cx, |v, cx| v.apply(vec![Update::Deps(deps)], cx));
-    cx.run_until_parked();
-    r.click(cx, ids::DEPS_ACTION);
-    let copy = crate::dialog::copy::RestartCopy::to_finish(sessions);
-    let texts = r.painted_texts(cx);
-    assert!(texts.contains(&copy.title), "{texts:?}");
-    assert!(texts.contains(&copy.description), "{texts:?}");
-    assert_eq!(r.actions(), []);
-    r.click(cx, ids::CONFIRM_OK);
-    assert_eq!(r.actions(), [Action::DepsRestartToFinish]);
 }
 
 // ── Drag reorder ─────────────────────────────────────────────────────────────
@@ -4155,7 +3996,7 @@ impl Rig {
                     out.push((format!("{k}/{n}:diff"), diff.clone()));
                 }
             }
-            let [settings, perf, shortcuts, _, _] = dock;
+            let [settings, perf, shortcuts, _] = dock;
             out.push(("settings".into(), settings));
             out.push(("perf".into(), perf));
             out.push(("shortcuts".into(), shortcuts));
@@ -4436,27 +4277,6 @@ fn a_departed_lane_button_hands_the_keyboard_to_its_toggle(cx: &mut TestAppConte
     );
 }
 
-/// A watched restart's toasts: nothing while pending, the reason (or `see log`) on failure.
-#[test]
-fn a_watched_restart_toasts_its_outcome() {
-    use crate::banners::recovery::RestartOutcome;
-    assert_eq!(restart_toast(&RestartOutcome::Pending), None);
-    let t = restart_toast(&RestartOutcome::Success).unwrap();
-    assert_eq!((t.kind, t.body.as_str()), (ToastKind::Success, RESTARTED));
-    let t = restart_toast(&RestartOutcome::Failure { reason: None }).unwrap();
-    assert_eq!(
-        (t.kind, t.body.as_str()),
-        (ToastKind::Error, "Daemon restart failed: see log")
-    );
-    let t = restart_toast(&RestartOutcome::Failure {
-        reason: Some("herdr exited".into()),
-    })
-    .unwrap();
-    assert_eq!(t.body, "Daemon restart failed: herdr exited");
-    let t = restart_toast(&RestartOutcome::Slow).unwrap();
-    assert_eq!((t.kind, t.body.as_str()), (ToastKind::Info, RESTART_SLOW));
-}
-
 // ── The remembered stop (F6) ─────────────────────────────────────────────────
 
 impl Rig {
@@ -4559,7 +4379,6 @@ fn a_gone_stop_lands_on_the_top_add(cx: &mut TestAppContext) {
     };
     assert_eq!(land(cx, RailStop::Dock(DockStop::Perf)), dock[1], "drawn");
     assert_eq!(land(cx, RailStop::Dock(DockStop::Offline)), add);
-    assert_eq!(land(cx, RailStop::Dock(DockStop::Restart)), add);
     let gone = RailStop::Group {
         key: "other-proj-gone".into(),
         part: GroupStop::More,

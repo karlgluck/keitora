@@ -3,7 +3,7 @@ name = "keitora-live"
 version = "0.1.0"
 edition = "2021"
 license = "MIT"
-description = "The live Keitora world: every Surface over Keitora's backend core on the one home a run is on, the herdr server module and the first-run migration."
+description = "The live Keitora world: every Surface over Keitora's backend core on the one home a run is on, over a rex server."
 
 [features]
 # Lets another crate's tests bind sessions on a `SessionMap` (the backend alone does at run
@@ -20,7 +20,7 @@ keitora-core = { path = "../keitora-core" }
 keitora-tasks = { path = "../keitora-tasks" }
 # Perf counters and stamps (no features here: only the app's perf build turns them on).
 keitora-probe-counters = { path = "../keitora-probe-counters" }
-# The herdr variables a dependency probe never inherits (the terminal's own rule).
+# Path text rules (verbatim prefixes, resolved paths) the session rules share.
 keitora-terminal = { path = "../keitora-terminal" }
 keitora-surfaces = { path = "../keitora-surfaces" }
 # The first-run migration reads the desktop app's WebKit localStorage copies (macOS); the
@@ -29,18 +29,17 @@ rusqlite = { version = "0.32", features = ["bundled"] }
 serde = { version = "1", features = ["derive"] }
 serde_json = "1"
 ureq = { version = "2.12", default-features = false, features = ["tls"] }
-# The server module: a pane's byte stream port, its exit signal and its start log line.
-keitora-term = { path = "../keitora-term", features = ["herdr"] }
+# A pane's byte stream port and its exit signal.
+keitora-term = { path = "../keitora-term" }
 keitora-rex = { path = "../keitora-rex" }
-async-channel = "2"
 log = "0.4"
-# The launch record's digest of what the server was started with.
-sha2 = "0.10"
+# A home's own id, made once at random.
+rand = "0.8"
 
 # The flow guard holds a vetted exe open and reads its final path by handle.
 [target.'cfg(windows)'.dependencies]
 windows = { version = "0.58", features = ["Win32_Foundation", "Win32_Storage_FileSystem"] }
-# The server's process, pipe, Job and registry work.
+# Reading a pane's processes.
 windows-sys = { version = "0.61", features = [
     "Win32_Foundation",
     "Win32_Security",
@@ -52,11 +51,9 @@ windows-sys = { version = "0.61", features = [
     "Win32_System_Threading",
 ] }
 
-# The server's process and socket work.
-[target.'cfg(target_os = "macos")'.dependencies]
-libc = "0.2"
-
 [dev-dependencies]
+# The rex server the rex host's tests run on where none is installed.
+keitora-rex = { path = "../keitora-rex", features = ["test-support"] }
 keitora-probe-counters = { path = "../keitora-probe-counters", features = ["record"] }
 keitora-core = { path = "../keitora-core", features = ["test-support"] }
 keitora-tasks = { path = "../keitora-tasks", features = ["live-path-guard"] }

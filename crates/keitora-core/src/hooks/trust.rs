@@ -36,7 +36,7 @@ fn entry_for(worktree: &str, windows: bool) -> String {
 /// Comparison key: on Windows ASCII case and `/` vs `\` are not significant.
 /// Trailing separators are dropped (a lone root is kept). `windows` is a
 /// parameter rather than `cfg!(windows)` so both forms are testable on any host,
-/// which is why the herdr keymap's host-bound path normaliser is not reused.
+/// which is why the rex keymap's host-bound path normaliser is not reused.
 fn compare_key(path: &str, windows: bool) -> String {
     let s = keitora_tasks::strip_extended_prefix_str(path);
     let mut s = if windows {

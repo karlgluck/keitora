@@ -1,4 +1,4 @@
-//! The byte stream client for keitora-herdr's terminal stream mode.
+//! The byte stream client: one terminal server pane, followed as a stream.
 //!
 //! One [`ByteStream`] follows one Pane as its Controller: the server sends a
 //! Snapshot, then the Pane's raw VT bytes from exactly the Snapshot's Stream
@@ -10,16 +10,13 @@
 //! [`Pump::Ended`].
 //!
 //! The stream runs one reader thread and one writer thread; the stream logic
-//! uses no async runtime. The transport sits behind [`StreamPort`]:
-//! `PipePort` (behind the `herdr` feature) speaks keitora-herdr's client protocol (on Windows it drives an
-//! overlapped named pipe from one small runtime thread of its own),
-//! [`ReplayPort`] plays a recorded `.kstream`, and [`MemServer`] is a scripted
-//! in-memory server for tests.
+//! uses no async runtime. The transport sits behind [`StreamPort`], which a
+//! terminal server's client implements (`keitora-rex` has the one for rex);
+//! here [`ReplayPort`] plays a recorded `.kstream`, and [`MemServer`] is a
+//! scripted in-memory server for tests.
 
 mod byte_stream;
 mod mem;
-#[cfg(feature = "herdr")]
-mod pipe;
 mod port;
 mod replay;
 mod wire;
@@ -29,12 +26,8 @@ use std::time::Duration;
 
 pub use byte_stream::ByteStream;
 pub use mem::{MemPort, MemServer};
-#[cfg(feature = "herdr")]
-pub use pipe::{derive_client_socket, PipePort, API_SOCKET_ENV, CLIENT_SOCKET_ENV};
 pub use port::{ClientMsg, Link, LinkError, LinkMsg, Sleeper, StreamPort, TrySend};
 pub use replay::{encode_kstream, parse_kstream, KstreamRecord, ReplayPort};
-#[cfg(feature = "herdr")]
-pub use wire::codec::PROTOCOL_VERSION;
 pub use wire::{
     HistoryChunk, Snapshot, SnapshotPayload, SnapshotReason, StateRecord, StreamEvent,
     WireEndReason, HISTORY_CHUNK_ROWS_MAX, HISTORY_ROWS_MAX,

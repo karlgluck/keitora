@@ -577,7 +577,7 @@ fn project_status_reads_each_worktree_from_one_read() {
     );
     assert_eq!(r.fresh_sessions("proj", later), None);
 
-    // herdr down: not ready, the old rows still visible.
+    // rex down: not ready, the old rows still visible.
     write_status_for_test(&path, writer_row(T0, "down", Some(T0)), &rows).unwrap();
     let not_ready = r.project_status("proj", T0);
     assert!(matches!(

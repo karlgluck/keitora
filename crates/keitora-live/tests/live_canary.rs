@@ -94,7 +94,7 @@ fn walk(dir: &Path) -> Vec<PathBuf> {
 }
 
 /// A real backend on a fresh Test home of `world`, with the canary armed. When the world
-/// has a herdr server, the backend's sessions run on a fake server (playing Claude over the
+/// has a rex server, the backend's sessions run on a fake server (playing Claude over the
 /// Test home's own Claude home) that the subject can crash, the Test home gets its
 /// placeholder agents, and recovery runs quick over a memory headroom the subject switches.
 /// Drops the Test home before checking the canary.
@@ -184,7 +184,6 @@ fn real(world: &World) -> Subject {
             }
         }),
         saved: Box::new(Saved::default),
-        herdr_fixture: Box::new(String::new),
     }
 }
 

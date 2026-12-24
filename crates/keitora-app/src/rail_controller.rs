@@ -6,7 +6,7 @@
 use futures::future::BoxFuture;
 use futures::{FutureExt, TryFutureExt};
 use keitora_surfaces::transfer::{TransferMode, TransferPreview};
-use keitora_surfaces::{BackendError, BackendFuture, CliKind, DepsStatus, EventReceiver, Keitora};
+use keitora_surfaces::{BackendError, BackendFuture, CliKind, EventReceiver, Keitora};
 
 use crate::dialog::copy::SessionKill;
 use crate::rail::OpenTarget;
@@ -59,8 +59,6 @@ pub enum RailIntent {
         name: String,
         target: OpenTarget,
     },
-    /// Restart the daemon, or restart herdr onto its new binary (`finish`).
-    RestartDaemon { finish: bool },
     /// Put a worktree of project `key` in (`dispatch`) or out of the dispatch pool.
     SetDispatch {
         key: String,
@@ -84,8 +82,6 @@ pub enum Done {
     Launched(Result<u64, BackendError>),
     /// Start fresh: whether recovery took it.
     Fresh(Result<bool, BackendError>),
-    /// Restart to finish: the deps status it left.
-    Deps(Result<Box<DepsStatus>, BackendError>),
     /// A transfer preview: the transcript the import would read.
     Preview(Result<TransferPreview, BackendError>),
 }
@@ -97,7 +93,6 @@ impl Done {
             Done::Unit(r) => r.as_ref().err(),
             Done::Launched(r) => r.as_ref().err(),
             Done::Fresh(r) => r.as_ref().err(),
-            Done::Deps(r) => r.as_ref().err(),
             Done::Preview(r) => r.as_ref().err(),
         }
     }
@@ -203,12 +198,6 @@ impl RailController {
                 OpenTarget::Folder => k.projects.open_worktree_folder(key, name),
                 OpenTarget::Shell => k.projects.open_worktree_shell(key, name),
             }),
-            RailIntent::RestartDaemon { finish: true } => k
-                .settings
-                .deps_restart_to_finish()
-                .map(|r| Done::Deps(r.map(Box::new)))
-                .boxed(),
-            RailIntent::RestartDaemon { finish: false } => unit(k.sessions.daemon_restart()),
             RailIntent::SetDispatch {
                 key,
                 name,

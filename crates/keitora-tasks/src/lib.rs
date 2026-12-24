@@ -60,9 +60,9 @@ pub use config::{
     resolve_cli, resolve_keitora_path, resolve_provider_path, resolve_skip_permissions, short_path,
     stamp_from_registry, strip_extended_prefix_str, unreserved_project_name, user_provider,
     user_provider_mut, write_atomic, CliConfig, CliKind, Config, DiffBase, DispatchConfig,
-    FieldIntent, ForkConfig, HerdrPtyConfig, ProjectConfig, ProjectMeta, ProjectRef,
-    ProjectSettingsPatch, ProviderConfig, ProviderIds, ProviderSpec, PtyConfig, RecoveryConfig,
-    ResolveError, TaskConfig, UpdatesConfig, UserConfig, WorktreeEntry, AGENT_ENV, CLI_COUNT,
+    FieldIntent, ForkConfig, ProjectConfig, ProjectMeta, ProjectRef, ProjectSettingsPatch,
+    ProviderConfig, ProviderIds, ProviderSpec, PtyConfig, RecoveryConfig, ResolveError,
+    ServerPtyConfig, TaskConfig, UpdatesConfig, UserConfig, WorktreeEntry, AGENT_ENV, CLI_COUNT,
     CONFIG_HOME_ENV, RESERVED_PROJECT_NAME,
 };
 pub use config_edit::{

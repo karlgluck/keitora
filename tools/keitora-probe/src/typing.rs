@@ -2,7 +2,7 @@
 //! keys, the state machine that matches each typed key to its echo on screen
 //! and times it hop by hop, and the statistics and results file shape (the
 //! same JSON the spike wrote, so runs compare directly). Nothing here touches
-//! herdr or a clock: every input carries its own time.
+//! rex or a clock: every input carries its own time.
 
 use std::collections::BTreeMap;
 use std::time::{Duration, Instant};
@@ -603,7 +603,7 @@ pub struct Results {
     /// The spike's own process names only.
     #[serde(default)]
     pub processes: Vec<String>,
-    /// OS build, GPU, herdr and gpui-kit versions, build profile, and so on.
+    /// OS build, GPU, rex and gpui-kit versions, build profile, and so on.
     #[serde(default)]
     pub env: BTreeMap<String, String>,
     #[serde(default)]

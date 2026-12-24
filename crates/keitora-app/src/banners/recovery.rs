@@ -1,30 +1,17 @@
-//! herdr recovery rules (`src/lib/recovery.ts`): the rail's restart rules and the
-//! recovery banner's visibility, label, count and spinner, and how a restart asked for from
-//! Settings turned out.
-
-use std::time::Duration;
+//! The recovery rules (`src/lib/recovery.ts`): the recovery banner's visibility, label,
+//! count and spinner, and what a recovering pane says.
 
 use keitora_surfaces::types::{
-    DaemonInfo, DaemonRecovery, DaemonState, RecoveryItemState, RecoveryPhase, RecoveryQueueItem,
+    DaemonRecovery, RecoveryItemState, RecoveryPhase, RecoveryQueueItem,
 };
 
-/// Whether a Restart click can start a restart now: not while our own request is in
-/// flight, and not while recovery is already restarting the server or resuming sessions.
-pub fn can_restart_now(phase: RecoveryPhase, requesting: bool) -> bool {
-    !requesting && !banner_busy(phase)
-}
-
-/// The rail's Restart button: only offline, and only when a restart can help.
-pub fn show_rail_restart(daemon: &DaemonInfo) -> bool {
-    daemon.state == DaemonState::Disconnected && daemon.restartable
-}
-
-/// Recovery's reason code while the herdr executable cannot be found.
+/// Recovery's reason code while the terminal server cannot be found (a stored name).
 pub const HERDR_NOT_FOUND: &str = "herdr_not_found";
 
-/// The banner shows while recovery is under way or sessions wait suspended. Not while herdr cannot be found: the phase stays Healthy there,
-/// nothing is being recovered, "Resume all" cannot work, and the rail's offline card already
-/// carries the message and a Restart button.
+/// The banner shows while recovery is under way or sessions wait suspended. Not while the
+/// terminal server cannot be found: the phase stays Healthy there, nothing is being
+/// recovered, "Resume all" cannot work, and the rail's offline card already carries the
+/// message.
 pub fn banner_visible(info: &DaemonRecovery) -> bool {
     if info.reason_code.as_deref() == Some(HERDR_NOT_FOUND) {
         return false;
@@ -90,6 +77,10 @@ pub fn pane_recovery_state_of(
     (info.phase != RecoveryPhase::Healthy).then_some(PaneRecoveryState::Recovering)
 }
 
+/// A recovering pane's line while the link to the rex server comes back.
+pub const RECONNECTING: &str =
+    "Reconnecting to rex \u{2014} your session will resume automatically";
+
 /// What a recovering pane says about its session.
 pub fn recovery_pane_message(
     info: &DaemonRecovery,
@@ -109,9 +100,7 @@ pub fn recovery_pane_message(
         return "Waiting for memory \u{2014} your session will resume automatically";
     }
     match info.phase {
-        RecoveryPhase::Restarting | RecoveryPhase::Reconciling => {
-            crate::terminal::restarting_line(crate::terminal::backend())
-        }
+        RecoveryPhase::Restarting | RecoveryPhase::Reconciling => RECONNECTING,
         RecoveryPhase::Paused => "Recovery paused \u{2014} use \u{201C}Resume now\u{201D} above",
         _ => "Recovering\u{2026}",
     }
@@ -149,45 +138,6 @@ pub fn banner_busy(phase: RecoveryPhase) -> bool {
     )
 }
 
-/// How long Settings waits for a restart before saying it is slow.
-pub const RESTART_FALLBACK: Duration = Duration::from_secs(120);
-
-/// Where a Settings-initiated restart stands.
-#[derive(Clone, Debug, PartialEq, Eq)]
-pub enum RestartOutcome {
-    Pending,
-    Success,
-    Failure { reason: Option<String> },
-    Slow,
-}
-
-/// A restart's outcome from the state seen since the call. `start_pid` and `start_seq` are
-/// the daemon pid and recovery `seq` captured when the restart was requested: success needs
-/// recovery `Healthy` and a different pid (a new server); failure is a `Down`/`Paused`
-/// snapshot newer than the call; after [`RESTART_FALLBACK`] with neither, it is slow.
-pub fn restart_outcome(
-    start_pid: Option<u32>,
-    start_seq: u64,
-    pid: Option<u32>,
-    recovery: &DaemonRecovery,
-    elapsed: Duration,
-) -> RestartOutcome {
-    if recovery.seq > start_seq
-        && matches!(recovery.phase, RecoveryPhase::Down | RecoveryPhase::Paused)
-    {
-        return RestartOutcome::Failure {
-            reason: recovery.reason.clone(),
-        };
-    }
-    if recovery.phase == RecoveryPhase::Healthy && pid.is_some() && pid != start_pid {
-        return RestartOutcome::Success;
-    }
-    if elapsed >= RESTART_FALLBACK {
-        return RestartOutcome::Slow;
-    }
-    RestartOutcome::Pending
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -221,9 +171,9 @@ mod tests {
     // ---- bannerVisible ----
 
     #[test]
-    fn stays_hidden_while_herdr_is_not_found_even_with_suspended_sessions() {
+    fn stays_hidden_while_the_server_is_not_found_even_with_suspended_sessions() {
         let not_found = |r: &mut DaemonRecovery| {
-            r.reason = Some("herdr was not found.".into());
+            r.reason = Some("No rex server answers.".into());
             r.reason_code = Some(HERDR_NOT_FOUND.into());
         };
         assert!(!banner_visible(&info(not_found)));
@@ -318,146 +268,6 @@ mod tests {
                 "{phase:?}"
             );
         }
-    }
-
-    fn daemon(state: DaemonState, restartable: bool) -> DaemonInfo {
-        DaemonInfo {
-            state,
-            restartable,
-            ..DaemonInfo::never_started()
-        }
-    }
-
-    #[test]
-    fn show_rail_restart_only_offline_and_restartable() {
-        assert!(show_rail_restart(&daemon(DaemonState::Disconnected, true)));
-        assert!(!show_rail_restart(&daemon(
-            DaemonState::Disconnected,
-            false
-        )));
-        assert!(!show_rail_restart(&daemon(DaemonState::Connected, true)));
-        assert!(!show_rail_restart(&daemon(DaemonState::NeverStarted, true)));
-    }
-
-    #[test]
-    fn can_restart_now_in_every_idle_phase() {
-        for phase in [Healthy, Down, AwaitHeadroom, Paused] {
-            assert!(can_restart_now(phase, false));
-        }
-    }
-
-    #[test]
-    fn refuses_while_recovery_restarts_or_resumes() {
-        for phase in [Restarting, Reconciling, Resuming] {
-            assert!(!can_restart_now(phase, false));
-        }
-    }
-
-    #[test]
-    fn refuses_in_any_phase_while_a_request_is_in_flight() {
-        for phase in [
-            Healthy,
-            Down,
-            AwaitHeadroom,
-            Restarting,
-            Reconciling,
-            Resuming,
-            Paused,
-        ] {
-            assert!(!can_restart_now(phase, true));
-        }
-    }
-    // ── restartOutcome ──
-
-    fn outcome(pid: Option<u32>, recovery: DaemonRecovery, elapsed_ms: u64) -> RestartOutcome {
-        restart_outcome(
-            Some(100),
-            4,
-            pid,
-            &recovery,
-            Duration::from_millis(elapsed_ms),
-        )
-    }
-
-    #[test]
-    fn a_restart_needs_healthy_and_a_new_pid_for_success() {
-        assert_eq!(
-            outcome(Some(100), info(|r| r.seq = 9), 0),
-            RestartOutcome::Pending
-        );
-        assert_eq!(
-            outcome(
-                Some(200),
-                info(|r| {
-                    r.phase = Resuming;
-                    r.seq = 9;
-                }),
-                0
-            ),
-            RestartOutcome::Pending
-        );
-        assert_eq!(
-            outcome(Some(200), info(|r| r.seq = 9), 0),
-            RestartOutcome::Success
-        );
-        assert_eq!(
-            outcome(None, info(|r| r.seq = 9), 0),
-            RestartOutcome::Pending
-        );
-    }
-
-    #[test]
-    fn a_restart_fails_on_down_or_paused_seen_after_the_call() {
-        for phase in [Down, Paused] {
-            assert_eq!(
-                outcome(
-                    Some(100),
-                    info(|r| {
-                        r.phase = phase;
-                        r.reason = Some("nope".into());
-                        r.seq = 5;
-                    }),
-                    0
-                ),
-                RestartOutcome::Failure {
-                    reason: Some("nope".into())
-                }
-            );
-        }
-    }
-
-    #[test]
-    fn a_restart_ignores_a_down_snapshot_from_before_the_call() {
-        assert_eq!(
-            outcome(
-                Some(100),
-                info(|r| {
-                    r.phase = Down;
-                    r.seq = 4;
-                }),
-                0
-            ),
-            RestartOutcome::Pending
-        );
-    }
-
-    #[test]
-    fn a_restart_is_slow_after_the_fallback() {
-        let restarting = || {
-            info(|r| {
-                r.phase = Restarting;
-                r.seq = 6;
-            })
-        };
-        assert_eq!(RESTART_FALLBACK, Duration::from_secs(120));
-        assert_eq!(
-            outcome(Some(100), restarting(), 120_000),
-            RestartOutcome::Slow
-        );
-        assert_eq!(
-            outcome(Some(100), restarting(), 119_999),
-            RestartOutcome::Pending
-        );
     }
 
     // ---- paneRecoveryState / recoveryPaneMessage ----
@@ -626,7 +436,7 @@ mod tests {
         const QUEUED: &str = "Waiting for its turn to resume\u{2026}";
         const MEMORY: &str = "Waiting for memory \u{2014} your session will resume automatically";
         const RESTARTING: &str =
-            "herdr is restarting \u{2014} your session will resume automatically";
+            "Reconnecting to rex \u{2014} your session will resume automatically";
         const PAUSED: &str = "Recovery paused \u{2014} use \u{201C}Resume now\u{201D} above";
         const RECOVERING: &str = "Recovering\u{2026}";
         for phase in PHASES {
@@ -671,11 +481,11 @@ mod tests {
         );
         assert_eq!(
             msg(Restarting, None),
-            "herdr is restarting — your session will resume automatically"
+            "Reconnecting to rex — your session will resume automatically"
         );
         assert_eq!(
             msg(Reconciling, Some(RecoveryItemState::Suspended)),
-            "herdr is restarting — your session will resume automatically"
+            "Reconnecting to rex — your session will resume automatically"
         );
         assert_eq!(
             msg(Paused, None),

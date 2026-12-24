@@ -91,16 +91,10 @@ pub struct ProviderSpec {
     pub config_key: &'static str,
     /// Executable name: "claude" / "codex" / "agy".
     pub binary: &'static str,
-    /// herdr `agent start --kind` value: "claude" / "codex" / "agy".
-    pub herdr_kind: &'static str,
-    /// herdr `integration install` target: "claude" / "codex" / "antigravity-cli".
-    pub herdr_integration: &'static str,
-    /// Agent names herdr may report in `agent_session.agent`.
-    pub herdr_agent_names: &'static [&'static str],
-    /// herdr's integration for it is installed only once the provider is found on
-    /// this machine, so switching a worktree to it runs the install again (a
-    /// provider installed after start-up is integrated without a restart).
-    pub integration_on_switch: bool,
+    /// The name Keitora knows the agent by in a session: "claude" / "codex" / "agy".
+    pub agent_name: &'static str,
+    /// The names an agent of this provider may report itself under.
+    pub reported_names: &'static [&'static str],
 }
 
 /// Indexed by `CliKind` discriminant (declaration order).
@@ -110,30 +104,24 @@ static SPECS: [ProviderSpec; CLI_COUNT] = [
         title: "Claude",
         config_key: "claude",
         binary: "claude",
-        herdr_kind: "claude",
-        herdr_integration: "claude",
-        herdr_agent_names: &["claude"],
-        integration_on_switch: false,
+        agent_name: "claude",
+        reported_names: &["claude"],
     },
     ProviderSpec {
         cli: CliKind::Codex,
         title: "Codex",
         config_key: "codex",
         binary: "codex",
-        herdr_kind: "codex",
-        herdr_integration: "codex",
-        herdr_agent_names: &["codex"],
-        integration_on_switch: false,
+        agent_name: "codex",
+        reported_names: &["codex"],
     },
     ProviderSpec {
         cli: CliKind::Antigravity,
         title: "Antigravity",
         config_key: "antigravity",
         binary: "agy",
-        herdr_kind: "agy",
-        herdr_integration: "antigravity-cli",
-        herdr_agent_names: &["antigravity_cli", "antigravity-cli", "agy"],
-        integration_on_switch: true,
+        agent_name: "agy",
+        reported_names: &["antigravity_cli", "antigravity-cli", "agy"],
     },
 ];
 
@@ -154,12 +142,12 @@ impl CliKind {
         })
     }
 
-    /// The provider whose agent herdr reports as `agent` (any of its
-    /// [`ProviderSpec::herdr_agent_names`]).
-    pub fn from_herdr_agent(agent: &str) -> Option<CliKind> {
+    /// The provider whose agent reports itself as `agent` (any of its
+    /// [`ProviderSpec::reported_names`]).
+    pub fn from_reported_name(agent: &str) -> Option<CliKind> {
         CliKind::ALL
             .into_iter()
-            .find(|c| c.spec().herdr_agent_names.contains(&agent))
+            .find(|c| c.spec().reported_names.contains(&agent))
     }
 }
 
@@ -361,7 +349,7 @@ pub struct UserConfig {
     /// TOML when empty.
     #[serde(default, skip_serializing_if = "CliConfig::is_empty")]
     pub cli: CliConfig,
-    /// Per-machine herdr location and settings.
+    /// Per-machine session recovery settings.
     /// Omitted from TOML when at its default.
     #[serde(default, skip_serializing_if = "PtyConfig::is_empty")]
     pub pty: PtyConfig,
@@ -500,22 +488,23 @@ impl ForkConfig {
     }
 }
 
-/// herdr-specific settings under `[pty.herdr]`. Omitted from serialized TOML when
-/// default.
+/// The terminal server settings under `[pty.herdr]` (the table keeps its stored name).
+/// Omitted from serialized TOML when default.
 #[derive(Debug, Clone, Serialize, Deserialize, Default, PartialEq)]
-pub struct HerdrPtyConfig {
-    /// Automatic restart/resume after the herdr server dies.
+pub struct ServerPtyConfig {
+    /// Automatic reconnect and resume after the terminal server goes away.
     #[serde(default, skip_serializing_if = "RecoveryConfig::is_default")]
     pub recovery: RecoveryConfig,
 }
 
-impl HerdrPtyConfig {
+impl ServerPtyConfig {
     pub fn is_empty(&self) -> bool {
         self.recovery.is_default()
     }
 }
 
-/// `[pty.herdr.recovery]` — automatic restart/resume after the herdr server dies.
+/// `[pty.herdr.recovery]` — automatic reconnect and resume after the terminal server goes
+/// away.
 /// Every field has a serde default so a partial table is valid. Durations are whole
 /// seconds, sizes whole MiB. Read once at app start.
 ///
@@ -617,51 +606,32 @@ impl RecoveryConfig {
     }
 }
 
-/// The optional `[pty]` table in the user registry: where the herdr executable
-/// lives and how the herdr session server is configured.
+/// The optional `[pty]` table in the user registry: how the sessions are brought back.
 #[derive(Debug, Clone, Serialize, Deserialize, Default)]
 pub struct PtyConfig {
-    /// Explicit path to the herdr executable, so resolution does not depend on
-    /// `PATH`. herdr self-updates into *versioned* directories
-    /// (e.g. `~/.herdr/packages/standalone/releases/<ver>-<triple>/herdr.exe`),
-    /// so a stored absolute path can go stale across updates — callers should
-    /// re-validate it and fall back to discovery.
-    /// `~` is expanded on read. Omitted from TOML when unset.
-    ///
-    /// Example (user config `keitora.toml`):
-    /// ```toml
-    /// [pty]
-    /// herdr_bin = "~/.herdr/packages/standalone/releases/0.9.3-x86_64-pc-windows-msvc/herdr.exe"
-    /// ```
-    #[serde(default, skip_serializing_if = "Option::is_none")]
+    /// `[pty] herdr_bin`, the path of a terminal server an earlier version ran. Read so a
+    /// file that has it still loads; never used, and never written again.
+    #[serde(default, skip_serializing)]
     pub herdr_bin: Option<PathBuf>,
-    /// Per-pane scrollback herdr keeps, in bytes (herdr's
-    /// `[advanced] scrollback_limit_bytes`). Unset means Keitora's default (4 MB);
-    /// values outside 100 000 ..= 100 000 000 fall back to the default. It applies
-    /// to panes created after the herdr server next starts: existing panes, and a
-    /// server that is already running, keep their old limit. Omitted from TOML when
-    /// unset.
-    ///
-    /// Example (user config `keitora.toml`):
-    /// ```toml
-    /// [pty]
-    /// herdr_scrollback_limit_bytes = 2000000
-    /// ```
-    #[serde(default, skip_serializing_if = "Option::is_none")]
+    /// `[pty] herdr_scrollback_limit_bytes`, an earlier version's scrollback setting. Read
+    /// so a file that has it still loads; never used, and never written again.
+    #[serde(default, skip_serializing)]
     pub herdr_scrollback_limit_bytes: Option<u64>,
-    /// herdr-specific settings under `[pty.herdr]` (a table that coexists with the
-    /// flat `herdr_bin` key). Omitted from TOML when default.
-    #[serde(default, skip_serializing_if = "HerdrPtyConfig::is_empty")]
-    pub herdr: HerdrPtyConfig,
+    /// The settings under `[pty.herdr]` (the table keeps an earlier version's name, so a
+    /// file written by one still applies). Omitted from TOML when default.
+    #[serde(
+        default,
+        rename = "herdr",
+        skip_serializing_if = "ServerPtyConfig::is_empty"
+    )]
+    pub server: ServerPtyConfig,
 }
 
 impl PtyConfig {
-    /// True when nothing is configured (no explicit herdr path, no scrollback override, default herdr settings), so the whole
-    /// `[pty]` table can be omitted from serialized TOML.
+    /// True when nothing that is written is configured, so the whole `[pty]` table can be
+    /// omitted from serialized TOML.
     pub fn is_empty(&self) -> bool {
-        self.herdr_bin.is_none()
-            && self.herdr_scrollback_limit_bytes.is_none()
-            && self.herdr.is_empty()
+        self.server.is_empty()
     }
 }
 
@@ -1515,22 +1485,6 @@ impl UserConfig {
     /// `registry` and persist it, under [`Self::write_lock`].
     pub fn set_skip_permissions_at(registry: &Path, enabled: bool) -> Result<(), ResolveError> {
         Self::modify_at(registry, |cfg| cfg.claude.autonomy = Some(enabled))
-    }
-
-    /// Pin (`Some`) or clear (`None`) the global `[pty] herdr_bin` in the registry at
-    /// `registry` and persist it, under [`Self::write_lock`]. The pin must be an absolute
-    /// path: a relative or `~`-prefixed one is rejected rather than written, so the stored
-    /// value never depends on the process's working directory or home.
-    pub fn set_herdr_bin_at(registry: &Path, path: Option<PathBuf>) -> Result<(), ResolveError> {
-        if let Some(p) = &path {
-            if !p.is_absolute() {
-                return Err(ResolveError::Io(format!(
-                    "herdr_bin must be an absolute path, got {}",
-                    p.display()
-                )));
-            }
-        }
-        Self::modify_at(registry, |cfg| cfg.pty.herdr_bin = path)
     }
 
     /// The active project `(name, ref)` if `active` names a registered project.
@@ -3816,7 +3770,7 @@ mod tests {
         assert!(!toml.contains("project_order"), "{toml}");
     }
 
-    // --- [pty] herdr location ---
+    // --- [pty] an earlier version's keys ---
 
     #[test]
     fn pty_config_default_is_omitted_from_toml() {
@@ -3829,20 +3783,42 @@ mod tests {
         );
     }
 
+    /// A file an earlier version wrote names its terminal server and scrollback: it still
+    /// loads, and the next save drops both keys and keeps the rest.
     #[test]
-    fn pty_config_round_trips() {
+    fn an_earlier_version_s_pty_keys_load_and_are_not_written_again() {
         let toml = r#"
 [pty]
 herdr_bin = "/opt/herdr/herdr"
-"#;
-        let cfg: UserConfig = toml::from_str(toml).unwrap();
-        assert_eq!(cfg.pty.herdr_bin, Some(PathBuf::from("/opt/herdr/herdr")));
-        assert!(!cfg.pty.is_empty());
+herdr_scrollback_limit_bytes = 2000000
 
-        // Re-serializing keeps the table.
-        let out = toml::to_string(&cfg).unwrap();
-        assert!(out.contains("[pty]"));
-        assert!(out.contains("herdr_bin"), "got: {out}");
+[pty.herdr.recovery]
+stagger_secs = 9
+
+[projects.proj]
+path = "/work/proj"
+"#;
+        let tmp = TempDir::new().unwrap();
+        let path = tmp.path().join("keitora.toml");
+        std::fs::write(&path, toml).unwrap();
+        let cfg = UserConfig::load_from(&path).unwrap();
+        assert_eq!(cfg.pty.herdr_bin, Some(PathBuf::from("/opt/herdr/herdr")));
+        assert_eq!(cfg.pty.herdr_scrollback_limit_bytes, Some(2_000_000));
+        assert_eq!(cfg.pty.server.recovery.stagger_secs, 9);
+
+        cfg.save_to(&path).unwrap();
+        let text = std::fs::read_to_string(&path).unwrap();
+        assert!(!text.contains("herdr_bin"), "{text}");
+        assert!(!text.contains("herdr_scrollback_limit_bytes"), "{text}");
+        assert!(text.contains("[pty.herdr.recovery]"), "{text}");
+        let back = UserConfig::load_from(&path).unwrap();
+        assert_eq!(back.pty.server.recovery.stagger_secs, 9);
+        assert!(back.projects.contains_key("proj"));
+
+        // The two keys alone leave nothing to write.
+        let only: UserConfig = toml::from_str("[pty]\nherdr_bin = \"/opt/herdr/herdr\"\n").unwrap();
+        assert!(only.pty.is_empty());
+        assert!(!toml::to_string(&only).unwrap().contains("[pty]"));
     }
 
     #[test]
@@ -3869,10 +3845,6 @@ path = "/work/proj"
 
         let reloaded = UserConfig::load_from(&path).unwrap();
         assert_eq!(
-            reloaded.pty.herdr_bin,
-            Some(PathBuf::from("/opt/herdr/herdr"))
-        );
-        assert_eq!(
             reloaded.projects.get("proj").map(|p| p.path.clone()),
             Some(PathBuf::from("/work/proj"))
         );
@@ -3896,7 +3868,7 @@ path = "/work/proj"
         assert_eq!(c.resume_retrip_secs, 600);
         assert_eq!(c.healthy_reset_secs, 1800);
         assert!(c.is_default());
-        assert_eq!(UserConfig::default().pty.herdr.recovery, c);
+        assert_eq!(UserConfig::default().pty.server.recovery, c);
     }
 
     #[test]
@@ -3907,16 +3879,16 @@ stagger_secs = 9
 ",
         )
         .unwrap();
-        assert_eq!(missing.pty.herdr.recovery.resume_concurrency, 6);
+        assert_eq!(missing.pty.server.recovery.resume_concurrency, 6);
         let explicit: UserConfig = toml::from_str(
             "[pty.herdr.recovery]
 resume_concurrency = 3
 ",
         )
         .unwrap();
-        assert_eq!(explicit.pty.herdr.recovery.resume_concurrency, 3);
+        assert_eq!(explicit.pty.server.recovery.resume_concurrency, 3);
         assert_eq!(
-            explicit.pty.herdr.recovery.normalized().resume_concurrency,
+            explicit.pty.server.recovery.normalized().resume_concurrency,
             3
         );
     }
@@ -3928,7 +3900,7 @@ resume_concurrency = 3
             stagger_secs: 9,
             ..RecoveryConfig::default()
         };
-        assert_eq!(cfg.pty.herdr.recovery, expected);
+        assert_eq!(cfg.pty.server.recovery, expected);
         assert!(cfg.pty.herdr_bin.is_none());
     }
 
@@ -3942,22 +3914,22 @@ resume_concurrency = 3
         assert!(!out.contains("[pty"), "default must omit [pty]: {out}");
 
         let mut cfg = UserConfig::default();
-        cfg.pty.herdr.recovery.backoff_secs = vec![0, 30];
-        cfg.pty.herdr.recovery.headroom_base_mib = 2048;
-        cfg.pty.herdr.recovery.resume_concurrency = 8;
+        cfg.pty.server.recovery.backoff_secs = vec![0, 30];
+        cfg.pty.server.recovery.headroom_base_mib = 2048;
+        cfg.pty.server.recovery.resume_concurrency = 8;
         let out = toml::to_string(&cfg).unwrap();
         assert!(out.contains("[pty.herdr.recovery]"), "got: {out}");
         let back: UserConfig = toml::from_str(&out).unwrap();
-        assert_eq!(back.pty.herdr.recovery, cfg.pty.herdr.recovery);
-        assert_eq!(back.pty.herdr.recovery.resume_concurrency, 8);
+        assert_eq!(back.pty.server.recovery, cfg.pty.server.recovery);
+        assert_eq!(back.pty.server.recovery.resume_concurrency, 8);
     }
 
     #[test]
     fn pty_config_is_empty_false_when_recovery_customized() {
         let mut pty = PtyConfig::default();
         assert!(pty.is_empty());
-        pty.herdr.recovery.breaker_deaths = 5;
-        assert!(!pty.herdr.is_empty());
+        pty.server.recovery.breaker_deaths = 5;
+        assert!(!pty.server.is_empty());
         assert!(!pty.is_empty());
     }
 
@@ -4019,28 +3991,12 @@ backoff_secs = [0, 10]
 "#;
         let cfg: UserConfig = toml::from_str(toml_text).unwrap();
         assert_eq!(cfg.pty.herdr_bin, Some(PathBuf::from("/opt/herdr/herdr")));
-        assert_eq!(cfg.pty.herdr.recovery.headroom_cap_secs, 120);
-        assert_eq!(cfg.pty.herdr.recovery.backoff_secs, vec![0, 10]);
-        assert_eq!(cfg.pty.herdr.recovery.stagger_secs, 5);
+        assert_eq!(cfg.pty.server.recovery.headroom_cap_secs, 120);
+        assert_eq!(cfg.pty.server.recovery.backoff_secs, vec![0, 10]);
+        assert_eq!(cfg.pty.server.recovery.stagger_secs, 5);
         let out = toml::to_string(&cfg).unwrap();
         let back: UserConfig = toml::from_str(&out).unwrap();
-        assert_eq!(back.pty.herdr_bin, cfg.pty.herdr_bin);
-        assert_eq!(back.pty.herdr.recovery, cfg.pty.herdr.recovery);
-    }
-
-    #[test]
-    fn pty_config_scrollback_limit_round_trips() {
-        let cfg: UserConfig =
-            toml::from_str("[pty]\nherdr_scrollback_limit_bytes = 2000000\n").unwrap();
-        assert_eq!(cfg.pty.herdr_scrollback_limit_bytes, Some(2_000_000));
-        assert!(!cfg.pty.is_empty());
-        let out = toml::to_string(&cfg).unwrap();
-        assert!(
-            out.contains("herdr_scrollback_limit_bytes = 2000000"),
-            "{out}"
-        );
-        let back: UserConfig = toml::from_str(&out).unwrap();
-        assert_eq!(back.pty.herdr_scrollback_limit_bytes, Some(2_000_000));
+        assert_eq!(back.pty.server.recovery, cfg.pty.server.recovery);
     }
 
     #[test]
@@ -4419,40 +4375,6 @@ backoff_secs = [0, 10]
         assert!(UserConfig::load_from(&reg).unwrap().skip_permissions());
         UserConfig::set_skip_permissions_at(&reg, false).unwrap();
         assert!(!UserConfig::load_from(&reg).unwrap().skip_permissions());
-    }
-
-    #[test]
-    fn set_herdr_bin_writes_preserves_and_clears() {
-        let tmp = TempDir::new().unwrap();
-        let reg = tmp.path().join("user_config/keitora/keitora.toml");
-
-        UserConfig::set_skip_permissions_at(&reg, true).unwrap();
-        let bin = tmp.path().join("bin").join("herdr");
-        UserConfig::set_herdr_bin_at(&reg, Some(bin.clone())).unwrap();
-        let loaded = UserConfig::load_from(&reg).unwrap();
-        assert_eq!(loaded.pty.herdr_bin, Some(bin));
-        assert!(loaded.skip_permissions(), "unrelated keys survive");
-        let text = std::fs::read_to_string(&reg).unwrap();
-        assert!(text.contains("herdr_bin"), "got: {text}");
-
-        UserConfig::set_herdr_bin_at(&reg, None).unwrap();
-        let cleared = UserConfig::load_from(&reg).unwrap();
-        assert!(cleared.pty.herdr_bin.is_none());
-        assert!(cleared.skip_permissions());
-        let text = std::fs::read_to_string(&reg).unwrap();
-        assert!(!text.contains("herdr_bin"), "got: {text}");
-    }
-
-    #[test]
-    fn set_herdr_bin_rejects_relative_and_tilde_paths() {
-        let tmp = TempDir::new().unwrap();
-        let reg = tmp.path().join("user_config/keitora/keitora.toml");
-
-        for bad in ["herdr", "bin/herdr", "~/.herdr/herdr"] {
-            let err = UserConfig::set_herdr_bin_at(&reg, Some(PathBuf::from(bad))).unwrap_err();
-            assert!(matches!(err, ResolveError::Io(_)), "got {err:?}");
-        }
-        assert!(!reg.exists(), "nothing written");
     }
 
     // --- legacy [remote] table ---
@@ -6787,30 +6709,30 @@ owner = "acme-corp"
         }
         let s = CliKind::Claude.spec();
         assert_eq!(
-            (s.title, s.binary, s.herdr_kind, s.herdr_integration),
-            ("Claude", "claude", "claude", "claude")
+            (s.title, s.binary, s.agent_name),
+            ("Claude", "claude", "claude")
         );
-        assert_eq!(s.herdr_agent_names, ["claude"]);
+        assert_eq!(s.reported_names, ["claude"]);
         let s = CliKind::Codex.spec();
         assert_eq!(
-            (s.title, s.binary, s.herdr_kind, s.herdr_integration),
-            ("Codex", "codex", "codex", "codex")
+            (s.title, s.binary, s.agent_name),
+            ("Codex", "codex", "codex")
         );
-        assert_eq!(s.herdr_agent_names, ["codex"]);
+        assert_eq!(s.reported_names, ["codex"]);
         let s = CliKind::Antigravity.spec();
         assert_eq!(
-            (s.title, s.binary, s.herdr_kind, s.herdr_integration),
-            ("Antigravity", "agy", "agy", "antigravity-cli")
+            (s.title, s.binary, s.agent_name),
+            ("Antigravity", "agy", "agy")
         );
         assert_eq!(
-            s.herdr_agent_names,
+            s.reported_names,
             ["antigravity_cli", "antigravity-cli", "agy"]
         );
-        let on_switch: Vec<CliKind> = CliKind::ALL
-            .into_iter()
-            .filter(|c| c.spec().integration_on_switch)
-            .collect();
-        assert_eq!(on_switch, [CliKind::Antigravity]);
+        assert_eq!(
+            CliKind::from_reported_name("antigravity-cli"),
+            Some(CliKind::Antigravity)
+        );
+        assert_eq!(CliKind::from_reported_name("nobody"), None);
     }
 
     #[test]

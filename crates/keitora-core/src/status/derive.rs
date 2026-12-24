@@ -1,9 +1,9 @@
-//! The pure per-key derivation: one herdr `agent list` entry plus the worktree's hook
+//! The pure per-key derivation: one rex `agent list` entry plus the worktree's hook
 //! row and the key's memory -> one [`View`]. No I/O and no clock reads; the caller
 //! passes `now`.
 //!
-//! herdr's `agent list` is the primary signal for presence and status. Hook rows are
-//! evidence only: a `busy`/`waiting` row strictly newer than herdr's last status
+//! rex's `agent list` is the primary signal for presence and status. Hook rows are
+//! evidence only: a `busy`/`waiting` row strictly newer than rex's last status
 //! change vetoes an `idle`, and nothing a hook writes can make a present agent
 //! `offline` or an absent one live.
 
@@ -18,14 +18,14 @@ use crate::server::Generation;
 /// across two snapshots before the view counts as settled.
 pub const SETTLE: Duration = Duration::from_secs(1);
 
-/// How long a launch Keitora noted reads as `Starting` while herdr has no agent
+/// How long a launch Keitora noted reads as `Starting` while rex has no agent
 /// entry for the pane yet.
 pub const LAUNCH_GRACE: Duration = Duration::from_secs(60);
 
 /// Everything [`derive`] reads for one key.
 #[derive(Clone, Copy, Debug)]
 pub struct DeriveInput<'a> {
-    /// The pane's `agent list` entry; `None` when herdr has no entry for it.
+    /// The pane's `agent list` entry; `None` when rex has no entry for it.
     pub obs: Option<&'a AgentObs>,
     /// The worktree's hook row, if any.
     pub hook: Option<&'a HookEvidence>,
@@ -46,7 +46,7 @@ pub struct Derived {
     pub memory: KeyMemory,
 }
 
-/// Derive one key's view from herdr's entry, the hook row and the key's memory.
+/// Derive one key's view from rex's entry, the hook row and the key's memory.
 pub fn derive(input: &DeriveInput) -> Derived {
     let now = input.now;
     let now_ms = input.now_ms;
@@ -55,8 +55,8 @@ pub fn derive(input: &DeriveInput) -> Derived {
     let obs = input.obs;
 
     let scs_now = obs.map(|o| o.state_change_seq);
-    let herdr_changed = match prev {
-        Some(p) if p.last_scs == scs_now => p.herdr_changed,
+    let status_changed = match prev {
+        Some(p) if p.last_scs == scs_now => p.status_changed,
         _ => (now, now_ms),
     };
 
@@ -109,7 +109,7 @@ pub fn derive(input: &DeriveInput) -> Derived {
                     };
                     let newer = h
                         .written_ms
-                        .is_some_and(|w| w.div_euclid(1000) > herdr_changed.1.div_euclid(1000));
+                        .is_some_and(|w| w.div_euclid(1000) > status_changed.1.div_euclid(1000));
                     newer.then_some(state)
                 });
                 let state = if let Some(state) = veto {
@@ -131,7 +131,7 @@ pub fn derive(input: &DeriveInput) -> Derived {
         },
     };
 
-    // Identity comes from herdr's entry whenever the pane has an agent (or a launch
+    // Identity comes from rex's entry whenever the pane has an agent (or a launch
     // in flight); an absent agent has none.
     let ident = obs.filter(|_| presence != Presence::Absent);
     let mut view = View {
@@ -168,7 +168,7 @@ pub fn derive(input: &DeriveInput) -> Derived {
     let memory = KeyMemory {
         view: view.clone(),
         idle_first,
-        herdr_changed,
+        status_changed,
         last_scs: scs_now,
         unknown_since,
         unknown_since_ms,
@@ -439,15 +439,15 @@ mod tests {
     }
 
     #[test]
-    fn hook_busy_newer_than_the_herdr_change_vetoes_idle() {
+    fn hook_busy_newer_than_the_server_change_vetoes_idle() {
         let mut c = Clock::new();
         let idle = obs("w1:p1", "idle", 5, Some(5));
         settle(&mut c, &idle, None);
-        // herdr's seq 5 was first seen at 0 ms; the row is from the next second.
+        // rex's seq 5 was first seen at 0 ms; the row is from the next second.
         let busy = row("busy", 1_000);
         let v = c.step(2_000, Some(&idle), Some(&busy));
         assert_eq!((v.state, v.settled), ("busy", false));
-        // A new herdr change after the row ends the veto (once it settles).
+        // A new rex change after the row ends the veto (once it settles).
         let idle6 = obs("w1:p1", "idle", 6, Some(6));
         c.step(3_000, Some(&idle6), Some(&busy));
         let v = c.step(4_000, Some(&idle6), Some(&busy));
@@ -459,7 +459,7 @@ mod tests {
         let mut c = Clock::new();
         let idle = obs("w1:p1", "idle", 5, Some(5));
         c.step(200, Some(&idle), None);
-        // Same whole second as herdr's change (200 ms vs 900 ms): not strictly newer.
+        // Same whole second as rex's change (200 ms vs 900 ms): not strictly newer.
         let busy = row("busy", 900);
         let v = c.step(1_200, Some(&idle), Some(&busy));
         assert_eq!((v.state, v.settled), ("idle", true));
@@ -490,12 +490,12 @@ mod tests {
     }
 
     #[test]
-    fn stale_busy_after_a_missed_stop_loses_to_the_next_herdr_change() {
+    fn stale_busy_after_a_missed_stop_loses_to_the_next_server_change() {
         let mut c = Clock::new();
         // The hook wrote busy at turn start; the Stop hook never came.
         let busy = row("busy", 500);
         c.step(0, Some(&obs("w1:p1", "working", 4, None)), Some(&busy));
-        // herdr's idle change comes later than the row: the row is older evidence.
+        // rex's idle change comes later than the row: the row is older evidence.
         let idle = obs("w1:p1", "idle", 5, Some(5));
         c.step(2_000, Some(&idle), Some(&busy));
         let v = c.step(3_000, Some(&idle), Some(&busy));
@@ -507,7 +507,7 @@ mod tests {
         let mut c = Clock::new();
         let idle = obs("w1:p1", "idle", 2, None);
         settle(&mut c, &idle, None);
-        // The previous occupant's SessionEnd lands after herdr already shows idle.
+        // The previous occupant's SessionEnd lands after rex already shows idle.
         let v = c.step(5_000, Some(&idle), Some(&row("offline", 4_000)));
         assert_eq!(
             (v.agent, v.state, v.settled),
@@ -541,7 +541,7 @@ mod tests {
     fn a_stale_previous_view_never_turns_offline() {
         let mut c = Clock::new();
         c.step(0, Some(&obs("w1:p1", "working", 3, None)), None);
-        // The engine marks the remembered view stale while herdr is unreachable.
+        // The engine marks the remembered view stale while rex is unreachable.
         c.mem.as_mut().unwrap().view.stale = true;
         let v = c.step(30_000, Some(&obs("w1:p1", "idle", 4, None)), None);
         assert_eq!(
@@ -559,7 +559,7 @@ mod tests {
         let v = c.step(1_000, Some(&idle), None);
         assert!(!v.settled);
         assert_eq!(c.mem().idle_first, Some((c.at(1_000), 5)));
-        assert_eq!(c.mem().herdr_changed, (c.at(1_000), T0_MS + 1_000));
+        assert_eq!(c.mem().status_changed, (c.at(1_000), T0_MS + 1_000));
         assert_eq!(c.mem().generation, Generation(2));
         let v = c.step(2_000, Some(&idle), None);
         assert!(v.settled);
@@ -624,17 +624,17 @@ mod tests {
     }
 
     #[test]
-    fn herdr_changed_tracks_the_first_sight_of_each_seq() {
+    fn server_changed_tracks_the_first_sight_of_each_seq() {
         let mut c = Clock::new();
         c.step(0, Some(&obs("w1:p1", "working", 3, None)), None);
         c.step(1_000, Some(&obs("w1:p1", "working", 3, None)), None);
-        assert_eq!(c.mem().herdr_changed, (c.at(0), T0_MS));
+        assert_eq!(c.mem().status_changed, (c.at(0), T0_MS));
         assert_eq!(c.mem().last_scs, Some(3));
         c.step(2_000, Some(&obs("w1:p1", "idle", 4, None)), None);
-        assert_eq!(c.mem().herdr_changed, (c.at(2_000), T0_MS + 2_000));
+        assert_eq!(c.mem().status_changed, (c.at(2_000), T0_MS + 2_000));
         c.step(3_000, None, None);
         assert_eq!(c.mem().last_scs, None);
-        assert_eq!(c.mem().herdr_changed, (c.at(3_000), T0_MS + 3_000));
+        assert_eq!(c.mem().status_changed, (c.at(3_000), T0_MS + 3_000));
     }
 
     #[test]

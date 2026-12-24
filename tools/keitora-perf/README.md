@@ -32,7 +32,8 @@ own time.
 
 ## What it runs
 
-All default suites run on the Demo world and nothing touches herdr.
+All default suites run on the Demo world with the mock terminals; nothing touches a terminal
+server.
 
 | Suite | App run | Gated metrics |
 |---|---|---|
@@ -65,8 +66,7 @@ made `info` in `suites.rs`, and a suite left with no gated metric becomes opt-in
 
 The harness flags they use, on the mock terminals only:
 - `perf typing --load-panes N` (1 to 3) opens hidden panes on other lanes and redraws them 30
-  times a second on the alternate screen, about half their rows each frame. On
-  `--terminals isolated-patched` the same flag runs a bounded loop in real panes instead.
+  times a second on the alternate screen, about half their rows each frame.
 - `perf typing --screen dense` fills the typed pane below its prompt rows with coloured
   words; `--screen dense-stream` also repaints its bottom six rows 30 times a second while
   keys echo. `--pointer-over-pane` (with either) parks the pointer over the fill before the
@@ -86,53 +86,19 @@ show in the `budget` column, as information. The budgets are: first frame 300 ms
 memory 60 MiB, idle CPU 1%, and the UI's 3 ms share of a keystroke. The 10% gate is
 the rule that fails a run.
 
-### Live runs (opt-in, isolated servers only)
+### Runs on real terminals (opt-in)
 
-The pane speaks only keitora-herdr's byte stream, so a stock live herdr server can't feed
-it. Every real-terminal run therefore uses a **private server**, never the live one.
-`--live scratch` was removed.
+The mock terminals are the only source for the Demo-world suites. Real terminals come from a
+**home**: the app on a Test home, its sessions on a rex server. That is `--live scale-home`
+below (the scale Test home, on the test rex server unless one is named), and the harness's own
+home runs (`session-smoke`, `perf session-start`, `perf resume`, and `perf startup` and `perf
+live` with `--home`). No suite runs a private terminal server any more: the typing suites that
+measured one (`focus-typing-isolated-patched`, `focus-typing-isolated-redraw-loaded`) were
+removed with it, and typing through a rex terminal has no suite yet.
 
-- **keitora-herdr:** `--live isolated-patched [--herdr-patched-bin path]` adds the
-  `focus-typing-isolated-patched` suite. Its gated metrics are `ui_read_to_presented.p50`
-  and `stdin_to_echo_frame.p50`. The default binary is the pinned sidecar build,
-  `target/keitora-herdr/<build id>/sidecar/herdr/keitora-herdr.exe` (build it with
-  `python scripts/herdr-fork-build.py`). The app's guards start it in its own Job and check
-  the teardown and both live servers (a stock herdr and the app's managed one; either may be
-  absent). The
-  suite is never in the default set, and with `--update-baselines`, `--only` must name it
-  alone.
-- **The live smoke** is an app run, not a suite (it has no gated metric):
-  `target/release/keitora-harness.exe smoke --terminals isolated-patched --perf-out <tmp>\smoke.json`.
-  It passes when `steps_ok`, `clean` and `live_accounting.untouched` are all true.
-
-**Before and after every live run:**
-- The machine is quiet: no `cl.exe`, `link.exe` or `UnrealBuildTool` (or the platform's
-  compiler and build processes) in the tasklist, at least
-  10 GB of free RAM, and no `keitora-harness` running. A running Keitora is fine.
-- On Windows: run `pwsh scripts/live-snapshot.ps1 -Out <tmp>\before.json` before, the same with
-  `after.json` after, then `-Compare <tmp>\before.json <tmp>\after.json`. A non-zero exit fails
-  the run. The script checks:
-  - every `herdr.exe` by PID, start time and full path;
-  - the Keitora home's own state (modified time and size of its top-level files, `herdr\`,
-    `logs\` and each `<project>\shared\`); worktree checkouts are counted, not walked,
-    and what the live Keitora and herdr write themselves (databases, logs, session
-    snapshots) is listed, not failed;
-  - `keitora.toml` for Test-home fixtures, if it changed;
-  - with `-HerdrFolders`, herdr's own folders.
-
-  It is read-only, and its output holds real paths, so keep it under `%TEMP%`.
-- Keep the real `KEITORA_HOME`: the guards read it, read-only, to find the live server's markers.
-  Set fresh temp `KEITORA_CONFIG_HOME` and `KEITORA_DATA_DIR` in the same command, and delete
-  them afterwards.
-- Stop unless the run reports the expected live server PID.
-
-**Re-baseline** (in this order, one isolated server at a time, on a quiet machine):
-
-| # | What | Command | Writes |
-|---|---|---|---|
-| R1 | keitora-herdr typing (gated) | `pwsh scripts/perf.ps1 --live isolated-patched --only focus-typing-isolated-patched --update-baselines --runs 10` | `tools/keitora-perf/baselines.json`, that suite only. It aborts on a machine whose CPUs or refresh rate differ from the file's |
-| R4 | keitora-herdr typing (reference) | `target/release/keitora-harness.exe perf typing --terminals isolated-patched --keys 500 --runs 3 --perf-out <tmp>\typing.json` | `<tmp>\typing.json` (local, never committed) |
-| R2 | the live smoke | as above | nothing |
+**Before every run on a home:** the machine is quiet (no compiler or build processes in the
+tasklist, at least 10 GB of free RAM, no `keitora-harness` running; a running Keitora is fine),
+and the home is a Test home (`keitora-test-home`), never a real one.
 
 Raw outputs of reference runs stay local; only what `baselines.json` takes from them is
 committed.
@@ -230,10 +196,7 @@ The same smoke runs locally with `pwsh scripts/ci-local.ps1 -Only release-build 
 The suites build on Windows, macOS and Linux (`scripts/cross-check.ps1` type-checks both from
 Windows, also with the perf features). Baseline numbers exist for Windows only; macOS and Linux
 numbers are owed until someone runs the suites there. Metrics only one OS can measure are
-reported as unsupported elsewhere and are never gated. `scripts/live-snapshot.ps1` is
-Windows-only (it reads `Win32_Process` through CIM): on macOS and Linux there is no
-before/after snapshot, and the app's own live-server guard is the only check that a run left
-the live herdr untouched.
+reported as unsupported elsewhere and are never gated.
 
 ## Scale Test home
 
@@ -245,11 +208,11 @@ defaults under the temp folder, and `create` refuses unless the volume holding i
 `keitora-test-home churn [--per-sec N] [--seconds S] DIR` then writes hook and task changes into its task
 stores at a fixed rate (default 4 a second for 60 seconds); `reset DIR` deletes the home.
 
-### `--live scale-home` (opt-in, a person's go-ahead only)
+### `--live scale-home` (opt-in)
 
-`--live scale-home` runs the app on the scale Test home, on the home's **own** keitora-herdr
-server. It starts a real server, so it is never run without the go-ahead of the person whose
-machine it is, and an agent never passes `--allow-unguarded-live` itself.
+`--live scale-home` runs the app on the scale Test home, its sessions on a rex server: the
+**test rex server** by default (`keitora-rex`'s `fake-rex` example, which the runner starts in
+the home's own environment and ends with the run), or the running one `--rex-endpoint` names.
 
 ```
 pwsh scripts/perf.ps1 --live scale-home --scale-home D:/scratch/scale-home
@@ -260,49 +223,49 @@ pwsh scripts/perf.ps1 --live scale-home --scale-home D:/scratch/scale-home --onl
 - `--scale-home DIR` (default `KEITORA_SCALE_HOME_DIR`) is required. The home must pass the
   Test home's rails and its registry must hold exactly `proj-01` to `proj-11`; otherwise the run
   stops (exit 2) and says to build it with `keitora-test-home create --world scale <DIR>`.
-- The server is `--herdr-patched-bin`, else (on every OS) the pinned sidecar build
-  (`target/keitora-herdr/<build id>/sidecar/herdr/keitora-herdr[.exe]`, on Windows with its
-  `conpty\` set beside it). A missing file is exit 2, naming the path tried; a missing default
-  says to run `python scripts/herdr-fork-build.py`.
+- `--fake-rex PATH` picks the test rex server (default `examples/fake-rex[.exe]` beside the
+  runner, which `scripts/perf.ps1` builds for a `--live` run). A missing file, or one that
+  names no endpoint, is exit 2.
+- `--rex-endpoint ADDRESS` (the `endpoint:` line of `rex server status`) runs on a real,
+  running rex server instead. Only a person passes it, with the go-ahead of whoever owns that
+  server: the runner never starts, stops or configures it, and the home's sessions there carry
+  the Test home's own label. Not with `--fake-rex`.
 - `--churn N` (1 to 50) runs `keitora-test-home churn --per-sec N --seconds <timeout> DIR` beside
   every app run and kills it by its own handle when the run ends. A churned run is never a
   baseline: `--churn` with `--update-baselines` is refused.
-- `--allow-unguarded-live`: on macOS and Linux, where no live snapshot brackets the run, the run
-  is refused without it. It does nothing on Windows.
 - One `--live` per invocation. The scale-home flags are refused without `--live scale-home`.
 
-**Guards.** On Windows the runner refuses unless `KEITORA_PERF_BRACKETED=1`, which only
-`scripts/perf.ps1` sets, inside its bracket: it takes `live-snapshot.ps1 -Out` before (a failed
-snapshot, or one with no live herdr server, stops the run), runs `keitora-perf`, then in a
-`finally` takes the after snapshot and runs `-Compare`. A dirty compare fails the invocation
-(exit 1) even when the suites passed; a `keitora-perf` failure keeps its own code. Runs without
-`--live` are never bracketed.
-
 **Environment.** Every app run (and the churn) starts from a cleared environment: the Test
-home's own launch environment plus `KEITORA_SERVER_LIFE=kill-on-close`, and nothing else; no
-`HERDR_*` and no `XDG_*` ever passes. The arguments are the suite's, then `--home <root>`,
-`--herdr-patched-bin <bin>` and `--perf-out <file>`. The home's root is scrubbed from the logs
-and the summary like the out folder.
+home's own launch environment plus `KEITORA_SERVER_LIFE=kill-on-close` and
+`KEITORA_REX_ENDPOINT` (the run's server), and nothing else; no `XDG_*` ever passes. The
+arguments are the suite's, then `--home <root>` and `--perf-out <file>`. The home's root is
+scrubbed from the logs and the summary like the out folder.
+
+**Baselines.** These suites have **no baselines at present**: the recorded ones measured the
+removed terminal server and were deleted, so every metric reads `info: new` and nothing gates
+until someone seeds them on the baseline machine, one suite at a time:
+`pwsh scripts/perf.ps1 --live scale-home --scale-home DIR --only <suite> --update-baselines
+--runs 10`. A baseline says which server it was measured on in its commit; numbers from the
+test server and from a real one are not comparable.
 
 | Suite | Runs | Gated | Reported |
 |---|---|---|---|
 | `startup-scale-home-rail`, `startup-scale-home-focus` | `perf startup --view rail\|focus`, all 11 groups open, on the home | first frame, loaded, memory after load | every startup phase, the status publisher open, directory reads and discovery walks |
-| `live-scale-home-rail` | `perf live --view rail`, all 11 groups open, 10 s, no ticker (the home's own world) | memory after the run | CPU, group renders/s, herdr spawns, SQLite opens, TOML parses, directory reads, discovery walks, events per subscriber, worker queue wait p50 and p95 |
-| `session-start-scale-home` | `perf session-start --launches 5`: five fake-agent launches on one lane, each to its first painted frame and back | warm launch total p50 | the cold launch, each stage's p50, herdr calls per launch |
-| `scale-home-resume` (opt-in, `--only`) | `perf resume --phase seed --sessions 12` first (not timed), then `perf resume --phase boot --sessions 12` | nothing yet | all resumed, per-lane p50 and p95, how long a user launch was refused, the headroom wait, herdr spawns, worker queue wait p95 |
+| `live-scale-home-rail` | `perf live --view rail`, all 11 groups open, 10 s, no ticker (the home's own world) | memory after the run | CPU, group renders/s, SQLite opens, TOML parses, directory reads, discovery walks, events per subscriber, worker queue wait p50 and p95 |
+| `session-start-scale-home` | `perf session-start --launches 5`: five fake-agent launches on one lane, each to its first painted frame and back | warm launch total p50 | the cold launch, each stage's p50 |
+| `scale-home-resume` (opt-in, `--only`) | `perf resume --phase seed --sessions 12` first (not timed), then `perf resume --phase boot --sessions 12` | nothing yet | all resumed, per-lane p50 and p95, how long a user launch was refused, the headroom wait, worker queue wait p95 |
 
 Every scale-home run checks that it ran on the home (`scenario: home`), and the session runs that
-the home's server stopped with no process left and an empty Job. The resume run also checks that
+the stop left no session of the home on the server (`home_server_stop`). The resume run also checks that
 12 lanes started, that the resumes alternated start and done, and that none failed or stayed
-suspended. With `--update-baselines`, `--only` must name live suites alone (the four above);
-`scale-home-resume` has no baseline.
+suspended. With `--update-baselines`, `--only` must name live suites alone.
 
 The two harness runs behind them can also run on their own, on a home:
 
 - `keitora-harness perf session-start --home DIR [--launches N] [--lane P/W]
-  [--herdr-patched-bin PATH] --perf-out FILE` launches the fake agent N times (1 to 10, default
+  --perf-out FILE` launches the fake agent N times (1 to 10, default
   5) and reports the stages between `session_launch`, `host_create`, `run_agent`, `wait_seen`,
-  `bind_as`, `pipe_open`, `first_snapshot` and `first_painted`, the first launch cold and the
+  `bind_as`, `first_snapshot` and `first_painted`, the first launch cold and the
   rest warm.
 - `keitora-harness perf resume --phase seed|boot --home DIR [--sessions N] ...` seeds N live
   sessions (1 to 24, default 12) on the first free lanes in rail order and closes, or boots on
@@ -321,7 +284,6 @@ the harness) running beside every run:
 ```powershell
 pwsh scripts/perf.ps1 --load cpu:2xcores --confirm-quiet --out D:/scratch/loaded-cpu
 pwsh scripts/perf.ps1 --load io --confirm-quiet --load-scratch D:/scratch/loadgen --out D:/scratch/loaded-io
-pwsh scripts/perf.ps1 --load cpu:2xcores --confirm-quiet --live isolated-patched --out D:/scratch/loaded-iso
 pwsh scripts/perf.ps1 --load cpu:4 --list   # the loaded suites, without running anything
 ```
 
@@ -353,13 +315,8 @@ Linux its children get a parent-death signal. If containment can't be set up it 
 runs nothing.
 
 **Report-only suites and budgets.** `focus-typing-mock-loaded` and `focus-typing-scale-loaded`
-are the same app runs as `focus-typing-mock` and `focus-typing-scale`;
-`focus-typing-isolated-redraw-loaded` (only with `--live isolated-patched`) types 500 keys x 3
-runs on a private keitora-herdr server into the fake agent's **redraw mode**
-(`perf typing --pane-agent fake-redraw`: `KEITORA_FAKE_AGENT_MODE=redraw` redraws a four-row
-frame in place on every key, as a full-screen agent UI does, launched from a throwaway Test
-home). They run 1 warm-up + 3 runs by default and report, for `t0_to_painted` and
-`ui_read_to_presented` (and `stdin_to_echo_frame` on the isolated one), p50, p95, p99, max and
+are the same app runs as `focus-typing-mock` and `focus-typing-scale`. They run 1 warm-up + 3
+runs by default and report, for `t0_to_painted` and `ui_read_to_presented`, p50, p95, p99, max and
 the hitch counts `over_16_7`, `over_33` and `over_100` (samples strictly above 16.7, 33 and
 100 ms), plus the flagged repeats, page faults, pane wakes and the visible pump's p95. Every
 metric is `info`: they are never gated by the 10% rule and never written to `baselines.json`,
@@ -370,9 +327,7 @@ A missed budget never changes the exit code; only a broken run does.
 
 **The quiet-window rule.** The load generator never runs beside real work. A loaded run is a
 quiet-machine run: no agents working, no builds, no games. Only a person who has checked the
-machine passes `--confirm-quiet`, never "to try it"; the isolated redraw suite also needs the
-isolated-run go-ahead. A run on Windows with `--live` is bracketed by `live-snapshot.ps1` like
-every other live run.
+machine passes `--confirm-quiet`, never "to try it".
 
 ## Profiling companions
 

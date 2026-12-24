@@ -1,8 +1,8 @@
 //! The seam between the session actions and the server they run on.
 //!
-//! The home's server implements it ([`crate::LiveHost`]); tests use the fake host. Every mutating call runs the server's own ownership check inside
-//! it, so a caller can't skip it: a server that isn't the home's answers
-//! [`HostError::Refused`] and nothing reaches herdr.
+//! The home's server implements it ([`crate::RexHost`]); tests use the fake host. Every
+//! mutating call runs the host's own ownership check inside it, so a caller can't skip it: a
+//! pane that isn't the home's answers [`HostError::Refused`] and nothing reaches the server.
 
 use std::ffi::OsString;
 use std::path::Path;
@@ -73,7 +73,7 @@ impl From<HostError> for BackendError {
 
 /// The longest conversation id a launch resumes (the home server's own limit); a longer
 /// stored id continues instead.
-pub use crate::server::agent::RESUME_ID_MAX;
+pub use crate::sessions::rules::agent::RESUME_ID_MAX;
 
 /// What follows the agent's path on the typed line, as separate words: on the home the
 /// CLI's resume words for a decision (Claude's `--resume <id>` or `--continue`, Codex's
@@ -118,11 +118,7 @@ impl AgentArgs {
 /// The server sessions run on: the home's own, and nothing else.
 pub trait SessionHost: Send + Sync {
     /// The system rules this host's panes are judged by: its server's own.
-    fn rules(&self) -> &'static dyn crate::server::platform::PlatformRules;
-    /// Which terminal server this host is on, for the messages that name it.
-    fn backend(&self) -> keitora_core::run::TerminalBackend {
-        keitora_core::run::TerminalBackend::Herdr
-    }
+    fn rules(&self) -> &'static dyn crate::sessions::rules::platform::PlatformRules;
     /// Start the server; refused when anything already answers its pipe.
     fn start(&self) -> Result<HostStatus, HostError>;
     fn status(&self) -> Result<HostStatus, HostError>;
@@ -149,9 +145,9 @@ pub trait SessionHost: Send + Sync {
     fn close(&self, pane: &HostPane) -> Result<(), HostError>;
     /// The panes this host created that still run.
     fn list(&self) -> Result<Vec<HostPane>, HostError>;
-    /// The agents herdr reports on this host's panes (`agent list`), with their status and
+    /// The agents rex reports on this host's panes (`agent list`), with their status and
     /// state seqs; refused by a host that can't read them (no lane view is then derived).
-    fn agents(&self) -> Result<Vec<keitora_core::herdr_agents::AgentInfo>, HostError> {
+    fn agents(&self) -> Result<Vec<keitora_core::agent_list::AgentInfo>, HostError> {
         Err(HostError::Refused("this host can't list its agents".into()))
     }
     /// Take back `saved`, the panes an earlier run of the app recorded, from a server this

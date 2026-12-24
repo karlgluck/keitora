@@ -1453,7 +1453,7 @@ mod real_projects {
             "{read:?}"
         );
         let facts = link.link_facts().unwrap();
-        assert_eq!(facts.link, keitora_core::status::HerdrLink::Up);
+        assert_eq!(facts.link, keitora_core::status::ServerLink::Up);
         assert!(facts.last_snapshot_at.is_some());
         let since = facts.since_ms;
         // A second pass keeps the link's `since`: it changes only with the link.
@@ -1466,7 +1466,7 @@ mod real_projects {
         views_pass(&r, &engine, &link, now + 5_000);
         assert_eq!(
             link.link_facts().unwrap().link,
-            keitora_core::status::HerdrLink::Down
+            keitora_core::status::ServerLink::Down
         );
         let read = reader.project_status(P, now + 5_000).engine_read(MAIN);
         assert!(
@@ -1498,7 +1498,7 @@ mod real_projects {
         link.beat(later);
         assert_eq!(
             link.link_facts().unwrap().link,
-            keitora_core::status::HerdrLink::Down
+            keitora_core::status::ServerLink::Down
         );
         let reader = keitora_tasks::StatusReader::open(&status).unwrap().unwrap();
         assert!(matches!(

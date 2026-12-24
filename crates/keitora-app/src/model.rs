@@ -10,7 +10,6 @@
 //! intents (a lane selected, a diff to open) are their own events.
 
 use std::sync::Arc;
-use std::time::{Duration, Instant};
 
 use futures::channel::oneshot;
 use futures::StreamExt;
@@ -18,13 +17,12 @@ use futures::StreamExt;
 use gpui_kit::Entity;
 use gpui_kit::{App, Context, Task, WeakEntity, Window};
 use keitora_surfaces::transfer::{TransferMode, TransferPreview};
-use keitora_surfaces::{CliKind, DaemonRecovery, Event, Keitora, Projects, ACTIVITY_POLL};
+use keitora_surfaces::{CliKind, Event, Keitora, Projects, ACTIVITY_POLL};
 
-use crate::banners::recovery::{restart_outcome, RestartOutcome, RESTART_FALLBACK};
 use crate::board::lane_state::PendingAction;
 use crate::dialog;
 use crate::dialog::confirm::{Choice, ConfirmOptions};
-use crate::dialog::copy::{RestartCopy, SessionKill};
+use crate::dialog::copy::SessionKill;
 use crate::focus::launch_failure::LaunchFailure;
 use crate::rail::expand::{collapse_others, expand_all, toggle};
 use crate::rail::worktree_order::{RailViewPrefs, WorktreeSort};
@@ -36,7 +34,7 @@ use crate::store::{
     first_batch_reads, route_event, AttentionNews, Changes, LaneRoute, RailStore, Read,
     ReadyAction, Slices, Update,
 };
-use crate::toast::{self, Toast};
+use crate::toast;
 
 /// What the user is looking at: the board, one terminal (Focus) or the grid of them. The
 /// view switch offers them in this order.
@@ -101,45 +99,6 @@ struct ActivityRead {
     again: bool,
 }
 
-/// Which restart the model runs ([`AppModel::restart`]).
-#[derive(Clone, Copy, Debug)]
-enum Restart {
-    /// The daemon restart's confirm, then the restart; `watch`ed until recovery reports how
-    /// it went.
-    Daemon { watch: bool },
-    /// No confirm: the caller asked its own question.
-    Now,
-    /// Herdr onto the new binary ("Restart to finish"), asking first only when sessions run.
-    ToFinish,
-}
-
-/// A restart the settings drawer asked for, watched until recovery reports how it went
-/// (`restart_outcome`): the daemon's pid and the recovery `seq` when it was confirmed.
-struct RestartWatch {
-    start_pid: Option<u32>,
-    start_seq: u64,
-    started: Instant,
-    /// Says the restart is slow after [`RESTART_FALLBACK`]; dropped with the watch.
-    _fallback: Task<()>,
-}
-
-/// The settings drawer's restart toasts.
-pub const RESTARTED: &str = "Daemon restarted";
-pub const RESTART_SLOW: &str = "Daemon restart is taking longer than expected";
-
-/// The toast for a watched restart's outcome, or `None` while it is pending.
-pub fn restart_toast(outcome: &RestartOutcome) -> Option<Toast> {
-    match outcome {
-        RestartOutcome::Pending => None,
-        RestartOutcome::Success => Some(Toast::success(RESTARTED)),
-        RestartOutcome::Failure { reason } => Some(Toast::error(format!(
-            "Daemon restart failed: {}",
-            reason.as_deref().unwrap_or("see log")
-        ))),
-        RestartOutcome::Slow => Some(Toast::info(RESTART_SLOW)),
-    }
-}
-
 pub struct AppModel {
     store: RailStore,
     /// Handed to the dialogs that call the registry themselves (add project, new worktree).
@@ -157,11 +116,6 @@ pub struct AppModel {
     activity_read: ActivityRead,
     /// The window's dialogs; without one (a screenshot), nothing that asks first runs.
     dialogs: Option<dialog::Host>,
-    /// The settings drawer's restart, from its confirm until recovery says how it went.
-    restart_watch: Option<RestartWatch>,
-    /// Whether a restart watch was running when the slices were last reported: its start
-    /// and end are the daemon slice's news.
-    watch_reported: bool,
     _tasks: Vec<Task<()>>,
 }
 
@@ -229,8 +183,6 @@ impl AppModel {
             activity_applied: false,
             activity_read: ActivityRead::default(),
             dialogs: None,
-            restart_watch: None,
-            watch_reported: false,
             _tasks: tasks,
         }
     }
@@ -276,13 +228,7 @@ impl AppModel {
                 cx.emit(ModelEvent::LaneSelected { key });
             }
         }
-        self.check_restart(None, cx);
-        let mut slices = self.store.take_slices();
-        let watched = self.restart_watch.is_some();
-        if watched != self.watch_reported {
-            self.watch_reported = watched;
-            slices.daemon = true;
-        }
+        let slices = self.store.take_slices();
         if ch.is_empty() && !slices.any() {
             return;
         }
@@ -998,146 +944,6 @@ impl AppModel {
     /// The offline card: retry the status read.
     pub fn refresh_daemon(&mut self, cx: &mut Context<Self>) {
         self.read(vec![Read::Daemon], cx, |_, _| {});
-    }
-
-    /// A restart of `kind`, after its confirm when it asks one (and the confirm needs the
-    /// window's dialogs). The button reads "Restarting…" once confirmed, while the request
-    /// runs and, after that, while recovery reports one.
-    ///
-    /// Answers whether the restart went through (`None` when none could start: nothing to
-    /// restart, one already pending, or no dialogs to ask in).
-    fn restart(&mut self, kind: Restart, cx: &mut Context<Self>) -> Option<Task<bool>> {
-        let sessions = self.store.dock().session_count;
-        let (ask, finish, watch) = match kind {
-            Restart::Daemon { watch } => (Some(RestartCopy::daemon(sessions)), false, watch),
-            Restart::Now => (None, false, false),
-            // With nothing running there is nothing to interrupt: no confirm.
-            Restart::ToFinish => (
-                (sessions > 0).then(|| RestartCopy::to_finish(sessions)),
-                true,
-                false,
-            ),
-        };
-        // Asking needs the window's dialogs.
-        if ask.is_some() && self.dialogs.is_none() {
-            return None;
-        }
-        if !self.store.ask_restart() {
-            return None;
-        }
-        let ask = ask.and_then(|copy| {
-            let host = self.dialogs.clone()?;
-            Some(dialog::confirm::confirm(
-                &host,
-                ConfirmOptions::restart(copy),
-                cx,
-            ))
-        });
-        let controller = self.controller.clone();
-        Some(cx.spawn(async move |this, cx| {
-            let confirmed = match ask {
-                Some(ask) => ask.await == Choice::Confirm,
-                None => true,
-            };
-            let intent = RailIntent::RestartDaemon { finish };
-            let go = this.update(cx, |v, cx| {
-                if !confirmed {
-                    v.store.drop_restart();
-                    return false;
-                }
-                let begun = v.store.begin(&intent);
-                if begun.run && watch {
-                    v.watch_restart(cx);
-                }
-                v.sync(begun.changes, cx);
-                begun.run
-            });
-            if !matches!(go, Ok(true)) {
-                return false;
-            }
-            let settled = controller.run(intent).await;
-            let ok = settled.done.error().is_none();
-            let _ = this.update(cx, |v, cx| {
-                // A refused restart reports nothing more to watch for.
-                if !ok && watch && v.restart_watch.take().is_some() {
-                    v.sync(Changes::default(), cx);
-                }
-                v.settled(settled, cx);
-            });
-            ok
-        }))
-    }
-
-    /// The offline card's Restart button, and (`watched`) the settings drawer's Restart
-    /// daemon: a confirm, then the restart; a watched one is followed until recovery says
-    /// how it went (its toasts; `restart_watched` meanwhile).
-    pub fn restart_daemon(&mut self, watched: bool, cx: &mut Context<Self>) {
-        // Only a server Keitora manages is restarted from here.
-        if !crate::terminal::managed() {
-            return;
-        }
-        if let Some(t) = self.restart(Restart::Daemon { watch: watched }, cx) {
-            t.detach();
-        }
-    }
-
-    /// A watched restart is under way (the drawer's button reads `Restarting…`).
-    pub fn restart_watched(&self) -> bool {
-        self.restart_watch.is_some()
-    }
-
-    /// Start watching a confirmed restart: the pid and recovery `seq` it replaces, and the
-    /// fallback timer.
-    fn watch_restart(&mut self, cx: &mut Context<Self>) {
-        let fallback = cx.spawn(async move |this, cx| {
-            cx.background_executor().timer(RESTART_FALLBACK).await;
-            let _ = this.update(cx, |v, cx| {
-                v.check_restart(Some(RESTART_FALLBACK), cx);
-                v.sync(Changes::default(), cx);
-            });
-        });
-        self.restart_watch = Some(RestartWatch {
-            start_pid: self.store.daemon().and_then(|d| d.pid),
-            start_seq: self.store.recovery().map_or(0, |r| r.seq),
-            started: Instant::now(),
-            _fallback: fallback,
-        });
-        self.sync(Changes::default(), cx);
-    }
-
-    /// How the watched restart went, from what the store holds now; once it is decided,
-    /// toast it and stop watching (the next `sync` reports the daemon slice). `elapsed` overrides the time since it was confirmed
-    /// (the fallback timer's).
-    fn check_restart(&mut self, elapsed: Option<Duration>, cx: &mut Context<Self>) {
-        let Some(w) = &self.restart_watch else {
-            return;
-        };
-        let healthy = DaemonRecovery::healthy();
-        let recovery = self.store.recovery().unwrap_or(&healthy);
-        let pid = self.store.daemon().and_then(|d| d.pid);
-        let elapsed = elapsed.unwrap_or_else(|| w.started.elapsed());
-        let outcome = restart_outcome(w.start_pid, w.start_seq, pid, recovery, elapsed);
-        let Some(t) = restart_toast(&outcome) else {
-            return;
-        };
-        self.restart_watch = None;
-        toast::show(cx, t);
-    }
-
-    /// A restart with no confirm (the settings drawer's restart prompt, which is its own
-    /// question): whether it went through, or `None` when none could start.
-    pub fn restart_now(&mut self, cx: &mut Context<Self>) -> Option<Task<bool>> {
-        if !crate::terminal::managed() {
-            return None;
-        }
-        self.restart(Restart::Now, cx)
-    }
-
-    /// "Restart to finish" (the deps line and the settings drawer's herdr row): restart
-    /// herdr onto the new binary, asking first only when sessions are running. Whether it
-    /// went through, or `None` when none could start.
-    pub fn restart_to_finish(&mut self, cx: &mut Context<Self>) -> Option<Task<bool>> {
-        self.restart(Restart::ToFinish, cx)
     }
 
     /// The + button: the add-project dialog.

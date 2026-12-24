@@ -1,93 +1,129 @@
-//! `--live scale-home`: the scale Test home on its own keitora-herdr server.
+//! `--live scale-home`: the scale Test home, its sessions on a rex server.
 //!
 //! Every app run of a scale-home suite (and its churn child) starts in a cleared
 //! environment: [`Command::env_clear`], then the Test home's own launch environment, then
-//! `KEITORA_SERVER_LIFE=kill-on-close`. Nothing of this process's passes, so no `HERDR_*`
-//! or `XDG_*` of the shell the runner sits in can point the app at the live server. The app
-//! gets the suite's arguments, then `--home <root>`, `--herdr-patched-bin <bin>` and (for the
-//! measured run) `--perf-out <file>`.
+//! `KEITORA_SERVER_LIFE=kill-on-close` and the rex server's address
+//! (`KEITORA_REX_ENDPOINT`). Nothing of this process's passes, so no variable of the shell
+//! the runner sits in can point the app at another server or the user's own config. The app
+//! gets the suite's arguments, then `--home <root>` and (for the measured run)
+//! `--perf-out <file>`.
 //!
-//! Three refusals stand in front of it, all before any app run: the [`live_guard`] (on
-//! Windows only `scripts/perf.ps1`'s live-snapshot bracket may start one), the Test home's
-//! rails and a registry of exactly the scale world's projects, and a fork binary that is
-//! there with its ConPTY set.
+//! The rex server is the test one by default ([`FakeRex`]: `keitora-rex`'s `fake-rex`
+//! example, started here in the Test home's environment and ended with the run), or the one
+//! a person names with `--rex-endpoint` (the runner never starts, stops or configures that
+//! one; the home's sessions on it carry the Test home's own label).
+//!
+//! Two refusals stand in front of it, both before any app run: the Test home's rails and a
+//! registry of exactly the scale world's projects, and a rex server to run on.
 
 use std::ffi::{OsStr, OsString};
+use std::io::BufRead as _;
 use std::path::{Path, PathBuf};
-use std::process::Command;
+use std::process::{Child, Command, Stdio};
 
-use keitora_core::herdr_bundle::CONPTY_FILES;
-use keitora_probe::pick_fork_bin;
 use keitora_test_home::TestHome;
 
 use crate::suites::{all_groups, SCALE};
 
-/// Set to `1` by `scripts/perf.ps1` inside its live-snapshot bracket, and nowhere else.
-pub const BRACKETED_ENV: &str = "KEITORA_PERF_BRACKETED";
-
-/// What the app's server does when the app closes: on a scale-home run, it goes too.
+/// What the app's end does to the sessions it started: on a scale-home run, they go too.
 pub const SERVER_LIFE: (&str, &str) = ("KEITORA_SERVER_LIFE", "kill-on-close");
 
-/// The rule for starting a scale-home run on `os` (`std::env::consts::OS`): on Windows
-/// only inside the perf script's bracket (`bracketed`: [`BRACKETED_ENV`] is `1`); on macOS
-/// and Linux, where nothing brackets the run, only when a person passed
-/// `--allow-unguarded-live`.
-pub fn live_guard(os: &str, bracketed: bool, allow_unguarded: bool) -> Result<(), String> {
-    if os == "windows" {
-        if bracketed {
-            Ok(())
-        } else {
-            Err(format!(
-                "--live scale-home runs only inside scripts/perf.ps1's live-snapshot bracket \
-                 ({BRACKETED_ENV}=1 is not set): run it through scripts/perf.ps1"
-            ))
-        }
-    } else if allow_unguarded {
-        Ok(())
+/// The variable that tells a run on a Test home where its rex server listens.
+pub const REX_ENDPOINT_ENV: &str = "KEITORA_REX_ENDPOINT";
+
+/// The address in the line `rex server status` (and the test server) prints it on,
+/// `endpoint: <address>`; `None` for any other line.
+pub fn endpoint_of(line: &str) -> Option<String> {
+    let address = line.trim().strip_prefix("endpoint:")?.trim();
+    (!address.is_empty()).then(|| address.to_string())
+}
+
+/// The test rex server a scale-home run starts when no server is named: `flag`
+/// (`--fake-rex`), else `examples/fake-rex` beside `exe` (this runner's own executable),
+/// where a build of `keitora-rex`'s example in the runner's profile puts it. The file must
+/// be there; a miss names the path tried and how to get one.
+pub fn fake_rex_program(
+    flag: Option<&Path>,
+    exe: &Path,
+    is_file: impl Fn(&Path) -> bool,
+) -> Result<PathBuf, String> {
+    let p = match flag {
+        Some(p) => p.to_path_buf(),
+        None => exe
+            .parent()
+            .unwrap_or(Path::new(""))
+            .join("examples")
+            .join(format!("fake-rex{}", std::env::consts::EXE_SUFFIX)),
+    };
+    if is_file(&p) {
+        Ok(p)
     } else {
         Err(format!(
-            "--live scale-home on {os} has no live-snapshot bracket: a person who has checked \
-             no live server can be reached passes --allow-unguarded-live"
+            "--live scale-home: no test rex server at {} (scripts/perf.ps1 builds it: cargo \
+             build --release -p keitora-rex --features test-support --example fake-rex), and \
+             no --rex-endpoint names a running one",
+            p.display()
         ))
     }
 }
 
-/// Whether `value` (the runner's own [`BRACKETED_ENV`]) marks a bracketed run.
-pub fn is_bracketed(value: Option<&OsStr>) -> bool {
-    value == Some(OsStr::new("1"))
+/// The test rex server, started for one runner and ended with it. Its terminals' programs
+/// inherit its environment, so it is given the Test home's and nothing else.
+pub struct FakeRex {
+    child: Child,
+    endpoint: String,
 }
 
-/// The keitora-herdr a scale-home run starts: `flag` (`--herdr-patched-bin`), else the
-/// pinned sidecar build ([`keitora_probe::sidecar_fork_bin`]), on every OS. The file must be
-/// there, and on Windows its `conpty/` set beside it. A miss names the path tried (and, for the default,
-/// the build script that makes it).
-pub fn resolve_fork_bin(
-    flag: Option<&str>,
-    is_file: impl Fn(&Path) -> bool,
-) -> Result<PathBuf, String> {
-    let bin = pick_fork_bin(flag.map(Path::new), &is_file)
-        .map_err(|e| format!("--live scale-home: {e}"))?;
-    // The default was checked by the pick; a flagged path is checked here.
-    if flag.is_some() && !is_file(&bin) {
-        return Err(format!(
-            "--live scale-home: no keitora-herdr at {} (build the fork, or pass \
-             --herdr-patched-bin)",
-            bin.display()
-        ));
+impl FakeRex {
+    /// Start `program` in exactly `env` and read where it listens from its first line.
+    pub fn start(program: &Path, env: &[(OsString, OsString)]) -> Result<FakeRex, String> {
+        FakeRex::start_with(program, env, Stdio::inherit())
     }
-    if cfg!(windows) {
-        let dir = bin.parent().unwrap_or(Path::new(""));
-        for f in CONPTY_FILES {
-            let p = dir.join(f);
-            if !is_file(&p) {
-                return Err(format!(
-                    "--live scale-home: the fork's ConPTY set is incomplete: no {}",
-                    p.display()
-                ));
+
+    /// [`FakeRex::start`], with what the program writes to its error stream going to `errors`.
+    fn start_with(
+        program: &Path,
+        env: &[(OsString, OsString)],
+        errors: Stdio,
+    ) -> Result<FakeRex, String> {
+        let mut child = command(program, &["--stay".into()], env)
+            .stdin(Stdio::null())
+            .stdout(Stdio::piped())
+            .stderr(errors)
+            .spawn()
+            .map_err(|e| format!("can't start {}: {e}", program.display()))?;
+        let mut line = String::new();
+        let read = child
+            .stdout
+            .take()
+            .map(std::io::BufReader::new)
+            .map(|mut out| out.read_line(&mut line));
+        match (read, endpoint_of(&line)) {
+            (Some(Ok(_)), Some(endpoint)) => Ok(FakeRex { child, endpoint }),
+            _ => {
+                // Ours, and of no use: end it before saying so.
+                let _ = child.kill();
+                let _ = child.wait();
+                Err(format!(
+                    "the test rex server {} named no endpoint (it said {line:?})",
+                    program.display()
+                ))
             }
         }
     }
-    Ok(bin)
+
+    /// Where it listens, as `KEITORA_REX_ENDPOINT` takes it.
+    pub fn endpoint(&self) -> &str {
+        &self.endpoint
+    }
+}
+
+impl Drop for FakeRex {
+    fn drop(&mut self) {
+        // The process this runner started, by its own handle; its terminals end with it.
+        let _ = self.child.kill();
+        let _ = self.child.wait();
+    }
 }
 
 /// Refuse a registry that is not exactly the scale world's projects (`proj-01` on).
@@ -111,38 +147,38 @@ pub fn check_scale_registry(keys: &[String], root: &Path) -> Result<(), String> 
     }
 }
 
-/// Whether `key` may never reach a scale-home child: the terminal server's and the XDG
-/// base-directory variables (either could point the app at the live server or the user's
-/// own config), and the bracket's marker.
+/// Whether `key` may never reach a scale-home child from the launch environment: the XDG
+/// base-directory variables (they could point the app at the user's own config), and the
+/// two the runner sets itself.
 fn withheld(key: &OsStr) -> bool {
     let k = key.to_string_lossy().to_ascii_uppercase();
-    k.starts_with("HERDR_") || k.starts_with("XDG_") || k == BRACKETED_ENV || k == SERVER_LIFE.0
+    k.starts_with("XDG_") || k == REX_ENDPOINT_ENV || k == SERVER_LIFE.0
 }
 
 /// A scale-home child's whole environment from the Test home's launch environment:
-/// without any `HERDR_*` or `XDG_*`, plus [`SERVER_LIFE`].
-pub fn child_env(launch_env: Vec<(OsString, OsString)>) -> Vec<(OsString, OsString)> {
+/// without any `XDG_*`, plus [`SERVER_LIFE`] and, once there is a server, the address
+/// `rex_endpoint` ([`REX_ENDPOINT_ENV`]).
+pub fn child_env(
+    launch_env: Vec<(OsString, OsString)>,
+    rex_endpoint: Option<&str>,
+) -> Vec<(OsString, OsString)> {
     let mut env: Vec<(OsString, OsString)> = launch_env
         .into_iter()
         .filter(|(k, _)| !withheld(k))
         .collect();
     env.push((SERVER_LIFE.0.into(), SERVER_LIFE.1.into()));
+    if let Some(endpoint) = rex_endpoint {
+        env.push((REX_ENDPOINT_ENV.into(), endpoint.into()));
+    }
     env
 }
 
-/// A scale-home app run's arguments: the suite's, then `--home <root>`,
-/// `--herdr-patched-bin <bin>`, and `--perf-out <out>` for a measured run.
-pub fn harness_args(
-    suite_args: &[String],
-    root: &Path,
-    bin: &Path,
-    out: Option<&Path>,
-) -> Vec<OsString> {
+/// A scale-home app run's arguments: the suite's, then `--home <root>`, and
+/// `--perf-out <out>` for a measured run.
+pub fn harness_args(suite_args: &[String], root: &Path, out: Option<&Path>) -> Vec<OsString> {
     let mut a: Vec<OsString> = suite_args.iter().map(OsString::from).collect();
     a.push("--home".into());
     a.push(root.as_os_str().to_owned());
-    a.push("--herdr-patched-bin".into());
-    a.push(bin.as_os_str().to_owned());
     if let Some(out) = out {
         a.push("--perf-out".into());
         a.push(out.as_os_str().to_owned());
@@ -188,31 +224,41 @@ pub fn churn_program(exe: &Path, is_file: impl Fn(&Path) -> bool) -> Result<Path
 }
 
 /// An opened scale home: the Test home (its rails passed, its registry the scale world's)
-/// and the server binary every run gets.
+/// and, once [`ScaleHome::on`] names it, the rex server every run's sessions go to.
 pub struct ScaleHome {
     home: TestHome,
-    bin: PathBuf,
+    rex_endpoint: Option<String>,
 }
 
 impl ScaleHome {
-    /// Open `dir` as a scale home for runs on `bin` (already resolved).
-    pub fn open(dir: &Path, bin: PathBuf) -> Result<ScaleHome, String> {
+    /// Open `dir` as a scale home, with no server yet.
+    pub fn open(dir: &Path) -> Result<ScaleHome, String> {
         let home = TestHome::open(dir)?;
         check_scale_registry(&home.registry_keys()?, home.root())?;
-        Ok(ScaleHome { home, bin })
+        Ok(ScaleHome {
+            home,
+            rex_endpoint: None,
+        })
+    }
+
+    /// This home with its runs' sessions on the rex server at `endpoint`.
+    pub fn on(self, endpoint: &str) -> ScaleHome {
+        ScaleHome {
+            rex_endpoint: Some(endpoint.to_string()),
+            ..self
+        }
     }
 
     pub fn root(&self) -> &Path {
         self.home.root()
     }
 
-    pub fn bin(&self) -> &Path {
-        &self.bin
-    }
-
     /// The child environment, rebuilt (and the home's rails rechecked) for each run.
     pub fn env(&self) -> Result<Vec<(OsString, OsString)>, String> {
-        Ok(child_env(self.home.launch_env()?))
+        Ok(child_env(
+            self.home.launch_env()?,
+            self.rex_endpoint.as_deref(),
+        ))
     }
 }
 
@@ -223,108 +269,93 @@ mod tests {
     use std::collections::HashSet;
 
     #[test]
-    fn missing_fork_binary_is_exit_2() {
-        // Exit 2 is the runner's answer to any `Err` here (a broken run); each miss names
-        // the path it tried.
-        let none = |_: &Path| false;
-        let e = resolve_fork_bin(Some("D:/scratch/h/keitora-herdr.exe"), none).unwrap_err();
-        assert!(e.contains("D:/scratch/h/keitora-herdr.exe"), "{e}");
-        // The binary without its ConPTY set (Windows): the missing file is named.
-        let only_bin = |p: &Path| p.ends_with("keitora-herdr.exe");
-        let flagged = resolve_fork_bin(Some("D:/scratch/h/keitora-herdr.exe"), only_bin);
-        if cfg!(windows) {
-            assert!(flagged.unwrap_err().contains("conpty"));
-        } else {
-            assert!(flagged.is_ok());
+    fn the_endpoint_is_read_from_the_status_line_alone() {
+        assert_eq!(
+            endpoint_of("endpoint: npipe:////./pipe/keitora-fake-rex-42\r\n").as_deref(),
+            Some("npipe:////./pipe/keitora-fake-rex-42")
+        );
+        assert_eq!(
+            endpoint_of("  endpoint:unix:///tmp/x.sock").as_deref(),
+            Some("unix:///tmp/x.sock")
+        );
+        for other in [
+            "",
+            "endpoint:",
+            "endpoint:   ",
+            "state: running",
+            "fake-rex: no",
+        ] {
+            assert_eq!(endpoint_of(other), None, "{other:?}");
         }
     }
 
     #[test]
-    fn a_missing_default_names_the_build_script() {
-        let none = |_: &Path| false;
-        let e = resolve_fork_bin(None, none).unwrap_err();
-        let default = keitora_probe::sidecar_fork_bin();
-        assert!(e.contains(&default.display().to_string()), "{e}");
-        assert!(
-            e.contains("target") && e.contains("herdr-fork-build.py"),
-            "{e}"
-        );
-        assert!(!e.contains("keitora-gpui-poc"), "{e}");
-    }
-
-    #[test]
-    fn the_flag_wins_over_the_default() {
+    fn the_test_rex_server_is_the_flagged_one_or_the_example_beside_the_runner() {
+        let exe = Path::new("D:/scratch/target/release/keitora-perf.exe");
         let all = |_: &Path| true;
+        let default = fake_rex_program(None, exe, all).unwrap();
         assert_eq!(
-            resolve_fork_bin(Some("D:/scratch/h/keitora-herdr.exe"), all).unwrap(),
-            PathBuf::from("D:/scratch/h/keitora-herdr.exe")
+            default,
+            Path::new("D:/scratch/target/release/examples")
+                .join(format!("fake-rex{}", std::env::consts::EXE_SUFFIX))
         );
-        // Without the flag the default is the pinned sidecar, on every OS.
-        assert_eq!(
-            resolve_fork_bin(None, all).unwrap(),
-            keitora_probe::sidecar_fork_bin()
-        );
-        // A flagged binary is taken even when the default is missing.
-        let only_flag = |p: &Path| p.starts_with("D:/scratch/h");
-        assert!(resolve_fork_bin(Some("D:/scratch/h/keitora-herdr.exe"), only_flag).is_ok());
-    }
-
-    #[test]
-    fn live_guard_windows_needs_bracketed() {
-        assert!(live_guard("windows", true, false).is_ok());
-        let e = live_guard("windows", false, false).unwrap_err();
-        assert!(e.contains(BRACKETED_ENV) && e.contains("perf.ps1"), "{e}");
-        // The unguarded flag is no way around the bracket on Windows.
-        assert!(live_guard("windows", false, true).is_err());
-        assert!(is_bracketed(Some(OsStr::new("1"))));
-        for v in [None, Some(""), Some("0"), Some("true"), Some(" 1")] {
-            assert!(!is_bracketed(v.map(OsStr::new)), "{v:?}");
+        let flag = Path::new("D:/scratch/bin/fake-rex.exe");
+        assert_eq!(fake_rex_program(Some(flag), exe, all).unwrap(), flag);
+        // A miss is a broken run that names the path tried and both ways out.
+        let none = |_: &Path| false;
+        for flag in [None, Some(flag)] {
+            let e = fake_rex_program(flag, exe, none).unwrap_err();
+            let tried = flag.map_or(default.clone(), Path::to_path_buf);
+            assert!(e.contains(&tried.display().to_string()), "{e}");
+            assert!(
+                e.contains("--example fake-rex") && e.contains("--rex-endpoint"),
+                "{e}"
+            );
         }
     }
 
+    /// A program that names no endpoint is ended and refused, never left running.
     #[test]
-    fn live_guard_unix_needs_allow_flag_and_proceeds_with_it() {
-        for os in ["macos", "linux"] {
-            let e = live_guard(os, false, false).unwrap_err();
-            assert!(e.contains("--allow-unguarded-live"), "{e}");
-            // A bracket marker means nothing off Windows.
-            assert!(live_guard(os, true, false).is_err());
-            assert!(live_guard(os, false, true).is_ok());
-        }
+    fn a_test_rex_server_that_names_no_endpoint_is_refused() {
+        let me = std::env::current_exe().unwrap();
+        // This test binary, given `--stay`, names no endpoint: it only complains about the
+        // option, which is kept out of the test run's output.
+        let e = FakeRex::start_with(&me, &[], Stdio::null())
+            .err()
+            .expect("no endpoint line");
+        assert!(e.contains("named no endpoint"), "{e}");
+        let gone = Path::new("D:/scratch/none/fake-rex.exe");
+        assert!(FakeRex::start(gone, &[]).is_err());
     }
 
     #[test]
-    fn scale_home_env_has_the_contract_and_no_herdr_or_xdg() {
+    fn scale_home_env_has_the_contract_and_no_xdg_or_other_server() {
         let th = TestHome::temp(&keitora_surfaces::world::World::standard());
         let mut launch = th.launch_env().unwrap();
         // What a careless launch environment could carry: none of it passes.
-        for k in [
-            "HERDR_SOCKET_PATH",
-            "herdr_config_path",
-            "XDG_CONFIG_HOME",
-            "Xdg_Data_Home",
-            BRACKETED_ENV,
-        ] {
+        for k in ["XDG_CONFIG_HOME", "Xdg_Data_Home", REX_ENDPOINT_ENV] {
             launch.push((k.into(), "D:/scratch/x".into()));
         }
         launch.push((SERVER_LIFE.0.into(), "detach".into()));
-        let env = child_env(launch.clone());
+        let endpoint = "npipe:////./pipe/keitora-fake-rex-42";
+        let env = child_env(launch.clone(), Some(endpoint));
         let keys: Vec<String> = env
             .iter()
             .map(|(k, _)| k.to_string_lossy().to_ascii_uppercase())
             .collect();
-        assert!(
-            keys.iter()
-                .all(|k| !k.starts_with("HERDR_") && !k.starts_with("XDG_")),
-            "{keys:?}"
-        );
-        assert!(!keys.contains(&BRACKETED_ENV.to_string()));
-        let life: Vec<_> = env
+        assert!(keys.iter().all(|k| !k.starts_with("XDG_")), "{keys:?}");
+        let values = |name: &str| -> Vec<OsString> {
+            env.iter()
+                .filter(|(k, _)| k == name)
+                .map(|(_, v)| v.clone())
+                .collect()
+        };
+        assert_eq!(values(SERVER_LIFE.0), vec![OsString::from("kill-on-close")]);
+        // Only the runner's own server is named, and none before there is one.
+        assert_eq!(values(REX_ENDPOINT_ENV), vec![OsString::from(endpoint)]);
+        assert!(child_env(launch.clone(), None)
             .iter()
-            .filter(|(k, _)| k == SERVER_LIFE.0)
-            .map(|(_, v)| v.clone())
-            .collect();
-        assert_eq!(life, vec![OsString::from("kill-on-close")]);
+            .all(|(k, _)| k != REX_ENDPOINT_ENV));
         // Everything else of the home's own environment is kept, as it was.
         for (k, v) in th
             .launch_env()
@@ -341,7 +372,7 @@ mod tests {
     }
 
     #[test]
-    fn scale_home_args_order_is_suite_args_home_bin_out() {
+    fn scale_home_args_order_is_suite_args_home_out() {
         let suite = vec![
             "perf".to_string(),
             "startup".into(),
@@ -349,9 +380,8 @@ mod tests {
             "rail".into(),
         ];
         let root = Path::new("D:/scratch/scale");
-        let bin = Path::new("D:/scratch/fork/keitora-herdr.exe");
         let out = Path::new("D:/scratch/out/run-1.json");
-        let a = harness_args(&suite, root, bin, Some(out));
+        let a = harness_args(&suite, root, Some(out));
         let want: Vec<OsString> = [
             "perf",
             "startup",
@@ -359,8 +389,6 @@ mod tests {
             "rail",
             "--home",
             "D:/scratch/scale",
-            "--herdr-patched-bin",
-            "D:/scratch/fork/keitora-herdr.exe",
             "--perf-out",
             "D:/scratch/out/run-1.json",
         ]
@@ -368,7 +396,7 @@ mod tests {
         .to_vec();
         assert_eq!(a, want);
         // A prepare run has no report.
-        assert_eq!(harness_args(&suite, root, bin, None), want[..8].to_vec());
+        assert_eq!(harness_args(&suite, root, None), want[..6].to_vec());
         assert_eq!(
             churn_args(4, 180, root),
             [
@@ -411,7 +439,7 @@ mod tests {
         }
         // A real (non-scale) Test home is refused the same way.
         let th = TestHome::temp(&keitora_surfaces::world::World::standard());
-        let e = ScaleHome::open(th.root(), PathBuf::from("D:/scratch/h.exe"))
+        let e = ScaleHome::open(th.root())
             .err()
             .expect("a standard home is not a scale home");
         assert!(e.contains("--world scale"), "{e}");
@@ -419,7 +447,7 @@ mod tests {
 
     #[test]
     fn prepare_runs_first_and_a_failing_prepare_is_a_broken_run() {
-        let resume = live_suites(Source::ScaleHome, None)
+        let resume = live_suites(Source::ScaleHome)
             .into_iter()
             .find(|s| s.name == SCALE_HOME_RESUME)
             .unwrap();
@@ -457,7 +485,7 @@ mod tests {
             assert!(!measured);
         }
         // A suite with no prepare runs only the measured run, and gives its code.
-        let plain = live_suites(Source::ScaleHome, None).remove(0);
+        let plain = live_suites(Source::ScaleHome).remove(0);
         let mut steps = 0;
         assert_eq!(
             run_steps(&plain, |s| {

@@ -80,8 +80,9 @@ macro_rules! slots {
 slots! {
     /// A monotonically increasing count.
     Counter {
-        /// Herdr CLI processes launched through the backend runner.
-        HerdrSpawn => "herdr_spawns",
+        /// Terminal server CLI processes launched through the backend runner (the counter
+        /// keeps its stored name).
+        ServerSpawn => "herdr_spawns",
         /// SQLite connections opened outside tests.
         SqliteOpen => "sqlite_opens",
         /// TOML documents parsed from disk.

@@ -82,7 +82,7 @@ pub trait ResumeRunner: Send + Sync + 'static {
 /// Where the driver runs a resume.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum ResumeDispatch {
-    /// On a `herdr-resume` worker thread; the outcome is sent on the driver's
+    /// On a `session-resume` worker thread; the outcome is sent on the driver's
     /// channel.
     Threads,
     /// On the driver thread, the outcome fed back in the same turn (tests).
@@ -512,7 +512,7 @@ impl Driver {
         // the closure, when the thread cannot be started).
         let mark = self.threads.enter(attempt, key.clone());
         let spawned = std::thread::Builder::new()
-            .name("herdr-resume".into())
+            .name("session-resume".into())
             .spawn(move || {
                 let _mark = mark;
                 if let Some(ev) = run_resume(&*runner, worker_key, generation, mode, attempt) {
@@ -788,7 +788,7 @@ impl Parked {
         self
     }
 
-    /// Run the driver on its own `herdr-recovery` thread over `exec`; it ends
+    /// Run the driver on its own `session-recovery` thread over `exec`; it ends
     /// on [`RecoveryHandle::shutdown`].
     pub fn spawn(self, exec: Box<dyn Executor>) -> std::io::Result<JoinHandle<()>> {
         let driver = Driver::new(
@@ -804,7 +804,7 @@ impl Parked {
         );
         let rx = self.rx;
         std::thread::Builder::new()
-            .name("herdr-recovery".into())
+            .name("session-recovery".into())
             .spawn(move || driver.run(rx))
     }
 }
@@ -1335,7 +1335,7 @@ mod tests {
         assert_eq!(r.phase(), Phase::Healthy);
         let calls = without_emits(r.calls());
         // The first death notifies, then waits for a sustained memory pass.
-        assert_eq!(calls[0], Call::Notify("herdr stopped".into()));
+        assert_eq!(calls[0], Call::Notify("rex stopped".into()));
         let first_start = calls
             .iter()
             .position(|c| matches!(c, Call::Start(_)))
@@ -1376,7 +1376,7 @@ mod tests {
         assert_eq!(
             without_emits(r.calls()),
             vec![
-                Call::Notify("herdr stopped".into()),
+                Call::Notify("rex stopped".into()),
                 Call::Sample,
                 Call::Notify("Waiting for memory".into()),
             ]
@@ -1480,7 +1480,7 @@ mod tests {
         assert_eq!(r.phase(), Phase::Healthy);
         assert_eq!(
             r.notifier.titles(),
-            vec!["herdr stopped", "Waiting for memory", "Sessions resumed"]
+            vec!["rex stopped", "Waiting for memory", "Sessions resumed"]
         );
 
         // Three deaths inside the breaker window: exactly one Paused notification.
@@ -1929,15 +1929,15 @@ mod tests {
 
     #[test]
     fn a_spawned_driver_resumes_on_workers_unless_told_to_resume_inline() {
-        assert_eq!(spawned_resume_threads(None), vec!["herdr-resume"]);
+        assert_eq!(spawned_resume_threads(None), vec!["session-resume"]);
         assert_eq!(
             spawned_resume_threads(Some(ResumeDispatch::Threads)),
-            vec!["herdr-resume"]
+            vec!["session-resume"]
         );
         // Inline resumes run on the driver's own thread.
         assert_eq!(
             spawned_resume_threads(Some(ResumeDispatch::Inline)),
-            vec!["herdr-recovery"]
+            vec!["session-recovery"]
         );
     }
 

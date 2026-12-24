@@ -1,7 +1,7 @@
 //! Typing into, reading and inspecting the home's session panes.
 //!
-//! - [`PaneIo`] is the server's pane verbs ([`crate::LiveHost`] implements it over the server's
-//!   own ownership-checked calls; tests use the fake host).
+//! - [`PaneIo`] is the server's pane verbs ([`crate::RexHost`] implements it over the server's
+//!   calls, each checked for ownership; tests use the fake host).
 //! - [`SessionPanes`] is the worktree panes as the flows see them ([`PaneControl`]): the
 //!   only place a worktree session is typed into. A line is typed only into a live binding
 //!   (a pane this backend's own server created; the server refuses any other) whose pane
@@ -30,11 +30,11 @@ use super::host::{HostError, HostPane, SessionHost};
 use super::map::Binding;
 use super::Sessions;
 use crate::real::State;
-use crate::server::agent::Flavor;
+use crate::sessions::rules::agent::Flavor;
 
 /// The most text one line typed into a pane may carry, in bytes, and the most lines a pane
 /// read may ask for: the server's own limits.
-pub use crate::server::lifecycle::{READ_LINES_MAX as READ_MAX, SEND_TEXT_MAX as SEND_MAX};
+pub use crate::sessions::rules::pane::{READ_LINES_MAX as READ_MAX, SEND_TEXT_MAX as SEND_MAX};
 
 /// How long a typed line or a launch holds its program's vetted handle waiting to see the
 /// pane run it, and how often it looks.
@@ -65,7 +65,7 @@ pub enum PaneKey {
 }
 
 impl PaneKey {
-    /// The key as herdr names it.
+    /// The key as rex names it.
     pub fn wire(self) -> &'static str {
         match self {
             PaneKey::Enter => "Enter",

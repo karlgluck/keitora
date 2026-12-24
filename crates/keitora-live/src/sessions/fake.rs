@@ -1,4 +1,4 @@
-//! A [`SessionHost`] and [`PaneIo`] for tests (one object, as [`crate::LiveHost`] is):
+//! A [`SessionHost`] and [`PaneIo`] for tests (one object, as [`crate::RexHost`] is):
 //! it records every call that reached it, and can play a server that isn't the home's
 //! (its ownership check refuses before anything runs). Each start reports a new server pid
 //! (the first [`PID`]).
@@ -28,7 +28,7 @@ use keitora_core::transfer::transcript::encoded_cwd_dir_name;
 
 use super::host::{AgentArgs, HostError, HostPane, HostStart, HostStatus, SessionHost};
 use super::pane_io::{PaneIo, PaneKey, PaneProcesses, ProcessImage};
-use crate::server::platform::PlatformRules;
+use crate::sessions::rules::platform::PlatformRules;
 
 /// A create's cwd and pane env.
 pub(crate) type Created = (PathBuf, Vec<(String, OsString)>);
@@ -93,7 +93,7 @@ pub struct FakeHost {
     pub(crate) read_answer: Mutex<Option<Result<String, HostError>>>,
     /// What `agent list` answers (`None`: an idle entry for each pane whose foreground
     /// process is a program, named by its file).
-    pub(crate) agent_list: Mutex<Option<Vec<keitora_core::herdr_agents::AgentInfo>>>,
+    pub(crate) agent_list: Mutex<Option<Vec<keitora_core::agent_list::AgentInfo>>>,
     /// `agent list` fails with this (the server down or not answering).
     pub(crate) fail_agents: Mutex<Option<HostError>>,
     /// What `processes` answers.
@@ -158,7 +158,7 @@ pub struct FakeHost {
 /// The rules a fake host plays by unless told otherwise: the build's own family's, as its
 /// images and paths are.
 pub(crate) fn build_rules() -> &'static dyn PlatformRules {
-    crate::server::platform::current()
+    crate::sessions::rules::platform::current()
 }
 
 /// The first server start's pid; each later start reports the next one (unless the host
@@ -537,7 +537,7 @@ impl SessionHost for FakeHost {
         Ok(())
     }
 
-    fn agents(&self) -> Result<Vec<keitora_core::herdr_agents::AgentInfo>, HostError> {
+    fn agents(&self) -> Result<Vec<keitora_core::agent_list::AgentInfo>, HostError> {
         if let Some(e) = lock(&self.fail_agents).clone() {
             return Err(e);
         }
@@ -803,8 +803,8 @@ pub(crate) fn fake_agent(
     status: &str,
     state_change_seq: u64,
     completion_seq: Option<u64>,
-) -> keitora_core::herdr_agents::AgentInfo {
-    keitora_core::herdr_agents::AgentInfo {
+) -> keitora_core::agent_list::AgentInfo {
+    keitora_core::agent_list::AgentInfo {
         pane_id: pane.to_string(),
         terminal_id: terminal.to_string(),
         agent: Some(agent.to_string()),

@@ -14,10 +14,6 @@ const QUIET_RULE: &str = "--load needs --confirm-quiet: a loaded run is a quiet-
      agents, builds or games; see the quiet-window rule in tools/keitora-perf/README.md), and \
      only a person who has checked passes it";
 
-/// Why `--live scratch` (panes on the stock live server) is refused.
-const LIVE_SCRATCH_REMOVED: &str =
-    "--live scratch was removed: panes need keitora-herdr (see tools/keitora-perf/README.md)";
-
 /// The harness's command line.
 #[derive(clap::Parser, Debug)]
 #[command(
@@ -67,13 +63,19 @@ struct Cli {
     /// The baselines file (default tools/keitora-perf/baselines.json).
     #[arg(long, value_name = "PATH")]
     baselines: Option<PathBuf>,
-    /// Also run the opt-in typing suite on a private keitora-herdr server, through the
-    /// app's own guards (never by default).
+    /// Also run the suites on a home whose sessions run on a rex server (never by
+    /// default).
     #[arg(long)]
     live: Option<Live>,
-    /// The keitora-herdr for --live isolated-patched or scale-home.
-    #[arg(long, value_name = "PATH", requires = "live")]
-    herdr_patched_bin: Option<String>,
+    /// With --live scale-home: the running rex server the home's sessions go to, as `rex
+    /// server status` prints its endpoint (default: the test rex server, started here).
+    /// Only a person passes this.
+    #[arg(long, value_name = "ADDRESS", conflicts_with = "fake_rex")]
+    rex_endpoint: Option<String>,
+    /// With --live scale-home: the test rex server to start (default
+    /// examples/fake-rex beside this runner).
+    #[arg(long, value_name = "PATH")]
+    fake_rex: Option<PathBuf>,
     /// The scale Test home for --live scale-home (default: $KEITORA_SCALE_HOME_DIR).
     #[arg(long, value_name = "DIR")]
     scale_home: Option<PathBuf>,
@@ -82,10 +84,6 @@ struct Cli {
     #[arg(long, value_name = "PER_SEC",
           value_parser = clap::value_parser!(u32).range(1..=50))]
     churn: Option<u32>,
-    /// With --live scale-home on macOS or Linux, where no live snapshot brackets the run:
-    /// run anyway. Only a person passes this.
-    #[arg(long)]
-    allow_unguarded_live: bool,
     /// Run the loaded suites (report-only) with this load beside every run:
     /// cpu:<N|cores|2xcores>, churn:<R>, mem:<G>, io or mixed (see keitora-loadgen).
     #[arg(long, value_name = "PROFILE")]
@@ -103,15 +101,11 @@ struct Cli {
     load_scratch: Option<PathBuf>,
 }
 
-/// `--live`'s servers.
+/// `--live`'s homes.
 #[derive(clap::ValueEnum, Clone, Copy, Debug)]
 enum Live {
-    /// A private keitora-herdr server.
-    IsolatedPatched,
-    /// The scale Test home on its own keitora-herdr server.
+    /// The scale Test home, its sessions on a rex server.
     ScaleHome,
-    #[value(hide = true)]
-    Scratch,
 }
 
 /// `--threshold`: 1 to 100 percent.
@@ -136,12 +130,14 @@ pub struct Options {
     pub app: Option<PathBuf>,
     pub baselines: Option<PathBuf>,
     pub live: Source,
-    pub patched_bin: Option<String>,
+    /// `--rex-endpoint`: the running rex server a scale-home run uses.
+    pub rex_endpoint: Option<String>,
+    /// `--fake-rex`: the test rex server a scale-home run starts.
+    pub fake_rex: Option<PathBuf>,
     /// `--scale-home`, else `$KEITORA_SCALE_HOME_DIR`; only with `--live scale-home`.
     pub scale_home: Option<PathBuf>,
     /// `--churn`'s changes a second.
     pub churn: Option<u32>,
-    pub allow_unguarded_live: bool,
     /// `--load`'s profile, as given (the load generator spells it canonically).
     pub load: Option<String>,
     /// `--loadgen`.
@@ -212,9 +208,7 @@ pub fn parse_args_with(
     let c = Cli::try_parse_from(argv).map_err(CliError::Clap)?;
     let live = match c.live {
         None => Source::Mock,
-        Some(Live::IsolatedPatched) => Source::IsolatedPatched,
         Some(Live::ScaleHome) => Source::ScaleHome,
-        Some(Live::Scratch) => return Err(CliError::Invalid(LIVE_SCRATCH_REMOVED.into())),
     };
     let invalid = |m: &str| Err(CliError::Invalid(m.into()));
     let scale = live == Source::ScaleHome;
@@ -222,7 +216,8 @@ pub fn parse_args_with(
         for (given, flag) in [
             (c.scale_home.is_some(), "--scale-home"),
             (c.churn.is_some(), "--churn"),
-            (c.allow_unguarded_live, "--allow-unguarded-live"),
+            (c.rex_endpoint.is_some(), "--rex-endpoint"),
+            (c.fake_rex.is_some(), "--fake-rex"),
         ] {
             if given {
                 return invalid(&format!("{flag} goes with --live scale-home"));
@@ -246,7 +241,7 @@ pub fn parse_args_with(
                 ));
             }
             if scale {
-                return invalid("--load goes with the mock or --live isolated-patched");
+                return invalid("--load goes with the mock suites, not --live");
             }
             if needs_scratch(profile) && c.load_scratch.is_none() {
                 return invalid(&format!(
@@ -309,10 +304,10 @@ pub fn parse_args_with(
         app: c.app,
         baselines: c.baselines,
         live,
-        patched_bin: c.herdr_patched_bin,
+        rex_endpoint: c.rex_endpoint,
+        fake_rex: c.fake_rex,
         scale_home,
         churn: c.churn,
-        allow_unguarded_live: c.allow_unguarded_live,
         load: c.load,
         loadgen: c.loadgen,
         load_scratch: c.load_scratch,
@@ -334,7 +329,7 @@ pub fn select(o: &Options) -> Result<Vec<Suite>, String> {
     } else {
         mock_suites()
     };
-    let live = live_suites(o.live, o.patched_bin.as_deref());
+    let live = live_suites(o.live);
     let is_live = !live.is_empty();
     all.extend(live.into_iter().filter(|s| named || !s.opt_in));
     // What an update may name: never a suite that is never baselined, nor (on a live run) a
@@ -382,10 +377,9 @@ pub fn select(o: &Options) -> Result<Vec<Suite>, String> {
     Ok(chosen)
 }
 
-/// `--load`'s suites: the loaded ones only (the isolated one with `--live isolated-patched`),
-/// `--only` narrowing within them.
+/// `--load`'s suites: the loaded ones only, `--only` narrowing within them.
 fn select_loaded(o: &Options) -> Result<Vec<Suite>, String> {
-    let all = loaded_suites(o.live, o.patched_bin.as_deref());
+    let all = loaded_suites();
     let Some(names) = &o.only else {
         return Ok(all);
     };
@@ -393,13 +387,8 @@ fn select_loaded(o: &Options) -> Result<Vec<Suite>, String> {
         if !all.iter().any(|s| s.name == n) {
             let known: Vec<&str> = all.iter().map(|s| s.name).collect();
             return Err(format!(
-                "no loaded suite {n:?}; with --load: {}{}",
-                known.join(", "),
-                if o.live == Source::Mock {
-                    " (the isolated one needs --live isolated-patched)"
-                } else {
-                    ""
-                }
+                "no loaded suite {n:?}; with --load: {}",
+                known.join(", ")
             ));
         }
     }
@@ -491,25 +480,17 @@ mod tests {
             .contains("wants 1 to 100"));
         assert!(parse(&["--live", "prod"]).is_err());
         assert!(parse(&["--bogus"]).is_err());
-        let e = parse(&["--herdr-patched-bin", "h.exe"]).unwrap_err();
-        assert!(
-            e.contains("--herdr-patched-bin") && e.contains("--live"),
-            "{e}"
-        );
-        assert!(parse(&["--live", "isolated-patched", "--herdr-patched-bin", "h.exe"]).is_ok());
-    }
-
-    #[test]
-    fn live_scratch_is_gone_and_says_why() {
-        assert_eq!(
-            parse(&["--live", "scratch"]).unwrap_err(),
-            "--live scratch was removed: panes need keitora-herdr (see tools/keitora-perf/README.md)"
-        );
+        // The removed terminal server's flags and homes are no longer spelled.
+        for gone in [
+            &["--herdr-patched-bin", "h.exe"][..],
+            &["--live", "isolated-patched"],
+            &["--live", "scratch"],
+            &["--live", "scale-home", "--allow-unguarded-live"],
+        ] {
+            assert!(parse(gone).is_err(), "{gone:?}");
+        }
         let e = parse(&["--live", "prod"]).unwrap_err();
-        assert!(
-            e.contains("'prod'") && e.contains("isolated-patched") && !e.contains("scratch"),
-            "{e}"
-        );
+        assert!(e.contains("'prod'") && e.contains("scale-home"), "{e}");
     }
 
     #[test]
@@ -560,28 +541,25 @@ mod tests {
         let s = select(&parse(&["--only", "rail-drag,board"]).unwrap()).unwrap();
         let names: Vec<_> = s.iter().map(|s| s.name).collect();
         assert_eq!(names, vec!["board", "rail-drag"]);
-        let e = select(&parse(&["--only", "focus-typing-isolated-patched"]).unwrap()).unwrap_err();
+        let e = select(&parse(&["--only", "startup-scale-home-rail"]).unwrap()).unwrap_err();
         assert!(e.contains("need --live"), "{e}");
     }
 
     #[test]
-    fn a_live_run_adds_its_suite_and_may_update_only_that_one() {
-        let o = parse(&["--live", "isolated-patched"]).unwrap();
-        let s = select(&o).unwrap();
-        assert_eq!(s.last().unwrap().name, "focus-typing-isolated-patched");
-        let both = parse(&["--live", "isolated-patched", "--update-baselines"]).unwrap();
+    fn a_live_run_adds_its_suites_and_may_update_only_those() {
+        let live = ["--live", "scale-home", "--scale-home", "D:/scratch/scale"];
+        let with = |extra: &[&str]| {
+            let mut a = live.to_vec();
+            a.extend_from_slice(extra);
+            parse(&a).unwrap()
+        };
+        let s = select(&with(&[])).unwrap();
+        assert!(s.iter().any(|s| s.name == "startup-scale-home-rail"));
         assert_eq!(
-            select(&both).unwrap_err(),
+            select(&with(&["--update-baselines"])).unwrap_err(),
             "--live with --update-baselines must name only live suites with --only"
         );
-        let one = parse(&[
-            "--live",
-            "isolated-patched",
-            "--update-baselines",
-            "--only",
-            "focus-typing-isolated-patched",
-        ])
-        .unwrap();
+        let one = with(&["--update-baselines", "--only", "startup-scale-home-rail"]);
         assert_eq!(select(&one).unwrap().len(), 1);
     }
 
@@ -702,16 +680,33 @@ mod tests {
         for a in [
             &["--scale-home", HOME][..],
             &["--churn", "4"],
-            &["--allow-unguarded-live"],
-            &["--live", "isolated-patched", "--scale-home", HOME],
-            &["--live", "isolated-patched", "--allow-unguarded-live"],
+            &["--rex-endpoint", "npipe:////./pipe/x"],
+            &["--fake-rex", "D:/scratch/fake-rex.exe"],
         ] {
             let Err(CliError::Invalid(e)) = parse_bare(a) else {
                 panic!("{a:?} is refused");
             };
             assert!(e.contains("--live scale-home"), "{e}");
         }
-        assert!(scale(&["--allow-unguarded-live"]).allow_unguarded_live);
+        // The run's rex server: the test one (the default, or the one named), or a running
+        // one a person names; never both.
+        let o = scale(&[]);
+        assert_eq!((o.rex_endpoint, o.fake_rex), (None, None));
+        let o = scale(&["--rex-endpoint", "npipe:////./pipe/x"]);
+        assert_eq!(o.rex_endpoint.as_deref(), Some("npipe:////./pipe/x"));
+        let o = scale(&["--fake-rex", "D:/scratch/fake-rex.exe"]);
+        assert_eq!(o.fake_rex, Some(PathBuf::from("D:/scratch/fake-rex.exe")));
+        assert!(parse_bare(&[
+            "--live",
+            "scale-home",
+            "--scale-home",
+            HOME,
+            "--rex-endpoint",
+            "npipe:////./pipe/x",
+            "--fake-rex",
+            "D:/scratch/fake-rex.exe",
+        ])
+        .is_err());
         // Without scale-home the environment's home is never read.
         let o = parse_args_with(&args(&[]), |_| Some(HOME.into())).unwrap();
         assert_eq!(o.scale_home, None);
@@ -720,7 +715,7 @@ mod tests {
     #[test]
     fn one_live_value_per_run() {
         for a in [
-            &["--live", "scale-home", "--live", "isolated-patched"][..],
+            &["--live", "scale-home", "--live", "scale-home"][..],
             &["--live=scale-home", "--live", "scale-home"],
         ] {
             let Err(CliError::Invalid(e)) = parse_bare(a) else {
@@ -813,30 +808,23 @@ mod tests {
         else {
             panic!("no load on the scale home");
         };
-        assert!(e.contains("isolated-patched"), "{e}");
+        assert!(e.contains("mock suites"), "{e}");
     }
 
     #[test]
-    fn load_selects_only_loaded_suites_and_isolated_only_with_live() {
+    fn load_selects_only_the_loaded_suites() {
         let s = select(&loaded(&[]).unwrap()).unwrap();
         assert_eq!(
             names(&s),
             ["focus-typing-mock-loaded", "focus-typing-scale-loaded"]
         );
+        assert_eq!(names(&s), crate::suites::LOADED_SUITES);
         assert!(s.iter().all(Suite::is_report_only));
-        let live = select(&loaded(&["--live", "isolated-patched"]).unwrap()).unwrap();
-        assert_eq!(names(&live), crate::suites::LOADED_SUITES);
-        assert!(live
-            .iter()
-            .all(|s| s.name != "focus-typing-isolated-patched"));
         // --only narrows within them, and names nothing else.
         let one = select(&loaded(&["--only", "focus-typing-scale-loaded"]).unwrap()).unwrap();
         assert_eq!(names(&one), ["focus-typing-scale-loaded"]);
         let e = select(&loaded(&["--only", "board"]).unwrap()).unwrap_err();
         assert!(e.contains("no loaded suite \"board\""), "{e}");
-        let e = select(&loaded(&["--only", "focus-typing-isolated-redraw-loaded"]).unwrap())
-            .unwrap_err();
-        assert!(e.contains("--live isolated-patched"), "{e}");
         // Without --load no loaded suite is ever selected.
         let all = select(&parse_bare(&["--only", "board"]).unwrap()).unwrap();
         assert!(all.iter().all(|s| !s.is_report_only()));

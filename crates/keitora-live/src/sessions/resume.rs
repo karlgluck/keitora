@@ -1,6 +1,6 @@
 //! The resume store: the conversation each worktree's session comes back in, per home.
 //!
-//! One `resume.db` in the home's `herdr_home` (the app's own file, never the user's
+//! One `resume.db` in the home's `sessions_dir` (the app's own file, never the user's
 //! Keitora home), keyed by the resolved project name and the worktree. Claude's ids are
 //! observed from its transcripts right before each Claude resolve
 //! ([`ResumeStore::observe_claude`]); Codex's come from transfers
@@ -17,12 +17,10 @@ use keitora_core::session::SessionKey;
 use keitora_core::transfer::transcript::{encoded_cwd_dir_name, pick_jsonl, session_id_from_jsonl};
 use keitora_tasks::{CliKind, LocalStore, ResumeRow};
 
-/// The store's file in the home's `herdr_home`.
+/// The store's file in the home's `sessions_dir`.
 pub(crate) const FILE: &str = "resume.db";
 /// Who wrote a transfer's id.
 const TRANSFER_SOURCE: &str = "keitora:transfer";
-/// Who wrote the id of a session brought over from the old app.
-const MOVED_SOURCE: &str = "keitora:moved";
 /// Who wrote an id observed from Claude's transcripts.
 const CLAUDE_SOURCE: &str = "transcript:claude";
 
@@ -51,12 +49,12 @@ fn epoch_ms(t: std::time::SystemTime) -> i64 {
 }
 
 impl ResumeStore {
-    /// The store in `<herdr_home>\resume.db` (created on demand). One that can't be opened
+    /// The store in `<sessions_dir>\resume.db` (created on demand). One that can't be opened
     /// falls back to an in-memory DB, and failing that to none; the second value says
     /// what happened then.
-    pub(crate) fn open(herdr_home: &Path) -> (ResumeStore, Option<String>) {
-        let path = herdr_home.join(FILE);
-        #[allow(clippy::disallowed_methods)] // the app's own resume DB under its herdr home
+    pub(crate) fn open(sessions_dir: &Path) -> (ResumeStore, Option<String>) {
+        let path = sessions_dir.join(FILE);
+        #[allow(clippy::disallowed_methods)] // the app's own resume DB under its rex home
         let opened = LocalStore::open(&path.to_string_lossy());
         let (db, note) = match opened {
             Ok(db) => (Some(db), None),
@@ -186,52 +184,6 @@ impl ResumeStore {
             .map_err(|e| e.to_string())
     }
 
-    /// Record the conversation `id` a session brought over from the old app had, over the row
-    /// `unchanged` still knows (`None`: no row). A row changed since is kept, and answers
-    /// false; the very row this writes answers true again.
-    pub(crate) fn import_moved(
-        &self,
-        key: &SessionKey,
-        cli: CliKind,
-        id: &str,
-        unchanged: impl Fn(Option<&ResumeRow>) -> bool,
-    ) -> Result<bool, String> {
-        let lock = lock(&self.db);
-        let Some(db) = lock.as_ref() else {
-            return Err("the resume store has no DB".into());
-        };
-        let row = db
-            .resume_get(&key.project, &key.worktree)
-            .map_err(|e| e.to_string())?;
-        let ours = |r: &ResumeRow| {
-            r.cli == cli && r.session_id.as_deref() == Some(id) && r.source == MOVED_SOURCE
-        };
-        if row.as_ref().is_some_and(ours) {
-            return Ok(true);
-        }
-        if !unchanged(row.as_ref()) {
-            return Ok(false);
-        }
-        db.resume_replace(
-            &key.project,
-            &key.worktree,
-            cli,
-            id,
-            MOVED_SOURCE,
-            (self.now_ms)(),
-        )
-        .map_err(|e| e.to_string())?;
-        Ok(true)
-    }
-
-    /// Copy the whole store, as it is now, to a new file at `to`.
-    pub(crate) fn copy_into(&self, to: &Path) -> Result<(), String> {
-        match lock(&self.db).as_ref() {
-            Some(db) => db.copy_into(to).map_err(|e| e.to_string()),
-            None => Err("the resume store has no DB".into()),
-        }
-    }
-
     /// Forget `key`'s conversation: its id becomes the cleared one, never accepted again.
     pub(crate) fn clear(&self, key: &SessionKey) {
         self.with_db("clear", |db| db.resume_clear(&key.project, &key.worktree));
@@ -272,7 +224,7 @@ mod tests {
 
     struct Rig {
         _tmp: tempfile::TempDir,
-        herdr_home: PathBuf,
+        sessions_dir: PathBuf,
         cwd: PathBuf,
         projects: PathBuf,
         now: Arc<AtomicI64>,
@@ -293,18 +245,18 @@ mod tests {
 
     fn rig() -> Rig {
         let tmp = tempfile::TempDir::new().unwrap();
-        let herdr_home = tmp.path().join("herdr");
+        let sessions_dir = tmp.path().join("herdr");
         let cwd = tmp.path().join("repos").join("alpha");
         std::fs::create_dir_all(&cwd).unwrap();
         let projects = tmp.path().join("user").join(".claude").join("projects");
         let now = Arc::new(AtomicI64::new(epoch_ms(at(100))));
         let clock = Arc::clone(&now);
-        let (store, note) = ResumeStore::open(&herdr_home);
+        let (store, note) = ResumeStore::open(&sessions_dir);
         assert_eq!(note, None);
         let store = store.with_clock(move || clock.load(Ordering::SeqCst));
         Rig {
             _tmp: tmp,
-            herdr_home,
+            sessions_dir,
             cwd,
             projects,
             now,
@@ -334,9 +286,9 @@ mod tests {
     }
 
     #[test]
-    fn open_creates_resume_db_in_the_herdr_home() {
+    fn open_creates_resume_db_in_the_sessions_folder() {
         let r = rig();
-        assert!(r.herdr_home.join(FILE).is_file());
+        assert!(r.sessions_dir.join(FILE).is_file());
         assert_eq!(r.store.row(&key()), None);
     }
 
@@ -367,31 +319,6 @@ mod tests {
         assert_eq!(row.session_id.as_deref(), Some("newest-1"));
         assert_eq!(row.source, "transcript:claude");
         assert_eq!(row.observed_at, epoch_ms(at(20)));
-    }
-
-    #[test]
-    fn a_moved_conversation_replaces_only_the_row_it_saw() {
-        let r = rig();
-        let import = |id: &str, seen: Option<ResumeRow>| {
-            r.store
-                .import_moved(&key(), CliKind::Claude, id, |now| now == seen.as_ref())
-                .unwrap()
-        };
-        assert!(import("old-1", None));
-        let row = r.store.row(&key()).unwrap();
-        assert_eq!(row.session_id.as_deref(), Some("old-1"));
-        assert_eq!(row.source, "keitora:moved");
-        // Writing it again changes nothing.
-        r.now.fetch_add(5, Ordering::SeqCst);
-        assert!(import("old-1", None));
-        assert_eq!(r.store.row(&key()), Some(row.clone()));
-        // Changed since it was seen: kept.
-        r.store.replace(&key(), CliKind::Codex, "new-1").unwrap();
-        let changed = r.store.row(&key()).unwrap();
-        assert!(!import("old-2", Some(row)));
-        assert_eq!(r.store.row(&key()), Some(changed.clone()));
-        assert!(import("old-2", Some(changed)));
-        assert_eq!(r.ids(), (Some("old-2".into()), None));
     }
 
     #[test]

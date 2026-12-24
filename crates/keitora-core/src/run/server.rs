@@ -1,20 +1,12 @@
-//! What the home's terminal server runs with: its binary, its home and sockets, how long it
-//! lives, and where its panes' environment comes from. Built from the Run settings' homes;
-//! `keitora-live`'s server consumes it.
+//! How long a run's sessions live.
 
-use std::path::{Path, PathBuf};
-
-use super::{Homes, PaneEnv};
-
-/// How long the server a run starts lives.
+/// How long the sessions a run starts live.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub enum ServerLife {
-    /// Started detached: the server and its panes outlive the app, and a later run adopts
-    /// it. A run's default.
+    /// The sessions outlive the app, and a later run adopts them. A run's default.
     #[default]
     Detached,
-    /// Started in a kill-on-close Job: the server ends with the process that started it
-    /// (tests and harness lanes).
+    /// The sessions end with the app that started them (tests and harness lanes).
     KillOnClose,
 }
 
@@ -25,83 +17,6 @@ impl ServerLife {
             "detached" => Some(ServerLife::Detached),
             "kill-on-close" => Some(ServerLife::KillOnClose),
             _ => None,
-        }
-    }
-}
-
-/// The terminal server a run's sessions run on.
-#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
-pub enum TerminalBackend {
-    /// The bundled keitora-herdr, started and stopped by the app. A run's default.
-    #[default]
-    Herdr,
-    /// The user's own rex server, which the app connects to and never starts or stops.
-    Rex,
-}
-
-impl TerminalBackend {
-    /// The server's name as the user reads it, and as `KEITORA_TERMINAL` spells it. Every
-    /// message that names the terminal server takes it from here.
-    pub fn name(self) -> &'static str {
-        match self {
-            TerminalBackend::Herdr => "herdr",
-            TerminalBackend::Rex => "rex",
-        }
-    }
-
-    /// `herdr` or `rex`.
-    pub fn parse(s: &str) -> Option<TerminalBackend> {
-        match s.trim() {
-            "herdr" => Some(TerminalBackend::Herdr),
-            "rex" => Some(TerminalBackend::Rex),
-            _ => None,
-        }
-    }
-}
-
-/// The server's settings.
-#[derive(Clone, Debug, PartialEq, Eq)]
-pub struct ServerSettings {
-    /// The keitora-herdr build the server runs.
-    pub bin: PathBuf,
-    /// The server's home (config, state, sockets and logs live under it).
-    pub home: PathBuf,
-    /// `None`: derived from `home`.
-    pub api_socket: Option<PathBuf>,
-    /// `None`: derived from the API socket.
-    pub client_socket: Option<PathBuf>,
-    pub life: ServerLife,
-    pub pane_env: PaneEnv,
-}
-
-impl ServerSettings {
-    /// The server of a run on `homes`, running `bin` (the Run settings' herdr build, else
-    /// the bundled one the caller found).
-    pub fn from_homes(homes: &Homes, bundled: &Path) -> ServerSettings {
-        ServerSettings {
-            bin: homes
-                .herdr
-                .bin
-                .clone()
-                .unwrap_or_else(|| bundled.to_path_buf()),
-            home: homes.herdr.home.clone(),
-            api_socket: homes.herdr.api_socket.clone(),
-            client_socket: homes.herdr.client_socket.clone(),
-            life: homes.server_life,
-            pane_env: homes.pane_env,
-        }
-    }
-
-    /// A test's server in `home`, running `bin`: it ends with the test process, and its
-    /// panes take this process's environment.
-    pub fn for_tests(bin: PathBuf, home: PathBuf) -> ServerSettings {
-        ServerSettings {
-            bin,
-            home,
-            api_socket: None,
-            client_socket: None,
-            life: ServerLife::KillOnClose,
-            pane_env: PaneEnv::Process,
         }
     }
 }
@@ -125,14 +40,5 @@ mod tests {
     #[test]
     fn a_server_outlives_its_app_by_default() {
         assert_eq!(ServerLife::default(), ServerLife::Detached);
-    }
-
-    #[test]
-    fn a_test_server_ends_with_the_test_and_hands_panes_its_env() {
-        let s = ServerSettings::for_tests("D:/b/keitora-herdr.exe".into(), "D:/t/herdr".into());
-        assert_eq!(s.life, ServerLife::KillOnClose);
-        assert_eq!(s.pane_env, PaneEnv::Process);
-        assert_eq!((s.api_socket, s.client_socket), (None, None));
-        assert_eq!(s.home, PathBuf::from("D:/t/herdr"));
     }
 }

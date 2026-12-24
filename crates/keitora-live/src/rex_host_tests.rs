@@ -44,6 +44,14 @@ struct FakeState {
     /// No server answers.
     down: bool,
     connects: u32,
+    /// The next create is carried out and its answer lost with the connection.
+    lose_create: bool,
+    /// The answer of each create, by its idempotency key.
+    keyed: HashMap<String, Value>,
+    /// How long a write takes to be answered.
+    write_wait: Duration,
+    /// What `server.status` names as this run of the server, when it names one.
+    instance: Option<String>,
 }
 
 /// A rex server in memory: sessions with one terminal each, and a connection that must attach
@@ -163,7 +171,12 @@ impl RexApi for Fake {
         }
         st.calls.push(method.to_owned());
         match method {
-            "server.status" => return Ok(json!({"pid": 4242})),
+            "server.status" => {
+                return Ok(match &st.instance {
+                    Some(id) => json!({"pid": 4242, "instance_id": id}),
+                    None => json!({"pid": 4242}),
+                })
+            }
             "session.list" => {
                 let all: Vec<Value> = st
                     .sessions
@@ -177,6 +190,11 @@ impl RexApi for Fake {
                 return Ok(json!({"sessions": all}));
             }
             "session.create" => {
+                let key = payload["idempotency_key"].as_str().unwrap().to_owned();
+                assert!(key.len() <= 128, "{key}");
+                if let Some(earlier) = st.keyed.get(&key) {
+                    return Ok(earlier.clone());
+                }
                 st.next += 1;
                 let (id, block) = (session_id(st.next), block_id(st.next));
                 let options = payload
@@ -197,8 +215,13 @@ impl RexApi for Fake {
                     written: Vec::new(),
                     content: String::new(),
                 });
-                return Ok(json!({"session_id": id,
-                    "initial_windows": [{"window_id": "w", "block_ids": [block], "revision": 1}]}));
+                let made = json!({"session_id": id,
+                    "initial_windows": [{"window_id": "w", "block_ids": [block], "revision": 1}]});
+                st.keyed.insert(key, made.clone());
+                if std::mem::take(&mut st.lose_create) {
+                    return Err(ControlError::Closed);
+                }
+                return Ok(made);
             }
             _ => {}
         }
@@ -233,6 +256,7 @@ impl RexApi for Fake {
             }
             _ => {}
         }
+        let write_wait = st.write_wait;
         let s = &mut st.sessions[at];
         if s.block.as_deref() != payload["block_id"].as_str() {
             return Err(api_error("block_not_found"));
@@ -240,6 +264,7 @@ impl RexApi for Fake {
         let args = &payload["args"];
         Ok(match method.strip_prefix(TERMINAL).unwrap() {
             "write" => {
+                std::thread::sleep(write_wait);
                 let data = args["data"].as_str().unwrap();
                 s.written.push(data.to_owned());
                 json!({"bytes_written": data.len()})
@@ -323,8 +348,10 @@ fn pane_vars() -> Vec<(String, OsString)> {
 
 fn spec(w: &World, tag: &str) -> RexSpec {
     RexSpec {
-        rules: crate::server::platform::current(),
+        rules: crate::sessions::rules::platform::current(),
         tag: tag.to_owned(),
+        earlier_tags: Vec::new(),
+        server_mark: None,
         shell: PathBuf::from(if cfg!(windows) {
             r"C:\Windows\System32\cmd.exe"
         } else {
@@ -361,11 +388,157 @@ fn host(fake: &Arc<Fake>, w: &World) -> RexHost {
 
 #[test]
 fn a_home_tag_follows_the_folders_text_alone() {
-    let a = home_tag(Path::new("C:/Users/x/AppData/Local/keitora"));
-    assert_eq!(a, home_tag(Path::new(r"c:\users\X\appdata\local\Keitora\")));
+    let a = path_tag(Path::new("C:/Users/x/AppData/Local/keitora"));
+    assert_eq!(a, path_tag(Path::new(r"c:\users\X\appdata\local\Keitora\")));
     assert_ne!(a, home_tag(Path::new("D:/scratch/home/keitora")));
     assert!(tag_ok(&a), "{a}");
     assert_eq!(a.len(), 17);
+}
+
+// A home's tag is made once at random, kept in its folder, and the same on every later run;
+// two homes get different ones even in folders of the same name.
+#[test]
+fn a_homes_tag_is_made_once_and_kept_in_its_folder() {
+    let (a, b) = (tempfile::tempdir().unwrap(), tempfile::tempdir().unwrap());
+    let home = |root: &Path| root.join("keitora");
+    let first = home_tag(&home(a.path()));
+    assert!(tag_ok(&first), "{first}");
+    assert!(first.starts_with('r') && first.len() == 25, "{first}");
+    assert_eq!(home_tag(&home(a.path())), first);
+    let kept = std::fs::read_to_string(home(a.path()).join(HOME_ID_FILE)).unwrap();
+    assert_eq!(kept, first);
+    assert_ne!(home_tag(&home(b.path())), first);
+    assert_ne!(first, path_tag(&home(a.path())));
+}
+
+// A file that holds no tag is not believed, and is left as it is: the folder's own tag
+// stands in, the same on every run.
+#[test]
+fn a_spoiled_tag_file_falls_back_to_the_folders_tag() {
+    let dir = tempfile::tempdir().unwrap();
+    std::fs::write(dir.path().join(HOME_ID_FILE), "not a tag\n../x").unwrap();
+    assert_eq!(home_tag(dir.path()), path_tag(dir.path()));
+    assert_eq!(home_tag(dir.path()), path_tag(dir.path()));
+}
+
+// A tag file with nothing in it is a write that never finished: it is filled, and the tag
+// is then the same on every run. No part file is left beside it.
+#[test]
+fn an_empty_tag_file_is_filled_once() {
+    for left in ["", "\r\n  "] {
+        let dir = tempfile::tempdir().unwrap();
+        std::fs::write(dir.path().join(HOME_ID_FILE), left).unwrap();
+        let tag = home_tag(dir.path());
+        assert!(tag.starts_with('r') && tag.len() == 25, "{tag}");
+        assert_ne!(tag, path_tag(dir.path()));
+        assert_eq!(home_tag(dir.path()), tag);
+        let kept = std::fs::read_to_string(dir.path().join(HOME_ID_FILE)).unwrap();
+        assert_eq!(kept, tag);
+        let names: Vec<_> = std::fs::read_dir(dir.path())
+            .unwrap()
+            .map(|e| e.unwrap().file_name())
+            .collect();
+        assert_eq!(names, [HOME_ID_FILE], "{names:?}");
+    }
+}
+
+// A home whose tag file was spoiled runs under its folder's tag, which is also the tag an
+// earlier version gave it: the sessions that version made are still listed and ended, and
+// the ones made under the lost tag are no home's, so nothing here touches them.
+#[test]
+fn a_home_with_a_spoiled_tag_file_keeps_the_earlier_sessions_and_leaves_the_lost_ones() {
+    let dir = tempfile::tempdir().unwrap();
+    let lost = home_tag(dir.path());
+    std::fs::write(dir.path().join(HOME_ID_FILE), "not a tag\n../x").unwrap();
+    let (now, earlier) = (home_tag(dir.path()), path_tag(dir.path()));
+    assert_eq!(now, earlier);
+
+    let (fake, w) = (Arc::new(Fake::default()), world());
+    let old = fake.add(&format!("keitora/{earlier}/alpha"));
+    let orphan = fake.add(&format!("keitora/{lost}/alpha"));
+    let mut spec = spec(&w, &now);
+    // What a home is given: its tag, and the folder's as the earlier one.
+    spec.earlier_tags = vec![earlier.clone()];
+    let host = host_of(&fake, spec);
+    assert_eq!(host.start().unwrap().how, HostStart::Adopted);
+    assert_eq!(host.list().unwrap(), std::slice::from_ref(&old));
+    assert!(host.close(&orphan).is_err(), "not this home's to end");
+    host.stop().unwrap();
+    assert_eq!(fake.labels(), [format!("keitora/{lost}/alpha")]);
+}
+
+// Sessions an earlier version labelled with the folder's tag are still this home's: listed,
+// adopted and ended with it. New ones get the home's own tag, and another home's are left.
+#[test]
+fn sessions_under_the_earlier_tag_are_still_the_homes() {
+    let (fake, w) = (Arc::new(Fake::default()), world());
+    let old = fake.add("keitora/hold/alpha");
+    let other = fake.add("keitora/other/alpha");
+    let mut spec = spec(&w, "t1");
+    spec.earlier_tags = vec!["hold".into()];
+    let host = host_of(&fake, spec);
+    assert_eq!(host.start().unwrap().how, HostStart::Adopted);
+    assert_eq!(host.list().unwrap(), std::slice::from_ref(&old));
+    assert_eq!(
+        host.adopt(&[old.clone(), other.clone()]).unwrap(),
+        std::slice::from_ref(&old)
+    );
+    let new = host.create(&w.lane, &pane_vars(), None).unwrap();
+    assert!(fake.labels().contains(&"keitora/t1/alpha".to_owned()));
+    assert!(host.close(&other).is_err());
+    host.stop().unwrap();
+    assert_eq!(fake.labels(), ["keitora/other/alpha"]);
+    let _ = new;
+}
+
+// A folder on another machine is an absolute path in either system's form, and nothing else.
+#[test]
+fn a_remote_folder_is_an_absolute_path_in_either_form() {
+    for ok in [
+        "/home/me/proj",
+        "C:/repos/proj",
+        "D:\\repos\\proj",
+        "\\\\srv\\share\\a",
+    ] {
+        assert!(remote_folder_ok(ok), "{ok}");
+    }
+    for bad in [
+        "",
+        "proj",
+        "~/proj",
+        "/home/me/../x",
+        "C:proj",
+        "/a\nb",
+        "./a",
+    ] {
+        assert!(!remote_folder_ok(bad), "{bad:?}");
+    }
+    assert_eq!(remote_folder_name("/home/me/proj/"), "proj");
+    assert_eq!(remote_folder_name("D:\\repos\\proj"), "proj");
+    assert_eq!(remote_folder_name("/"), "");
+}
+
+// Only a folder the host says is absent, or a file, refuses a create.
+#[test]
+fn only_an_absent_folder_or_a_file_refuses_a_remote_create() {
+    let missing = folder_refusal("/home/me/proj", "missing").unwrap();
+    assert!(missing.contains("/home/me/proj") && missing.contains("does not exist"));
+    assert!(folder_refusal("/home/me/proj", "not_dir")
+        .unwrap()
+        .contains("a file"));
+    for other in ["ok", "denied", "partial", ""] {
+        assert_eq!(folder_refusal("/home/me/proj", other), None, "{other}");
+    }
+}
+
+// A host of this machine's own makes no remote pane.
+#[test]
+fn a_local_host_makes_no_remote_pane() {
+    let (fake, w) = (Arc::new(Fake::default()), world());
+    let host = host(&fake, &w);
+    let made = host.create_remote("/home/me/proj", CliKind::Claude);
+    assert!(matches!(made, Err(HostError::Refused(_))), "{made:?}");
+    assert!(fake.calls().is_empty());
 }
 
 #[test]
@@ -805,7 +978,7 @@ fn agents_count_each_panes_changes_and_stamp_finished_work() {
 
 /// What the agent in a terminal reports to rex is what its lane shows: the report is read
 /// into the host's agent list, and the lane views are derived from that list as from
-/// herdr's. The derivation also reads the worktree's hook row, which can only hold an idle
+/// rex's. The derivation also reads the worktree's hook row, which can only hold an idle
 /// lane busy or waiting, and the lane's own memory, which settles a finished turn.
 #[test]
 fn a_lane_shows_what_its_agent_reports_to_rex() {
@@ -939,6 +1112,71 @@ fn an_enter_keeps_its_distance_from_the_text_before_it() {
     let start = Instant::now();
     host.send_keys(&pane, PaneKey::Enter).unwrap();
     assert!(start.elapsed() < gap);
+}
+
+/// The gap is one between two writes at the server: it starts when the text's write is
+/// answered, however long that took.
+#[test]
+fn an_enters_distance_is_counted_from_the_texts_answer() {
+    let (fake, w) = (Arc::new(Fake::default()), world());
+    let gap = Duration::from_millis(150);
+    let tuning = RexTuning {
+        enter_gap: gap,
+        ..quick()
+    };
+    let host = RexHost::with_api(fake.clone(), spec(&w, "t1"), None, tuning).unwrap();
+    let pane = host.create(&w.lane, &pane_vars(), None).unwrap();
+    lock(&fake.st).write_wait = Duration::from_millis(120);
+    host.send_text(&pane, "hello").unwrap();
+    let answered = Instant::now();
+    lock(&fake.st).write_wait = Duration::ZERO;
+    host.send_keys(&pane, PaneKey::Enter).unwrap();
+    assert!(answered.elapsed() >= gap, "{:?}", answered.elapsed());
+    assert_eq!(fake.with(&pane, |s| s.written.clone()), ["hello", "\r"]);
+}
+
+/// A create whose answer was lost is sent again with the same key, so the session the server
+/// made the first time is the one the pane gets and no second one is made.
+#[test]
+fn a_create_whose_answer_was_lost_makes_one_session() {
+    let (fake, w) = (Arc::new(Fake::default()), world());
+    let host = host(&fake, &w);
+    lock(&fake.st).lose_create = true;
+    let pane = host.create(&w.lane, &pane_vars(), None).unwrap();
+    assert_eq!(fake.labels(), ["keitora/t1/alpha"]);
+    let creates = fake
+        .calls()
+        .iter()
+        .filter(|c| *c == "session.create")
+        .count();
+    assert_eq!(creates, 2);
+    host.send_text(&pane, "hello").unwrap();
+    assert_eq!(fake.with(&pane, |s| s.written.clone()), ["hello"]);
+    // Each create has a key of its own: a second pane is a second session.
+    let keys = lock(&fake.st).keyed.len();
+    host.create(&w.lane, &pane_vars(), None).unwrap();
+    assert_eq!(lock(&fake.st).keyed.len(), keys + 1);
+    assert_eq!(fake.labels().len(), 2);
+}
+
+/// A connection the server continued is still attached to its sessions: nothing is attached
+/// again, and what was missed meanwhile is read again.
+#[test]
+fn a_continued_connection_keeps_its_attachments_and_reads_again() {
+    let (fake, w) = (Fake::hearing(), world());
+    let host = host(&fake, &w);
+    let pane = host.create(&w.lane, &pane_vars(), None).unwrap();
+    host.send_text(&pane, "one").unwrap();
+    assert!(fake.take_calls().iter().any(|c| c == "session.attach"));
+    let before = lock(&host.state).changed_all;
+    fake.send(ClientEvent::Resumed);
+    wait_until("the continued connection is heard", WAIT, TICK, || {
+        lock(&host.state).changed_all > before
+    });
+    host.send_text(&pane, "two").unwrap();
+    let calls = fake.take_calls();
+    assert!(!calls.iter().any(|c| c == "session.attach"), "{calls:?}");
+    assert_eq!(fake.with(&pane, |s| s.written.clone()), ["one", "two"]);
 }
 
 #[test]
@@ -1104,6 +1342,11 @@ fn a_test_homes_spec_carries_its_own_tag_lanes_and_environment() {
     let spec = rex_home_spec(&lanes, &settings, None).unwrap();
     let homes = settings.homes.clone().unwrap();
     assert_eq!(spec.tag, home_tag(&homes.data_dir));
+    assert_eq!(spec.earlier_tags, [path_tag(&homes.data_dir)]);
+    assert_eq!(
+        spec.server_mark,
+        Some(homes.data_dir.join(SERVER_MARK_FILE))
+    );
     assert!(!spec.allowed.is_empty());
     assert_eq!(spec.allowed.len(), lanes.lanes.len());
     assert_eq!(spec.pane_vars.len(), lanes.pane_vars.len());
@@ -1120,6 +1363,10 @@ fn a_test_homes_spec_carries_its_own_tag_lanes_and_environment() {
     // A run without a home has no terminal server, and a network address is no local one.
     let demo = keitora_core::run::RunSettings::demo();
     assert!(rex_home_spec(&lanes, &demo, None).is_err());
+    // A Test home given no address never asks the machine's rex for one.
+    assert!(!homes.rex_lookup && homes.rex_endpoint.is_none());
+    let why = rex_home_host(&lanes, &settings, None).err().unwrap();
+    assert!(why.contains("KEITORA_REX_ENDPOINT"), "{why}");
     settings.homes.as_mut().unwrap().rex_endpoint = Some("tcp://203.0.113.1:7000".into());
     let why = rex_home_host(&lanes, &settings, None).err().unwrap();
     assert!(why.contains("KEITORA_REX_ENDPOINT"), "{why}");
@@ -1336,4 +1583,90 @@ fn a_pane_made_since_the_last_look_is_read_without_an_event() {
     assert_eq!(status_of(&host, &new), "working");
     let calls = fake.take_calls();
     assert_eq!(calls[calls.len() - 2..], READ_BOTH, "{calls:?}");
+}
+
+/// The fake's server is the run named `id`.
+fn runs_as(fake: &Fake, id: &str) {
+    lock(&fake.st).instance = Some(id.to_owned());
+}
+
+// A rex server that starts again brings its sessions back under their ids, each a new shell
+// with nothing running in it. A home that connected to the earlier run ends them and reads the
+// server as newly started, so its lanes resume and none passes for a pane with an agent.
+#[test]
+fn sessions_a_restarted_server_restored_are_ended_and_the_start_reads_as_new() {
+    let dir = tempfile::tempdir().unwrap();
+    let mark = dir.path().join(SERVER_MARK_FILE);
+    let (fake, w) = (Arc::new(Fake::default()), world());
+    runs_as(&fake, "run-1");
+    let ours = fake.add("keitora/t1/alpha");
+    fake.add("keitora/other/alpha");
+    fake.add("work");
+    let spec = || {
+        let mut spec = spec(&w, "t1");
+        spec.server_mark = Some(mark.clone());
+        spec
+    };
+
+    // The first connect notes the run and takes the sessions as they are.
+    let host = host_of(&fake, spec());
+    assert_eq!(host.start().unwrap().how, HostStart::Adopted);
+    assert_eq!(std::fs::read_to_string(&mark).unwrap(), "run-1");
+    // The same run again, in this process or a later one: still the panes it made.
+    assert_eq!(host.start().unwrap().how, HostStart::Adopted);
+    let again = host_of(&fake, spec());
+    assert_eq!(again.start().unwrap().how, HostStart::Adopted);
+    assert_eq!(
+        again.adopt(std::slice::from_ref(&ours)).unwrap(),
+        std::slice::from_ref(&ours)
+    );
+
+    // Another run with the same sessions: ours are ended, the others left.
+    runs_as(&fake, "run-2");
+    let later = host_of(&fake, spec());
+    assert_eq!(later.start().unwrap().how, HostStart::Started);
+    assert_eq!(fake.labels(), ["keitora/other/alpha", "work"]);
+    assert_eq!(later.adopt(std::slice::from_ref(&ours)).unwrap(), []);
+    assert_eq!(std::fs::read_to_string(&mark).unwrap(), "run-2");
+    // What the home makes on this run is adopted on the next start.
+    fake.add("keitora/t1/alpha");
+    assert_eq!(later.start().unwrap().how, HostStart::Adopted);
+}
+
+// With nowhere to note the run, or a server that names none, the sessions found are kept.
+#[test]
+fn a_host_that_cannot_tell_the_servers_run_keeps_the_sessions_it_finds() {
+    let dir = tempfile::tempdir().unwrap();
+    let mark = dir.path().join(SERVER_MARK_FILE);
+    let (fake, w) = (Arc::new(Fake::default()), world());
+    fake.add("keitora/t1/alpha");
+
+    // A server that names no run: nothing is noted.
+    let marked = || {
+        let mut spec = spec(&w, "t1");
+        spec.server_mark = Some(mark.clone());
+        spec
+    };
+    assert_eq!(
+        host_of(&fake, marked()).start().unwrap().how,
+        HostStart::Adopted
+    );
+    assert!(!mark.exists());
+
+    // No note kept: a changed run is not seen.
+    runs_as(&fake, "run-1");
+    let plain = host_of(&fake, spec(&w, "t1"));
+    assert_eq!(plain.start().unwrap().how, HostStart::Adopted);
+    runs_as(&fake, "run-2");
+    assert_eq!(plain.start().unwrap().how, HostStart::Adopted);
+    assert!(!mark.exists());
+
+    // An empty note counts as none.
+    std::fs::write(&mark, "  \n").unwrap();
+    assert_eq!(
+        host_of(&fake, marked()).start().unwrap().how,
+        HostStart::Adopted
+    );
+    assert_eq!(std::fs::read_to_string(&mark).unwrap(), "run-2");
+    assert_eq!(fake.labels(), ["keitora/t1/alpha"]);
 }

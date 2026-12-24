@@ -166,7 +166,7 @@ pub fn sqlite_utc_to_ms(s: &str) -> Option<i64> {
 
 // ── Row types ────────────────────────────────────────────────────────────────
 
-/// The `writer` row: who holds the lease and how healthy its herdr link is.
+/// The `writer` row: who holds the lease and how healthy its rex link is.
 #[derive(Serialize, Deserialize, Clone, Debug, PartialEq, Eq)]
 pub struct WriterRow {
     pub instance_id: String,
@@ -241,9 +241,9 @@ pub struct FindingRow {
 /// How far a reader may trust the store.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum Freshness {
-    /// A live writer with herdr up and at least one snapshot: session rows are usable.
+    /// A live writer with rex up and at least one snapshot: session rows are usable.
     Fresh(WriterRow),
-    /// A live writer that has no usable herdr snapshot yet (link not `up`, or none taken).
+    /// A live writer that has no usable rex snapshot yet (link not `up`, or none taken).
     NotReady(WriterRow),
     /// No writer, or its heartbeat is older than [`STATUS_FRESH_MS`].
     Stale { heartbeat_at: Option<i64> },
@@ -447,7 +447,7 @@ impl StatusWriter {
         self.note_lease(instance_id, n)
     }
 
-    /// Record a herdr link change (`link` is one of [`HERDR_LINKS`]). `false` means
+    /// Record a rex link change (`link` is one of [`HERDR_LINKS`]). `false` means
     /// the lease was lost.
     pub fn set_herdr_link(&mut self, instance_id: &str, link: &str, since_ms: i64) -> Result<bool> {
         let n = self.conn.execute(
@@ -1110,12 +1110,12 @@ impl StatusReader {
 /// One project's `status.db` state, read once ([`StatusReader::project_status`]).
 #[derive(Debug, Clone, PartialEq)]
 pub enum ProjectStatus {
-    /// A live writer with herdr up: its session rows, by worktree.
+    /// A live writer with rex up: its session rows, by worktree.
     Fresh {
         writer: WriterRow,
         sessions: HashMap<String, StatusSession>,
     },
-    /// A live writer with no usable herdr snapshot: its (possibly old) rows.
+    /// A live writer with no usable rex snapshot: its (possibly old) rows.
     NotReady {
         writer: WriterRow,
         sessions: HashMap<String, StatusSession>,
@@ -1152,12 +1152,12 @@ impl ProjectStatus {
 /// What `status.db` says about one worktree, as the CLI reads it.
 #[derive(Debug, Clone, PartialEq)]
 pub enum EngineRead {
-    /// A live app with herdr up: `view` is the engine's answer (`None`: no agent pane).
+    /// A live app with rex up: `view` is the engine's answer (`None`: no agent pane).
     Fresh {
         view: Option<StatusSession>,
         writer: WriterRow,
     },
-    /// A live app with no usable herdr snapshot (link not up, no snapshot yet, or a
+    /// A live app with no usable rex snapshot (link not up, no snapshot yet, or a
     /// stale view).
     NotReady {
         writer: WriterRow,

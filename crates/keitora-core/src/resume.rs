@@ -329,7 +329,7 @@ mod tests {
         ResumeRow {
             cli,
             session_id: Some(id.into()),
-            source: format!("herdr:{}", cli.spec().herdr_kind),
+            source: format!("herdr:{}", cli.spec().agent_name),
             agent_present: true,
             cleared_id: None,
             observed_at: 10,

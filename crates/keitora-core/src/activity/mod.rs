@@ -1,7 +1,7 @@
 //! `activity` — per-worktree activity for the rail: each worktree's `/workflow` stage,
 //! current git branch, and Unreal Build Tool progress, for every project, continuously.
 //!
-//! Every signal producer is pure / on-disk and testable without a live herdr:
+//! Every signal producer is pure / on-disk and testable without a live terminal server:
 //! - [`workflow`] — tolerant reader for a worktree's `WORKFLOW_STATE.json`.
 //! - [`branch`] — a worktree's current git branch, read from `.git` with no subprocess.
 //! - [`progress`] — a log-driven Unreal Build Tool build-progress engine.
@@ -65,7 +65,7 @@ pub struct WorktreeActivity {
     /// An attributed Unreal Build Tool build in progress (or just finished), if any.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub build: Option<BuildProgress>,
-    /// The worktree is doing something now: a build is running, or a herdr pane in it is
+    /// The worktree is doing something now: a build is running, or a rex pane in it is
     /// busy. (Internal Claude Task subagents are OS-invisible and never counted.)
     pub working: bool,
 }
@@ -506,7 +506,7 @@ pub fn enumerate_worktrees_in(
             continue;
         };
         // Key by the project's resolved name (`[project].name`), NOT the registry map key:
-        // the active-project UI (`current_project` → `activeProjectName`) and herdr session
+        // the active-project UI (`current_project` → `activeProjectName`) and rex session
         // keys both use the resolved name, so the lane lookup + busy-join must match it.
         let project = pc.project.name.clone();
         let db_path = pc.tasks.db_path.clone();

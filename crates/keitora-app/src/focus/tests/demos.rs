@@ -142,7 +142,7 @@ fn banner_recovery(cx: &mut TestAppContext) {
     assert_eq!(r.text_under(cx, ids::RECOVERY_COUNT), "1 / 3");
     assert!(r
         .text_under(cx, ids::RECOVERY_TEXT)
-        .contains("herdr server exited"));
+        .contains("rex server exited"));
 }
 
 /// `banner:recovery-paused`: the solid style and a resume button.

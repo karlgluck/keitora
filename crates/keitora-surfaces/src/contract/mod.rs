@@ -27,15 +27,16 @@ use crate::tasks::{ClaimOutcome, Priority, TaskStatus, TaskUpdatePatch, ALREADY_
 use crate::transfer::{TransferOutcome, TransferPhase};
 pub use crate::world::{World, WorldProject, WorldSession, WorldWorktree};
 use crate::{
-    AgentPresence, CliKind, DaemonRecovery, DaemonState, DepsRunState, DepsTier, Keitora,
-    ProjectSummary, RecoveryItemState, RecoveryPhase, ResumeOutcome, SessionState, WorktreeSession,
-    WorktreeStatus, CLI_KINDS,
+    AgentPresence, CliKind, DaemonRecovery, DaemonState, Keitora, ProjectSummary,
+    RecoveryItemState, RecoveryPhase, ResumeOutcome, SessionState, WorktreeSession, WorktreeStatus,
+    CLI_KINDS,
 };
 use crate::{BackendError, BackendFuture, Event, EventReceiver};
 pub use updates::{drain, drain_told, ImmediateTimer, MakeUpdates, UpdatesSubject};
 
 pub mod agent_updates;
 pub mod diff;
+pub mod hosts;
 pub mod perf;
 pub mod projects;
 pub mod sessions;
@@ -72,8 +73,6 @@ pub struct Subject {
     pub run_until: Box<dyn Fn(Until)>,
     /// What the settings writes saved so far.
     pub saved: Box<dyn Fn() -> Saved>,
-    /// A herdr a pin is accepted for (a file the world's probe reads as herdr 0.9.6).
-    pub herdr_fixture: Box<dyn Fn() -> String>,
 }
 
 /// Builds a subject loaded with a world.
@@ -138,7 +137,7 @@ fn find(events: &[Event], from: usize, want: impl Fn(&Event) -> bool) -> Option<
         .map(|(i, _)| i)
 }
 
-/// Whether the backend's own herdr server is connected now.
+/// Whether the backend's own rex server is connected now.
 fn connected(b: &Keitora) -> bool {
     block_on(b.sessions.daemon_status()).unwrap().state == DaemonState::Connected
 }
@@ -453,8 +452,6 @@ pub struct Saved {
     pub check_hours: Option<u32>,
     /// `[updates] agent_skip_<cli>`.
     pub skipped: ByCli<Option<String>>,
-    /// `[pty] herdr_bin`.
-    pub herdr_bin: Option<String>,
 }
 
 fn invalid<T: std::fmt::Debug>(what: &str, r: Result<T, BackendError>) {

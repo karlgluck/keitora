@@ -385,7 +385,7 @@ pub fn keitora_bin_pair(bin: Option<String>) -> Vec<(String, String)> {
 /// does nothing in a shell without it.
 pub const PANE_MARKER_ENV: &str = "KEITORA_PANE";
 
-/// The codex flag that lets its project hooks (and herdr's session hook) run
+/// The codex flag that lets its project hooks (and rex's session hook) run
 /// without an interactive trust prompt.
 pub const TRUST_BYPASS_FLAG: &str = "--dangerously-bypass-hook-trust";
 
@@ -418,7 +418,7 @@ pub enum FileWrite {
 }
 
 /// The path text to pass as Claude's `--settings` argument, or why not. The argv
-/// reaches an interactive shell prompt through herdr, so only a path that needs
+/// reaches an interactive shell prompt through rex, so only a path that needs
 /// no quoting in any shell is passed: after dropping a `\\?\` prefix and turning
 /// backslashes into `/`, it must match `^[A-Za-z0-9_./:@+-]+$`.
 pub fn claude_settings_arg(path: &Path) -> Result<String, String> {

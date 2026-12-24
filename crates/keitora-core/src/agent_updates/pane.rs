@@ -266,7 +266,7 @@ mod tests {
         for (windows, prefix) in [(true, "$LASTEXITCODE = 1; & npm.cmd "), (false, "npm ")] {
             let (updates, _rec) = checked();
             let pane = FakePane::default();
-            *lock(&pane.shell) = Err("herdr is not connected".into());
+            *lock(&pane.shell) = Err("rex is not connected".into());
             start(&updates, &pane, CliKind::Codex, windows).unwrap();
             let lines = pane.typed();
             assert_eq!(lines.len(), 1);
@@ -325,15 +325,15 @@ mod tests {
     fn a_pane_that_cannot_be_opened_ends_the_run() {
         let (updates, rec) = checked();
         let pane = FakePane::default();
-        lock(&pane.open).push(Err("herdr is recovering".into()));
+        lock(&pane.open).push(Err("rex is recovering".into()));
         let err = start(&updates, &pane, CliKind::Codex, true).unwrap_err();
         assert_eq!(
             err,
-            RunRefusal::Pane("couldn't open the update pane: herdr is recovering".into())
+            RunRefusal::Pane("couldn't open the update pane: rex is recovering".into())
         );
         assert_eq!(
             err.to_string(),
-            "couldn't open the update pane: herdr is recovering"
+            "couldn't open the update pane: rex is recovering"
         );
         assert!(pane
             .calls()

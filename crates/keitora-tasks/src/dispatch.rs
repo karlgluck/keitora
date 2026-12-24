@@ -124,9 +124,9 @@ pub fn pool_refusal(worktree: &str) -> String {
 pub const EMPTY_POOL_REFUSAL: &str =
     "no worktree is in the dispatch pool; add one from its worktree menu";
 
-/// A request's refusal for a session whose status is stale (`link` names herdr's link).
+/// A request's refusal for a session whose status is stale (`link` names rex's link).
 pub fn stale_refusal(worktree: &str, link: &str) -> String {
-    format!("@{worktree}: herdr status is stale ({link}); try again shortly")
+    format!("@{worktree}: rex status is stale ({link}); try again shortly")
 }
 
 /// A request's refusal for an agent not ready for input yet (`why`: `starting`,
@@ -1222,7 +1222,7 @@ mod tests {
     fn a_request_refuses_a_stale_or_unready_session_in_the_desktop_apps_words() {
         assert_eq!(
             stale_refusal("alpha", "recovering"),
-            "@alpha: herdr status is stale (recovering); try again shortly"
+            "@alpha: rex status is stale (recovering); try again shortly"
         );
         assert_eq!(
             not_ready_refusal("alpha", "settling"),

@@ -26,23 +26,15 @@ pub(crate) fn test_state(world: &World) -> (keitora_test_home::TempHome, Arc<Sta
 }
 
 /// The app builds the home's terminal server from its lanes: every registered worktree on
-/// disk, what each pane carries, the sessions' own flag folder and the registry's pinned
-/// herdr.
+/// disk, what each pane carries and the sessions' own flag folder.
 #[test]
-fn a_home_hands_the_app_its_server_lanes_and_the_registry_s_pin() {
+fn a_home_hands_the_app_its_server_lanes() {
     let th = keitora_test_home::TestHome::temp(&World::standard());
-    let pin = th
-        .root()
-        .join("pinned")
-        .join(keitora_test_home::exe_name("herdr"));
-    #[allow(clippy::disallowed_methods)] // the Test home's own registry
-    keitora_tasks::UserConfig::set_herdr_bin_at(&th.registry(), Some(pin.clone())).unwrap();
     let home = Home::new(&th.run_settings().unwrap()).unwrap();
     let server = home.server_lanes().unwrap();
     assert!(!server.lanes.is_empty());
     assert!(server.lanes.iter().all(|l| l.dir.is_dir()));
-    assert_eq!(server.herdr_home, th.herdr_home());
-    assert_eq!(server.herdr_pin, Some(pin));
+    assert_eq!(server.sessions_dir, th.sessions_dir());
     let get = |k: &str| {
         server
             .pane_vars
@@ -71,7 +63,7 @@ fn a_home_from_settings_reads_the_registry_the_settings_name() {
     // The server home is the settings' (under the Test home's root), and the frozen layout
     // sits under its data folder.
     let paths = home.session_paths().unwrap();
-    assert_eq!(paths.herdr_home, th.herdr_home());
+    assert_eq!(paths.sessions_dir, th.sessions_dir());
     assert!(home.has_lane("proj"));
     assert_eq!(home.tools().user_home(), Some(th.user()));
 }
@@ -339,10 +331,9 @@ fn the_live_launcher_takes_a_claude_in_its_own_home_and_never_one_in_the_data_fo
     );
     assert_eq!(
         forbidden,
-        crate::server::agent::live_agent_forbidden(
+        crate::sessions::rules::agent::live_agent_forbidden(
             crate::sessions::fake::build_rules().flavor(),
             &data,
-            keitora_core::herdr_bundle::bundled_or_pinned(None, Some(&app)).as_deref(),
             app.parent(),
             Some(&user),
         )
@@ -378,7 +369,7 @@ fn the_live_launcher_takes_a_claude_in_its_own_home_and_never_one_in_the_data_fo
 /// The live backend on a fresh Test home built from `world`, opening nothing, with every
 /// fake the contract drives: the Test home's fake agent CLIs, a Claude transcript for the
 /// main worktree, a fake installer and probe, an update pane that records what it is
-/// typed, and imports held at a gate. When the world has a herdr server, the backend gets a
+/// typed, and imports held at a gate. When the world has a rex server, the backend gets a
 /// fake home server as its session host (playing Claude over the Test home's own Claude
 /// home), which the subject can crash.
 fn real(world: &World) -> Subject {
@@ -567,7 +558,6 @@ fn subject_with(backend: Arc<Live>, tmp: HomeDir, fakes: Fakes) -> Subject {
     let keitora = backend.keitora(Arc::new(keitora_surfaces::UpdatesOff::new("0.0.0")));
     let rx = std::sync::Mutex::new(keitora.subscribe());
     let registry = fakes.sb.registry();
-    let fixture = fakes.sb.clone();
     let release = fakes.gate.clone();
     let handoffs = fakes.host.clone();
     let lines = fakes.flows.as_ref().map(|f| Arc::clone(&f.pane));
@@ -630,7 +620,6 @@ fn subject_with(backend: Arc<Live>, tmp: HomeDir, fakes: Fakes) -> Subject {
             Until::Steps(n) => std::thread::sleep(Duration::from_millis(10 * u64::from(n))),
         }),
         saved: Box::new(move || settings::saved_at(&registry)),
-        herdr_fixture: Box::new(move || settings::tool(&fixture, "herdr").display().to_string()),
     }
 }
 
@@ -706,6 +695,7 @@ keitora_surfaces::diff_contract!(real);
 keitora_surfaces::settings_contract!(real);
 keitora_surfaces::agent_updates_contract!(real);
 keitora_surfaces::perf_contract!(real);
+keitora_surfaces::hosts_contract!(real);
 
 /// The real subject on a server can crash it (so no recovery contract case skips for want
 /// of it), and its recovery brings the server back.
@@ -745,7 +735,7 @@ fn the_real_subject_on_a_server_crashes_it_and_recovers() {
 fn a_launch_right_after_boot_is_admitted() {
     use crate::sessions::{Flag, FlagStore};
     let on = on_host(&World::standard(), |sb| {
-        FlagStore::open(&sb.herdr_home())
+        FlagStore::open(&sb.sessions_dir())
             .0
             .update(|f| {
                 f.set(
@@ -944,7 +934,7 @@ fn the_worker_ends_when_its_backend_is_dropped() {
     thread.join().unwrap();
 }
 
-/// Without a session host (the backend `new` builds), nothing runs on a herdr server.
+/// Without a session host (the backend `new` builds), nothing runs on a rex server.
 #[test]
 fn skeleton_surfaces_answer_empty_or_unavailable() {
     let (backend, _, tmp) = real_backend(&World::standard());
@@ -958,7 +948,6 @@ fn skeleton_surfaces_answer_empty_or_unavailable() {
     assert!(unavailable(block_on(
         b.sessions.session_terminate("proj-core", "proj")
     )));
-    assert!(unavailable(block_on(b.sessions.daemon_restart())));
 }
 
 /// Without the live flows and an update pane, a run is refused as unavailable and nothing pretends to
@@ -966,7 +955,7 @@ fn skeleton_surfaces_answer_empty_or_unavailable() {
 /// and no perf sample is ever read before a subscription.
 #[test]
 fn the_update_pane_flows_without_a_pane() {
-    // No herdr server: no session host, so no update pane.
+    // No rex server: no session host, so no update pane.
     let (backend, _, _tmp) = real_backend(&World::standard());
     let b = &*backend;
     let r = block_on(b.agent_update_run(CliKind::Codex)).map(drop);
@@ -985,7 +974,7 @@ fn the_update_pane_flows_without_a_pane() {
 }
 
 #[test]
-fn no_herdr_server_runs_so_its_status_says_it_never_started() {
+fn no_server_server_runs_so_its_status_says_it_never_started() {
     let (backend, _, tmp) = real_backend(&World::standard());
     let s = subject(backend, tmp);
     let b = &s.keitora;
@@ -1525,7 +1514,7 @@ fn a_registry_that_cannot_be_read_never_announces_no_project() {
     assert!(rx.try_recv().is_err());
 }
 
-// ── Activity, perf and the herdr server's surfaces ───────────────────────────
+// ── Activity, perf and the rex server's surfaces ───────────────────────────
 
 /// The events `rx` has received so far.
 fn received(rx: &mut keitora_surfaces::EventReceiver) -> Vec<Event> {
@@ -1545,7 +1534,7 @@ fn refuses_server_actions(b: &Live) {
     ] {
         let err = r.unwrap_err();
         assert!(
-            matches!(&err, BackendError::Unavailable(m) if m.contains("no private herdr server")),
+            matches!(&err, BackendError::Unavailable(m) if m.contains("no private rex server")),
             "{err:?}"
         );
     }
@@ -2028,13 +2017,11 @@ pub(crate) mod settings {
     use std::sync::atomic::{AtomicUsize, Ordering};
 
     use keitora_core::deps::fakes::FakeProc;
-    use keitora_core::deps::host_fakes::release_installer;
-    use keitora_core::deps::manifest::Platform;
     use keitora_surfaces::agent_updates::AgentUpdateState;
     use keitora_surfaces::contract::Saved;
     use keitora_surfaces::providers::ByCli;
-    use keitora_surfaces::{BackendError, Event};
-    use keitora_surfaces::{CliKind, DepsRunState, DepsTier};
+    use keitora_surfaces::CliKind;
+    use keitora_surfaces::Event;
     use keitora_tasks::UserConfig;
 
     use super::*;
@@ -2055,18 +2042,15 @@ pub(crate) mod settings {
         fn invalidate(&self, _: keitora_tasks::CliKind, _: &str) {}
     }
 
-    /// Fakes for everything that would leave the process: a fake installer and probe,
-    /// a fetch that answers a newer release for any URL and counts the calls, no schedule.
+    /// Fakes for everything that would leave the process: a fake probe, a fetch that answers a newer release for any URL and counts the calls, no schedule.
     pub(crate) fn parts(fetches: Arc<AtomicUsize>) -> SettingsParts {
         SettingsParts {
-            probe_proc: Box::new(FakeProc::version("herdr 0.9.6\n")),
-            installer: Some(release_installer()),
+            probe_proc: Box::new(FakeProc::version("git version 2.43.0\n")),
             fetch: Arc::new(move |_| {
                 fetches.fetch_add(1, Ordering::SeqCst);
                 Some(r#"{"version": "1.1.0"}"#.to_string())
             }),
             versions: Arc::new(FixedVersions("1.0.0")),
-            platform: Some(Platform::MacosAarch64),
             schedule: false,
             pane: Default::default(),
         }
@@ -2093,7 +2077,6 @@ pub(crate) mod settings {
             skipped: ByCli::from_fn(|cli| {
                 c.updates.skipped(tasks_cli(cli).unwrap()).map(String::from)
             }),
-            herdr_bin: c.pty.herdr_bin.map(|p| p.display().to_string()),
         }
     }
 
@@ -2113,32 +2096,6 @@ pub(crate) mod settings {
         std::iter::from_fn(|| rx.try_recv().ok()).collect()
     }
 
-    /// A backend with no installer never installs: the run stays idle and no progress is
-    /// told.
-    #[test]
-    fn a_backend_without_an_installer_never_installs() {
-        let (backend, _sb, _tmp) = on_tools_home(SettingsParts {
-            schedule: false,
-            installer: None,
-            ..parts(Arc::default())
-        });
-        let mut rx = backend.subscribe();
-        for tier in [None, Some(DepsTier::Direct), Some(DepsTier::Script)] {
-            let r = block_on(backend.deps_install(tier, true));
-            assert!(
-                matches!(r, Err(BackendError::Unavailable(_))),
-                "{tier:?}: {r:?}"
-            );
-        }
-        assert_eq!(
-            block_on(backend.deps_status()).unwrap().run,
-            DepsRunState::Idle
-        );
-        assert!(!drain(&mut rx)
-            .iter()
-            .any(|e| matches!(e, Event::DepsProgress(_))));
-    }
-
     /// A backend on a fresh Test home with the settings `parts`.
     fn on_test_home(parts: SettingsParts) -> (keitora_test_home::TempHome, Arc<Live>) {
         on_test_home_with(keitora_test_home::TestHome::temp(&World::standard()), parts)
@@ -2154,95 +2111,7 @@ pub(crate) mod settings {
         (th, Arc::new(b))
     }
 
-    /// The run once it leaves `Running`.
-    fn finished(b: &Live) -> DepsRunState {
-        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(20);
-        loop {
-            let run = block_on(b.deps_status()).unwrap().run;
-            if !matches!(run, DepsRunState::Running { .. }) {
-                return run;
-            }
-            assert!(
-                std::time::Instant::now() < deadline,
-                "the run never finished"
-            );
-            std::thread::sleep(std::time::Duration::from_millis(20));
-        }
-    }
-
-    /// An install on a Test home runs to done and pins the managed herdr it downloaded
-    /// under the home's own Keitora home, in the home's own registry.
-    #[test]
-    fn deps_install_runs_on_the_home() {
-        let (th, b) = on_test_home(parts(Arc::default()));
-        assert_eq!(saved_at(&th.registry()).herdr_bin, None);
-        block_on(b.deps_install(None, false)).unwrap();
-        let run = finished(&b);
-        assert!(matches!(run, DepsRunState::Done { .. }), "{run:?}");
-        let pinned = saved_at(&th.registry()).herdr_bin.expect("pinned");
-        assert!(
-            Path::new(&pinned).starts_with(th.home()),
-            "{pinned} under {:?}",
-            th.home()
-        );
-        b.quiesce();
-    }
-
-    /// A herdr the user installed upgrades their way (the route says so, and an install
-    /// left to choose is refused); once they confirm the Keitora-managed copy instead, the
-    /// upgrade runs on the home and moves the pin to it.
-    #[test]
-    fn deps_upgrade_runs_on_the_home_after_the_confirm() {
-        let th = keitora_test_home::TestHome::temp(&World::standard());
-        let old = th.tmp().join("herdr-old");
-        std::fs::create_dir_all(&old).unwrap();
-        let old = keitora_core::deps::host_fakes::herdr_file(&old);
-        #[allow(clippy::disallowed_methods)] // the Test home's own registry
-        UserConfig::set_herdr_bin_at(&th.registry(), Some(old.clone())).unwrap();
-        let (th, b) = on_test_home_with(th, parts(Arc::default()));
-        let snap = block_on(b.deps_recheck()).unwrap();
-        assert!(
-            matches!(
-                snap.route,
-                Some(keitora_surfaces::UpgradeRoute::External { .. })
-            ),
-            "{snap:?}"
-        );
-        assert!(block_on(b.deps_install(None, false)).is_err());
-        // Nothing ran before the confirm.
-        assert_eq!(block_on(b.deps_status()).unwrap().run, DepsRunState::Idle);
-        assert_eq!(
-            saved_at(&th.registry()).herdr_bin,
-            Some(old.display().to_string())
-        );
-
-        block_on(b.deps_install(Some(DepsTier::Direct), true)).unwrap();
-        let run = finished(&b);
-        assert!(matches!(run, DepsRunState::Done { .. }), "{run:?}");
-        let pinned = saved_at(&th.registry()).herdr_bin.expect("pinned");
-        assert_ne!(pinned, old.display().to_string());
-        assert!(Path::new(&pinned).starts_with(th.home()), "{pinned}");
-        b.quiesce();
-    }
-
-    /// A herdr at any path is pinned (validated by its `--version` first), shown and saved
-    /// in the home's registry.
-    #[test]
-    fn a_pinned_herdr_is_taken_from_any_path() {
-        let (th, b) = on_test_home(parts(Arc::default()));
-        let elsewhere = tempfile::TempDir::new().unwrap();
-        let herdr = keitora_core::deps::host_fakes::herdr_file(elsewhere.path());
-        let snap = block_on(b.deps_set_herdr_bin(Some(herdr.display().to_string()))).unwrap();
-        assert_eq!(snap.pinned_bin, Some(herdr.display().to_string()));
-        assert!(snap.herdr_installed);
-        assert_eq!(
-            saved_at(&th.registry()).herdr_bin,
-            Some(herdr.display().to_string())
-        );
-        b.quiesce();
-    }
-
-    /// The settings writes (a skip, the check interval, the pin) change the Test home's
+    /// The settings writes (a skip, the check interval) change the Test home's
     /// registry.
     #[test]
     fn a_settings_write_changes_the_registry() {
@@ -2275,7 +2144,6 @@ pub(crate) mod settings {
         assert_eq!(fetches.load(Ordering::SeqCst), 0);
         let found = block_on(backend.available_providers()).unwrap();
         assert!(!*found.get(CliKind::Codex));
-        assert!(!block_on(backend.deps_status()).unwrap().herdr_installed);
 
         tool(&sb, "codex");
         let found = block_on(backend.available_providers()).unwrap();
@@ -2289,39 +2157,16 @@ pub(crate) mod settings {
             "{:?}",
             codex.state
         );
-        // herdr is the registry's pin or the Run settings' own, never discovered in `bin`.
-        tool(&sb, "herdr");
-        assert!(!block_on(backend.deps_recheck()).unwrap().herdr_installed);
     }
 
-    /// A pin saved before the backend started shows in its first status: the service reads
-    /// the pin and the herdr in use as it starts.
+    /// The dependency rows open with rex (missing with how to start it when no server
+    /// answers), then git and the agent CLIs; no row is about a server Keitora manages.
     #[test]
-    fn a_saved_pin_shows_in_the_first_status() {
-        let tmp = tempfile::TempDir::new().unwrap();
-        let sb = TestHome::create(&tmp.path().join("sb"), &World::standard()).unwrap();
-        let herdr = tool(&sb, "herdr");
-        #[allow(clippy::disallowed_methods)] // a test sandbox's own registry
-        UserConfig::set_herdr_bin_at(&sb.registry(), Some(herdr.clone())).unwrap();
-        let backend = Live::with_settings(
-            Home::new(&sb.run_settings().unwrap()).unwrap(),
-            Arc::new(RecordingOpener::default()),
-            parts(Arc::default()),
-        );
-        let snap = block_on(backend.deps_status()).unwrap();
-        assert_eq!(snap.pinned_bin, Some(herdr.display().to_string()));
-        assert!(snap.herdr_installed);
-    }
-
-    /// On rex the dependency section is about rex: its row comes first and offers nothing,
-    /// herdr has no row, the status asks for nothing, and every herdr action is refused.
-    #[test]
-    fn a_home_on_rex_shows_rex_and_manages_no_server() {
+    fn the_dependency_rows_open_with_rex() {
         let tmp = tempfile::TempDir::new().unwrap();
         let sb = TestHome::create(&tmp.path().join("sb"), &World::standard()).unwrap();
         let home = Home::new(&sb.run_settings().unwrap()).unwrap();
         let host = crate::real::HostEnv {
-            terminal: keitora_core::run::TerminalBackend::Rex,
             // No local address: nothing is asked of any server.
             rex_endpoint: Some("tcp://example.com:1".into()),
             ..home.host().clone()
@@ -2331,43 +2176,15 @@ pub(crate) mod settings {
             Arc::new(RecordingOpener::default()),
             parts(Arc::default()),
         );
-        // No herdr is found on this home, yet nothing reads as missing.
-        let status = block_on(backend.deps_status()).unwrap();
-        assert_eq!(status, crate::rex_deps::deps_status());
-        assert_eq!(block_on(backend.deps_recheck()).unwrap(), status);
         let rows = block_on(backend.deps_doctor()).unwrap();
         assert_eq!(rows[0].tool, "rex");
         assert_eq!(rows[0].status, keitora_surfaces::DoctorStatus::Missing);
         assert_eq!(rows[0].hint.as_deref(), Some(crate::rex_deps::START_HINT));
-        assert!(rows.iter().all(|r| r.tool != "herdr"), "{rows:?}");
-        assert!(rows.iter().any(|r| r.tool == "git"), "{rows:?}");
-        for refused in [
-            block_on(backend.deps_install(None, false)).map(|_| ()),
-            block_on(backend.deps_set_herdr_bin(None)).map(|_| ()),
-            block_on(backend.deps_restart_to_finish()).map(|_| ()),
-        ] {
-            assert_eq!(
-                refused,
-                Err(BackendError::Unavailable(
-                    crate::rex_deps::NOT_MANAGED.into()
-                ))
-            );
-        }
+        let tools: Vec<&str> = rows.iter().map(|r| r.tool.as_str()).collect();
+        assert_eq!(tools, ["rex", "git", "claude", "codex", "antigravity"]);
+        let details = block_on(backend.deps_details()).unwrap();
+        assert!(details.contains("\nrex: missing"), "{details}");
         backend.quiesce();
-    }
-
-    /// The production backend refuses the manual tier in its own words, as the mock does.
-    #[test]
-    fn the_production_backend_refuses_the_manual_tier_as_invalid() {
-        let (backend, _sb, _tmp) = on_tools_home(SettingsParts {
-            schedule: false,
-            installer: None,
-            ..parts(Arc::default())
-        });
-        assert!(matches!(
-            block_on(backend.deps_install(Some(DepsTier::Manual), false)),
-            Err(BackendError::Invalid(_))
-        ));
     }
 
     /// A skip is told to the banner as the new update picture.
@@ -2379,16 +2196,6 @@ pub(crate) mod settings {
         assert!(drain(&mut rx)
             .iter()
             .any(|e| matches!(e, Event::AgentUpdatesStatus(_))));
-    }
-
-    /// No herdr server runs here: "Restart to finish" is refused as unavailable.
-    #[test]
-    fn restart_to_finish_needs_a_server() {
-        let (backend, _sb, _tmp) = on_tools_home(parts(Arc::default()));
-        assert!(matches!(
-            block_on(backend.deps_restart_to_finish()),
-            Err(BackendError::Unavailable(_))
-        ));
     }
 }
 
@@ -2628,12 +2435,6 @@ const NEWLY_ENABLED: &[(&str, &str)] = &[
         "task DB migrate",
         "an_older_task_schema_is_refused_when_another_cli_may_read_it",
     ),
-    ("deps install", "an_install_runs_to_done_and_tells"),
-    ("deps install", "deps_install_runs_on_the_home"),
-    (
-        "deps upgrade",
-        "deps_upgrade_runs_on_the_home_after_the_confirm",
-    ),
     ("settings writes", "every_settings_write_resolves"),
     ("settings writes", "the_project_form_saves_and_reads_back"),
     (
@@ -2658,8 +2459,6 @@ const ENABLED_OPERATIONS: &[&str] = &[
     "worktree removal",
     "task DB create",
     "task DB migrate",
-    "deps install",
-    "deps upgrade",
     "settings writes",
 ];
 

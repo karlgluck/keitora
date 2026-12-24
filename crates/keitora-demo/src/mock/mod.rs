@@ -29,7 +29,6 @@ use std::time::Duration;
 use futures::channel::mpsc::{unbounded, UnboundedSender};
 use futures::future::{self, BoxFuture, FutureExt};
 use futures::StreamExt;
-use keitora_core::deps::floor::HERDR_FLOOR;
 use keitora_core::locks;
 use keitora_surfaces::agent_updates::{
     AgentRunEvent, AgentSessionsEvent, AgentUpdateEntry, AgentUpdateState, AgentUpdatesSnapshot,
@@ -60,9 +59,8 @@ use keitora_surfaces::{
 };
 use keitora_surfaces::{
     AgentPresence, BuildState, CliKind, DaemonInfo, DaemonRecovery, DaemonState, DaemonStats,
-    DepsProgressEvent, DepsRunState, DepsStage, DepsStatus, DepsTier, DoctorAction, DoctorRow,
-    DoctorStatus, FloorState, HealthFinding, ProjectSummary, RecoveryItemState, RecoveryPhase,
-    RecoveryQueueItem, RecoverySessionRef, ResumeOutcome, SessionHint, SessionState, UpgradeRoute,
+    DoctorRow, DoctorStatus, HealthFinding, ProjectSummary, RecoveryItemState, RecoveryPhase,
+    RecoveryQueueItem, RecoverySessionRef, ResumeOutcome, SessionHint, SessionState,
     WorktreeCandidate, WorktreeEntry, WorktreeInfo, WorktreeSession, WorktreeStatus,
 };
 use keitora_tasks::rules::{self, validate_worktree_name};
@@ -101,8 +99,12 @@ pub const WRITER: &str = "keitora";
 const LOG_LIMIT: usize = 50;
 /// How deep a task detail's dependency tree goes.
 const DEPS_DEPTH: u32 = 10;
-/// Where the mock's install puts the managed herdr.
-const MOCK_MANAGED_HERDR: &str = "C:/Users/x/.keitora/herdr/herdr.exe";
+/// The rex server's doctor row: its tool name, where it listens, what it speaks, and what
+/// the row says to do when it does not answer.
+const MOCK_REX_TOOL: &str = "rex";
+const MOCK_REX_ENDPOINT: &str = "npipe:////./pipe/rex-x";
+const MOCK_REX_VERSION: &str = "API revision 31";
+const MOCK_REX_HINT: &str = "start it with `rex server start`";
 /// The git the mock's doctor finds.
 const MOCK_GIT: &str = "C:/Program Files/Git/cmd/git.exe";
 /// The mock's install command for a missing Antigravity CLI.
@@ -153,14 +155,8 @@ pub enum ActionKind {
     CancelTransfer,
     TransferSettled,
     InjectHandoff,
-    DaemonRestart,
     StopAllSessions,
     DaemonShutdown,
-    DepsRestartToFinish,
-    DepsRecheck,
-    DepsInstall,
-    DepsSnoozeUpgrade,
-    DepsSetHerdrBin,
     DispatchApply,
     TaskClaim,
     TaskRelease,
@@ -266,19 +262,8 @@ pub enum Action {
         project: String,
         worktree: String,
     },
-    DaemonRestart,
     StopAllSessions,
     DaemonShutdown,
-    DepsRestartToFinish,
-    DepsRecheck,
-    DepsInstall {
-        tier: Option<DepsTier>,
-        confirm_overwrite: bool,
-    },
-    DepsSnoozeUpgrade,
-    DepsSetHerdrBin {
-        path: Option<String>,
-    },
     DispatchApply {
         worktree: String,
         task_id: i64,
@@ -469,14 +454,8 @@ impl Action {
             Action::Transfer { .. } => ActionKind::Transfer,
             Action::TransferPreview { .. } => ActionKind::TransferPreview,
             Action::TransferDiagnostics { .. } => ActionKind::TransferDiagnostics,
-            Action::DaemonRestart => ActionKind::DaemonRestart,
             Action::StopAllSessions => ActionKind::StopAllSessions,
             Action::DaemonShutdown => ActionKind::DaemonShutdown,
-            Action::DepsRestartToFinish => ActionKind::DepsRestartToFinish,
-            Action::DepsRecheck => ActionKind::DepsRecheck,
-            Action::DepsInstall { .. } => ActionKind::DepsInstall,
-            Action::DepsSnoozeUpgrade => ActionKind::DepsSnoozeUpgrade,
-            Action::DepsSetHerdrBin { .. } => ActionKind::DepsSetHerdrBin,
             Action::DispatchApply { .. } => ActionKind::DispatchApply,
             Action::TaskClaim { .. } => ActionKind::TaskClaim,
             Action::TaskRelease { .. } => ActionKind::TaskRelease,
@@ -662,7 +641,6 @@ struct State {
     daemon: DaemonInfo,
     stats: DaemonStats,
     recovery: DaemonRecovery,
-    deps: DepsStatus,
     health: Vec<HealthFinding>,
     next_pid: i64,
     /// Session generation per `(resolved, worktree)`; bumped by every launch.
@@ -712,11 +690,11 @@ struct State {
     agent_check_hours: Option<u32>,
     /// `[updates] agent_skip_<cli>` as last set.
     agent_skipped: ByCli<Option<String>>,
-    /// The last install run's id.
-    deps_run_id: u64,
     /// Steps the script driver (or `step_scripts`) has run.
     script_steps: u64,
     perf: PerfSampler,
+    /// The other machines the Hosts Surface lists.
+    hosts: Vec<keitora_surfaces::HostRow>,
     /// Transfers and switches in flight, by `transfer_key`.
     transfers: BTreeMap<String, MockTransfer>,
     /// Transfers and switches whose end persisted, by `transfer_key`: the worktree stays
@@ -863,6 +841,7 @@ type BackendResult<T> = Result<T, BackendError>;
 
 impl State {
     fn new(s: Scenario) -> State {
+        let hosts = surface::hosts::hosts_of(&s.projects);
         let mut gens = BTreeMap::new();
         for p in &s.projects {
             for row in &p.sessions {
@@ -886,7 +865,6 @@ impl State {
             daemon: s.daemon,
             stats: s.stats,
             recovery: s.recovery,
-            deps: s.deps,
             health: s.health,
             next_pid: FIRST_PID,
             gens,
@@ -916,9 +894,9 @@ impl State {
             agent: default_agent_updates(s.now_ms),
             agent_check_hours: None,
             agent_skipped: ByCli::default(),
-            deps_run_id: 0,
             script_steps: 0,
             perf: PerfSampler::default(),
+            hosts,
             transfers: BTreeMap::new(),
             marked: BTreeSet::new(),
             handoffs: BTreeSet::new(),
@@ -1033,6 +1011,10 @@ impl State {
             backend: p.backend.clone(),
             worktree_order: p.worktree_order.clone(),
             worktree_emoji: p.worktree_emoji.clone(),
+            // A host's group reads how its host stands from the hosts list.
+            host: (self.hosts.iter())
+                .find(|h| h.used && !h.local && h.key() == p.key)
+                .and_then(|h| h.link.clone()),
         }
     }
 
@@ -1434,12 +1416,12 @@ impl State {
         Ok(())
     }
 
-    /// Stop the herdr server and every session on it; refused when none runs. Restart
+    /// Stop the rex server and every session on it; refused when none runs. Restart
     /// brings it back.
     fn daemon_shutdown(&mut self) -> BackendResult<()> {
         if !self.connected() {
             return Err(BackendError::Unavailable(
-                "no herdr server runs to shut down".into(),
+                "no rex server runs to shut down".into(),
             ));
         }
         for p in &mut self.projects {
@@ -1548,24 +1530,6 @@ impl State {
             outcome,
             fell_back,
         })
-    }
-
-    fn daemon_restart(&mut self) -> BackendResult<()> {
-        if !self.connected() && !self.daemon.restartable {
-            return Err(BackendError::Unavailable(
-                "the daemon can't be restarted from here".into(),
-            ));
-        }
-        self.stop_server_for_recovery();
-        self.recovery.phase = RecoveryPhase::Restarting;
-        self.recovery.reason = None;
-        self.recovery.reason_code = None;
-        self.recovery.seq += 1;
-        self.events.push(Event::DaemonStatus(self.daemon.clone()));
-        self.events
-            .push(Event::DaemonRecovery(self.recovery.clone()));
-        self.events.push(Event::SessionsChanged);
-        Ok(())
     }
 
     /// Queue every running session for recovery (unless a queue is already waiting), take
@@ -1687,139 +1651,28 @@ impl State {
         Ok(())
     }
 
-    fn deps_restart_to_finish(&mut self) -> BackendResult<DepsStatus> {
-        if !matches!(self.deps.floor, FloorState::RestartToFinish { .. }) {
-            return Err(BackendError::Invalid(
-                "no upgrade is waiting on a restart".into(),
-            ));
-        }
-        self.deps.floor = FloorState::Ok;
-        self.deps.run = DepsRunState::Idle;
-        Ok(self.emit_deps())
-    }
-
-    /// Tell the subscribers the whole deps snapshot; hand it back.
-    fn emit_deps(&mut self) -> DepsStatus {
-        self.events.push(Event::DepsStatus(self.deps.clone()));
-        self.deps.clone()
-    }
-
-    /// An install or upgrade, run to the end at once: `Checking`, then `Done` with the
-    /// managed herdr pinned. The refusals hold: the manual tier, an external
-    /// install's own upgrade route, and an overwrite not confirmed. A run in progress is
-    /// attached to.
-    fn deps_install(
-        &mut self,
-        tier: Option<DepsTier>,
-        confirm_overwrite: bool,
-    ) -> BackendResult<()> {
-        if tier == Some(DepsTier::Manual) {
-            return Err(BackendError::Invalid(
-                "the manual route has nothing to install".into(),
-            ));
-        }
-        if matches!(self.deps.run, DepsRunState::Running { .. }) {
-            return Ok(());
-        }
-        if tier.is_none() {
-            if let Some(UpgradeRoute::External { instruction }) = &self.deps.route {
-                return Err(BackendError::Invalid(instruction.clone()));
-            }
-        }
-        if self.deps.overwrite_target.is_some() && !confirm_overwrite {
-            return Err(BackendError::Invalid(
-                "confirm overwriting the herdr Keitora did not install".into(),
-            ));
-        }
-        self.deps_run_id += 1;
-        let run_id = self.deps_run_id;
-        let progress = |stage| {
-            Event::DepsProgress(DepsProgressEvent {
-                run_id,
-                stage,
-                downloaded: 0,
-                total: None,
-                line: None,
-            })
-        };
-        self.events.push(progress(DepsStage::Checking));
-        self.events.push(progress(DepsStage::Done));
-        let path = MOCK_MANAGED_HERDR.to_string();
-        self.deps.herdr_installed = true;
-        self.deps.floor = FloorState::Ok;
-        self.deps.pinned_bin = Some(path.clone());
-        self.deps.prompt = None;
-        self.deps.overwrite_target = None;
-        self.deps.route = Some(UpgradeRoute::Direct);
-        self.deps.run = DepsRunState::Done {
-            run_id,
-            path,
-            restart_pending: false,
-        };
-        self.emit_deps();
-        Ok(())
-    }
-
-    /// "Later" clears a soft prompt; a hard one stays.
-    fn deps_snooze(&mut self) {
-        if self.deps.prompt.as_ref().is_some_and(|p| !p.hard) {
-            self.deps.prompt = None;
-            self.emit_deps();
-        }
-    }
-
-    /// Pin `path` (refused when blank) or clear the pin.
-    fn deps_set_herdr_bin(&mut self, path: Option<String>) -> BackendResult<DepsStatus> {
-        if let Some(why) = seam::herdr_path_refusal(path.as_deref()) {
-            return Err(BackendError::Invalid(why));
-        }
-        self.deps.pinned_bin = path;
-        Ok(self.emit_deps())
-    }
-
-    /// The doctor's rows: herdr from the deps snapshot, git as found, then each provider
-    /// from the availability and the agent update picture.
+    /// The doctor's rows: the rex server (it answers while the terminal server is
+    /// connected), git as found, then each provider from the availability and the agent
+    /// update picture.
     fn doctor(&self) -> Vec<DoctorRow> {
-        let d = &self.deps;
-        let (status, action) = if !d.herdr_installed {
-            (DoctorStatus::Missing, Some(DoctorAction::Install))
-        } else {
-            match d.floor {
-                FloorState::TooOld { .. } | FloorState::ProtocolMismatch { .. } => {
-                    (DoctorStatus::TooOld, Some(DoctorAction::Upgrade))
-                }
-                FloorState::Unknown => (DoctorStatus::Unknown, None),
-                // Another bundled build: nothing to download, the app is reinstalled.
-                FloorState::BundledMismatch { .. } => (DoctorStatus::TooOld, None),
-                FloorState::Ok | FloorState::RestartToFinish { .. } => (DoctorStatus::Ok, None),
-            }
-        };
-        let version = match &d.floor {
-            FloorState::TooOld { found } => Some(found.clone()),
-            _ if d.herdr_installed => Some(HERDR_FLOOR.to_string()),
-            _ => None,
-        };
+        let answers = self.connected();
         let mut rows = vec![
             DoctorRow {
-                tool: "herdr".into(),
-                path: d.herdr_installed.then(|| {
-                    d.pinned_bin
-                        .clone()
-                        .unwrap_or_else(|| MOCK_MANAGED_HERDR.to_string())
-                }),
-                version,
-                floor: Some(HERDR_FLOOR.to_string()),
-                status,
-                action,
-                hint: None,
+                tool: MOCK_REX_TOOL.into(),
+                path: Some(MOCK_REX_ENDPOINT.into()),
+                version: answers.then(|| MOCK_REX_VERSION.to_string()),
+                status: if answers {
+                    DoctorStatus::Ok
+                } else {
+                    DoctorStatus::Missing
+                },
+                hint: (!answers).then(|| MOCK_REX_HINT.to_string()),
             },
             DoctorRow {
                 tool: "git".into(),
                 path: Some(MOCK_GIT.into()),
                 version: Some("2.43.0".into()),
-                floor: None,
                 status: DoctorStatus::Ok,
-                action: None,
                 hint: None,
             },
         ];
@@ -1830,25 +1683,20 @@ impl State {
                 tool: cli.as_str().into(),
                 path: entry.and_then(|e| e.exe.clone()).filter(|_| found),
                 version: entry.and_then(|e| e.installed.clone()).filter(|_| found),
-                floor: None,
                 status: if found {
                     DoctorStatus::Ok
                 } else {
                     DoctorStatus::Missing
                 },
-                action: None,
                 hint: (!found && cli == CliKind::Antigravity).then(|| MOCK_AGY_HINT.into()),
             });
         }
         rows
     }
 
-    /// The "Copy details" report: one line per doctor row, then the run.
+    /// The "Copy details" report: one line per doctor row.
     fn deps_details(&self) -> String {
         let mut out = String::from("Keitora dependencies\n");
-        if let Some(p) = &self.deps.platform {
-            out.push_str(&format!("platform: {p}\n"));
-        }
         for r in self.doctor() {
             out.push_str(&format!(
                 "{}: {:?} {} {}\n",
@@ -1858,7 +1706,6 @@ impl State {
                 r.path.as_deref().unwrap_or("-"),
             ));
         }
-        out.push_str(&format!("run: {:?}\n", self.deps.run));
         out
     }
 
@@ -2755,7 +2602,7 @@ impl State {
             .push(Event::DaemonRecovery(self.recovery.clone()));
         let before = self.health.len();
         self.health
-            .retain(|f| !(f.project.is_empty() && f.check_id == "herdr_down"));
+            .retain(|f| !(f.project.is_empty() && f.check_id == "server_down"));
         if self.health.len() != before {
             self.events.push(Event::HealthChanged(self.health.clone()));
         }
@@ -3132,7 +2979,7 @@ impl State {
         }
         self.stop_server_for_recovery();
         self.recovery.phase = RecoveryPhase::Down;
-        self.recovery.reason = Some("herdr server exited".into());
+        self.recovery.reason = Some("rex server exited".into());
         self.recovery.reason_code = None;
         self.recovery.can_resume_now = false;
         self.recovery.seq += 1;
@@ -3395,7 +3242,7 @@ impl State {
         }
     }
 
-    /// Take one sample of every live session, the projects, Keitora, herdr and Other.
+    /// Take one sample of every live session, the projects, Keitora, rex and Other.
     fn perf_sample(&mut self) {
         let mut rng = XorShift32(self.perf.rng);
         let mut pid = PERF_FIRST_PID;
@@ -3471,7 +3318,13 @@ impl State {
         ));
         let cpu = 0.5 + (rng.next() % 16) as f32 / 10.0;
         let mem = (56 + u64::from(rng.next() % 9)) * MIB;
-        rows.push(system_row(PerfRowKind::Herdr, cpu, mem, (0, 0), Vec::new()));
+        rows.push(system_row(
+            PerfRowKind::Server,
+            cpu,
+            mem,
+            (0, 0),
+            Vec::new(),
+        ));
         let cpu = 5.0 + (rng.next() % 201) as f32 / 10.0;
         let mem = 2 * GIB - 64 * MIB + u64::from(rng.next() % 129) * MIB;
         let io = (rng.rate(), rng.rate());
@@ -3522,7 +3375,7 @@ fn agent_moved(s: &mut WorktreeSession, state: SessionState) {
     }
 }
 
-/// A pinned system row (Keitora, herdr, Other); its key is its kind's wire name.
+/// A pinned system row (Keitora, rex, Other); its key is its kind's wire name.
 fn system_row(
     kind: PerfRowKind,
     cpu: f32,
@@ -3532,7 +3385,7 @@ fn system_row(
 ) -> PerfRow {
     let key = match kind {
         PerfRowKind::Keitora => "keitora",
-        PerfRowKind::Herdr => "herdr",
+        PerfRowKind::Server => "server",
         _ => "other",
     };
     PerfRow {
@@ -4094,11 +3947,6 @@ impl Demo {
         });
     }
 
-    /// Replace the deps snapshot (no event: the next read or recheck sees it).
-    pub fn set_deps(&self, deps: DepsStatus) {
-        self.inner.mutate(|st| st.deps = deps);
-    }
-
     /// `[updates] agent_check_hours` as last set.
     pub fn agent_check_hours(&self) -> Option<u32> {
         self.inner.mutate(|st| st.agent_check_hours)
@@ -4110,7 +3958,6 @@ impl Demo {
         self.inner.mutate(|st| keitora_surfaces::contract::Saved {
             check_hours: st.agent_check_hours,
             skipped: st.agent_skipped.clone(),
-            herdr_bin: st.deps.pinned_bin.clone(),
         })
     }
 
@@ -4192,7 +4039,7 @@ impl Demo {
         self.inner.lock().perf.active
     }
 
-    /// Crash the herdr server now, as if it exited: its sessions go offline and are queued
+    /// Crash the rex server now, as if it exited: its sessions go offline and are queued
     /// for recovery, which starts `Down`. The next tick restarts the server, unless
     /// `starved`: then recovery waits for memory (`AwaitHeadroom`, offering resume-now) and
     /// no tick moves it on; only `recovery_resume_now` or `recovery_focus` does.
@@ -4375,6 +4222,7 @@ impl Demo {
             agent_updates: d(),
             updates: d(),
             perf: d(),
+            hosts: d(),
             events: d(),
         }
     }

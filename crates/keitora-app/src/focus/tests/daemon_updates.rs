@@ -1,22 +1,18 @@
 //! The drawer's Daemon, Updates and Agent CLI updates sections in the shell, and the
-//! AgentUpdate dialog the agent update banner opens: the watched restart's three outcomes,
-//! the inline stop confirm and its refusal, the auto-check toggle's state file, the check
+//! AgentUpdate dialog the agent update banner opens: the log reveal, the auto-check toggle's state file, the check
 //! interval's save rules, and the dialog's steps on the mock.
 
 use crate::banners::agent_update::{interrupt_run_copy, AgentUpdateStep};
-use crate::banners::recovery::RESTART_FALLBACK;
 use futures::executor::block_on;
 use keitora_demo::ActionKind;
 use keitora_surfaces::agent_updates::{
     AgentUpdateEntry, AgentUpdateState, InstallKind, RunOutcome,
 };
 use keitora_surfaces::SettingsSection;
-use keitora_surfaces::{CliKind, DaemonRecovery, RecoveryPhase, CLI_KINDS};
+use keitora_surfaces::{CliKind, CLI_KINDS};
 
 use super::*;
 use crate::dialog::agent_update::{AgentUpdate, STARTING, UPDATING};
-use crate::model::{RESTARTED, RESTART_SLOW};
-use crate::settings::daemon::{confirm_stop_line, RESTART, RESTARTING};
 use crate::state_file::AUTO_CHECK_KEY;
 
 const COMMAND: &str = "npm install -g @openai/codex@latest";
@@ -73,21 +69,6 @@ impl Rig {
 
     fn notice_body(&self, cx: &mut TestAppContext) -> Option<String> {
         self.notice(cx).map(|t| t.body)
-    }
-
-    /// Restart daemon, then the restart confirm's Confirm.
-    fn confirm_restart(&self, cx: &mut TestAppContext) {
-        self.click(cx, ids::SETTINGS_DAEMON_RESTART);
-        assert!(
-            self.exists(cx, ids::CONFIRM_OK),
-            "the restart confirm opens"
-        );
-        self.click(cx, ids::CONFIRM_OK);
-        self.settle(cx);
-    }
-
-    fn watched(&self, cx: &mut TestAppContext) -> bool {
-        cx.read(|cx| self.model.read(cx).restart_watched())
     }
 
     fn agent_dialog(&self, cx: &mut TestAppContext) -> Option<Entity<AgentUpdate>> {
@@ -169,175 +150,13 @@ fn no_build_shows_a_real_projects_switch(cx: &mut TestAppContext) {
     assert!(r.exists(cx, ids::SETTINGS_UPDATES) && r.exists(cx, ids::SETTINGS_AGENTS));
 }
 
-/// Restart: the confirm, `Restarting…` while recovery runs, then `Daemon restarted` once it
-/// is healthy on a new pid.
+/// Keitora restarts and stops no terminal server: the section offers neither.
 #[gpui::test]
-fn a_restart_that_comes_back_toasts_restarted(cx: &mut TestAppContext) {
+fn the_daemon_section_offers_no_restart_or_stop(cx: &mut TestAppContext) {
     let r = open_drawer(cx, StateFile::memory());
-    r.confirm_restart(cx);
-    assert!(r.actions().contains(&Action::DaemonRestart));
-    assert!(r.watched(cx));
-    assert!(r.shows(cx, RESTARTING));
-    assert_eq!(r.notice_body(cx), None, "nothing to say yet");
-    // The mock walks Restarting → Resuming (a new pid) → Healthy.
-    for _ in 0..2 {
-        r.mock.tick();
-        cx.run_until_parked();
-    }
-    r.settle(cx);
-    assert_eq!(r.notice_body(cx).as_deref(), Some(RESTARTED));
-    assert!(!r.watched(cx));
-    assert!(r.shows(cx, RESTART));
-}
-
-/// A restart that lands in Down says why.
-#[gpui::test]
-fn a_restart_that_fails_toasts_the_reason(cx: &mut TestAppContext) {
-    let r = open_drawer(cx, StateFile::memory());
-    r.confirm_restart(cx);
-    r.mock.set_recovery(DaemonRecovery {
-        phase: RecoveryPhase::Down,
-        reason: Some("herdr server exited".into()),
-        ..DaemonRecovery::healthy()
-    });
-    cx.run_until_parked();
-    r.settle(cx);
-    assert_eq!(
-        r.notice_body(cx).as_deref(),
-        Some("Daemon restart failed: herdr server exited")
-    );
-    assert!(!r.watched(cx));
-}
-
-/// A restart that reports nothing for two minutes is slow.
-#[gpui::test]
-fn a_restart_that_hangs_toasts_slow(cx: &mut TestAppContext) {
-    let r = open_drawer(cx, StateFile::memory());
-    r.confirm_restart(cx);
-    cx.executor()
-        .advance_clock(RESTART_FALLBACK - Duration::from_secs(1));
-    cx.run_until_parked();
-    assert!(r.watched(cx), "not before the fallback");
-    cx.executor().advance_clock(Duration::from_secs(1));
-    cx.run_until_parked();
-    r.settle(cx);
-    assert_eq!(r.notice_body(cx).as_deref(), Some(RESTART_SLOW));
-    assert!(!r.watched(cx));
-    assert!(r.shows(cx, RESTART));
-}
-
-/// A restart the backend refuses toasts that and stops watching; Cancel in the confirm
-/// starts nothing.
-#[gpui::test]
-fn a_refused_or_cancelled_restart_is_not_watched(cx: &mut TestAppContext) {
-    let r = open_drawer(cx, StateFile::memory());
-    r.click(cx, ids::SETTINGS_DAEMON_RESTART);
-    r.click(cx, ids::CONFIRM_CANCEL);
-    assert!(!r.watched(cx));
-    assert!(!r.actions().contains(&Action::DaemonRestart));
-    r.mock.fail_next(ActionKind::DaemonRestart);
-    r.confirm_restart(cx);
-    assert!(!r.watched(cx));
-    assert_eq!(
-        r.notice_body(cx).as_deref(),
-        Some("Could not restart daemon: injected failure: DaemonRestart")
-    );
-}
-
-/// The restart strip's Restart is the Settings drawer's: the model's confirm (a cancel
-/// restarts nothing), then the watched restart and its toast; the restarted server is no
-/// longer advised, so the strip goes.
-#[gpui::test]
-fn the_restart_strip_restarts_through_the_settings_path(cx: &mut TestAppContext) {
-    let r = open(cx, "normal");
-    cx.update(|cx| cx.set_reduce_motion(true));
-    r.activate(cx);
-    r.mock.set_restart_advised(true);
-    cx.run_until_parked();
-    r.settle(cx);
-    assert!(r.exists(cx, ids::RESTART_ADVISED_BANNER));
-    r.mock.clear_log();
-
-    r.click(cx, ids::RESTART_ADVISED);
-    assert!(r.exists(cx, ids::CONFIRM_OK), "the restart confirm opens");
-    r.click(cx, ids::CONFIRM_CANCEL);
-    r.settle(cx);
-    assert!(!r.watched(cx));
-    assert!(r.actions().is_empty(), "a cancel restarts nothing");
-    assert!(r.exists(cx, ids::RESTART_ADVISED_BANNER));
-
-    r.click(cx, ids::RESTART_ADVISED);
-    assert!(r.exists(cx, ids::CONFIRM_OK));
-    r.click(cx, ids::CONFIRM_OK);
-    r.settle(cx);
-    assert_eq!(r.actions(), vec![Action::DaemonRestart]);
-    assert!(r.watched(cx), "the watched restart, as from Settings");
-    assert!(!r.exists(cx, ids::RESTART_ADVISED_BANNER));
-    for _ in 0..2 {
-        r.mock.tick();
-        cx.run_until_parked();
-    }
-    r.settle(cx);
-    assert_eq!(r.notice_body(cx).as_deref(), Some(RESTARTED));
-    assert!(!r.watched(cx));
-    assert!(!r.exists(cx, ids::RESTART_ADVISED_BANNER));
-}
-
-/// Stop asks inline with the session count; Confirm shuts the daemon down; Cancel doesn't.
-#[gpui::test]
-fn stop_asks_inline_then_shuts_down(cx: &mut TestAppContext) {
-    let r = open_drawer(cx, StateFile::memory());
-    let sessions = cx.read(|cx| r.model.read(cx).store().daemon().unwrap().session_count);
-    r.click(cx, ids::SETTINGS_DAEMON_STOP);
-    assert!(r.shows(cx, &confirm_stop_line(sessions)));
-    r.click(cx, ids::SETTINGS_DAEMON_STOP_CANCEL);
-    assert!(!r.shows(cx, &confirm_stop_line(sessions)));
+    assert!(r.exists(cx, ids::SETTINGS_DAEMON_REVEAL));
+    assert!(!r.shows(cx, "Restart daemon") && !r.shows(cx, "Stop daemon"));
     assert!(r.actions().is_empty());
-    r.click(cx, ids::SETTINGS_DAEMON_STOP);
-    r.click(cx, ids::SETTINGS_DAEMON_STOP_CONFIRM);
-    assert_eq!(r.actions(), vec![Action::DaemonShutdown]);
-    assert!(!r.exists(cx, ids::SETTINGS_DAEMON_STOP_CONFIRM));
-}
-
-/// Confirm is disabled while the stop is in flight: a second click stops nothing more.
-/// Once it settles (refused here, so the daemon stays up) a new stop goes through.
-#[gpui::test]
-fn a_second_confirm_while_stopping_does_nothing(cx: &mut TestAppContext) {
-    let r = open_drawer(cx, StateFile::memory());
-    r.mock
-        .delay(ActionKind::DaemonShutdown, Duration::from_secs(1));
-    r.mock.fail_next(ActionKind::DaemonShutdown);
-    r.click(cx, ids::SETTINGS_DAEMON_STOP);
-    r.click(cx, ids::SETTINGS_DAEMON_STOP_CONFIRM);
-    r.click(cx, ids::SETTINGS_DAEMON_STOP_CONFIRM);
-    assert_eq!(r.actions(), vec![Action::DaemonShutdown]);
-    assert!(
-        r.exists(cx, ids::SETTINGS_DAEMON_STOP_CONFIRM),
-        "still settling"
-    );
-    r.timer.advance(Duration::from_secs(1));
-    r.settle(cx);
-    assert!(!r.exists(cx, ids::SETTINGS_DAEMON_STOP_CONFIRM));
-    // Settled: a new stop asks and stops again.
-    r.mock.clear_delay(ActionKind::DaemonShutdown);
-    r.mock.clear_log();
-    r.click(cx, ids::SETTINGS_DAEMON_STOP);
-    r.click(cx, ids::SETTINGS_DAEMON_STOP_CONFIRM);
-    assert_eq!(r.actions(), vec![Action::DaemonShutdown]);
-}
-
-/// A refused stop (the real backend never stops a server) toasts and drops the confirm.
-#[gpui::test]
-fn a_refused_stop_toasts(cx: &mut TestAppContext) {
-    let r = open_drawer(cx, StateFile::memory());
-    r.mock.fail_next(ActionKind::DaemonShutdown);
-    r.click(cx, ids::SETTINGS_DAEMON_STOP);
-    r.click(cx, ids::SETTINGS_DAEMON_STOP_CONFIRM);
-    assert_eq!(
-        r.notice_body(cx).as_deref(),
-        Some("Could not stop daemon: injected failure: DaemonShutdown")
-    );
-    assert!(!r.exists(cx, ids::SETTINGS_DAEMON_STOP_CONFIRM));
 }
 
 /// Reveal log asks the backend; a failure toasts.

@@ -37,7 +37,6 @@ pub mod element;
 #[cfg(any(test, feature = "perf"))]
 pub mod frame_trace;
 pub mod home_run;
-pub mod isolated;
 pub mod launch_failure;
 pub mod links;
 pub mod metrics;
@@ -47,6 +46,7 @@ pub mod pane_overlays;
 #[cfg(any(test, feature = "perf"))]
 pub mod probe;
 pub mod rail_resize;
+pub mod served;
 pub mod topbar;
 pub mod transfer_phase;
 
@@ -109,13 +109,13 @@ use crate::toast::ToastLayer;
 use keitora_surfaces::CliKind;
 
 use app_overlays::AppOverlays;
-use isolated::ServerHandle;
 use links::LinkOpeners;
 use metrics::MetricsSource;
 #[cfg(any(test, feature = "perf"))]
 use pane::PaneObserver;
 use pane::{PaneConfig, PaneRequest, TerminalPane};
 use pane_overlays::{PaneOverlays, PaneOverlaysEvent};
+use served::ServerHandle;
 pub use topbar::View;
 use topbar::{topbar, OnView, VIEWS};
 
@@ -124,9 +124,6 @@ pub const CONTEXT: &str = "FocusShell";
 
 /// At most this many panes are open; opening another closes the least recently used.
 pub const MAX_PANES: usize = 4;
-
-// A full grid never asks the source for more panes than it can hold.
-const _: () = assert!(MAX_PANES <= keitora_live::server::scratch_source::SCRATCH_CAP);
 
 /// The grid's gap between cells and rows (`.stage.grid`'s `gap: 8px`).
 const GRID_GAP: f32 = 8.;
@@ -243,8 +240,8 @@ pub enum Terminals {
     /// A source handed in as is (tests).
     #[cfg(test)]
     Live(Arc<dyn TerminalSource>),
-    /// Panes on a keitora-herdr server the run owns: the home's own, or a scripted run's
-    /// private one (`--terminals isolated-patched`). `run` hears its exit and ends it.
+    /// Panes served from a terminal server (the home's rex run). `run` hears its exit and
+    /// ends it.
     Served {
         source: Arc<dyn TerminalSource>,
         run: ServerHandle,
@@ -547,10 +544,6 @@ impl FocusShell {
                 }
                 // The rail has already switched to the project and waited for it.
                 RailEvent::ShowBoard { .. } => this.set_view(View::Board, window, cx),
-                RailEvent::DepsAction(kind) => {
-                    let kind = *kind;
-                    this.deps.update(cx, |d, cx| d.card_action(kind, cx));
-                }
             },
         );
         // The model's news and navigation, then its slices in a fixed order: the badge,
@@ -597,10 +590,6 @@ impl FocusShell {
             |this, _, ev: &BannerStackEvent, window, cx| match ev {
                 BannerStackEvent::Resized => cx.notify(),
                 BannerStackEvent::AgentUpdate(cli) => this.open_agent_update(*cli, window, cx),
-                // The one restart path: the model's confirm, then its watched restart.
-                BannerStackEvent::RestartServer => {
-                    this.model.update(cx, |m, cx| m.restart_daemon(true, cx));
-                }
             },
         );
         // A new look swaps every pane's palette; System follows the OS appearance.
@@ -636,14 +625,7 @@ impl FocusShell {
             })
         });
         let keitora = opts.keitora.clone();
-        let deps = {
-            let (model, settings) = (model.clone(), Arc::clone(&keitora.settings));
-            let (host, links) = (
-                crate::dialog::Host::for_window(window, cx),
-                opts.links.clone(),
-            );
-            cx.new(|cx| DepsController::new(model, settings, Some(host), links, cx))
-        };
+        let deps = cx.new(|_| DepsController::new(Arc::clone(&keitora.settings)));
         let overlay_store_sub = crate::pane_overlay_store::store_opt(cx).map(|store| {
             cx.observe_in(&store, window, |this, _, window, cx| {
                 this.sync_pane_overlay(window, cx)
@@ -850,6 +832,12 @@ impl FocusShell {
         board
     }
 
+    /// Whether the active group is a host's (its lanes are on another machine).
+    fn host_active(&self, cx: &App) -> bool {
+        (self.model.read(cx).store().active_key())
+            .is_some_and(|k| keitora_surfaces::hosts::is_host_key(&k))
+    }
+
     /// The view shown: what the App model holds (the shell is its one writer, in
     /// [`Self::show_view`]).
     pub fn view(&self, cx: &App) -> View {
@@ -872,6 +860,12 @@ impl FocusShell {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
+        // A remote lane's changes are on its host: there is nothing here to diff.
+        if keitora_surfaces::hosts::is_host_key(key) {
+            let why = pane::remote_refusal(keitora_live::remote::Feature::Diff);
+            crate::toast::error(cx, why);
+            return;
+        }
         let (diff, state) = (Arc::clone(&self.keitora.diff), self.state.clone());
         let events = self.keitora.subscribe();
         let view = cx.new(|cx| DiffView::new(diff, events, key, worktree, state, cx));
@@ -1181,7 +1175,7 @@ impl FocusShell {
 
     /// Whether every pane's stream has caught up with `mock`'s shell (see
     /// [`TerminalPane::caught_up`]): the mock the panes run on, whether the shell holds it
-    /// as its mock or behind a live or isolated source.
+    /// as its mock or behind a live or served source.
     #[cfg(test)]
     pub fn streams_caught_up(&self, mock: &MockSource, cx: &gpui_kit::App) -> bool {
         self.panes.iter().all(|h| h.pane.read(cx).caught_up(mock))
@@ -1222,7 +1216,7 @@ impl FocusShell {
 
     /// The served terminals' teardown, once it has run.
     #[cfg(any(test, feature = "perf"))]
-    pub fn server_report(&self) -> Option<isolated::ServerReport> {
+    pub fn server_report(&self) -> Option<served::ServerReport> {
         self.server.as_ref().and_then(ServerHandle::report)
     }
 
@@ -2114,7 +2108,7 @@ impl FocusShell {
     }
 
     /// The settings drawer, while open.
-    #[cfg(any(test, feature = "screenshot"))]
+    #[cfg(any(test, feature = "screenshot", feature = "perf"))]
     pub fn settings_drawer(&self) -> Option<&Entity<SettingsDrawer>> {
         self.overlays.settings.as_ref().map(|(d, _)| d)
     }
@@ -2253,6 +2247,8 @@ impl FocusShell {
                     .zip(self.target.worktree.as_deref())
             })
             .flatten()
+            // A note is kept with the project; a host's group has none.
+            .filter(|(p, _)| !keitora_surfaces::hosts::is_host_key(p))
             .map(|(p, w)| NoteKey::new(p, w));
         self.sticky
             .update(cx, |s, cx| s.set_target(key, window, cx));
@@ -2701,6 +2697,28 @@ impl Render for FocusShell {
                         ),
                 )
                 .child(match (self.view(cx), &self.board) {
+                    // A host's group has no task store here: the board says so, and shows
+                    // no card that could be dragged or dispatched.
+                    (View::Board, Some(_)) if self.host_active(cx) => {
+                        let why = pane::remote_refusal(keitora_live::remote::Feature::TaskStore);
+                        div()
+                            .id(ids::BOARD_REMOTE)
+                            .role(Role::Region)
+                            .aria_label("Board")
+                            .flex()
+                            .flex_1()
+                            .min_w_0()
+                            .h_full()
+                            .items_center()
+                            .justify_center()
+                            .px(px(32.))
+                            .text_size(px(12.5))
+                            .text_color(hsla(t.tx3))
+                            .child(why.clone())
+                            .test_support()
+                            .test_text(why)
+                            .into_any_element()
+                    }
                     (View::Board, Some(board)) => div()
                         .id(ids::BOARD_REGION)
                         .role(Role::Region)

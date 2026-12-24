@@ -5,7 +5,7 @@
 //! every registry read and write goes through the [`Home`]'s own registry file (never the
 //! process-wide one), on one worker thread (the session poll queues its ticks there too).
 //! Sessions are the hook rows in each project's task DB, read-only. Without a session host
-//! they are marked stale (nothing confirms them live) and the herdr server's status says it
+//! they are marked stale (nothing confirms them live) and the rex server's status says it
 //! never started; on the home with a host the home's own server runs them, and its
 //! sessions are laid over the rows (see [`crate::sessions`]). Tasks are read read-only and
 //! written only inside the home (see [`crate::tasks`]); the diff view runs over the core
@@ -61,9 +61,9 @@ use crate::health::HealthParts;
 use crate::hooks::HookParts;
 use crate::opener::Opener;
 use crate::registry_view::RegistryView;
-use crate::server::herdr::lookup;
 use crate::sessions::pane_io::SessionPanes;
 use crate::sessions::recovery::{GpuiExecutor, Recovery, WorkerLink};
+use crate::sessions::rules::path::lookup;
 use crate::sessions::{HostParts, LiveLane, SessionPaths, SessionTuning, Sessions};
 use crate::settings::{Discover, Discovery, SettingsParts, Tools};
 
@@ -79,7 +79,7 @@ pub struct Home {
     ubt_log: Option<PathBuf>,
     /// Whether the activity engine may scan the process list for running builds.
     scan_processes: bool,
-    /// Where the settings calls find the agent CLIs, herdr and the user's home.
+    /// Where the settings calls find the agent CLIs, rex and the user's home.
     tools: Tools,
     /// Where the sessions keep their flags and which shell lanes they run; `None` on a home
     /// that never gets a session host.
@@ -122,10 +122,10 @@ pub struct HostEnv {
     /// Where the run finds its tools ([`keitora_core::run::RunSettings::tool_env`]): one
     /// value for the whole host, so the login shell is asked once. `None`: no run's.
     pub tools: Option<keitora_core::run::ToolEnv>,
-    /// The terminal server this home's sessions run on.
-    pub terminal: keitora_core::run::TerminalBackend,
     /// Where the rex server listens, when the run names it; else `rex` itself is asked.
     pub rex_endpoint: Option<String>,
+    /// Whether the machine's `rex` may be asked for its server when the run names none.
+    pub rex_lookup: bool,
 }
 
 impl HostEnv {
@@ -141,8 +141,8 @@ impl HostEnv {
             no_agent_integration: settings.knobs.no_agent_integration,
             managed_cli_base: homes.and_then(|h| h.managed_cli_base.clone()),
             app_version: settings.app_version,
-            terminal: homes.map(|h| h.terminal).unwrap_or_default(),
             rex_endpoint: homes.and_then(|h| h.rex_endpoint.clone()),
+            rex_lookup: homes.is_some_and(|h| h.rex_lookup),
         }
     }
 }
@@ -162,8 +162,8 @@ impl HostEnv {
             managed_cli_base: None,
             app_version: "",
             tools: None,
-            terminal: keitora_core::run::TerminalBackend::Herdr,
             rex_endpoint: None,
+            rex_lookup: false,
         }
     }
 }
@@ -182,9 +182,7 @@ pub struct ServerLanes {
     /// What every pane carries besides the server's `PATH`.
     pub pane_vars: Vec<(&'static str, OsString)>,
     /// The sessions' flag folder (the backend's own).
-    pub herdr_home: PathBuf,
-    /// The registry's pinned herdr, which the live gate's read-only client runs as.
-    pub herdr_pin: Option<PathBuf>,
+    pub sessions_dir: PathBuf,
     /// The home's tools when they ask the login shell ([`HostEnv::login_tools`]): a Mac
     /// server takes its `PATH` from their one answer instead of asking the shell again.
     pub login_tools: Option<keitora_core::run::ToolEnv>,
@@ -224,15 +222,8 @@ impl Home {
         let dirs = LiveDirs::from_settings(homes, &host);
         let mut home = Home::on_dirs(homes.registry(), dirs, &homes.data_dir, host)?;
         home.scan_processes = homes.scan_processes;
-        // The deps settings judge a stock herdr; the app's own build is `server_bin`.
-        home.tools.herdr_bin =
-            crate::settings::stock_herdr(homes.herdr.stock_bin.clone(), settings.spawn_env.pairs());
-        home.tools.server_bin = keitora_core::herdr_bundle::bundled_or_pinned(
-            homes.herdr.bin.clone(),
-            std::env::current_exe().ok().as_deref(),
-        );
         if let Some(paths) = home.sessions.as_mut() {
-            paths.herdr_home = homes.herdr.home.clone();
+            paths.sessions_dir = homes.sessions_dir.clone();
         }
         Ok(home)
     }
@@ -294,7 +285,6 @@ impl Home {
                 .filter(|l| l.dir.is_dir())
                 .collect();
         let panes = real_pane_vars(&user, &dirs, &roots);
-        let herdr_pin = user.pty.herdr_bin.clone();
         let data = DataLayout::new(data_dir);
         let claude_projects = live_claude_projects(&dirs);
         let agy_brain = live_agy_brain(&dirs);
@@ -320,30 +310,21 @@ impl Home {
                 user_home: dirs.user_home,
                 codex_home: dirs.codex_home,
                 keitora_home: dirs.roots.as_ref().map(|r| r.keitora_home().to_path_buf()),
-                herdr_bin: None,
-                server_bin: None,
                 discover: dirs.agents_dir.map_or(Discovery::Machine, Discovery::Only),
                 tool_env: dirs.tool_env,
             },
             sessions: Some(SessionPaths {
-                herdr_home: data.herdr_home.clone(),
+                sessions_dir: data.sessions_dir.clone(),
                 shell_env: panes,
                 lanes,
                 claude_projects,
                 agy_brain,
-                herdr_pin,
             }),
             live_status_db: dirs.status_db,
             status_owner: Default::default(),
             host,
             data,
         })
-    }
-
-    /// The run's data folder.
-    #[cfg(target_os = "macos")]
-    pub(crate) fn data_dir(&self) -> Option<&Path> {
-        self.data.root.parent()
     }
 
     /// Where this home's settings find the agent CLIs and the user's home.
@@ -359,13 +340,12 @@ impl Home {
 
     /// What the app builds this home's terminal server from: its shell lanes, what each
     /// pane carries, the folder the sessions keep their flags in, and the registry's pinned
-    /// herdr. `None` on a home without sessions.
+    /// rex. `None` on a home without sessions.
     pub fn server_lanes(&self) -> Option<ServerLanes> {
         self.sessions.as_ref().map(|s| ServerLanes {
             lanes: s.lanes.clone(),
             pane_vars: s.shell_env.clone(),
-            herdr_home: s.herdr_home.clone(),
-            herdr_pin: s.herdr_pin.clone(),
+            sessions_dir: s.sessions_dir.clone(),
             login_tools: self.host.login_tools().cloned(),
         })
     }
@@ -450,7 +430,7 @@ impl Home {
     pub(crate) fn live_flows(
         &self,
         app_env: Vec<(String, OsString)>,
-        rules: &'static dyn crate::server::platform::PlatformRules,
+        rules: &'static dyn crate::sessions::rules::platform::PlatformRules,
     ) -> Option<LiveFlows> {
         let paths = self.sessions.as_ref()?;
         let transfer = self.data.transfer.clone();
@@ -574,12 +554,12 @@ pub(crate) fn live_agy_brain(dirs: &LiveDirs) -> Option<PathBuf> {
 /// Who launches agents on `home`'s live lanes: the user's own CLI
 /// ([`RealCliLauncher`](crate::sessions::launcher::RealCliLauncher)) on real projects, found
 /// where the home finds tools and never in the run's data folder (which holds
-/// the live server), the app's own folder or the user's Keitora and herdr homes, its
+/// the live server), the app's own folder or the user's Keitora and rex homes, its
 /// agents vetted by `flavor`'s rules (its host's); else, with no host (`None`) or no
 /// sessions, nobody ([`Unlaunchable`](crate::sessions::launcher::Unlaunchable)).
 pub(crate) fn live_launcher(
     home: &Home,
-    flavor: Option<crate::server::agent::Flavor>,
+    flavor: Option<crate::sessions::rules::agent::Flavor>,
 ) -> Arc<dyn crate::sessions::launcher::LiveAgentLauncher> {
     use crate::sessions::launcher::{RealCliLauncher, Unlaunchable};
     let Some(flavor) = flavor.filter(|_| home.sessions.is_some()) else {
@@ -597,22 +577,20 @@ pub(crate) fn live_launcher(
 
 /// The folders no live agent of `home` may lie in, for the app
 /// running as `exe`: the terminal server's own set
-/// ([`crate::server::agent::live_agent_forbidden`]) over the run's data folder
+/// ([`crate::sessions::rules::agent::live_agent_forbidden`]) over the run's data folder
 /// (`<data>\live-herdr\herdr` is the server's home), the herdr bundled beside the app, the
 /// app's folder and the user's home, by `flavor`'s rules.
 pub(crate) fn live_agent_forbidden_of(
     home: &Home,
-    flavor: crate::server::agent::Flavor,
+    flavor: crate::sessions::rules::agent::Flavor,
     exe: Option<&Path>,
 ) -> Vec<PathBuf> {
     let Some(data_dir) = home.data.root.parent() else {
         return Vec::new();
     };
-    let herdr_bin = keitora_core::herdr_bundle::bundled_or_pinned(None, exe);
-    crate::server::agent::live_agent_forbidden(
+    crate::sessions::rules::agent::live_agent_forbidden(
         flavor,
         data_dir,
-        herdr_bin.as_deref(),
         exe.and_then(Path::parent),
         home.tools.user_home().as_deref(),
     )
@@ -1085,11 +1063,6 @@ impl State {
         })
     }
 
-    /// Refuses while the sessions are held ([`crate::sessions::hold`]).
-    pub(crate) fn refuse_held(&self) -> Result<(), BackendError> {
-        self.sessions.as_ref().map_or(Ok(()), |se| se.refuse_held())
-    }
-
     /// The running sessions whose worktree runs `cli`, keyed by resolved name;
     /// none with no sessions.
     pub(crate) fn live_sessions(&self, cli: keitora_tasks::CliKind) -> Vec<SessionKey> {
@@ -1409,7 +1382,7 @@ pub const LANES_PENDING: &str =
     "this project's terminal opens the next time Keitora starts: quit and reopen it";
 
 /// No session worker: on real projects with no lane yet ([`LANES_PENDING`]), else no
-/// private herdr server.
+/// private rex server.
 fn no_sessions<T: Send + 'static>(state: &State) -> BackendFuture<T> {
     if state.home.lanes_pending() {
         return future::ready(Err(BackendError::Unavailable(LANES_PENDING.into()))).boxed();
@@ -1417,11 +1390,11 @@ fn no_sessions<T: Send + 'static>(state: &State) -> BackendFuture<T> {
     no_private_server()
 }
 
-/// The refusal of every action on a herdr server: this backend holds none of its own, and
+/// The refusal of every action on a rex server: this backend holds none of its own, and
 /// never acts on another (the live one above all).
 fn no_private_server<T: Send + 'static>() -> BackendFuture<T> {
     future::ready(Err(BackendError::Unavailable(
-        "no private herdr server: this backend runs none, and acts on no other".into(),
+        "no private rex server: this backend runs none, and acts on no other".into(),
     )))
     .boxed()
 }
@@ -1464,10 +1437,6 @@ pub(crate) fn recovery_settled(se: &Sessions) -> bool {
     if r.closed() {
         return idle;
     }
-    // Held sessions start nothing, nor do those whose server was stopped while held.
-    if se.hold_quiet() {
-        return true;
-    }
     r.seq() >= 1
         && matches!(
             r.phase(),
@@ -1491,7 +1460,7 @@ fn start_recovery(
     let params = tuning.recovery.unwrap_or_else(|| {
         state
             .load()
-            .map(|user| RecoveryParams::from_config(&user.pty.herdr.recovery))
+            .map(|user| RecoveryParams::from_config(&user.pty.server.recovery))
             .unwrap_or_default()
     });
     let (handle, view, parked) = keitora_core::recovery::driver::controller(
@@ -1509,7 +1478,7 @@ fn start_recovery(
         tuning.headroom,
     );
     if let Err(e) = parked.with_dispatch(tuning.dispatch).spawn(Box::new(exec)) {
-        eprintln!("keitora-app: no recovery for the home's herdr server: {e}");
+        eprintln!("keitora-app: no recovery for the home's rex server: {e}");
     }
 }
 
@@ -1731,16 +1700,6 @@ impl Live {
     /// session action answers `Unavailable` with no host call. The server starts as the
     /// session worker's first job.
     pub fn open(home: Home, opener: Arc<dyn Opener>, host: Option<HostParts>) -> Live {
-        Self::open_with(home, opener, host, false)
-    }
-
-    /// [`Live::open`] with the sessions held: the server starts and nothing is resumed until
-    /// [`Exec::move_hold`]'s hold is dropped, which the caller must see to.
-    pub fn open_held(home: Home, opener: Arc<dyn Opener>, host: Option<HostParts>) -> Live {
-        Self::open_with(home, opener, host, true)
-    }
-
-    fn open_with(home: Home, opener: Arc<dyn Opener>, host: Option<HostParts>, hold: bool) -> Live {
         #[cfg(unix)]
         set_spawn_path(&home.host, keitora_tasks::unix_spawn_path_slot());
         let mut parts = SettingsParts::production(&home.host);
@@ -1752,7 +1711,6 @@ impl Live {
         let flavor = host.as_ref().map(|h| h.host.rules().flavor());
         let tuning = SessionTuning {
             live_launcher: live_launcher(&home, flavor),
-            hold,
             ..SessionTuning::for_host(&home.host)
         };
         let hooks = Some(HookParts::production(&home.host));
@@ -1876,8 +1834,40 @@ impl Live {
             agent_updates: self.exec.clone(),
             updates,
             perf: self.exec.clone(),
+            hosts: Arc::new(keitora_surfaces::HostsOff),
             events: self.exec.clone(),
         }
+    }
+
+    /// The same Surfaces with the hosts' groups and lanes added and the Hosts Surface over
+    /// `hosts`, which are looked at on a thread of their own. The returned world also feeds
+    /// the pane source ([`Live::remote_pane_source`]).
+    pub fn keitora_with_hosts(
+        &self,
+        updates: Arc<dyn Updates>,
+        hosts: Arc<crate::remote::RemoteHosts>,
+    ) -> (Keitora, Arc<crate::remote::surface::RemoteWorld>) {
+        let state = Arc::clone(&self.exec.state);
+        let world = crate::remote::surface::RemoteWorld::start(hosts, move |e| state.send(e));
+        (
+            crate::remote::surface::keitora(self.keitora(updates), &world),
+            world,
+        )
+    }
+
+    /// The terminal source over the home's sessions and the remote lanes, streamed through
+    /// `port` (the router's, which opens a remote lane's pane on its host).
+    pub fn remote_pane_source(
+        &self,
+        world: &Arc<crate::remote::surface::RemoteWorld>,
+        port: Arc<dyn keitora_term::stream::StreamPort>,
+        timer: Arc<dyn keitora_surfaces::Timer>,
+    ) -> Option<Arc<keitora_surfaces::PaneSource>> {
+        let map = self.session_map()?;
+        let feed = crate::remote::surface::feed(Arc::new(map), world);
+        Some(Arc::new(keitora_surfaces::PaneSource::new(
+            feed, port, timer,
+        )))
     }
 
     /// How many holders the diff watcher of `worktree` in project `key` has.

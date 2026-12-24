@@ -104,10 +104,6 @@ impl Sessions for Demo {
         self.act(Action::StopAllSessions, State::stop_all_sessions)
     }
 
-    fn daemon_restart(&self) -> BackendFuture<()> {
-        self.act(Action::DaemonRestart, State::daemon_restart)
-    }
-
     fn daemon_shutdown(&self) -> BackendFuture<()> {
         self.act(Action::DaemonShutdown, State::daemon_shutdown)
     }

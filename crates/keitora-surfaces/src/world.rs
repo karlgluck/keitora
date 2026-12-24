@@ -89,7 +89,7 @@ pub struct WorldWorkflow {
 
 /// The world every backend under contract is loaded with: registered projects in display
 /// order, the active one's key (which may name no project: a stale registry), the
-/// sessions the hooks have written, the worktrees' workflow stages, and whether a herdr
+/// sessions the hooks have written, the worktrees' workflow stages, and whether a rex
 /// server runs.
 #[derive(Clone, Debug, PartialEq)]
 pub struct World {
@@ -97,7 +97,7 @@ pub struct World {
     pub active: Option<String>,
     pub sessions: Vec<WorldSession>,
     pub workflows: Vec<WorldWorkflow>,
-    /// A herdr server runs (connected). Without one nothing is restartable and no session
+    /// A rex server runs (connected). Without one nothing is restartable and no session
     /// is confirmed.
     pub server: bool,
     /// The projects' task stores (empty unless [`World::with_tasks`]).
@@ -197,7 +197,7 @@ impl World {
     /// Three projects: `proj` (resolved `proj-core`, a second worktree with changes to diff
     /// and a missing one), `other-proj`, and `shared-tools` (one more worktree); `proj`
     /// active. Hooks have written `proj` idle, `alpha` busy and `bravo` waiting; `alpha` is
-    /// implementing and `bravo` testing; a herdr server runs.
+    /// implementing and `bravo` testing; a rex server runs.
     pub fn standard() -> World {
         use WorktreeStatus::{Available, Missing};
         World {
@@ -311,7 +311,7 @@ impl World {
         self.tasks.iter().filter(|t| t.key == key).collect()
     }
 
-    /// This world with no herdr server running.
+    /// This world with no rex server running.
     pub fn without_server(mut self) -> World {
         self.server = false;
         self

@@ -97,7 +97,7 @@ pub struct PerfGroup {
     pub worktrees: Vec<PerfRow>,
 }
 
-/// A pinned system row with its label (`Keitora`, `herdr`, `Other`).
+/// A pinned system row with its label (`Keitora`, the terminal server's, `Other`).
 #[derive(Clone, Debug, PartialEq)]
 pub struct PerfPinned {
     pub row: PerfRow,
@@ -108,7 +108,7 @@ pub struct PerfPinned {
 #[derive(Clone, Debug, PartialEq)]
 pub struct PerfView {
     pub groups: Vec<PerfGroup>,
-    /// `keitora`, `herdr`, `other`, in that order; never sorted.
+    /// Keitora, the terminal server, other, in that order; never sorted.
     pub pinned: Vec<PerfPinned>,
     /// The share of CPU attributed to a known owner, or `None` under too little load.
     pub attributed_share: Option<f32>,
@@ -117,7 +117,10 @@ pub struct PerfView {
 /// The pinned rows in display order, with their labels.
 const PINNED_ROWS: [(PerfRowKind, &str); 3] = [
     (PerfRowKind::Keitora, "Keitora"),
-    (PerfRowKind::Herdr, "herdr"),
+    (
+        PerfRowKind::Server,
+        crate::settings::deps_copy::TERMINAL_SERVER,
+    ),
     (PerfRowKind::Other, "Other"),
 ];
 
@@ -237,7 +240,7 @@ mod tests {
             Project => format!("project:{}", project.unwrap()),
             Worktree => format!("worktree:{}/{}", project.unwrap(), worktree.unwrap()),
             Keitora => "keitora".into(),
-            Herdr => "herdr".into(),
+            Server => "server".into(),
             Other => "other".into(),
         };
         PerfRow {
@@ -428,19 +431,19 @@ mod tests {
     }
 
     #[test]
-    fn pins_keitora_herdr_other_in_order_and_never_sorts_them() {
+    fn pins_keitora_the_server_and_other_in_order_and_never_sorts_them() {
         let rows = [
             sys(Other, 90.0),
-            sys(Herdr, 50.0),
+            sys(Server, 50.0),
             sys(Keitora, 1.0),
             proj("p"),
         ];
         for dir in [Asc, Desc] {
             let pinned = build_perf_view(&rows, sort(Cpu, dir)).pinned;
             let kinds: Vec<_> = pinned.iter().map(|p| p.row.kind).collect();
-            assert_eq!(kinds, [Keitora, Herdr, Other]);
+            assert_eq!(kinds, [Keitora, Server, Other]);
             let labels: Vec<_> = pinned.iter().map(|p| p.label).collect();
-            assert_eq!(labels, ["Keitora", "herdr", "Other"]);
+            assert_eq!(labels, ["Keitora", "rex", "Other"]);
         }
     }
 
@@ -452,7 +455,7 @@ mod tests {
             cpu(proj("p"), 6.0),
             cpu(wt("p", "a"), 6.0),
             sys(Keitora, 2.0),
-            sys(Herdr, 0.0),
+            sys(Server, 0.0),
             sys(Other, 2.0),
         ];
         let share = build_perf_view(&rows, DEFAULT_PERF_SORT)

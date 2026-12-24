@@ -76,7 +76,7 @@ fn an_uninstalled_build_without_a_home_is_refused_and_names_what_is_missing() {
     let RunError::NeedsHome { defaulted } = &err else {
         panic!("{err:?}");
     };
-    assert_eq!(defaulted.len(), 5, "{defaulted:?}");
+    assert_eq!(defaulted.len(), 4, "{defaulted:?}");
     let text = err.to_string();
     for want in [
         "--home <dir>",
@@ -96,7 +96,7 @@ fn an_uninstalled_build_without_a_home_is_refused_and_names_what_is_missing() {
     let RunError::NeedsHome { defaulted } = resolved(&some, profile_env()).unwrap_err() else {
         panic!("not NeedsHome");
     };
-    assert_eq!(defaulted.len(), 3, "{defaulted:?}");
+    assert_eq!(defaulted.len(), 2, "{defaulted:?}");
     assert!(!defaulted.contains(&HomePath::KEITORA_HOME));
 }
 
@@ -136,11 +136,12 @@ fn an_uninstalled_build_given_a_home_root_derives_every_path_under_it() {
     assert_eq!(h.user.codex_home, root.join("user").join(".codex"));
     assert_eq!(h.user.antigravity_config, None);
     assert_eq!(h.user.ubt_log, None);
-    assert_eq!(h.herdr.home, root.join("herdr"));
+    assert_eq!(h.sessions_dir, root.join("herdr"));
     assert_eq!(h.agents, AgentDiscovery::Only(root.join("bin")));
     assert_eq!(h.pane_env, PaneEnv::Process);
     assert_eq!(h.os_local_data, None);
     assert!(!h.scan_processes);
+    assert!(!h.rex_lookup);
     assert_eq!(
         h.registry(),
         root.join("config").join("keitora").join("keitora.toml")
@@ -164,7 +165,7 @@ fn an_uninstalled_build_with_every_override_set_is_accepted() {
     assert_eq!(h.data_dir, abs("t/d"));
     assert_eq!(h.user.home, abs("t/u"));
     // The server home follows the given data folder.
-    assert_eq!(h.herdr.home, abs("t/d").join("live-herdr").join("herdr"));
+    assert_eq!(h.sessions_dir, abs("t/d").join("live-herdr").join("herdr"));
     assert!(h.data_dir_is_explicit());
 }
 
@@ -189,6 +190,7 @@ fn an_installed_build_defaults_to_the_os_profile_paths() {
     assert_eq!(h.os_local_data, Some(local));
     assert_eq!(h.agents, AgentDiscovery::Machine);
     assert!(h.scan_processes);
+    assert!(h.rex_lookup);
     assert_eq!(own_home_settings(&h), ON);
     assert_eq!(h.managed_cli_base, h.os_local_data);
 }
@@ -232,7 +234,7 @@ fn a_home_root_beats_the_environment_for_every_path() {
         &h.user.home,
         &h.user.claude_config,
         &h.user.codex_home,
-        &h.herdr.home,
+        &h.sessions_dir,
     ] {
         assert!(p.starts_with(&root), "{p:?}");
     }
@@ -245,14 +247,14 @@ fn a_specific_flag_beats_a_home_root() {
     let a = RunArgs {
         home_root: Some(root.clone()),
         data_dir: Some(abs("t/elsewhere")),
-        herdr_home: Some(abs("t/server")),
         agents: Some(AgentDiscovery::Machine),
         pane_env: Some(PaneEnv::Stock),
         ..args()
     };
     let h = homes_of(resolved(&a, profile_env()).unwrap());
     assert_eq!(h.data_dir, abs("t/elsewhere"));
-    assert_eq!(h.herdr.home, abs("t/server"));
+    // The sessions' records stay under the root.
+    assert_eq!(h.sessions_dir, root.join("herdr"));
     assert_eq!(h.agents, AgentDiscovery::Machine);
     assert_eq!(h.pane_env, PaneEnv::Stock);
     assert_eq!(h.keitora_home, root.join("home"));
@@ -400,8 +402,6 @@ fn the_server_outlives_the_app_unless_the_launch_env_ends_it_with_the_app() {
         vars.push((env_names::SERVER_LIFE, OsString::from("kill-on-close")));
         let h = homes_of(resolved(a, vars).unwrap());
         assert_eq!(h.server_life, ServerLife::KillOnClose);
-        let s = ServerSettings::from_homes(&h, &abs("app/herdr/keitora-herdr.exe"));
-        assert_eq!(s.life, ServerLife::KillOnClose);
     }
     let mut vars = profile_env();
     vars.push((env_names::SERVER_LIFE, OsString::from("forever")));
@@ -411,29 +411,31 @@ fn the_server_outlives_the_app_unless_the_launch_env_ends_it_with_the_app() {
 }
 
 #[test]
-fn the_sessions_run_on_herdr_unless_the_launch_env_names_rex() {
+fn the_sessions_run_on_rex_and_a_launch_that_asks_for_herdr_is_refused() {
     let installed = RunArgs {
         installed: true,
         ..args()
     };
-    assert_eq!(
-        homes_of(resolved(&installed, profile_env()).unwrap()).terminal,
-        TerminalBackend::Herdr
-    );
     // Under a `--home` root too.
     let rooted = RunArgs {
         home_root: Some(abs("t/root")),
         ..args()
     };
     for a in [&installed, &rooted] {
-        for (text, want) in [
-            ("rex", TerminalBackend::Rex),
-            (" herdr ", TerminalBackend::Herdr),
-        ] {
+        for ok in ["rex", " rex ", ""] {
             let mut vars = profile_env();
-            vars.push((env_names::TERMINAL, OsString::from(text)));
-            assert_eq!(homes_of(resolved(a, vars).unwrap()).terminal, want);
+            vars.push((env_names::TERMINAL, OsString::from(ok)));
+            assert!(resolved(a, vars).is_ok(), "{ok:?}");
         }
+        let mut vars = profile_env();
+        vars.push((env_names::TERMINAL, OsString::from(" herdr ")));
+        let err = resolved(a, vars).unwrap_err();
+        assert_eq!(err, RunError::RemovedTerminal);
+        let why = err.to_string();
+        assert!(
+            why.contains("herdr") && why.contains("rex") && why.contains(env_names::TERMINAL),
+            "{why}"
+        );
     }
     // The rex server's address is taken as given; blank counts as unset.
     for (given, want) in [
@@ -494,7 +496,7 @@ fn the_default_server_home_keeps_the_frozen_live_herdr_path() {
         ..args()
     };
     let h = homes_of(resolved(&installed, profile_env()).unwrap());
-    assert_eq!(h.herdr.home, h.data_dir.join("live-herdr").join("herdr"));
+    assert_eq!(h.sessions_dir, h.data_dir.join("live-herdr").join("herdr"));
 }
 
 #[test]
@@ -520,10 +522,6 @@ fn only_a_fully_default_home_turns_on_the_own_home_settings() {
         },
         RunArgs {
             user_home: Some(abs("t/u")),
-            ..installed.clone()
-        },
-        RunArgs {
-            herdr_home: Some(abs("t/h")),
             ..installed.clone()
         },
     ];
@@ -627,7 +625,6 @@ fn an_armed_guard_refuses_the_default_mac_data_folder() {
         keitora_home: Some(abs("t/k")),
         config_home: Some(abs("t/c")),
         user_home: Some(abs("t/u")),
-        herdr_home: Some(abs("t/h")),
         data_dir: Some(data_dir.clone()),
         ..args()
     };
@@ -668,7 +665,6 @@ fn an_armed_guard_refuses_a_data_dir_inside_a_real_home() {
         keitora_home: Some(abs("t/k")),
         config_home: Some(abs("t/c")),
         user_home: Some(abs("t/u")),
-        herdr_home: Some(abs("t/h")),
         data_dir: Some(abs("Users/x/.keitora/gpui")),
         ..args()
     };
@@ -743,10 +739,51 @@ fn a_disarmed_guard_accepts_real_homes() {
 }
 
 #[test]
-fn an_installed_build_is_a_release_build_with_the_bundled_herdr() {
+fn an_installed_build_is_a_release_build_with_the_bundle_s_marker() {
     assert!(!installed_build(None));
     let temp = tempfile::TempDir::new().expect("a temp dir");
-    assert!(!installed_build(Some(&temp.path().join("app.exe"))));
+    let exe = temp.path().join("app.exe");
+    assert!(!installed_build(Some(&exe)));
+    assert!(!has_installed_marker(&exe));
+    std::fs::write(temp.path().join(INSTALLED_MARKER), "Keitora 1.0.0\n").expect("a marker");
+    assert!(has_installed_marker(&exe));
+    // A debug build is never the installed one, whatever sits beside it.
+    assert_eq!(installed_build(Some(&exe)), !cfg!(debug_assertions));
+}
+
+#[test]
+fn the_marker_of_a_mac_app_is_in_its_resources() {
+    let temp = tempfile::TempDir::new().expect("a temp dir");
+    let contents = temp.path().join("Keitora.app").join("Contents");
+    let exe = contents.join("MacOS").join("keitora-app");
+    assert_eq!(
+        installed_marker_path(&exe),
+        Some(contents.join("Resources").join(INSTALLED_MARKER))
+    );
+    std::fs::create_dir_all(contents.join("Resources")).expect("a folder");
+    std::fs::create_dir_all(contents.join("MacOS")).expect("a folder");
+    // A marker beside the executable is not the bundle's.
+    std::fs::write(contents.join("MacOS").join(INSTALLED_MARKER), "x").expect("a file");
+    assert!(!has_installed_marker(&exe));
+    std::fs::write(contents.join("Resources").join(INSTALLED_MARKER), "x").expect("a file");
+    assert!(has_installed_marker(&exe));
+    // A `MacOS` folder outside an app bundle is an ordinary folder.
+    let plain = temp.path().join("MacOS").join("keitora-app");
+    assert_eq!(
+        installed_marker_path(&plain),
+        Some(temp.path().join("MacOS").join(INSTALLED_MARKER))
+    );
+}
+
+/// An install from before Keitora ran on rex is told apart by its bundled server's folder, which
+/// a current bundle does not ship: that folder alone no longer makes a build the installed one.
+#[test]
+fn an_older_install_s_server_folder_is_not_the_marker() {
+    let temp = tempfile::TempDir::new().expect("a temp dir");
+    let exe = temp.path().join("app.exe");
+    std::fs::create_dir_all(temp.path().join("herdr")).expect("a folder");
+    std::fs::write(temp.path().join("herdr").join("keitora-herdr.exe"), "x").expect("a file");
+    assert!(!has_installed_marker(&exe));
 }
 
 /// Every clippy.toml that lints a crate below `main` bans the environment and OS-folder
@@ -782,26 +819,13 @@ fn every_clippy_toml_bans_env_reads() {
 }
 
 #[test]
-fn a_home_root_s_server_runs_in_its_herdr_folder_with_the_process_env() {
+fn a_home_root_s_sessions_keep_their_records_under_it_with_the_process_env() {
     let a = RunArgs {
         home_root: Some(abs("t/root")),
         ..args()
     };
     let h = homes_of(resolved(&a, profile_env()).unwrap());
-    let bundled = abs("app/herdr/keitora-herdr.exe");
-    let s = ServerSettings::from_homes(&h, &bundled);
-    assert_eq!(s.home, abs("t/root").join("herdr"));
-    assert_eq!(s.bin, bundled);
-    assert_eq!(s.pane_env, PaneEnv::Process);
-    assert_eq!(s.life, ServerLife::Detached);
-    // A given herdr build wins over the bundled one.
-    let a = RunArgs {
-        herdr_bin: Some(abs("dev/keitora-herdr.exe")),
-        ..a
-    };
-    let h = homes_of(resolved(&a, profile_env()).unwrap());
-    assert_eq!(
-        ServerSettings::from_homes(&h, &bundled).bin,
-        abs("dev/keitora-herdr.exe")
-    );
+    assert_eq!(h.sessions_dir, abs("t/root").join("herdr"));
+    assert_eq!(h.pane_env, PaneEnv::Process);
+    assert_eq!(h.server_life, ServerLife::Detached);
 }

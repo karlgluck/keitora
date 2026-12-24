@@ -247,7 +247,6 @@ pub fn every_read_resolves(make: Make) {
         block_on(b.sessions.daemon_list_sessions()),
     );
     ok_or_unavailable("health_list", block_on(b.settings.health_list()));
-    ok_or_unavailable("deps_status", block_on(b.settings.deps_status()));
     ok_or_unavailable("deps_doctor", block_on(b.settings.deps_doctor()));
     ok_or_unavailable("deps_details", block_on(b.settings.deps_details()));
     ok_or_unavailable(

@@ -2,10 +2,9 @@
 //! `tools/keitora-perf/baselines.json`, and exit non-zero on a regression.
 //!
 //! The app is spawned once per run with `--perf-out`; its window is shown (frames
-//! need one) and closes itself. Only the mock runs by default; `--live isolated-patched`
-//! adds one typing suite on a private keitora-herdr server, through the app's own guards;
-//! `--live scale-home` adds the scale Test home's suites, each run in a cleared environment
-//! on the home's own server (see `keitora_perf::scale_home`). `--load <profile>
+//! need one) and closes itself. Only the mock runs by default; `--live scale-home` adds the
+//! scale Test home's suites, each run in a cleared environment with its sessions on a rex
+//! server (the test one unless one is named; see `keitora_perf::scale_home`). `--load <profile>
 //! --confirm-quiet` runs the report-only loaded suites instead, with the load generator
 //! started before and stopped after every run (see `keitora_perf::load`).
 #![allow(clippy::disallowed_methods)] // this crate is its own process: it reads its environment
@@ -20,7 +19,7 @@ use keitora_perf::baselines::{check_machine, machine_for_update, Baselines, BASE
 use keitora_perf::cli::{absolute_out, parse_args, refresh_interval_ms, select, Options};
 use keitora_perf::load::{self, LoadRun, ProcessLoad};
 use keitora_perf::report::{failed, judge_metric, make_info_lines, memory_source, render, Row};
-use keitora_perf::scale_home::{self, ScaleHome};
+use keitora_perf::scale_home::{self, FakeRex, ScaleHome};
 use keitora_perf::suites::{
     self, check_run, is_memory_path, mock_suites, run_steps, Source, Step, Suite,
 };
@@ -92,27 +91,43 @@ fn run_one(runs: &Runs<'_>, suite: &Suite, tag: &str, timeout_s: u64) -> Result<
     Ok(report)
 }
 
-/// The refusals in front of a scale-home run, in order: the bracket (or the unguarded
-/// flag), the fork binary, the Test home's rails and registry, and the churn's program.
-fn open_scale_home(opts: &Options) -> Result<(ScaleHome, Option<(PathBuf, u32)>), Broken> {
-    let bracketed =
-        scale_home::is_bracketed(std::env::var_os(scale_home::BRACKETED_ENV).as_deref());
-    scale_home::live_guard(std::env::consts::OS, bracketed, opts.allow_unguarded_live)?;
-    let bin = scale_home::resolve_fork_bin(opts.patched_bin.as_deref(), Path::is_file)?;
+/// An opened scale-home run: the home on its rex server, the churn's program and rate, and
+/// the test rex server when this runner started one (ended when this is dropped).
+struct Scale {
+    home: ScaleHome,
+    churn: Option<(PathBuf, u32)>,
+    _fake_rex: Option<FakeRex>,
+}
+
+/// The refusals in front of a scale-home run, in order: the Test home's rails and registry,
+/// the churn's program, and a rex server (the one named, else the test one, started here in
+/// the home's own environment).
+fn open_scale_home(opts: &Options) -> Result<Scale, Broken> {
     let dir = opts
         .scale_home
         .as_deref()
         .ok_or_else(|| "--live scale-home needs --scale-home".to_string())?;
-    let home = ScaleHome::open(dir, bin)?;
+    let home = ScaleHome::open(dir)?;
+    let exe = std::env::current_exe()
+        .map_err(|e| format!("--live scale-home: can't find this runner's own path: {e}"))?;
     let churn = match opts.churn {
-        Some(n) => {
-            let exe = std::env::current_exe()
-                .map_err(|e| format!("--churn: can't find this runner's own path: {e}"))?;
-            Some((scale_home::churn_program(&exe, Path::is_file)?, n))
-        }
+        Some(n) => Some((scale_home::churn_program(&exe, Path::is_file)?, n)),
         None => None,
     };
-    Ok((home, churn))
+    let (endpoint, fake_rex) = match &opts.rex_endpoint {
+        Some(endpoint) => (endpoint.clone(), None),
+        None => {
+            let program =
+                scale_home::fake_rex_program(opts.fake_rex.as_deref(), &exe, Path::is_file)?;
+            let fake = FakeRex::start(&program, &home.env()?)?;
+            (fake.endpoint().to_string(), Some(fake))
+        }
+    };
+    Ok(Scale {
+        home: home.on(&endpoint),
+        churn,
+        _fake_rex: fake_rex,
+    })
 }
 
 fn main() -> ExitCode {
@@ -201,13 +216,13 @@ fn run(opts: &Options) -> Result<bool, Broken> {
         None => None,
     };
     prepare_out(&opts.out)?;
-    let scale_root = scale.as_ref().map(|(h, _)| h.root());
+    let scale_root = scale.as_ref().map(|s| s.home.root());
     let scrubbers = scrubbers(&opts.out, scale_root);
     let runs = Runs {
         app: &app,
         out: &opts.out,
-        scale: scale.as_ref().map(|(h, _)| h),
-        churn: scale.as_ref().and_then(|(_, c)| c.clone()),
+        scale: scale.as_ref().map(|s| &s.home),
+        churn: scale.as_ref().and_then(|s| s.churn.clone()),
         load: match (&opts.load, loadgen) {
             (Some(profile), Some(program)) => Some(LoadSpec {
                 program,
@@ -242,14 +257,14 @@ fn measure(
     }
     match opts.live {
         Source::Mock => {}
-        Source::IsolatedPatched => println!(
-            "keitora-perf: --live runs real panes on a private keitora-herdr server, \
-             through the app's guards and teardown checks."
-        ),
         Source::ScaleHome => println!(
-            "keitora-perf: --live scale-home runs the scale Test home on its own keitora-herdr \
-             server, in a cleared environment (no HERDR_* or XDG_*), with the server killed when \
-             each run closes.{}",
+            "keitora-perf: --live scale-home runs the scale Test home with its sessions on {}, \
+             in a cleared environment (no XDG_*), every session ended when each run closes.{}",
+            if opts.rex_endpoint.is_some() {
+                "the rex server named"
+            } else {
+                "the test rex server"
+            },
             match &runs.churn {
                 Some((_, n)) => format!(" Churn: {n} changes a second."),
                 None => String::new(),
@@ -429,17 +444,12 @@ fn run_once(runs: &Runs<'_>, suite: &Suite, tag: &str, timeout_s: u64) -> Result
         let result = run_steps(suite, |step| {
             let (args, log, what) = match step {
                 Step::Prepare(a) => (
-                    scale_home::harness_args(a, home.root(), home.bin(), None),
+                    scale_home::harness_args(a, home.root(), None),
                     dir.join(format!("{tag}-prepare.log")),
                     format!("{tag} prepare"),
                 ),
                 Step::Measured => (
-                    scale_home::harness_args(
-                        &suite.args,
-                        home.root(),
-                        home.bin(),
-                        Some(&report_path),
-                    ),
+                    scale_home::harness_args(&suite.args, home.root(), Some(&report_path)),
                     log_path.clone(),
                     tag.to_string(),
                 ),
@@ -557,30 +567,28 @@ fn logical_cpus() -> u64 {
 }
 
 /// The scrubbers for everything the harness writes: the username, the machine name,
-/// the (absolute) out dir, the repo root, the isolated servers' root (the app's
-/// stdout names their homes) and a scale-home run's Test home.
+/// the (absolute) out dir, the repo root, the perf runs' temp folder (the app's stdout
+/// names it) and a scale-home run's Test home.
 fn scrubbers(out: &Path, scale_root: Option<&Path>) -> Vec<Scrubber> {
     let repo = std::env::current_dir().unwrap_or_default();
-    let isolated = std::env::temp_dir().join(keitora_probe::PERF_DIR);
+    let perf_temp = std::env::temp_dir().join(keitora_probe::PERF_DIR);
     // Each scrubber also replaces the username, so the roots no other root lies under go
     // first, before a username inside them is rewritten.
     let mut s: Vec<Scrubber> = scale_root.map(Scrubber::for_process).into_iter().collect();
     s.extend([
-        Scrubber::for_process(&isolated),
+        Scrubber::for_process(&perf_temp),
         Scrubber::for_process(out),
         Scrubber::for_process(&repo),
     ]);
     s
 }
 
-/// Whether `path` is a file the runner scrubs in place after the runs: a run log, or a run's
-/// copy of the private server's trace. The trace's lines are event names, counter ticks and
-/// numeric ids, but they are the fork's text, not the app's, so they get the same pass.
+/// Whether `path` is a file the runner scrubs in place after the runs: a run log.
 fn scrubbed_in_place(path: &Path) -> bool {
-    path.extension().is_some_and(|x| x == "log") || keitora_probe::is_fork_trace(path)
+    path.extension().is_some_and(|x| x == "log")
 }
 
-/// Scrub every run log (and fork trace copy) in place. The per-run reports are already
+/// Scrub every run log in place. The per-run reports are already
 /// scrubbed: the app writes them through the same boundary.
 fn scrub_logs(out: &Path, suites: &[Suite], scrubbers: &[Scrubber]) {
     for s in suites {
@@ -708,10 +716,10 @@ fn write_summary(
 mod tests {
     use super::*;
 
-    /// The run logs carry the app's raw stdout, which names the isolated servers' homes:
-    /// the harness scrubs that root too.
+    /// The run logs carry the app's raw stdout, which names the perf runs' temp folder: the
+    /// harness scrubs that root too.
     #[test]
-    fn the_scrubbers_cover_the_isolated_server_root() {
+    fn the_scrubbers_cover_the_perf_temp_root() {
         let out = std::env::temp_dir().join("keitora-perf-out");
         let home = std::env::temp_dir()
             .join(keitora_probe::PERF_DIR)
@@ -724,20 +732,16 @@ mod tests {
         assert!(clean.starts_with("pane cwd <run-root>"), "{clean}");
     }
 
-    /// The fork trace a patched run copies beside its report is scrubbed with the logs;
-    /// the reports themselves are left alone (the app already scrubbed them).
+    /// The logs are scrubbed; the reports themselves are left alone (the app already
+    /// scrubbed them).
     #[test]
-    fn scrub_logs_covers_the_fork_trace_copies() {
+    fn scrub_logs_covers_the_logs_and_not_the_reports() {
         assert!(scrubbed_in_place(Path::new("r0.log")));
-        assert!(scrubbed_in_place(Path::new("r0.fork-trace.txt")));
         assert!(!scrubbed_in_place(Path::new("r0.json")));
         assert!(!scrubbed_in_place(Path::new("notes.txt")));
 
         let dir = tempfile::tempdir().unwrap();
-        let suite = suites::loaded_suites(Source::IsolatedPatched, None)
-            .into_iter()
-            .last()
-            .unwrap();
+        let suite = suites::loaded_suites().into_iter().last().unwrap();
         let runs = dir.path().join(suite.name);
         std::fs::create_dir_all(&runs).unwrap();
         let secret = "D:/scratch/proj";
@@ -745,7 +749,7 @@ mod tests {
             "open {secret}/pane
 "
         );
-        for f in ["r0.log", "r0.fork-trace.txt", "r0.json"] {
+        for f in ["r0.log", "r0.json"] {
             std::fs::write(runs.join(f), &line).unwrap();
         }
         let scrubber = Scrubber::none().with(secret, "<run-root>");
@@ -753,11 +757,6 @@ mod tests {
         let read = |f: &str| std::fs::read_to_string(runs.join(f)).unwrap();
         assert_eq!(
             read("r0.log"),
-            "open <run-root>/pane
-"
-        );
-        assert_eq!(
-            read("r0.fork-trace.txt"),
             "open <run-root>/pane
 "
         );
@@ -769,10 +768,7 @@ mod tests {
     #[test]
     fn scrub_logs_scrubs_a_log_that_is_not_utf8() {
         let dir = tempfile::tempdir().unwrap();
-        let suite = suites::loaded_suites(Source::IsolatedPatched, None)
-            .into_iter()
-            .last()
-            .unwrap();
+        let suite = suites::loaded_suites().into_iter().last().unwrap();
         let runs = dir.path().join(suite.name);
         std::fs::create_dir_all(&runs).unwrap();
         let secret = "D:/scratch/proj";

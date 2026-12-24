@@ -271,6 +271,8 @@ pub struct ScreenshotRun {
     pub marquee_pose: Option<f32>,
     /// The lane (`group/lane`) the held marquee shows as hovered.
     pub marquee_lane: Option<(String, String)>,
+    /// The lane (`group/lane`) selected before the shot.
+    pub lane: Option<(String, String)>,
 }
 
 impl ScreenshotRun {
@@ -340,7 +342,30 @@ impl Scenario for ScreenshotRun {
             backend: ctx.demo,
         };
         let (handle, rail) = (ctx.window, ctx.rail);
-        AppModel::when_settled(&ctx.model, cx, move |cx| capture(handle, rail, shot, cx));
+        let (model, lane) = (ctx.model.clone(), run.lane);
+        AppModel::when_settled(&ctx.model, cx, move |cx| {
+            // The selection re-reads the new active group: the shot waits for that too.
+            let Some((group, lane)) = lane else {
+                return capture(handle, rail, shot, cx);
+            };
+            // Selecting a lane shows the focus view: the view asked for is put back once
+            // the selection has landed.
+            let shell = shot.shell.clone();
+            let view = shell.as_ref().map(|s| s.read(cx).view(cx));
+            model.update(cx, |m, cx| m.select_lane(&group, &lane, cx));
+            cx.spawn(async move |cx| {
+                let wait = std::time::Duration::from_millis(400);
+                cx.background_executor().timer(wait).await;
+                if let (Some(shell), Some(view)) = (shell, view) {
+                    let _ = handle.update(cx, |_, window, cx| {
+                        shell.update(cx, |s, cx| s.set_view(view, window, cx));
+                    });
+                }
+                cx.background_executor().timer(wait).await;
+                cx.update(|cx| capture(handle, rail, shot, cx));
+            })
+            .detach();
+        });
     }
 
     fn exit_code(&self) -> i32 {
@@ -494,18 +519,6 @@ pub fn capture(handle: AnyWindowHandle, rail: Entity<RailView>, shot: Shot, cx: 
             }
         }
         if let (Some(shell), Some(section)) = (&shell, settings_demo) {
-            if section == SettingsSection::Deps {
-                // Everything the section can show, in the mock (the doctor's rows) and in
-                // the store (the one snapshot every surface reads).
-                let s = keitora_app::harness::deps_ctl::fixtures::section();
-                backend.set_deps(s.clone());
-                cx.update(|cx| {
-                    let model = rail.read(cx).model().clone();
-                    model.update(cx, |m, cx| {
-                        m.apply(vec![keitora_app::harness::store::Update::Deps(s)], cx)
-                    })
-                });
-            }
             // Through the shell's own open, as the rail's footer or a health glyph asks;
             // the settings read lands in a task.
             let _ = cx.update_window(handle, |_, window, cx| {
@@ -609,7 +622,6 @@ fn dialog_demo_open(
     window: &mut gpui_kit::Window,
     cx: &mut App,
 ) -> Result<(), String> {
-    use keitora_app::harness::dialog::copy::RestartCopy;
     use keitora_app::harness::dialog::{self, confirm, quit};
     let host = dialog::Host::for_window(window, cx);
     let model = rail.read(cx).model().clone();
@@ -627,11 +639,6 @@ fn dialog_demo_open(
             keitora_app::harness::rail::remove_confirm("proj"),
             cx,
         )),
-        DialogDemo::Restart => drop(confirm::confirm(
-            &host,
-            confirm::ConfirmOptions::restart(RestartCopy::daemon(sessions)),
-            cx,
-        )),
         DialogDemo::Quit => drop(quit::ask(&host, sessions.max(1), cx)),
         DialogDemo::CreateWorktree => model.update(cx, |m, cx| m.new_worktree(&active, cx)),
         DialogDemo::AddProject => model.update(cx, |m, cx| m.add_project(cx)),
@@ -640,14 +647,6 @@ fn dialog_demo_open(
                 Some(keitora_demo::folders::NEW_PROJ.into())
             });
             model.update(cx, |m, cx| m.add_project(cx));
-        }
-        DialogDemo::DepsUpgrade => {
-            // The shell's deps controller opens it on the prompt, as on a backend event.
-            shell.ok_or("the upgrade dialog demo needs the focus view")?;
-            let s = keitora_app::harness::deps_ctl::fixtures::too_old(sessions.max(1) as usize);
-            model.update(cx, |m, cx| {
-                m.apply(vec![keitora_app::harness::store::Update::Deps(s)], cx)
-            });
         }
         DialogDemo::AgentUpdate => {
             // An update the banner offers, opened as its `update` button does; the run
@@ -810,7 +809,7 @@ fn raise_toast_demo(demo: ToastDemo, cx: &mut App) -> Result<(), String> {
         ToastDemo::Action => {
             _ = toast::show_with(
                 cx,
-                Toast::error("Resume failed: herdr is restarting").action("Retry"),
+                Toast::error("Resume failed: rex is restarting").action("Retry"),
                 Handlers::on_action(|_, _| {}),
             )
         }

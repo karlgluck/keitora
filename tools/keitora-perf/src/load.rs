@@ -253,7 +253,7 @@ impl LoadChild for ProcessLoad {
 mod tests {
     use super::*;
     use crate::gate::Better;
-    use crate::suites::{loaded_suites, mock_suites, Metric, Source, Unit};
+    use crate::suites::{loaded_suites, mock_suites, Metric, Unit};
     use std::cell::RefCell;
     use std::rc::Rc;
 
@@ -454,7 +454,7 @@ mod tests {
 
     #[test]
     fn machine_check_skipped_when_all_report_only() {
-        let loaded = loaded_suites(Source::Mock, None);
+        let loaded = loaded_suites();
         assert!(!needs_machine_check(&loaded));
         let mock = mock_suites();
         assert!(needs_machine_check(&mock));
@@ -487,7 +487,7 @@ mod tests {
 
     #[test]
     fn list_marks_report_only() {
-        let mut suites = loaded_suites(Source::Mock, None);
+        let mut suites = loaded_suites();
         suites.push(
             mock_suites()
                 .into_iter()

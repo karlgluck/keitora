@@ -1,7 +1,7 @@
 # Keitora
 
 Keitora is a desktop workspace for running coding agents across many git worktrees, with each agent
-living in a terminal that a separate terminal server (herdr) keeps alive.
+living in a terminal that a separate terminal server (rex) keeps alive.
 
 ## Language
 
@@ -9,19 +9,19 @@ living in a terminal that a separate terminal server (herdr) keeps alive.
 
 **Session**:
 A Keitora-owned terminal running in a worktree (an agent or a shell), which Keitora tracks and can resume.
-_Avoid_: herdr session, tab
+_Avoid_: rex session (rex's own container, see Workspace), tab
 
-**herdr server**:
-The long-lived terminal server that keeps every Pane alive across Keitora restarts; one is shared by all Sessions.
+**rex server**:
+The user's long-lived terminal server that keeps every Pane alive across Keitora restarts; one is shared by all Sessions. Keitora connects to it and never starts or stops it.
 _Avoid_: daemon (ambiguous), backend
 
 **Workspace**:
-herdr's container for Panes; each one Keitora or an experiment creates starts with a single root Pane.
+rex's container for Panes (rex calls it a session); each one Keitora creates holds a single Pane and is labelled with the home and the worktree.
 _Avoid_: project (a Keitora concept), tab
 
 **Pane**:
-A terminal on the herdr server, usually behind a Session: it owns the process, the screen and the history.
-_Avoid_: terminal (when you mean the herdr object), PTY
+A terminal on the rex server (a terminal block), usually behind a Session: it owns the process, the screen and the history.
+_Avoid_: terminal (when you mean the rex object), PTY
 
 **Controller**:
 The single client currently driving a Pane: its size becomes the Pane's size and its input reaches the process.
@@ -84,7 +84,7 @@ _Avoid_: control group, baseline build
 ### Running and testing
 
 **Run settings**:
-What a Keitora process is told when it starts: which Keitora home, registry, data folder and herdr server to use, which user profile and Claude and Codex folders the agents see, where pane env comes from, and how to find agent CLIs. Resolved once at startup; nothing below that reads the environment or picks a mode.
+What a Keitora process is told when it starts: which Keitora home, registry, data folder and rex server to use, which user profile and Claude and Codex folders the agents see, where pane env comes from, and how to find agent CLIs. Resolved once at startup; nothing below that reads the environment or picks a mode.
 _Avoid_: mode, sandbox, live/sandbox switch
 
 **Test home**:

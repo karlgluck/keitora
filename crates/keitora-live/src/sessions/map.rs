@@ -68,7 +68,7 @@ struct MapInner {
 /// Who holds a lane's claim, and so what it may claim ([`SessionMap::try_claim`]).
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) enum Holder {
-    /// A user launch, restart or a brought-over session's choice: a lane
+    /// A user launch or restart: a lane
     /// already running is fine (the launch replaces its pane).
     Launch,
     /// Recovery's resume, with the generation it was given: only a lane with no pane, so a

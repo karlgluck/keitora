@@ -36,7 +36,7 @@ pub struct LaunchRecord {
     pub env_names: Vec<String>,
     pub claude_settings: ClaudeSettings,
     pub hook_version: u32,
-    /// Why herdr refused to start the agent when it did, e.g. `agent_not_ready`
+    /// Why rex refused to start the agent when it did, e.g. `agent_not_ready`
     /// while Claude's folder-trust dialog is up in a new worktree.
     pub start_refused: Option<String>,
 }

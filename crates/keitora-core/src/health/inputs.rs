@@ -5,7 +5,7 @@
 
 use std::time::Duration;
 
-/// How long a herdr `unknown` status lasts before the health monitor reports it.
+/// How long a rex `unknown` status lasts before the health monitor reports it.
 pub const UNKNOWN_FINDING_AFTER: Duration = Duration::from_secs(30);
 
 /// Restarts older than this no longer count towards the backoff (nor towards the
