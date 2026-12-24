@@ -126,6 +126,8 @@ pub struct HostEnv {
     pub terminal: keitora_core::run::TerminalBackend,
     /// Where the rex server listens, when the run names it; else `rex` itself is asked.
     pub rex_endpoint: Option<String>,
+    /// Whether the machine's `rex` may be asked for its server when the run names none.
+    pub rex_lookup: bool,
 }
 
 impl HostEnv {
@@ -143,6 +145,7 @@ impl HostEnv {
             app_version: settings.app_version,
             terminal: homes.map(|h| h.terminal).unwrap_or_default(),
             rex_endpoint: homes.and_then(|h| h.rex_endpoint.clone()),
+            rex_lookup: homes.is_some_and(|h| h.rex_lookup),
         }
     }
 }
@@ -164,6 +167,7 @@ impl HostEnv {
             tools: None,
             terminal: keitora_core::run::TerminalBackend::Herdr,
             rex_endpoint: None,
+            rex_lookup: false,
         }
     }
 }

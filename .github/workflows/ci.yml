@@ -1,8 +1,9 @@
 name: CI
 
-# This runs on every PR and is deliberately Linux-only, the cheap fast runner. The Windows and macOS
-# test suites are slow and expensive, so they are on-demand in .github/workflows/native-tests.yml
-# (trigger them before a release or when touching platform-specific code), not part of the PR gate.
+# This runs on every PR and tests on Linux only, the cheap fast runner. The Windows and macOS test
+# suites are slow and expensive, so they are on-demand in .github/workflows/native-tests.yml (trigger
+# them before a release or when touching platform-specific code), not part of the PR gate. macOS is
+# type-checked here (rust-macos-check), nothing more: its code paths are compiled on every PR.
 #
 # Third-party actions are allowed only when pinned to a full commit SHA (with the version in a trailing
 # comment). Today that is Swatinem/rust-cache (cargo caching, which prunes and bounds the cache) and
@@ -44,7 +45,9 @@ jobs:
 
   # The Rust gate that runs on every PR. Linux only: it is the cheap (1x minutes), fast runner and
   # catches compile and logic regressions continuously. The session lifecycle runs here too, over
-  # the fake host (FakeHost) with the platform rules passed in. The Windows and macOS suites are expensive
+  # the fake host (FakeHost) with the platform rules passed in, and a lane's whole life on the rex
+  # backend runs against the rex server the tests start in their own process (keitora-rex's
+  # FakeRex: keitora-live's rex_host_fake tests), so no rex is installed here. The Windows and macOS suites are expensive
   # and slow, so they do NOT run on every PR — they run on demand via the native-tests workflow
   # (.github/workflows/native-tests.yml). Run those before a release or when touching
   # platform-specific code (PTY/ConPTY, process spawning, path handling, the perf/screenshot Windows
@@ -90,7 +93,7 @@ jobs:
       # into the bins, so the shipping bins (no test-support) are only compiled here.
       - name: "Lint: shipping bins"
         run: cargo clippy --workspace --bins --locked -- -D warnings
-      # #[ignore]d tests (real herdr, helper children) are never run here. The `ci` profile sets
+      # #[ignore]d tests (real herdr, a real rex server, helper children) are never run here. The `ci` profile sets
       # fail-fast = false, so one run reports every crate's failures, not just the first's.
       - run: cargo nextest run --workspace --locked --profile ci
       # nextest does not run doctests; this does. `if: always()` so a failing nextest step still
@@ -136,21 +139,35 @@ jobs:
       - run: cargo check -p keitora-term --lib --target x86_64-pc-windows-msvc --locked
       - run: cargo check -p keitora-term --lib --target x86_64-pc-windows-msvc --no-default-features --locked
 
+  # macOS compiles here and is tested nowhere on a PR: this type-checks every target of the
+  # workspace, so the Unix and macOS code paths (sockets, the terminal device, the GPUI macOS
+  # backend) can't stop compiling unnoticed. Its tests stay in the on-demand native-tests workflow.
+  rust-macos-check:
+    runs-on: macos-latest
+    steps:
+      - uses: actions/checkout@v7
+      - run: rustup toolchain install
+      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
+        with:
+          save-if: ${{ github.ref == 'refs/heads/main' }}
+      - run: cargo check --workspace --all-targets --locked
+
   # The required check. Its name stays `rust` however the jobs change.
   rust:
-    needs: [fmt, rust-linux, rust-term, scripts]
+    needs: [fmt, rust-linux, rust-macos-check, rust-term, scripts]
     if: always()
     runs-on: ubuntu-latest
     steps:
-      - name: Require fmt, the scripts, the Linux suite and the term crate
+      - name: Require fmt, the scripts, the Linux suite, the macOS check and the term crate
         env:
           FMT_RESULT: ${{ needs.fmt.result }}
           RUST_LINUX_RESULT: ${{ needs.rust-linux.result }}
+          RUST_MACOS_CHECK_RESULT: ${{ needs.rust-macos-check.result }}
           RUST_TERM_RESULT: ${{ needs.rust-term.result }}
           SCRIPTS_RESULT: ${{ needs.scripts.result }}
         run: |
-          echo "fmt: $FMT_RESULT, rust-linux: $RUST_LINUX_RESULT, rust-term: $RUST_TERM_RESULT, scripts: $SCRIPTS_RESULT"
-          [ "$FMT_RESULT" = success ] && [ "$RUST_LINUX_RESULT" = success ] && [ "$RUST_TERM_RESULT" = success ] && [ "$SCRIPTS_RESULT" = success ]
+          echo "fmt: $FMT_RESULT, rust-linux: $RUST_LINUX_RESULT, rust-macos-check: $RUST_MACOS_CHECK_RESULT, rust-term: $RUST_TERM_RESULT, scripts: $SCRIPTS_RESULT"
+          [ "$FMT_RESULT" = success ] && [ "$RUST_LINUX_RESULT" = success ] && [ "$RUST_MACOS_CHECK_RESULT" = success ] && [ "$RUST_TERM_RESULT" = success ] && [ "$SCRIPTS_RESULT" = success ]
 
   # The release and CI scripts (scripts/*.ts) and their tests. Nothing here is platform-specific, so
   # it runs on the cheaper, faster Linux runner.

@@ -42,6 +42,15 @@ pub struct RunSettings {
 }
 
 impl RunSettings {
+    /// These settings with the sessions on `terminal`, whatever the launch said. A test of
+    /// one server's own behaviour names it this way.
+    pub fn on(mut self, terminal: TerminalBackend) -> RunSettings {
+        if let Some(homes) = &mut self.homes {
+            homes.terminal = terminal;
+        }
+        self
+    }
+
     /// A run with no homes, no inherited environment and no knobs.
     pub fn demo() -> RunSettings {
         RunSettings::default()
@@ -87,10 +96,14 @@ pub struct Homes {
     pub pane_env: PaneEnv,
     /// How long the terminal server lives (`KEITORA_SERVER_LIFE`; detached by default).
     pub server_life: ServerLife,
-    /// The terminal server the sessions run on (`KEITORA_TERMINAL`; herdr by default).
+    /// The terminal server the sessions run on (`KEITORA_TERMINAL`; rex by default, and
+    /// herdr for a launch that names a keitora-herdr build).
     pub terminal: TerminalBackend,
     /// Where the rex server listens (`KEITORA_REX_ENDPOINT`); `None` asks `rex` itself.
     pub rex_endpoint: Option<String>,
+    /// Whether a run that names no rex server may ask the machine's `rex` for its own; off
+    /// under a `--home` root, whose sessions go only to a server its launch names.
+    pub rex_lookup: bool,
     /// Whether the activity engine may scan the process list for running builds; off
     /// under a `--home` root.
     pub scan_processes: bool,

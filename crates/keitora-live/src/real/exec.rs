@@ -120,7 +120,8 @@ impl Exec {
             let (boot, st) = (Arc::clone(&se), Arc::clone(&state));
             session_worker.queue(Box::new(move || {
                 if let Err(e) = boot.boot(&st) {
-                    eprintln!("keitora-app: the home's herdr server didn't start: {e:?}");
+                    let server = boot.host().backend().name();
+                    eprintln!("keitora-app: the home's {server} server didn't start: {e:?}");
                 }
             }));
             (se, session_worker)

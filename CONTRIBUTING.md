@@ -50,6 +50,13 @@ agent CLIs. The app runs its real code there, and nothing it does reaches your r
 path; `cargo run -p keitora-app -- --help` lists them). Pointing those flags at your real folders
 gets your real home.
 
+A launch's sessions run on a [rex](https://www.superlogical.com/rex/docs/what-is-rex) server. The script hands the
+Test home the address of the one running on your machine (`rex server status`), where its sessions
+are labelled `keitora/<tag>/<worktree>`, apart from your own. `-Terminal fake-rex` starts the test
+server instead (no rex needed), and `-Terminal herdr --herdr-bin <keitora-herdr build>` runs them
+on herdr. A home named with `--home` never looks for your rex by itself: set
+`KEITORA_REX_ENDPOINT` to the address it should use.
+
 The demo, screenshots and perf runs live in the harness: `cargo run -p keitora-harness` shows the
 Demo world, and `pwsh scripts/test-home.ps1 -Launch harness screenshot out.png --view rail` takes a
 screenshot on a Test home.

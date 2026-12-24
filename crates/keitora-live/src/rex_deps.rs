@@ -38,12 +38,14 @@ fn endpoint_text(endpoint: &Endpoint) -> String {
     }
 }
 
-/// Look at the rex server at `given` (the run's own address), else the one `rex server status`
-/// names. Starts nothing; blocks for at most a couple of seconds.
-pub fn probe(given: Option<&str>) -> RexProbe {
+/// Look at the rex server at `given` (the run's own address), else, when the home may ask
+/// (`lookup`), the one `rex server status` names. Starts nothing; blocks for at most a couple
+/// of seconds.
+pub fn probe(given: Option<&str>, lookup: bool) -> RexProbe {
     let endpoint = match given {
         Some(address) => Endpoint::parse(address),
-        None => Endpoint::local().ok(),
+        None if lookup => Endpoint::local().ok(),
+        None => None,
     };
     let Some(endpoint) = endpoint else {
         return RexProbe {
@@ -181,8 +183,14 @@ mod tests {
             "unix:///run/rex.sock"
         );
         // An address that is no local one is shown as given, and nothing answers there.
-        let p = probe(Some("tcp://example.com:1"));
+        let p = probe(Some("tcp://example.com:1"), true);
         assert_eq!(p.endpoint.as_deref(), Some("tcp://example.com:1"));
         assert_eq!(p.revision, None);
+        // A home that may not ask the machine's rex and names no server looks at none.
+        let none = RexProbe {
+            endpoint: None,
+            revision: None,
+        };
+        assert_eq!(probe(None, false), none);
     }
 }

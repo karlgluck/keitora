@@ -1494,23 +1494,33 @@ impl PaneIo for RexHost {
 /// The rex host of the home `settings` run, for the lanes `lanes`: its panes start in this
 /// system's shell and carry the home's variables. The server's address is the one the run was
 /// given, else asked of `rex server status`, which starts nothing: with no server running
-/// this fails.
+/// this fails. A home that may not ask ([`keitora_core::run::Homes::rex_lookup`]) and was
+/// given no address fails too.
 pub fn rex_home_host(
     lanes: &crate::ServerLanes,
     settings: &keitora_core::run::RunSettings,
     exe: Option<&Path>,
 ) -> Result<RexHost, String> {
-    let given = settings
+    let homes = settings
         .homes
         .as_ref()
-        .and_then(|h| h.rex_endpoint.as_deref());
-    let endpoint = match given {
+        .ok_or("a run without a home has no terminal server")?;
+    let endpoint = match homes.rex_endpoint.as_deref() {
         Some(address) => Endpoint::parse(address).ok_or_else(|| {
             format!(
                 "{} is no local rex address: {address}",
                 keitora_core::run::env_names::REX_ENDPOINT
             )
         })?,
+        // A home under a root of its own (a Test home) never finds the machine's server by
+        // itself: its sessions go only where its launch says.
+        None if !homes.rex_lookup => {
+            return Err(format!(
+                "this home's launch names no rex server: set {} to the address `rex server \
+                 status` prints",
+                keitora_core::run::env_names::REX_ENDPOINT
+            ))
+        }
         None => Endpoint::local().map_err(|e| {
             format!("no rex server found ({e}); start it with `rex server start` and try again")
         })?,

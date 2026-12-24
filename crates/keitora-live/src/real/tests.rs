@@ -19,7 +19,10 @@ pub(crate) use crate::sessions::fake::agent_tuning;
 /// one the Test home's Run settings name.
 pub(crate) fn test_state(world: &World) -> (keitora_test_home::TempHome, Arc<State>) {
     let th = keitora_test_home::TestHome::temp(world);
-    let settings = th.run_settings().unwrap();
+    let settings = th
+        .run_settings()
+        .unwrap()
+        .on(keitora_core::run::TerminalBackend::Herdr);
     let home = Home::new(&settings).unwrap();
     let state = State::new(home, Arc::new(RecordingOpener::default()));
     (th, state)
@@ -37,7 +40,12 @@ fn a_home_hands_the_app_its_server_lanes_and_the_registry_s_pin() {
         .join(keitora_test_home::exe_name("herdr"));
     #[allow(clippy::disallowed_methods)] // the Test home's own registry
     keitora_tasks::UserConfig::set_herdr_bin_at(&th.registry(), Some(pin.clone())).unwrap();
-    let home = Home::new(&th.run_settings().unwrap()).unwrap();
+    let home = Home::new(
+        &th.run_settings()
+            .unwrap()
+            .on(keitora_core::run::TerminalBackend::Herdr),
+    )
+    .unwrap();
     let server = home.server_lanes().unwrap();
     assert!(!server.lanes.is_empty());
     assert!(server.lanes.iter().all(|l| l.dir.is_dir()));
@@ -282,7 +290,10 @@ fn a_pane_carries_the_cli_it_resolved() {
 fn a_test_home_run_never_reads_the_login_shell() {
     use keitora_core::run::{resolve_with, Guard, OsDirs, RunArgs};
     let th = TestHome::temp(&World::standard());
-    let given = th.run_settings().unwrap();
+    let given = th
+        .run_settings()
+        .unwrap()
+        .on(keitora_core::run::TerminalBackend::Herdr);
     assert!(!HostEnv::from_settings(&given).login_shell_path);
     // An installed run on the user's own home (a stand-in here) reads the machine.
     let tmp = tempfile::tempdir().unwrap();
@@ -401,7 +412,12 @@ fn real(world: &World) -> Subject {
         let projects = sb.claude_config().join("projects");
         Arc::new(FakeHost::with_claude_projects(projects))
     });
-    let home = Home::new(&sb.run_settings().unwrap()).unwrap();
+    let home = Home::new(
+        &sb.run_settings()
+            .unwrap()
+            .on(keitora_core::run::TerminalBackend::Herdr),
+    )
+    .unwrap();
     let tuning = agent_tuning(
         sb.root(),
         &home,
@@ -489,7 +505,12 @@ fn on_host(world: &World, before: impl FnOnce(&TestHome)) -> OnHost {
         projects,
     ));
     let switch = Arc::new(crate::sessions::fake::SwitchHeadroom::default());
-    let home = Home::new(&sb.run_settings().unwrap()).unwrap();
+    let home = Home::new(
+        &sb.run_settings()
+            .unwrap()
+            .on(keitora_core::run::TerminalBackend::Herdr),
+    )
+    .unwrap();
     let tuning = agent_tuning(
         sb.root(),
         &home,
@@ -686,7 +707,12 @@ fn real_backend(world: &World) -> (Arc<Live>, Arc<RecordingOpener>, HomeDir) {
     let sb = TestHome::create(&tmp.path().join("sb"), world).unwrap();
     let opener = Arc::new(RecordingOpener::default());
     let backend = Arc::new(quiet(
-        Home::new(&sb.run_settings().unwrap()).unwrap(),
+        Home::new(
+            &sb.run_settings()
+                .unwrap()
+                .on(keitora_core::run::TerminalBackend::Herdr),
+        )
+        .unwrap(),
         opener.clone(),
     ));
     let tmp = HomeDir::new(tmp, &backend);
@@ -1510,7 +1536,12 @@ fn a_registry_that_cannot_be_read_never_announces_no_project() {
     let sb = th_of(&tmp);
     let mut rx = b.subscribe();
     let state = State::new(
-        Home::new(&sb.run_settings().unwrap()).unwrap(),
+        Home::new(
+            &sb.run_settings()
+                .unwrap()
+                .on(keitora_core::run::TerminalBackend::Herdr),
+        )
+        .unwrap(),
         Arc::new(RecordingOpener::default()),
     );
     std::fs::write(sb.registry(), "not = [valid toml").unwrap();
@@ -1578,7 +1609,12 @@ fn recovery_is_healthy_and_resuming_is_a_no_op_without_a_server() {
 #[test]
 fn a_home_on_a_root_tails_no_ubt_log_and_scans_no_process() {
     let th = TestHome::temp(&World::standard());
-    let home = Home::new(&th.run_settings().unwrap()).unwrap();
+    let home = Home::new(
+        &th.run_settings()
+            .unwrap()
+            .on(keitora_core::run::TerminalBackend::Herdr),
+    )
+    .unwrap();
     // Under one root the Run settings name no OS local data, so no UBT log: never the user's.
     assert_eq!(home.ubt_log, None);
     assert!(!home.scan_processes);
@@ -2076,7 +2112,12 @@ pub(crate) mod settings {
         let tmp = tempfile::TempDir::new().unwrap();
         let sb = TestHome::create(&tmp.path().join("sb"), &World::standard()).unwrap();
         let backend = Live::with_settings(
-            Home::new(&sb.run_settings().unwrap()).unwrap(),
+            Home::new(
+                &sb.run_settings()
+                    .unwrap()
+                    .on(keitora_core::run::TerminalBackend::Herdr),
+            )
+            .unwrap(),
             Arc::new(RecordingOpener::default()),
             parts,
         );
@@ -2149,7 +2190,12 @@ pub(crate) mod settings {
         th: keitora_test_home::TempHome,
         parts: SettingsParts,
     ) -> (keitora_test_home::TempHome, Arc<Live>) {
-        let home = Home::new(&th.run_settings().unwrap()).unwrap();
+        let home = Home::new(
+            &th.run_settings()
+                .unwrap()
+                .on(keitora_core::run::TerminalBackend::Herdr),
+        )
+        .unwrap();
         let b = Live::with_settings(home, Arc::new(RecordingOpener::default()), parts);
         (th, Arc::new(b))
     }
@@ -2304,7 +2350,12 @@ pub(crate) mod settings {
         #[allow(clippy::disallowed_methods)] // a test sandbox's own registry
         UserConfig::set_herdr_bin_at(&sb.registry(), Some(herdr.clone())).unwrap();
         let backend = Live::with_settings(
-            Home::new(&sb.run_settings().unwrap()).unwrap(),
+            Home::new(
+                &sb.run_settings()
+                    .unwrap()
+                    .on(keitora_core::run::TerminalBackend::Herdr),
+            )
+            .unwrap(),
             Arc::new(RecordingOpener::default()),
             parts(Arc::default()),
         );
@@ -2319,7 +2370,12 @@ pub(crate) mod settings {
     fn a_home_on_rex_shows_rex_and_manages_no_server() {
         let tmp = tempfile::TempDir::new().unwrap();
         let sb = TestHome::create(&tmp.path().join("sb"), &World::standard()).unwrap();
-        let home = Home::new(&sb.run_settings().unwrap()).unwrap();
+        let home = Home::new(
+            &sb.run_settings()
+                .unwrap()
+                .on(keitora_core::run::TerminalBackend::Herdr),
+        )
+        .unwrap();
         let host = crate::real::HostEnv {
             terminal: keitora_core::run::TerminalBackend::Rex,
             // No local address: nothing is asked of any server.
@@ -2399,7 +2455,12 @@ pub(crate) fn test_backend(
     host: Option<&Arc<crate::sessions::fake::FakeHost>>,
 ) -> (keitora_test_home::TempHome, Arc<Live>) {
     let th = keitora_test_home::TestHome::temp(world);
-    let home = Home::new(&th.run_settings().unwrap()).unwrap();
+    let home = Home::new(
+        &th.run_settings()
+            .unwrap()
+            .on(keitora_core::run::TerminalBackend::Herdr),
+    )
+    .unwrap();
     let opener = Arc::new(RecordingOpener::default());
     let b = Arc::new(match host {
         Some(host) => quiet_sessions(
@@ -2814,7 +2875,13 @@ pub(crate) mod flows {
 
     /// The home `f`'s Run settings name.
     pub(crate) fn home_of(f: &Fixture) -> Home {
-        Home::new(&f.sb.run_settings().unwrap()).unwrap()
+        Home::new(
+            &f.sb
+                .run_settings()
+                .unwrap()
+                .on(keitora_core::run::TerminalBackend::Herdr),
+        )
+        .unwrap()
     }
 
     /// What a test backend's flows run through.
@@ -2922,7 +2989,10 @@ pub(crate) mod flows {
 #[test]
 fn a_home_s_pane_vars_carry_the_settings_homes() {
     let th = keitora_test_home::TestHome::temp(&World::standard());
-    let settings = th.run_settings().unwrap();
+    let settings = th
+        .run_settings()
+        .unwrap()
+        .on(keitora_core::run::TerminalBackend::Herdr);
     let homes = settings.homes.as_ref().unwrap();
     let dirs = LiveDirs::from_settings(homes, &HostEnv::from_settings(&settings));
     let vars = real_pane_vars(&UserConfig::default(), &dirs, &th.path_roots());
@@ -2981,7 +3051,12 @@ fn a_home_with_no_worktree_on_disk_has_its_lanes_pending() {
         assert!(home.server_lanes().unwrap().lanes.is_empty(), "{what}");
     }
     let th = keitora_test_home::TestHome::temp(&World::standard());
-    let home = Home::new(&th.run_settings().unwrap()).unwrap();
+    let home = Home::new(
+        &th.run_settings()
+            .unwrap()
+            .on(keitora_core::run::TerminalBackend::Herdr),
+    )
+    .unwrap();
     assert!(!home.lanes_pending(), "lanes on disk are not pending");
 }
 

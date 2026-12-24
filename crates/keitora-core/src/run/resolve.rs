@@ -215,8 +215,10 @@ fn homes(
         }
     };
 
-    // Read under a `--home` root too, so a Test home can run on either.
+    // Read under a `--home` root too, so a Test home can run on either. A launch that names
+    // the keitora-herdr build to run has no use for it but to run on herdr.
     let terminal = match env(env_names::TERMINAL) {
+        None if args.herdr_bin.is_some() => TerminalBackend::Herdr,
         None => TerminalBackend::default(),
         Some(v) => {
             let text = v.to_string_lossy().into_owned();
@@ -251,6 +253,7 @@ fn homes(
         server_life,
         terminal,
         rex_endpoint,
+        rex_lookup: root.is_none(),
         scan_processes: root.is_none(),
         first_run_import: own_home,
         defer_attention: own_home,

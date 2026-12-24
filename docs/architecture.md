@@ -229,8 +229,8 @@ When the server itself goes away, the recovery machine (`sessions/recovery.rs`) 
 and resumes the lanes on a pool of `resume_concurrency` threads, active project first; a user
 launch is admitted while they resume, and a per-lane claim keeps the two off the same lane.
 
-A home can run its Sessions on the user's own rex server instead (`KEITORA_TERMINAL=rex`;
-herdr is the default). `keitora_live::rex_host` is then the session host: it connects to the
+A home runs its Sessions on the user's own rex server unless its launch names herdr
+(`KEITORA_TERMINAL=herdr`, or `--herdr-bin` with the setting unset). `keitora_live::rex_host` is then the session host: it connects to the
 server that already runs (the address `rex server status` prints, or `KEITORA_REX_ENDPOINT`) and
 never starts, stops or reconfigures it. Each Pane is one rex session with one shell terminal,
 labelled `keitora/<home tag>/<worktree folder>`; the tag comes from the home's data folder, so
@@ -239,6 +239,11 @@ ever typed into, read or ended. A lane's agent and status are read from the term
 in its foreground, and the status its program last reported, which is what Keitora's hooks
 write. Stopping the "server" ends the home's sessions and leaves rex running; the bundled herdr,
 its ownership checks, its update stop and the move from an older install play no part.
+A home under a `--home` root never asks `rex` for the machine's server: its sessions go only to the
+server its launch names in `KEITORA_REX_ENDPOINT`, so a test never reaches the user's own. The
+tests' server is `keitora_rex::fake::FakeRex` (the `test-support` feature): rex's two WebSockets
+served in the test's process, each terminal a small scripted shell that runs real programs on
+pipes. The same host tests run on it and, ignored, on a real server (`keitora-live/tests/rex_flow`).
 
 What differs between systems (socket and folder rules, the pane shell, the run line, how an agent's
 path is vetted) is a `PlatformRules` set (`server/platform/`), and both the server and the

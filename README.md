@@ -47,6 +47,11 @@ restarting Keitora.
 
 ### 2. Install herdr
 
+> On this development line Keitora runs its sessions on a [rex](https://www.superlogical.com/rex/docs/what-is-rex)
+> server instead: install rex and start it yourself (`rex server start`); Keitora connects to it
+> and never starts or stops it. This section applies when you run them on herdr, with
+> `KEITORA_TERMINAL=herdr` in Keitora's environment.
+
 [herdr](https://herdr.dev) is the terminal server Keitora runs every session in. It's what keeps
 your sessions alive when Keitora's window is closed. The
 [herdr install guide](https://herdr.dev/docs/install/) covers every option (Homebrew, mise, Nix,

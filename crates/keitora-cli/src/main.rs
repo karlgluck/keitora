@@ -488,16 +488,22 @@ fn enter_payload_dir(if_fully_idle: bool) -> Result<(), hook_payload::PayloadSki
 
 /// `$KEITORA_PROJECT`: a `keitora.toml`, or a folder with one, that resolution takes over
 /// the registry and the working directory.
-/// The name of the terminal server this shell's Keitora runs on, by `$KEITORA_TERMINAL`. A
-/// lane on rex has it; anywhere else (and for any other value) it is herdr, the default.
+/// The name of the terminal server this shell's Keitora runs on: what `$KEITORA_TERMINAL`
+/// says (a lane on rex has it), else herdr in a pane of a herdr server (which sets
+/// `$HERDR_PANE_ID`), else rex, the default.
 fn terminal_env() -> &'static str {
-    terminal_name(std::env::var("KEITORA_TERMINAL").ok().as_deref())
+    terminal_name(
+        std::env::var("KEITORA_TERMINAL").ok().as_deref(),
+        std::env::var_os("HERDR_PANE_ID").is_some(),
+    )
 }
 
-fn terminal_name(value: Option<&str>) -> &'static str {
+fn terminal_name(value: Option<&str>, herdr_pane: bool) -> &'static str {
     match value.map(str::trim) {
         Some("rex") => "rex",
-        _ => "herdr",
+        Some("herdr") => "herdr",
+        _ if herdr_pane => "herdr",
+        _ => "rex",
     }
 }
 
@@ -1833,10 +1839,14 @@ mod tests {
     use super::*;
 
     #[test]
-    fn only_rex_is_named_instead_of_herdr() {
-        assert_eq!(terminal_name(Some(" rex ")), "rex");
-        for other in [None, Some("herdr"), Some(""), Some("tmux")] {
-            assert_eq!(terminal_name(other), "herdr");
+    fn the_server_is_rex_unless_the_setting_or_the_pane_says_herdr() {
+        for herdr_pane in [false, true] {
+            assert_eq!(terminal_name(Some(" rex "), herdr_pane), "rex");
+            assert_eq!(terminal_name(Some("herdr"), herdr_pane), "herdr");
+        }
+        for unsaid in [None, Some(""), Some("tmux")] {
+            assert_eq!(terminal_name(unsaid, false), "rex");
+            assert_eq!(terminal_name(unsaid, true), "herdr");
         }
     }
 

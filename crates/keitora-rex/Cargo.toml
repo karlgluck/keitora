@@ -7,6 +7,17 @@ license = "MIT"
 publish = false
 description = "A client for a rex terminal server: a stream port that shows and drives one rex terminal through keitora-term's stream seam."
 
+[features]
+# The rex server tests run against (`fake::FakeRex`). For other crates' tests and dev tools:
+# never a default feature, never in a release build.
+test-support = []
+
+# The fake server as a process, for a run that needs one beside it (a harness run on a Test
+# home): `cargo run -p keitora-rex --features test-support --example fake-rex`.
+[[example]]
+name = "fake-rex"
+required-features = ["test-support"]
+
 [dependencies]
 # The stream seam this crate implements; its `herdr` transport is not needed.
 keitora-term = { path = "../keitora-term", default-features = false }

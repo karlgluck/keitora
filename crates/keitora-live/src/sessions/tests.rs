@@ -38,7 +38,12 @@ pub(super) fn test_home() -> (tempfile::TempDir, TempHome) {
 
 /// The home the Test home's Run settings name.
 fn home_of(sb: &TestHome) -> Home {
-    Home::new(&sb.run_settings().unwrap()).unwrap()
+    Home::new(
+        &sb.run_settings()
+            .unwrap()
+            .on(keitora_core::run::TerminalBackend::Herdr),
+    )
+    .unwrap()
 }
 
 /// `tuning` launching agents as the production launcher does on `home` (from the Test
@@ -4477,7 +4482,7 @@ mod live_agents {
             name: P.into(),
             ..ProjectInputs::default()
         };
-        let core = agent_start_refused(&p, &w, Default::default()).unwrap();
+        let core = agent_start_refused(&p, &w, keitora_core::run::TerminalBackend::Herdr).unwrap();
         assert_eq!(f.message, core.message);
         assert_eq!(
             f.message,

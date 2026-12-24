@@ -32,10 +32,11 @@ impl ServerLife {
 /// The terminal server a run's sessions run on.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub enum TerminalBackend {
-    /// The bundled keitora-herdr, started and stopped by the app. A run's default.
-    #[default]
+    /// The bundled keitora-herdr, started and stopped by the app.
     Herdr,
-    /// The user's own rex server, which the app connects to and never starts or stops.
+    /// The user's own rex server, which the app connects to and never starts or stops. A
+    /// run's default.
+    #[default]
     Rex,
 }
 

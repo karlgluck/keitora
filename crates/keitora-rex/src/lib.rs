@@ -16,6 +16,8 @@ mod client;
 mod control;
 mod data;
 mod endpoint;
+#[cfg(any(test, feature = "test-support"))]
+pub mod fake;
 mod port;
 mod reseed;
 mod seed;

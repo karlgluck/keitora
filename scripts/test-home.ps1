@@ -5,29 +5,35 @@
 #   pwsh scripts/test-home.ps1                    # build it (or refresh the existing one)
 #   pwsh scripts/test-home.ps1 -Reset             # delete and rebuild it
 #   pwsh scripts/test-home.ps1 -Dir D:\scratch\th
-#   pwsh scripts/test-home.ps1 -Launch app --herdr-bin D:\scratch\keitora-herdr\keitora-herdr.exe
+#   pwsh scripts/test-home.ps1 -Launch app                   # sessions on your running rex server
 #   pwsh scripts/test-home.ps1 -Launch harness screenshot out.png --view rail
-#   pwsh scripts/test-home.ps1 -Launch harness session-smoke --lane proj/proj --herdr-bin <exe>
-#   pwsh scripts/test-home.ps1 -Launch app -Terminal rex     # sessions on your running rex server
+#   pwsh scripts/test-home.ps1 -Launch harness -Terminal fake-rex session-smoke --lane proj/proj
+#   pwsh scripts/test-home.ps1 -Launch app --herdr-bin D:\scratch\keitora-herdr\keitora-herdr.exe
 #
 # -Launch starts the exe with an environment built only from `keitora-test-home env`
 # (nothing else of this shell's) and `--home <the Test home>`, passes any further
-# arguments on, and prints its PID. It never touches a process it did not start. A harness
-# launch also sets KEITORA_SERVER_LIFE=kill-on-close, so its keitora-herdr server ends with
-# the run; an app launch leaves the server detached, for the next launch to adopt.
+# arguments on, and prints its PID. It never touches a process it did not start.
 #
-# A debug build has no bundled keitora-herdr beside it, so a run that starts terminals
-# (-Launch app, a harness session smoke) needs
+# The sessions of a launch run on a rex server (-Terminal rex, and the default): the one that
+# already runs on this machine. The script asks `rex server status` where it listens and
+# hands that address on (KEITORA_REX_ENDPOINT; a Test home never looks for the machine's rex
+# by itself). It never starts a server: with none running, -Terminal rex stops here, and the
+# default only warns (the launch then has no terminal server, which a screenshot does not
+# need). The Test home's sessions are labelled keitora/<its tag>/<worktree>, apart from every
+# other session on the server.
+#
+# -Terminal fake-rex needs no rex: the script starts the test rex server
+# (`keitora-rex`'s `fake-rex` example) with the Test home's environment, hands its address
+# on, and prints its PID. That server stays up for the next launch: stop it yourself.
+#
+# -Terminal herdr (also the default when --herdr-bin is given) runs them on a keitora-herdr
+# instead. A debug build has no bundled keitora-herdr beside it, so such a run needs
 # `--herdr-bin <path to a keitora-herdr build at the commit scripts/herdr-fork.json pins>`
 # (with its `conpty\` folder beside it); without one the run fails with "no bundled
-# keitora-herdr beside the app", so for -Launch app this script refuses first. Nothing is copied: the run uses
-# that build where it lies.
-#
-# -Terminal rex runs the sessions on the rex server that already runs on this machine
-# (KEITORA_TERMINAL=rex) instead of a keitora-herdr: no --herdr-bin is needed. The script asks
-# `rex server status` where it listens and hands that address on; it never starts a server,
-# and with none running it stops here. The Test home's sessions are labelled
-# keitora/<its tag>/<worktree>, apart from every other session on the server.
+# keitora-herdr beside the app", so for -Launch app this script refuses first. Nothing is
+# copied: the run uses that build where it lies. A harness launch also sets
+# KEITORA_SERVER_LIFE=kill-on-close, so its keitora-herdr server ends with the run; an app
+# launch leaves the server detached, for the next launch to adopt.
 #
 # This script never deletes anything itself: the keitora-test-home binary deletes a
 # folder only when it holds the Test home marker and lies clear of every real Keitora,
@@ -40,8 +46,8 @@ param(
     [string]$World = '',                   # '' = the tasks world; scale = 11 projects, 62 worktrees, wide trees
     [ValidateSet('', 'app', 'harness')]
     [string]$Launch = '',                  # '' = just build and print; app/harness = then start it on the Test home
-    [ValidateSet('', 'herdr', 'rex')]
-    [string]$Terminal = '',                # '' or herdr = the keitora-herdr server; rex = the rex server already running
+    [ValidateSet('', 'rex', 'fake-rex', 'herdr')]
+    [string]$Terminal = '',                # '' = rex, or herdr when --herdr-bin is given; rex = the rex server already running; fake-rex = the test rex server, started here; herdr = a keitora-herdr build
     [Parameter(ValueFromRemainingArguments)] [string[]]$Rest = @()   # passed to the launched exe
 )
 
@@ -118,21 +124,51 @@ try {
     # screenshot) refuses --herdr-bin, and one that needs a server says so itself.
     $herdrFlag = $Rest | Where-Object { $_ -in '--herdr-bin', '--herdr-patched-bin' }
     $bundled = Join-Path (Join-Path (Split-Path -Parent $exePath) 'herdr') "keitora-herdr$exe"
+    $kind = if ($Terminal) { $Terminal } elseif ($herdrFlag) { 'herdr' } else { 'rex' }
     $rexEndpoint = ''
-    if ($Terminal -eq 'rex') {
-        $status = rex --autostart=false server status
-        if ($LASTEXITCODE -ne 0) {
+    if ($kind -eq 'rex') {
+        $status = @()
+        if (Get-Command rex -ErrorAction SilentlyContinue) {
+            $status = rex --autostart=false server status
+            if ($LASTEXITCODE -ne 0) { $status = @() }
+        }
+        $line = $status | Where-Object { $_ -match '^\s*endpoint:' } | Select-Object -First 1
+        if ($line) {
+            $rexEndpoint = ($line -replace '^\s*endpoint:', '').Trim()
+        }
+        elseif ($Terminal -eq 'rex') {
             Write-Error 'no rex server runs: start it with `rex server start`' -ErrorAction Continue
             exit 1
         }
-        $line = $status | Where-Object { $_ -match '^\s*endpoint:' } | Select-Object -First 1
-        if (-not $line) {
-            Write-Error 'rex server status names no endpoint' -ErrorAction Continue
+        else {
+            # A launch that starts no terminals (a rail screenshot) needs none.
+            Write-Warning ('no rex server runs, so this launch has no terminal server: start one ' +
+                'with `rex server start`, or pass -Terminal fake-rex')
+        }
+    }
+    if ($kind -eq 'fake-rex') {
+        cargo build -q -p keitora-rex --features test-support --example fake-rex
+        if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+        $fakePath = Join-Path (Join-Path (Join-Path $target 'debug') 'examples') "fake-rex$exe"
+        $fakePsi = [Diagnostics.ProcessStartInfo]::new($fakePath)
+        $fakePsi.UseShellExecute = $false
+        $fakePsi.RedirectStandardOutput = $true
+        $fakePsi.WorkingDirectory = $launchEnv.root
+        # Its terminals' programs inherit its environment: the Test home's, never this shell's.
+        $fakePsi.Environment.Clear()
+        foreach ($p in $launchEnv.env.PSObject.Properties) { $fakePsi.Environment[$p.Name] = [string]$p.Value }
+        $fakePsi.ArgumentList.Add('--stay')
+        $fake = [Diagnostics.Process]::Start($fakePsi)
+        # Its first line is the one `rex server status` prints.
+        $line = $fake.StandardOutput.ReadLine()
+        if ($line -notmatch '^\s*endpoint:') {
+            Write-Error "the fake rex server (PID $($fake.Id)) named no endpoint" -ErrorAction Continue
             exit 1
         }
         $rexEndpoint = ($line -replace '^\s*endpoint:', '').Trim()
+        Write-Output "started the fake rex server at ${rexEndpoint}: PID $($fake.Id) (stop it when you are done: Stop-Process -Id $($fake.Id))"
     }
-    if ($Launch -eq 'app' -and $Terminal -ne 'rex' -and -not $herdrFlag -and -not (Test-Path -LiteralPath $bundled -PathType Leaf)) {
+    if ($Launch -eq 'app' -and $kind -eq 'herdr' -and -not $herdrFlag -and -not (Test-Path -LiteralPath $bundled -PathType Leaf)) {
         Write-Error ("no bundled keitora-herdr beside the app: pass --herdr-bin <path to a " +
             "keitora-herdr build at the commit scripts/herdr-fork.json pins>") -ErrorAction Continue
         exit 1
@@ -150,6 +186,9 @@ try {
     if ($rexEndpoint) {
         $psi.Environment['KEITORA_TERMINAL'] = 'rex'
         $psi.Environment['KEITORA_REX_ENDPOINT'] = $rexEndpoint
+    }
+    elseif ($kind -eq 'herdr') {
+        $psi.Environment['KEITORA_TERMINAL'] = 'herdr'
     }
     # The harness's command comes first: its Run settings' flags follow the command's name.
     $argv = if ($Launch -eq 'harness') { @($Rest) + @($launchEnv.args) } else { @($launchEnv.args) + $Rest }

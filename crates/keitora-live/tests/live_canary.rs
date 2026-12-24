@@ -108,7 +108,12 @@ fn real(world: &World) -> Subject {
         let projects = sb.user().join(".claude").join("projects");
         let host = Arc::new(FakeHost::with_claude_projects(projects));
         let switch = Arc::new(SwitchHeadroom::default());
-        let home = Home::new(&sb.run_settings().unwrap()).unwrap();
+        let home = Home::new(
+            &sb.run_settings()
+                .unwrap()
+                .on(keitora_core::run::TerminalBackend::Herdr),
+        )
+        .unwrap();
         let tuning = agent_tuning(sb.root(), &home, quick_tuning(Arc::clone(&switch)));
         let backend = Arc::new(Live::with_tuned_sessions(
             home,
@@ -141,7 +146,12 @@ fn real(world: &World) -> Subject {
     } else {
         crash = None;
         Arc::new(Live::open(
-            Home::new(&sb.run_settings().unwrap()).unwrap(),
+            Home::new(
+                &sb.run_settings()
+                    .unwrap()
+                    .on(keitora_core::run::TerminalBackend::Herdr),
+            )
+            .unwrap(),
             Arc::new(RecordingOpener::default()),
             None,
         ))
@@ -250,7 +260,12 @@ fn a_test_home_touches_nothing_outside_its_root() {
     let root = around.path().join("home");
     let th = TestHome::create(&root, &World::standard()).unwrap();
     let b = Live::open(
-        Home::new(&th.run_settings().unwrap()).unwrap(),
+        Home::new(
+            &th.run_settings()
+                .unwrap()
+                .on(keitora_core::run::TerminalBackend::Herdr),
+        )
+        .unwrap(),
         Arc::new(RecordingOpener::default()),
         None,
     );

@@ -57,6 +57,8 @@ windows-sys = { version = "0.61", features = [
 libc = "0.2"
 
 [dev-dependencies]
+# The rex server the rex host's tests run on where none is installed.
+keitora-rex = { path = "../keitora-rex", features = ["test-support"] }
 keitora-probe-counters = { path = "../keitora-probe-counters", features = ["record"] }
 keitora-core = { path = "../keitora-core", features = ["test-support"] }
 keitora-tasks = { path = "../keitora-tasks", features = ["live-path-guard"] }

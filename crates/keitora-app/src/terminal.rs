@@ -2,13 +2,16 @@
 //! actions only a server Keitora manages has.
 //!
 //! One process runs on one terminal server, chosen at boot from the Run settings and never
-//! changed. A run that chooses none (a demo, a test) reads as herdr, the default.
+//! changed. A run that chooses none (the demo, a view test) reads as herdr: the Demo world's
+//! server is one Keitora manages, with the restart and stop its views show.
 
 use std::sync::OnceLock;
 
 use keitora_core::run::TerminalBackend;
 
 static CHOSEN: OnceLock<TerminalBackend> = OnceLock::new();
+/// What a run that chose nothing reads as.
+const UNCHOSEN: TerminalBackend = TerminalBackend::Herdr;
 
 /// Record the run's terminal server. The first call wins.
 pub fn choose(backend: TerminalBackend) {
@@ -16,7 +19,7 @@ pub fn choose(backend: TerminalBackend) {
 }
 
 pub fn backend() -> TerminalBackend {
-    CHOSEN.get().copied().unwrap_or_default()
+    CHOSEN.get().copied().unwrap_or(UNCHOSEN)
 }
 
 /// Whether Keitora starts, stops and restarts the server itself. It does for its bundled
@@ -69,8 +72,8 @@ mod tests {
     fn only_herdr_is_managed() {
         assert!(managed_on(Herdr));
         assert!(!managed_on(Rex));
-        // A run that chose nothing reads as the default.
-        assert_eq!(TerminalBackend::default(), Herdr);
+        // A run that chose nothing has the managed server's views.
+        assert!(managed_on(UNCHOSEN));
     }
 
     #[test]

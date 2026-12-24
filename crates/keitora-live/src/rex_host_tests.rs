@@ -1120,6 +1120,10 @@ fn a_test_homes_spec_carries_its_own_tag_lanes_and_environment() {
     // A run without a home has no terminal server, and a network address is no local one.
     let demo = keitora_core::run::RunSettings::demo();
     assert!(rex_home_spec(&lanes, &demo, None).is_err());
+    // A Test home given no address never asks the machine's rex for one.
+    assert!(!homes.rex_lookup && homes.rex_endpoint.is_none());
+    let why = rex_home_host(&lanes, &settings, None).err().unwrap();
+    assert!(why.contains("KEITORA_REX_ENDPOINT"), "{why}");
     settings.homes.as_mut().unwrap().rex_endpoint = Some("tcp://203.0.113.1:7000".into());
     let why = rex_home_host(&lanes, &settings, None).err().unwrap();
     assert!(why.contains("KEITORA_REX_ENDPOINT"), "{why}");

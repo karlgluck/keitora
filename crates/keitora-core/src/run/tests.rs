@@ -141,6 +141,7 @@ fn an_uninstalled_build_given_a_home_root_derives_every_path_under_it() {
     assert_eq!(h.pane_env, PaneEnv::Process);
     assert_eq!(h.os_local_data, None);
     assert!(!h.scan_processes);
+    assert!(!h.rex_lookup);
     assert_eq!(
         h.registry(),
         root.join("config").join("keitora").join("keitora.toml")
@@ -189,6 +190,7 @@ fn an_installed_build_defaults_to_the_os_profile_paths() {
     assert_eq!(h.os_local_data, Some(local));
     assert_eq!(h.agents, AgentDiscovery::Machine);
     assert!(h.scan_processes);
+    assert!(h.rex_lookup);
     assert_eq!(own_home_settings(&h), ON);
     assert_eq!(h.managed_cli_base, h.os_local_data);
 }
@@ -411,14 +413,29 @@ fn the_server_outlives_the_app_unless_the_launch_env_ends_it_with_the_app() {
 }
 
 #[test]
-fn the_sessions_run_on_herdr_unless_the_launch_env_names_rex() {
+fn the_sessions_run_on_rex_unless_the_launch_names_herdr() {
     let installed = RunArgs {
         installed: true,
         ..args()
     };
     assert_eq!(
         homes_of(resolved(&installed, profile_env()).unwrap()).terminal,
+        TerminalBackend::Rex
+    );
+    // A launch that names a keitora-herdr build runs on it, unless the setting says rex.
+    let with_build = RunArgs {
+        herdr_bin: Some(abs("dev/keitora-herdr.exe")),
+        ..installed.clone()
+    };
+    assert_eq!(
+        homes_of(resolved(&with_build, profile_env()).unwrap()).terminal,
         TerminalBackend::Herdr
+    );
+    let mut vars = profile_env();
+    vars.push((env_names::TERMINAL, OsString::from("rex")));
+    assert_eq!(
+        homes_of(resolved(&with_build, vars).unwrap()).terminal,
+        TerminalBackend::Rex
     );
     // Under a `--home` root too.
     let rooted = RunArgs {
@@ -454,6 +471,28 @@ fn the_sessions_run_on_herdr_unless_the_launch_env_names_rex() {
     let err = resolved(&installed, vars).unwrap_err();
     assert_eq!(err, RunError::BadTerminal("tmux".into()));
     assert!(err.to_string().contains(env_names::TERMINAL));
+}
+
+// A test of one server names it over whatever the launch resolved to; a run with no home
+// has no server to name.
+#[test]
+fn settings_can_be_put_on_a_named_server() {
+    let installed = RunArgs {
+        installed: true,
+        ..args()
+    };
+    let resolved = resolved(&installed, profile_env()).unwrap();
+    assert_eq!(homes_of(resolved.clone()).terminal, TerminalBackend::Rex);
+    let on_herdr = resolved.on(TerminalBackend::Herdr);
+    assert_eq!(homes_of(on_herdr.clone()).terminal, TerminalBackend::Herdr);
+    assert_eq!(
+        homes_of(on_herdr.on(TerminalBackend::Rex)).terminal,
+        TerminalBackend::Rex
+    );
+    assert!(RunSettings::demo()
+        .on(TerminalBackend::Herdr)
+        .homes
+        .is_none());
 }
 
 #[test]

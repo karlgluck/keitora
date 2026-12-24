@@ -1,7 +1,6 @@
 //! The port against a server in this process that speaks just enough of rex's two WebSockets,
 //! over a real named pipe or Unix socket.
 
-use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::{mpsc as std_mpsc, Arc, Mutex};
 use std::thread;
 use std::time::{Duration, Instant};
@@ -20,6 +19,7 @@ use keitora_term::stream::{
     WireEndReason,
 };
 
+use crate::fake::{unique_endpoint, Socket};
 use crate::{lock, ClientEvent, ControlError, Endpoint, RexClient, RexPane, RexPort};
 
 const SESSION: &str = "session:00000000-0000-7000-8000-00000000000a";
@@ -76,52 +76,10 @@ struct State {
 struct Server {
     endpoint: Endpoint,
     state: Arc<Mutex<State>>,
-    _stop: tokio::sync::oneshot::Sender<()>,
+    _stop: crate::fake::Serving,
 }
 
-fn unique_endpoint() -> Endpoint {
-    static NEXT: AtomicUsize = AtomicUsize::new(0);
-    let n = NEXT.fetch_add(1, Ordering::Relaxed);
-    let name = format!("krex-{}-{n}", std::process::id());
-    if cfg!(windows) {
-        Endpoint::Pipe(format!(r"\\.\pipe\{name}"))
-    } else {
-        Endpoint::Unix(std::env::temp_dir().join(format!("{name}.sock")))
-    }
-}
-
-#[cfg(windows)]
-async fn accept_all(endpoint: Endpoint, state: Arc<Mutex<State>>, listening: std_mpsc::Sender<()>) {
-    use tokio::net::windows::named_pipe::ServerOptions;
-    let Endpoint::Pipe(name) = endpoint else {
-        unreachable!("a pipe on Windows");
-    };
-    let mut next = ServerOptions::new()
-        .first_pipe_instance(true)
-        .create(&name)
-        .unwrap();
-    listening.send(()).unwrap();
-    loop {
-        next.connect().await.unwrap();
-        let pipe = std::mem::replace(&mut next, ServerOptions::new().create(&name).unwrap());
-        tokio::spawn(serve(pipe, state.clone()));
-    }
-}
-
-#[cfg(unix)]
-async fn accept_all(endpoint: Endpoint, state: Arc<Mutex<State>>, listening: std_mpsc::Sender<()>) {
-    let Endpoint::Unix(path) = endpoint else {
-        unreachable!("a socket on Unix");
-    };
-    let listener = tokio::net::UnixListener::bind(path).unwrap();
-    listening.send(()).unwrap();
-    loop {
-        let (socket, _) = listener.accept().await.unwrap();
-        tokio::spawn(serve(socket, state.clone()));
-    }
-}
-
-async fn serve<S: AsyncRead + AsyncWrite + Unpin>(socket: S, state: Arc<Mutex<State>>) {
+async fn serve(socket: Socket, state: Arc<Mutex<State>>) {
     let mut path = String::new();
     // The callback's error type is the library's.
     #[allow(clippy::result_large_err)]
@@ -312,22 +270,11 @@ impl Server {
             script,
             ..State::default()
         }));
-        let (stop, stopped) = tokio::sync::oneshot::channel::<()>();
-        let (listening, ready) = std_mpsc::channel();
-        let (to, shared) = (endpoint.clone(), state.clone());
-        thread::spawn(move || {
-            let rt = tokio::runtime::Builder::new_current_thread()
-                .enable_all()
-                .build()
-                .unwrap();
-            rt.block_on(async {
-                tokio::select! {
-                    () = accept_all(to, shared, listening) => {}
-                    _ = stopped => {}
-                }
-            });
-        });
-        ready.recv().unwrap();
+        let shared = state.clone();
+        let stop = crate::fake::serve(endpoint.clone(), move |socket| {
+            serve(socket, shared.clone())
+        })
+        .unwrap();
         Server {
             endpoint,
             state,
@@ -369,15 +316,6 @@ impl Server {
         while !done(self) {
             assert!(start.elapsed() < PATIENCE, "waiting for {what}");
             thread::sleep(Duration::from_millis(1));
-        }
-    }
-}
-
-#[cfg(unix)]
-impl Drop for Server {
-    fn drop(&mut self) {
-        if let Endpoint::Unix(path) = &self.endpoint {
-            let _ = std::fs::remove_file(path);
         }
     }
 }

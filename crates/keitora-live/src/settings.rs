@@ -818,14 +818,14 @@ impl Settings {
     /// The tools' rows. On rex the terminal server's row is rex's own (looked at afresh on
     /// every call), and herdr has none.
     pub(crate) fn deps_doctor(&self) -> BackendFuture<Vec<DoctorRow>> {
-        if let Some(endpoint) = self.rex() {
+        if let Some((endpoint, lookup)) = self.rex() {
             let deps = self.deps.clone();
             return self.on_worker(move || {
                 let rows: Vec<DoctorRow> = match deps {
                     Some(d) => map(&d.doctor())?,
                     None => Vec::new(),
                 };
-                let probe = crate::rex_deps::probe(endpoint.as_deref());
+                let probe = crate::rex_deps::probe(endpoint.as_deref(), lookup);
                 Ok(crate::rex_deps::doctor_rows(rows, &probe))
             });
         }
@@ -833,11 +833,12 @@ impl Settings {
     }
 
     /// `Some` when this home's sessions run on rex: the server's address, when the run names
-    /// it.
-    fn rex(&self) -> Option<Option<String>> {
+    /// it, and whether the machine's `rex` may be asked for one.
+    fn rex(&self) -> Option<(Option<String>, bool)> {
         let state = self.state.upgrade()?;
         let host = state.home().host();
-        (host.terminal == TerminalBackend::Rex).then(|| host.rex_endpoint.clone())
+        (host.terminal == TerminalBackend::Rex)
+            .then(|| (host.rex_endpoint.clone(), host.rex_lookup))
     }
 
     /// The refusal of a herdr dependency action on rex.

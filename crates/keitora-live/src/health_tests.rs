@@ -192,7 +192,12 @@ fn claude_file(dir: &Path) -> PathBuf {
 fn a_test_home_reports_missing_hooks_repairs_them_and_clears() {
     let (_tmp, sb) = test_home();
     let b = Live::with_health(
-        Home::new(&sb.run_settings().unwrap()).unwrap(),
+        Home::new(
+            &sb.run_settings()
+                .unwrap()
+                .on(keitora_core::run::TerminalBackend::Herdr),
+        )
+        .unwrap(),
         Arc::new(RecordingOpener::default()),
         parts(),
     );
@@ -238,7 +243,12 @@ fn a_test_home_reports_missing_hooks_repairs_them_and_clears() {
 fn findings_reach_the_window_with_the_desktop_wording() {
     let (_tmp, sb) = test_home();
     let b = Live::with_health(
-        Home::new(&sb.run_settings().unwrap()).unwrap(),
+        Home::new(
+            &sb.run_settings()
+                .unwrap()
+                .on(keitora_core::run::TerminalBackend::Herdr),
+        )
+        .unwrap(),
         Arc::new(RecordingOpener::default()),
         parts(),
     );
@@ -472,7 +482,12 @@ fn codex_monitor(facts_every: Duration) -> (tempfile::TempDir, TestHome, Live, H
     #[allow(clippy::disallowed_methods)] // a test's own sandbox registry
     user.save_to(&sb.registry()).unwrap();
     let b = Live::with_settings(
-        Home::new(&sb.run_settings().unwrap()).unwrap(),
+        Home::new(
+            &sb.run_settings()
+                .unwrap()
+                .on(keitora_core::run::TerminalBackend::Herdr),
+        )
+        .unwrap(),
         Arc::new(RecordingOpener::default()),
         crate::real::tests::settings::parts(Arc::default()),
     );
@@ -614,7 +629,12 @@ fn lane_monitor(cli: keitora_tasks::CliKind) -> (tempfile::TempDir, TestHome, Li
     #[allow(clippy::disallowed_methods)] // a test's own sandbox registry
     user.save_to(&sb.registry()).unwrap();
     let b = Live::with_settings(
-        Home::new(&sb.run_settings().unwrap()).unwrap(),
+        Home::new(
+            &sb.run_settings()
+                .unwrap()
+                .on(keitora_core::run::TerminalBackend::Herdr),
+        )
+        .unwrap(),
         Arc::new(RecordingOpener::default()),
         crate::real::tests::settings::parts(Arc::default()),
     );
@@ -627,7 +647,12 @@ fn a_test_home_derives_lane_views_into_its_own_status_file() {
     // A Test home runs real projects as the user's home does: the app derives lane views
     // into the Test home's own status file, never the user's.
     let (_tmp, sb) = test_home();
-    let home = Home::new(&sb.run_settings().unwrap()).unwrap();
+    let home = Home::new(
+        &sb.run_settings()
+            .unwrap()
+            .on(keitora_core::run::TerminalBackend::Herdr),
+    )
+    .unwrap();
     let target = home.status_target();
     let b = Live::with_health(home, Arc::new(RecordingOpener::default()), parts());
     let target = target.expect("the home's status file").db;
@@ -729,7 +754,7 @@ fn core_hooks_vs_herdr(engine: &LaneViews, hook: Option<HookEvidence>, now_ms: i
         name: "proj-core".into(),
         ..ProjectInputs::default()
     };
-    keitora_core::health::hooks_vs_herdr(&p, &w, now_ms, Default::default())
+    keitora_core::health::hooks_vs_herdr(&p, &w, now_ms, keitora_core::run::TerminalBackend::Herdr)
         .expect("core's finding")
 }
 
@@ -933,6 +958,7 @@ fn core_link(link: Option<crate::status::LinkFacts>, now_ms: i64) -> Option<Find
     keitora_core::health::herdr_link(
         &HealthInputs {
             link: link.and_then(link_input),
+            terminal: keitora_core::run::TerminalBackend::Herdr,
             ..HealthInputs::default()
         },
         now_ms,

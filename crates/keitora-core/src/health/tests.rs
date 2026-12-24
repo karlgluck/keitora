@@ -102,7 +102,8 @@ fn project(w: WorktreeInputs) -> ProjectInputs {
 
 fn inputs(projects: Vec<ProjectInputs>) -> HealthInputs {
     HealthInputs {
-        terminal: Default::default(),
+        // The findings' wording is herdr's unless a test names rex.
+        terminal: crate::run::TerminalBackend::Herdr,
         link: Some(LinkFacts {
             link: HerdrLink::Up,
             since_ms: T0,
