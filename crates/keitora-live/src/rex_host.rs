@@ -93,10 +93,41 @@ impl RexApi for RexClient {
     }
 }
 
-/// A stable tag for the home whose data folder is `data_dir`: two homes never share one, so
-/// neither sees the other's sessions. The folder's text decides (separators and letter case
-/// folded), never what is on disk.
+/// The file in a home's data folder that keeps its tag.
+const HOME_ID_FILE: &str = "home-id";
+
+/// The tag of the home whose data folder is `data_dir`: made at random the first time and
+/// kept in the folder, so no two homes share one, whatever machines and folders they are on.
+/// A home whose folder cannot keep it falls back to the tag its folder's text gives
+/// ([`path_tag`]), which is the same on every run.
 pub fn home_tag(data_dir: &Path) -> String {
+    let file = data_dir.join(HOME_ID_FILE);
+    let stored = |file: &Path| {
+        let text = std::fs::read_to_string(file).ok()?;
+        let tag = text.trim();
+        tag_ok(tag).then(|| tag.to_owned())
+    };
+    if let Some(tag) = stored(&file) {
+        return tag;
+    }
+    let fresh = format!("r{:024x}", rand::random::<u128>() >> 32);
+    let _ = std::fs::create_dir_all(data_dir);
+    let written = std::fs::OpenOptions::new()
+        .write(true)
+        .create_new(true)
+        .open(&file)
+        .and_then(|mut f| std::io::Write::write_all(&mut f, fresh.as_bytes()));
+    match written {
+        Ok(()) => fresh,
+        // Another run of this home wrote it first, or the folder takes no file.
+        Err(_) => stored(&file).unwrap_or_else(|| path_tag(data_dir)),
+    }
+}
+
+/// The tag a home had before it kept one of its own: its data folder's text decides
+/// (separators and letter case folded), never what is on disk. Sessions an earlier version
+/// made on this machine carry it, and are still this home's.
+pub fn path_tag(data_dir: &Path) -> String {
     let text = data_dir.to_string_lossy().replace('\\', "/").to_lowercase();
     let text = text.trim_end_matches('/');
     // FNV-1a, 64 bits.
@@ -171,6 +202,9 @@ pub struct RexSpec {
     pub rules: &'static dyn PlatformRules,
     /// The home's tag ([`home_tag`]).
     pub tag: String,
+    /// Tags this home's sessions on this server may also carry: the one an earlier version
+    /// gave it ([`path_tag`]). Sessions under them are the home's; new ones get `tag`.
+    pub earlier_tags: Vec<String>,
     /// The shell every pane starts ([`PlatformRules::shell`]), so the typed run line fits it.
     pub shell: PathBuf,
     /// The environment says UTF-8 (a Mac's agents need it).
@@ -429,6 +463,10 @@ pub struct RexHost {
     endpoint: Option<Endpoint>,
     spec: RexSpec,
     prefix: String,
+    /// Every prefix that makes a session this home's: `prefix`, then the earlier tags'.
+    prefixes: Vec<String>,
+    /// The `host_id` the server must name; `None` for this machine's own.
+    expected_host: Option<String>,
     state: Arc<Mutex<State>>,
     /// Whether the server's events are heard: without them nothing kept is believed.
     hears: bool,
@@ -477,10 +515,12 @@ impl RexHost {
         images: Option<ImageReader>,
         tuning: RexTuning,
     ) -> Result<RexHost, String> {
-        if !tag_ok(&spec.tag) {
-            return Err(format!("`{}` is no home tag", spec.tag));
+        let tags = || std::iter::once(&spec.tag).chain(&spec.earlier_tags);
+        if let Some(bad) = tags().find(|t| !tag_ok(t)) {
+            return Err(format!("`{bad}` is no home tag"));
         }
         let prefix = label_prefix(&spec.tag);
+        let prefixes = tags().map(|tag| label_prefix(tag)).collect();
         let state: Arc<Mutex<State>> = Arc::default();
         let wakers = Wakers::default();
         // Listening from before the first connection, so nothing it brings is missed.
@@ -500,6 +540,8 @@ impl RexHost {
             endpoint: None,
             spec,
             prefix,
+            prefixes,
+            expected_host: None,
             state,
             hears,
             wakers,
@@ -571,7 +613,7 @@ impl RexHost {
             .filter_map(|s| {
                 let ours = s["label"]
                     .as_str()
-                    .is_some_and(|l| l.starts_with(&self.prefix));
+                    .is_some_and(|l| self.prefixes.iter().any(|p| l.starts_with(p)));
                 Some((s["session_id"].as_str()?.to_owned(), ours))
             })
             .collect())
@@ -889,7 +931,11 @@ impl RexHost {
     /// The port the panes' streams open through: each pane by its terminal's id, and only
     /// this home's. `None` for a host built over a scripted API.
     pub fn stream_port(self: &Arc<Self>) -> Option<Arc<dyn StreamPort>> {
-        let inner = Arc::new(RexPort::new(self.endpoint.clone()?));
+        let endpoint = self.endpoint.clone()?;
+        let inner = Arc::new(match &self.expected_host {
+            Some(host_id) => RexPort::for_host(endpoint, host_id),
+            None => RexPort::new(endpoint),
+        });
         Some(self.port_over(inner))
     }
 
@@ -1406,7 +1452,146 @@ impl SessionHost for RexHost {
     }
 }
 
+/// The folder's own name in `folder`, a path in another machine's form: what follows its last
+/// `/` or `\`.
+fn remote_folder_name(folder: &str) -> &str {
+    let trimmed = folder.trim_end_matches(['/', '\\']);
+    trimmed.rsplit(['/', '\\']).next().unwrap_or(trimmed)
+}
+
+/// Whether `folder` can be a terminal's folder on another machine: an absolute path in either
+/// system's form, of printable characters, with no relative part.
+fn remote_folder_ok(folder: &str) -> bool {
+    let bytes = folder.as_bytes();
+    let drive = bytes.len() >= 3
+        && bytes[0].is_ascii_alphabetic()
+        && bytes[1] == b':'
+        && matches!(bytes[2], b'/' | b'\\');
+    (folder.starts_with('/') || folder.starts_with("\\\\") || drive)
+        && folder.len() <= 1024
+        && !folder.chars().any(char::is_control)
+        && !folder
+            .split(['/', '\\'])
+            .any(|part| part == "." || part == "..")
+}
+
 impl RexHost {
+    /// A host for this home's sessions on another machine's rex server: the one at `endpoint`
+    /// that names `host_id`, and no other. Its panes start in that machine's own shell and
+    /// environment; nothing of this machine's (a path, a shell, a variable) is given to it.
+    pub fn remote(endpoint: Endpoint, host_id: &str, tag: &str) -> Result<RexHost, String> {
+        let api = Arc::new(RexClient::for_host(endpoint.clone(), host_id));
+        let spec = RexSpec {
+            rules: crate::sessions::rules::platform::current(),
+            tag: tag.to_owned(),
+            earlier_tags: Vec::new(),
+            shell: PathBuf::new(),
+            utf8: false,
+            allowed: Vec::new(),
+            update_home: None,
+            forbidden: Vec::new(),
+            base_env: Vec::new(),
+            pane_vars: Vec::new(),
+            cli_dir: None,
+        };
+        // No program on another machine is read from this one's process table.
+        let mut host = RexHost::with_api(api, spec, None, RexTuning::default())?;
+        host.endpoint = Some(endpoint);
+        host.expected_host = Some(host_id.to_owned());
+        Ok(host)
+    }
+
+    /// Asks for the connection, making it when there is none: the server's API revision, or
+    /// why it cannot be talked to (another machine answering among the reasons).
+    pub fn probe(&self) -> Result<u32, ControlError> {
+        self.api.connect()
+    }
+
+    /// Whether this host's server is another machine's.
+    pub fn is_remote(&self) -> bool {
+        self.expected_host.is_some()
+    }
+
+    /// A pane in `folder` on the host's machine, a path in that machine's own form, for the
+    /// agent `agent` to run in. The folder is not looked at from here: the server opens the
+    /// terminal there, or in its own default when the folder does not exist.
+    pub fn create_remote(&self, folder: &str, agent: CliKind) -> Result<HostPane, HostError> {
+        if !self.is_remote() {
+            return Err(refused("this host is this machine's own"));
+        }
+        if !remote_folder_ok(folder) {
+            return Err(refused(format!("{folder} is no folder on a host")));
+        }
+        let label = {
+            let name: String = remote_folder_name(folder)
+                .chars()
+                .map(|c| if c.is_control() || c == '/' { '_' } else { c })
+                .collect();
+            let name = if name.is_empty() { "pane" } else { &name };
+            let room = LABEL_MAX.saturating_sub(self.prefix.chars().count());
+            let cut: String = name.chars().take(room).collect();
+            format!("{}{cut}", self.prefix)
+        };
+        let env = json!({ keitora_core::run::env_names::TERMINAL: "rex" });
+        let payload = json!({
+            "label": label,
+            "idempotency_key": self.launch_key(),
+            "initial_windows": [{"layout": {"block": {"flavor": SHELL_FLAVOR,
+                "options": {"cwd": folder, "env": env}}}}],
+        });
+        let reply = match self.api.call("session.create", payload.clone()) {
+            Err(e) if maybe_done(&e) => self.api.call("session.create", payload),
+            other => other,
+        }
+        .map_err(|e| host_error("create a rex session", e))?;
+        let session = reply["session_id"].as_str().unwrap_or_default();
+        let block = reply
+            .pointer("/initial_windows/0/block_ids/0")
+            .and_then(Value::as_str)
+            .unwrap_or_default();
+        let Some(pane) = RexHost::pane(session, block) else {
+            if !session.is_empty() {
+                let _ = self.destroy(session);
+            }
+            return Err(HostError::Failed("session.create named no terminal".into()));
+        };
+        let command = agent.spec().binary.to_owned();
+        let mut st = lock(&self.state);
+        st.made += 1;
+        st.blocks.insert(session.to_owned(), block.to_owned());
+        if !st.ours.iter().any(|s| s == session) {
+            st.ours.push(session.to_owned());
+        }
+        st.panes.insert(
+            pane.pane_id.clone(),
+            Tracked {
+                agent: Some((command, agent.spec().agent_name.to_owned())),
+                ..Tracked::default()
+            },
+        );
+        Ok(pane)
+    }
+
+    /// Type the agent's command and Enter into the pane [`RexHost::create_remote`] made for
+    /// it: the agent's own name alone, which the host's shell finds on its `PATH`. No path
+    /// and no argument of this machine's goes with it.
+    pub fn run_remote_agent(&self, pane: &HostPane) -> Result<(), HostError> {
+        let not_ours = || refused(format!("pane `{}` is not ours", pane.pane_id));
+        let rex = RexPane::parse(&pane.pane_id).ok_or_else(not_ours)?;
+        let command = lock(&self.state)
+            .panes
+            .get(&pane.pane_id)
+            .and_then(|t| t.agent.as_ref())
+            .map(|(command, _)| command.clone())
+            .ok_or_else(|| refused(format!("pane `{}` was made for no agent", pane.pane_id)))?;
+        self.terminal(&rex, "write", json!({"data": format!("{command}\r")}))
+            .map_err(|e| host_error("type the agent's line", e))?;
+        if let Some(t) = lock(&self.state).panes.get_mut(&pane.pane_id) {
+            t.launched = Some(Instant::now());
+        }
+        Ok(())
+    }
+
     /// A key no other create of any home has: the server takes a repeat of a create for the
     /// same create by it.
     fn launch_key(&self) -> String {
@@ -1505,21 +1690,11 @@ impl PaneIo for RexHost {
     }
 }
 
-/// The rex host of the home `settings` run, for the lanes `lanes`: its panes start in this
-/// system's shell and carry the home's variables. The server's address is the one the run was
-/// given, else asked of `rex server status`, which starts nothing: with no server running
-/// this fails. A home that may not ask ([`keitora_core::run::Homes::rex_lookup`]) and was
-/// given no address fails too.
-pub fn rex_home_host(
-    lanes: &crate::ServerLanes,
-    settings: &keitora_core::run::RunSettings,
-    exe: Option<&Path>,
-) -> Result<RexHost, String> {
-    let homes = settings
-        .homes
-        .as_ref()
-        .ok_or("a run without a home has no terminal server")?;
-    let endpoint = match homes.rex_endpoint.as_deref() {
+/// Where the rex server of the home `homes` listens: the address the run was given, else the
+/// one `rex server status` names, which starts nothing. A home that may not ask
+/// ([`keitora_core::run::Homes::rex_lookup`]) and was given no address has none.
+pub fn rex_home_endpoint(homes: &keitora_core::run::Homes) -> Result<Endpoint, String> {
+    Ok(match homes.rex_endpoint.as_deref() {
         Some(address) => Endpoint::parse(address).ok_or_else(|| {
             format!(
                 "{} is no local rex address: {address}",
@@ -1538,7 +1713,24 @@ pub fn rex_home_host(
         None => Endpoint::local().map_err(|e| {
             format!("no rex server found ({e}); start it with `rex server start` and try again")
         })?,
-    };
+    })
+}
+
+/// The rex host of the home `settings` run, for the lanes `lanes`: its panes start in this
+/// system's shell and carry the home's variables. The server's address is the one the run was
+/// given, else asked of `rex server status`, which starts nothing: with no server running
+/// this fails. A home that may not ask ([`keitora_core::run::Homes::rex_lookup`]) and was
+/// given no address fails too.
+pub fn rex_home_host(
+    lanes: &crate::ServerLanes,
+    settings: &keitora_core::run::RunSettings,
+    exe: Option<&Path>,
+) -> Result<RexHost, String> {
+    let homes = settings
+        .homes
+        .as_ref()
+        .ok_or("a run without a home has no terminal server")?;
+    let endpoint = rex_home_endpoint(homes)?;
     RexHost::new(endpoint, rex_home_spec(lanes, settings, exe)?)
 }
 
@@ -1584,6 +1776,7 @@ pub(crate) fn rex_home_spec(
     Ok(RexSpec {
         rules,
         tag: home_tag(&homes.data_dir),
+        earlier_tags: vec![path_tag(&homes.data_dir)],
         shell,
         utf8: crate::sessions::rules::agent::says_utf8(vars),
         allowed: lanes.lanes.iter().map(|l| l.dir.clone()).collect(),

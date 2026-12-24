@@ -152,6 +152,7 @@ impl Home {
         let spec = RexSpec {
             rules,
             tag: format!("ktest-{}-{name}", std::process::id()),
+            earlier_tags: Vec::new(),
             shell: rules.shell(&vars).unwrap(),
             utf8: true,
             allowed: vec![w.lane.clone()],

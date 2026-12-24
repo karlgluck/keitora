@@ -343,6 +343,7 @@ fn spec(w: &World, tag: &str) -> RexSpec {
     RexSpec {
         rules: crate::sessions::rules::platform::current(),
         tag: tag.to_owned(),
+        earlier_tags: Vec::new(),
         shell: PathBuf::from(if cfg!(windows) {
             r"C:\Windows\System32\cmd.exe"
         } else {
@@ -379,11 +380,98 @@ fn host(fake: &Arc<Fake>, w: &World) -> RexHost {
 
 #[test]
 fn a_home_tag_follows_the_folders_text_alone() {
-    let a = home_tag(Path::new("C:/Users/x/AppData/Local/keitora"));
-    assert_eq!(a, home_tag(Path::new(r"c:\users\X\appdata\local\Keitora\")));
+    let a = path_tag(Path::new("C:/Users/x/AppData/Local/keitora"));
+    assert_eq!(a, path_tag(Path::new(r"c:\users\X\appdata\local\Keitora\")));
     assert_ne!(a, home_tag(Path::new("D:/scratch/home/keitora")));
     assert!(tag_ok(&a), "{a}");
     assert_eq!(a.len(), 17);
+}
+
+// A home's tag is made once at random, kept in its folder, and the same on every later run;
+// two homes get different ones even in folders of the same name.
+#[test]
+fn a_homes_tag_is_made_once_and_kept_in_its_folder() {
+    let (a, b) = (tempfile::tempdir().unwrap(), tempfile::tempdir().unwrap());
+    let home = |root: &Path| root.join("keitora");
+    let first = home_tag(&home(a.path()));
+    assert!(tag_ok(&first), "{first}");
+    assert!(first.starts_with('r') && first.len() == 25, "{first}");
+    assert_eq!(home_tag(&home(a.path())), first);
+    let kept = std::fs::read_to_string(home(a.path()).join(HOME_ID_FILE)).unwrap();
+    assert_eq!(kept, first);
+    assert_ne!(home_tag(&home(b.path())), first);
+    assert_ne!(first, path_tag(&home(a.path())));
+}
+
+// A file that holds no tag is not believed, and is left as it is: the folder's own tag
+// stands in, the same on every run.
+#[test]
+fn a_spoiled_tag_file_falls_back_to_the_folders_tag() {
+    let dir = tempfile::tempdir().unwrap();
+    std::fs::write(dir.path().join(HOME_ID_FILE), "not a tag\n../x").unwrap();
+    assert_eq!(home_tag(dir.path()), path_tag(dir.path()));
+    assert_eq!(home_tag(dir.path()), path_tag(dir.path()));
+}
+
+// Sessions an earlier version labelled with the folder's tag are still this home's: listed,
+// adopted and ended with it. New ones get the home's own tag, and another home's are left.
+#[test]
+fn sessions_under_the_earlier_tag_are_still_the_homes() {
+    let (fake, w) = (Arc::new(Fake::default()), world());
+    let old = fake.add("keitora/hold/alpha");
+    let other = fake.add("keitora/other/alpha");
+    let mut spec = spec(&w, "t1");
+    spec.earlier_tags = vec!["hold".into()];
+    let host = host_of(&fake, spec);
+    assert_eq!(host.start().unwrap().how, HostStart::Adopted);
+    assert_eq!(host.list().unwrap(), std::slice::from_ref(&old));
+    assert_eq!(
+        host.adopt(&[old.clone(), other.clone()]).unwrap(),
+        std::slice::from_ref(&old)
+    );
+    let new = host.create(&w.lane, &pane_vars(), None).unwrap();
+    assert!(fake.labels().contains(&"keitora/t1/alpha".to_owned()));
+    assert!(host.close(&other).is_err());
+    host.stop().unwrap();
+    assert_eq!(fake.labels(), ["keitora/other/alpha"]);
+    let _ = new;
+}
+
+// A folder on another machine is an absolute path in either system's form, and nothing else.
+#[test]
+fn a_remote_folder_is_an_absolute_path_in_either_form() {
+    for ok in [
+        "/home/me/proj",
+        "C:/repos/proj",
+        "D:\\repos\\proj",
+        "\\\\srv\\share\\a",
+    ] {
+        assert!(remote_folder_ok(ok), "{ok}");
+    }
+    for bad in [
+        "",
+        "proj",
+        "~/proj",
+        "/home/me/../x",
+        "C:proj",
+        "/a\nb",
+        "./a",
+    ] {
+        assert!(!remote_folder_ok(bad), "{bad:?}");
+    }
+    assert_eq!(remote_folder_name("/home/me/proj/"), "proj");
+    assert_eq!(remote_folder_name("D:\\repos\\proj"), "proj");
+    assert_eq!(remote_folder_name("/"), "");
+}
+
+// A host of this machine's own makes no remote pane.
+#[test]
+fn a_local_host_makes_no_remote_pane() {
+    let (fake, w) = (Arc::new(Fake::default()), world());
+    let host = host(&fake, &w);
+    let made = host.create_remote("/home/me/proj", CliKind::Claude);
+    assert!(matches!(made, Err(HostError::Refused(_))), "{made:?}");
+    assert!(fake.calls().is_empty());
 }
 
 #[test]
@@ -1187,6 +1275,7 @@ fn a_test_homes_spec_carries_its_own_tag_lanes_and_environment() {
     let spec = rex_home_spec(&lanes, &settings, None).unwrap();
     let homes = settings.homes.clone().unwrap();
     assert_eq!(spec.tag, home_tag(&homes.data_dir));
+    assert_eq!(spec.earlier_tags, [path_tag(&homes.data_dir)]);
     assert!(!spec.allowed.is_empty());
     assert_eq!(spec.allowed.len(), lanes.lanes.len());
     assert_eq!(spec.pane_vars.len(), lanes.pane_vars.len());

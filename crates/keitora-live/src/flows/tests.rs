@@ -89,6 +89,8 @@ fn only_two_files_send_to_panes() {
         // The host over a rex server: the same verbs, as rex's terminal writes.
         "rex_host.rs",
         "rex_host_tests.rs",
+        // The router is a host: it hands the same verbs on to the host a pane names.
+        "remote/mod.rs",
     ];
     let needles = [concat!("send_", "text("), concat!("send_", "keys(")];
     let mut files = Vec::new();

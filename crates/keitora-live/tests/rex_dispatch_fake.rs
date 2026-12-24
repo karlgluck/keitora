@@ -138,6 +138,7 @@ fn a_board_dispatch_and_a_cli_request_type_into_the_agent_on_the_fake_server() {
     let spec = RexSpec {
         rules,
         tag: format!("ktest-{}-dispatch", std::process::id()),
+        earlier_tags: Vec::new(),
         // A server in this process runs no shell: off Windows, where the panes' shell is the
         // user's own, any the rules take will do.
         shell: match cfg!(windows) {

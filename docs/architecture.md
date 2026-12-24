@@ -214,9 +214,11 @@ reconfigures it. Keitora bundles, installs and updates no terminal server: the S
 it.
 
 Each Pane is one rex session with one shell terminal, labelled
-`keitora/<home tag>/<worktree folder>`; the tag comes from the home's data folder, so two homes
-never see each other's sessions, and only sessions with the home's label prefix are ever typed
-into, read or ended. A lane's agent and status are read from the terminal: what runs in its
+`keitora/<home tag>/<worktree folder>`; the tag is made at random once and kept in the home's
+data folder (`home-id`), so two homes never see each other's sessions, on this machine or on a
+host they share, and only sessions with the home's label prefix are ever typed into, read or
+ended. Sessions an earlier version labelled by the data folder's path are still the home's on
+this machine's server. A lane's agent and status are read from the terminal: what runs in its
 foreground, and the status its program last reported, which is what Keitora's hooks write.
 Stopping the "server" ends the home's sessions and leaves rex running.
 
@@ -235,6 +237,23 @@ own. The tests' server is `keitora_rex::fake::FakeRex` (the `test-support` featu
 WebSockets served in the test's process, each terminal a small scripted shell that runs real
 programs on pipes. The same host tests run on it and, ignored, on a real server
 (`keitora-live/tests/rex_flow`).
+
+**Other machines.** A host is a rex server on another machine, reached over TLS
+(`https://host`, certificate verified against the system's roots with nothing to turn that
+off) or, for the local end of a forward the user set up, plain `http://` on this machine's
+loopback (`keitora_rex::Endpoint`). Rex keeps the host list; a home keeps which hosts it uses
+and the `host_id` each named when the user added it, with its lanes there, in
+`remote-hosts.json` (`keitora_live::remote`). Every connection asks the server who it is
+before anything else, and one that names another id is asked nothing more until the user
+accepts the change. A remote lane is a terminal only: a folder on the host, in the host's own
+form, and an agent started there by name. Whatever needs the host's disk (worktrees, git, the
+diff, hooks, the task store, a resume, a pasted image) is refused on it by name. A host that
+stops answering is reconnecting, then unreachable, and its lanes keep the status they last
+had: only a host that answers can say a lane ended. `RemoteHosts` is what an interface calls
+(list, add, remove, accept a changed identity, open and close a lane); `HostRouter` puts this
+machine's host and the others behind the session seams, a pane's address naming its host.
+No interface calls them yet, and nothing here turns on Tailscale, pairs a device or opens a
+listener: the user does that with `rex`.
 
 What differs between systems (folder rules, the pane shell, the run line, how an agent's path
 is vetted) is a `PlatformRules` set (`sessions/rules/platform/`), and the sessions take theirs

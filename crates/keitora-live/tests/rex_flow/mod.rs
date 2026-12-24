@@ -177,6 +177,7 @@ impl Home {
         let spec = RexSpec {
             rules,
             tag: format!("ktest-{}-{name}", std::process::id()),
+            earlier_tags: Vec::new(),
             // A server in this process runs no shell: off Windows, where the panes' shell is
             // the user's own, any the rules take will do.
             shell: match (server.wiring, cfg!(windows)) {
