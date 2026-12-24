@@ -1,4 +1,4 @@
-//! The Windows cursor hold: a line-for-line port of herdr's server-side cursor
+//! The Windows cursor hold: a line-for-line port of the herdr server's cursor
 //! settle (`CursorPositionSettleState`), now that the client sees every byte.
 //!
 //! ConPTY repaints by parking the cursor on a repair cell and moving it back,

@@ -1,11 +1,7 @@
-//! The decoded stream payloads: what the stream hands its `Screen` sink and
-//! what a port delivers. The mirror of keitora-herdr's client protocol that
-//! encodes and decodes them is in `codec`.
+//! The stream payloads: what the stream hands its `Screen` sink and what a port
+//! delivers. A port builds them from whatever its server speaks.
 
 use serde::{Deserialize, Serialize};
-
-#[cfg(feature = "herdr")]
-pub(crate) mod codec;
 
 /// Largest history window the server honours; the client clamps to it as well.
 pub const HISTORY_ROWS_MAX: u16 = 10_000;

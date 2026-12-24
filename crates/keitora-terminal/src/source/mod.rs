@@ -12,8 +12,8 @@
 //! from it, and sends keys, pastes and sizes down it.
 //!
 //! Two sources implement it here and beside it:
-//! - `ScratchSource` (`keitora-live`'s server module): Scratch panes on a herdr server,
-//!   behind the owned-pane checks, one serial create queue and a cap of live panes.
+//! - the live pane source (`keitora-surfaces`' `pane_source`): a lane's pane on the home's
+//!   terminal server.
 //! - [`mock::MockSource`]: a scripted fake shell behind an in-memory stream
 //!   server, for tests and screenshots.
 
@@ -27,7 +27,6 @@ use std::sync::Arc;
 
 use keitora_term::stream::{PaneId, StreamPort};
 
-use crate::herdr::HerdrError;
 pub use crate::ready_gate::GateTiming;
 
 /// A boxed future the app can await on any executor.
@@ -95,8 +94,6 @@ pub enum SourceError {
     Cancelled,
     /// The source is shutting down.
     ShutDown,
-    /// A herdr call failed (a refused one included).
-    Herdr(HerdrError),
     /// The source could not start (a thread, a pool).
     Io(String),
 }
@@ -110,19 +107,12 @@ impl fmt::Display for SourceError {
             SourceError::Attach(m) => write!(f, "attach failed: {m}"),
             SourceError::Cancelled => write!(f, "closed while being created"),
             SourceError::ShutDown => write!(f, "the terminal source is shutting down"),
-            SourceError::Herdr(e) => e.fmt(f),
             SourceError::Io(m) => write!(f, "terminal source: {m}"),
         }
     }
 }
 
 impl std::error::Error for SourceError {}
-
-impl From<HerdrError> for SourceError {
-    fn from(e: HerdrError) -> Self {
-        SourceError::Herdr(e)
-    }
-}
 
 /// What a source does when a pane is let go. Idempotent.
 pub type Detach = Box<dyn Fn() + Send + Sync>;

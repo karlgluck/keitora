@@ -24,7 +24,7 @@ crates/
   keitora-demo/         the Demo world (`Demo`): in memory, loaded from JSON scenarios
   keitora-terminal/     the pane source seam, pane status, prompt chrome, themes, file drops
                         (no process spawning)
-  keitora-term/         the terminal model, the keitora-herdr byte-stream client, keys, paste,
+  keitora-term/         the terminal model, the byte-stream client and its port seam, keys, paste,
                         selection, links (tagged term-vX.Y.Z)
   keitora-rex/          the rex terminal server client: a stream port over its local socket
                         and a blocking control client (keitora-live's rex host uses both)

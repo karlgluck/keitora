@@ -1168,14 +1168,6 @@ impl TerminalPane {
                 }
             }
             Ok(h) => self.attach(h, cx),
-            Err(SourceError::Herdr(e))
-                if matches!(
-                    keitora_terminal::attach_errors::AttachError::from(&e),
-                    keitora_terminal::attach_errors::AttachError::NotConnected
-                ) =>
-            {
-                self.set_status(Status::DaemonDown, cx)
-            }
             Err(e) => self.fail(e.to_string(), cx),
         }
     }

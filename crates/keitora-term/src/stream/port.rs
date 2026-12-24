@@ -1,7 +1,7 @@
 //! The seam between the stream logic and a transport: a port opens links, a
 //! link carries the server's stream messages one way and the client's requests
-//! the other. Adapters: the in-memory `MemPort` (tests) here, the named pipe and
-//! replay ports beside it.
+//! the other. Adapters: the in-memory `MemPort` (tests) here, the replay port
+//! beside it, and a terminal server's own in its client crate.
 
 use std::time::Duration;
 

@@ -171,7 +171,7 @@ mod tests {
 
     #[test]
     fn returns_none_for_any_other_error() {
-        assert_eq!(parse_paste_refusal("herdr is recovering"), None);
+        assert_eq!(parse_paste_refusal("rex is recovering"), None);
         assert_eq!(parse_paste_refusal("no live session"), None);
         assert_eq!(parse_paste_refusal(""), None);
         assert_eq!(parse_paste_refusal("PasteTooLarge: x > 1"), None);

@@ -12,20 +12,18 @@ keitora-term = { git = "https://github.com/rudoi/keitora", tag = "term-v0.1.0" }
 
 ## Features
 
-- `herdr` (on by default): the wire codec for keitora-herdr's client protocol, the pipe client
-  (`stream::PipePort`) and the paste chunking for that transport (`stream::herdr_paste`).
 - `tracy`: zones on the stream's reader and writer threads. They are live only when built with
   `ZTRACING=1`.
 
-With `--no-default-features` you keep the terminal model, the stream types and ports that need no
-server (`MemServer`, `ReplayPort`), and every module below. `bincode`, `tokio` and `windows-sys`
-are not linked into the library (tokio is still built for the Windows tests).
+The crate speaks no server's protocol. The stream's transport is the `stream::StreamPort` trait,
+which a terminal server's client implements; the ports here need no server (`MemServer`,
+`ReplayPort`).
 
 ## Modules
 
 - `archive`: the local history archive.
 - `buffer_text`: text from a terminal's rows.
-- `cursor_hold`: the cursor hold, a port of herdr's server-side cursor settle.
+- `cursor_hold`: the cursor hold, which reports a caret only once it has settled.
 - `history_search`: search over scrollback.
 - `keys`: an xterm-compatible key encoder.
 - `links`: web and file links in terminal text, and the opener seam.
@@ -35,7 +33,7 @@ are not linked into the library (tokio is still built for the Windows tests).
 - `rows`: a reader over a terminal's rows.
 - `selection`: selection state and gestures.
 - `selection_text`: the text of a selection.
-- `stream`: the byte-stream client, its ports and the wire types.
+- `stream`: the byte-stream client, the port seam and the stream's payload types.
 - `term_fit`: sizing maths.
 - `wheel`: wheel routing.
 
@@ -47,11 +45,6 @@ Rust 1.96 or later.
 
 `alacritty_terminal` is pinned to `=0.26.0`. The model relies on that version's grid behaviour, so
 a newer one is taken only with the model's tests rerun.
-
-## Protocol version
-
-Version 0.1.0 speaks keitora-herdr's client protocol 22.
-`keitora_term::stream::PROTOCOL_VERSION` (behind `herdr`) is the source of truth.
 
 ## Releases
 

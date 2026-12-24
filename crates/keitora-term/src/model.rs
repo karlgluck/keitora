@@ -5,7 +5,7 @@
 //! it the Pane's raw VT bytes and the ordered events that have no byte form.
 //! It is a sink: the Term drops every event it raises (`VoidListener`), so a
 //! query in the output (a cursor report, a device attributes request, an OSC
-//! colour query) is never answered from here; herdr owns those. Colours are
+//! colour query) is never answered from here; the terminal server owns those. Colours are
 //! resolved to RGB through a [`Palette`] (the fixed dark one by default, or a
 //! terminal theme's), so the UI never sees alacritty's colour types.
 //!
@@ -675,16 +675,16 @@ impl TermModel {
         self.term.mode().contains(TermMode::APP_CURSOR)
     }
 
-    /// Whether the app in the pane, not herdr's history, owns scrolling: the
-    /// alternate screen (herdr turns a scroll into arrow keys) or any mouse
-    /// reporting (herdr forwards the wheel as mouse reports).
+    /// Whether the app in the pane, not the scrollback, owns scrolling: the
+    /// alternate screen (a scroll becomes arrow keys) or any mouse reporting
+    /// (the wheel is forwarded as mouse reports).
     pub fn app_owns_scroll(&self) -> bool {
         self.term
             .mode()
             .intersects(TermMode::ALT_SCREEN | TermMode::MOUSE_MODE)
     }
 
-    /// Whether the app is on the alternate screen (herdr's scroll offset means
+    /// Whether the app is on the alternate screen (a scroll offset means
     /// nothing there).
     pub fn alt_screen(&self) -> bool {
         self.term.mode().contains(TermMode::ALT_SCREEN)

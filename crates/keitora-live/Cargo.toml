@@ -30,7 +30,7 @@ serde = { version = "1", features = ["derive"] }
 serde_json = "1"
 ureq = { version = "2.12", default-features = false, features = ["tls"] }
 # A pane's byte stream port and its exit signal.
-keitora-term = { path = "../keitora-term", features = ["herdr"] }
+keitora-term = { path = "../keitora-term" }
 keitora-rex = { path = "../keitora-rex" }
 log = "0.4"
 

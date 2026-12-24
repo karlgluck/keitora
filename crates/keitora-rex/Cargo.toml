@@ -19,8 +19,8 @@ name = "fake-rex"
 required-features = ["test-support"]
 
 [dependencies]
-# The stream seam this crate implements; its `herdr` transport is not needed.
-keitora-term = { path = "../keitora-term", default-features = false }
+# The stream seam this crate implements.
+keitora-term = { path = "../keitora-term" }
 # Reads the cursor and the screen state off a replay. The same exact pin as keitora-term, so both
 # agree on what the replay does.
 alacritty_terminal = { version = "=0.26.0", default-features = false }
