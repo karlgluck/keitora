@@ -509,6 +509,24 @@ fn listen(
     }
 }
 
+/// Whether the server that answers is another run than the one the note in `mark` names.
+/// Nothing is written: the start that follows notes the new run. No note, a note that cannot
+/// be read, a server that does not answer and one that names no run all say no.
+fn another_run(api: &dyn RexApi, mark: Option<&Path>) -> bool {
+    let Some(before) = mark
+        .and_then(|file| std::fs::read_to_string(file).ok())
+        .map(|text| text.trim().to_owned())
+        .filter(|text| !text.is_empty())
+    else {
+        return false;
+    };
+    api.call("server.status", json!({}))
+        .ok()
+        .and_then(|status| status["instance_id"].as_str().map(str::to_owned))
+        .filter(|id| !id.is_empty())
+        .is_some_and(|now| now != before)
+}
+
 /// Tells the sessions the server went away.
 #[derive(Default)]
 struct Watch {
@@ -869,12 +887,30 @@ impl RexHost {
         let epoch = self.watch.epoch.fetch_add(1, Ordering::SeqCst) + 1;
         *lock(&self.watch.gone) = None;
         let (api, watch, tuning) = (self.api.clone(), self.watch.clone(), self.tuning);
+        let mark = self.spec.server_mark.clone();
         let spawned = std::thread::Builder::new()
             .name("keitora-rex-watch".into())
             .spawn(move || {
                 let current = || watch.epoch.load(Ordering::SeqCst) == epoch;
+                let tell = |why: &str| {
+                    *lock(&watch.gone) = Some(why.to_owned());
+                    for tx in lock(&watch.listeners).drain(..) {
+                        let _ = tx.send(why.to_owned());
+                    }
+                };
                 while current() {
-                    if !api.closed_within(tuning.poll) {
+                    let closed = api.closed_within(tuning.poll);
+                    // A server that stopped and started again answers at the same address
+                    // with the sessions back as empty shells. To the sessions that is a
+                    // server that went away: the start that follows ends what it restored
+                    // and every lane resumes once. It is looked for whether or not the
+                    // connection was seen to close, since the client takes a new one up
+                    // by itself.
+                    if current() && another_run(api.as_ref(), mark.as_deref()) {
+                        tell("the rex server started again");
+                        return;
+                    }
+                    if !closed {
                         continue;
                     }
                     let mut back = false;
@@ -894,11 +930,7 @@ impl RexHost {
                     if !current() {
                         return;
                     }
-                    let why = "the rex server went away".to_owned();
-                    *lock(&watch.gone) = Some(why.clone());
-                    for tx in lock(&watch.listeners).drain(..) {
-                        let _ = tx.send(why.clone());
-                    }
+                    tell("the rex server went away");
                     return;
                 }
             });

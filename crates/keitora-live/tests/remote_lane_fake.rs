@@ -631,3 +631,54 @@ fn a_hosts_server_that_started_again_ends_its_lanes_and_keeps_no_shell() {
     assert_eq!(theirs_now.ended_why, Some(LANE_ENDED_SERVER_RESTARTED));
     assert_eq!(host.labels(), Vec::<String>::new());
 }
+
+// The limit of the note: a host kept in a file from before the note existed has no run to
+// compare on its first look. A server that started again before that look is not seen as
+// such, because an empty shell at a prompt is also what a lane whose agent left by itself
+// looks like, and that one is the user's to keep. The shell is left as it is, nothing is
+// typed into it and no agent is started; from that look on the run is noted.
+#[test]
+fn a_restart_before_the_first_look_of_an_older_file_is_not_taken_for_one() {
+    if in_a_pane() {
+        return;
+    }
+    let (local, host, home) = (FakeRex::start(), machine(0), tempfile::tempdir().unwrap());
+    list(&local, "host-a", &host);
+    let file = home.path().join(store::STORE_FILE);
+    let made = {
+        let hosts = open(home.path(), &local);
+        hosts.add_host("host-a").unwrap();
+        let made = hosts
+            .create_lane(&host.host_id(), FOLDER, CliKind::Claude)
+            .unwrap();
+        lane_when(&hosts, "the agent at work", |l| {
+            l.status.as_deref() == Some("working")
+        });
+        made
+    };
+    // The file as an earlier version wrote it: the host with no run noted.
+    let mut older: serde_json::Value =
+        serde_json::from_slice(&std::fs::read(&file).unwrap()).unwrap();
+    for used in older["hosts"].as_array_mut().unwrap() {
+        assert!(used.as_object_mut().unwrap().remove("server_run").is_some());
+    }
+    std::fs::write(&file, serde_json::to_vec(&older).unwrap()).unwrap();
+
+    host.start_again();
+    let hosts = open(home.path(), &local);
+    let seen = lane_when(&hosts, "the host on the next run", |l| {
+        l.id == made.id && l.host_state == HostState::Connected
+    });
+    hosts.refresh();
+    assert!(!seen.ended && seen.ended_why.is_none());
+    assert!(!hosts.lanes()[0].ended);
+    assert_eq!(host.labels().len(), 1, "the restored shell is left alone");
+    let stored = store::load(&file).unwrap();
+    assert!(stored.hosts[0].server_run.is_some(), "the run is noted now");
+
+    // The next restart is seen.
+    host.start_again();
+    let ended = lane_when(&hosts, "the lane ended by the restart", |l| l.ended);
+    assert_eq!(ended.ended_why, Some(LANE_ENDED_SERVER_RESTARTED));
+    assert_eq!(host.labels(), Vec::<String>::new());
+}

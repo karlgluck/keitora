@@ -237,8 +237,14 @@ recovery machine (`sessions/recovery.rs`) waits for it to answer again and resum
 on a pool of `resume_concurrency` threads, active project first; a user launch is admitted
 while they resume, and a per-lane claim keeps the two off the same lane. A rex server that itself starts again brings its sessions back as empty shells with no
 agent in them: the home notes which run of the server it last saw (`rex-server` in its data
-folder), ends the sessions another run restored and resumes its lanes in new panes. On another
-machine nothing is started again: those lanes end, saying the host's server restarted.
+folder), ends the sessions another run restored and resumes its lanes in new panes. That also
+happens under a running app: the watch on the connection asks which run answers, and tells the
+sessions a server that started again went away, so recovery resumes each lane once (after its
+memory check, about a minute). On another machine nothing is started again: those lanes end,
+saying the host's server restarted. One limit there: a host kept in a file from before the run
+was noted has none to compare on its first look, so a restart before that look is not seen. An
+empty shell at a prompt is also what a lane whose agent left by itself looks like, and that
+shell is the user's to keep, so it is not guessed at; the run is noted from that look on.
 
 A home under a `--home` root never asks `rex` for the machine's server: its sessions go only
 to the server its launch names in `KEITORA_REX_ENDPOINT`, so a test never reaches the user's

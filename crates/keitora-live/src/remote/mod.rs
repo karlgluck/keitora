@@ -491,6 +491,12 @@ impl RemoteHosts {
     /// that on a machine that is not theirs to script), and the host's lanes end saying why.
     /// Gives whether that happened; a failure to close leaves the note as it was, so the next
     /// look tries again.
+    ///
+    /// A host with no run noted (a file from before the note, or a server that named none)
+    /// is only noted: a restart before this look is not seen. Its restored shell cannot be
+    /// told from the shell of a lane whose agent left by itself (both are a bare prompt with
+    /// no program and no status), and that one is the user's to keep, so nothing is closed
+    /// on a guess.
     fn server_ran_anew(&self, remote: &Remote, run: &str) -> bool {
         let host_id = remote.used.host_id.as_str();
         let (before, saved) = {

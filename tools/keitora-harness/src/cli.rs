@@ -19,8 +19,9 @@
 //! keitora-harness perf resize [--steps 30] [--load-panes 3] [--terminals mock] [LOOK]
 //! keitora-harness smoke [--terminals mock] [--perf-out f.json]
 //! keitora-harness session-smoke --home DIR [--lane group/lane] [--perf-out f.json]
-//! keitora-harness remote-lane-smoke --home DIR --phase open|return --remote-cert FILE
-//!              [--host LABEL] [--remote-pid PID] [--fake-rex PATH] [--perf-out f.json]
+//! keitora-harness remote-lane-smoke --home DIR --phase open|return|restart --remote-cert FILE
+//!              [--host LABEL] [--remote-pid PID] [--fake-rex PATH] [--remote-again FILE]
+//!              [--local-again FILE] [--perf-out f.json]
 //! keitora-harness perf session-start --home DIR [--launches 5] [--lane group/lane]
 //!              [--perf-out f.json]
 //! keitora-harness perf resume --home DIR --phase seed|boot|hold|adopt [--sessions 12] [--perf-out f.json]
@@ -358,13 +359,16 @@ pub enum Run {
     RemoteLaneSmoke,
 }
 
-/// Which of the two runs this is.
+/// Which run this is: `open` first, then either `return` or `restart`.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, clap::ValueEnum)]
 pub enum RemotePhase {
     /// Add the host, open the lane, type, read the refusals, and quit with the lane running.
     Open,
     /// Take the lane back, then the host going away and another answering in its place.
     Return,
+    /// Take the lane back, then each rex server stopping and starting again under the open
+    /// window: the host's, which ends the lane, and this machine's, which resumes its lanes.
+    Restart,
 }
 
 /// What the run is given besides the home.
@@ -379,6 +383,11 @@ pub struct RemoteSmokeArgs {
     pub remote_pid: Option<u32>,
     /// The `fake-rex` binary, which the second phase starts at the host's address.
     pub fake_rex: Option<PathBuf>,
+    /// The file the host's test server watches (`fake-rex --again-file`): making it has that
+    /// server stop and start again.
+    pub remote_again: Option<PathBuf>,
+    /// The same for this machine's test server.
+    pub local_again: Option<PathBuf>,
 }
 
 /// What the second phase needs that the launcher must give it.
@@ -387,6 +396,15 @@ pub fn remote_smoke_rules(args: &RemoteSmokeArgs) -> Result<(), String> {
         return Err(
             "--phase return ends and replaces the host's server: give it \
                     --remote-pid PID and --fake-rex PATH"
+                .into(),
+        );
+    }
+    if args.phase == RemotePhase::Restart
+        && (args.remote_again.is_none() || args.local_again.is_none())
+    {
+        return Err(
+            "--phase restart has both test servers start again: give it \
+                    --remote-again FILE and --local-again FILE"
                 .into(),
         );
     }
@@ -1421,6 +1439,12 @@ struct RemoteLaneSmokeArgs {
     /// The `fake-rex` binary, which `--phase return` starts at the host's address.
     #[arg(long, value_name = "PATH")]
     fake_rex: Option<PathBuf>,
+    /// The file the host's `fake-rex --again-file` watches, which `--phase restart` makes.
+    #[arg(long, value_name = "FILE")]
+    remote_again: Option<PathBuf>,
+    /// The file this machine's `fake-rex --again-file` watches, which `--phase restart` makes.
+    #[arg(long, value_name = "FILE")]
+    local_again: Option<PathBuf>,
     #[command(flatten)]
     driven: DrivenArgs,
 }
@@ -1576,6 +1600,8 @@ impl Cli {
                     cert: a.remote_cert,
                     remote_pid: a.remote_pid,
                     fake_rex: a.fake_rex,
+                    remote_again: a.remote_again,
+                    local_again: a.local_again,
                 });
                 a.driven.apply(&mut o);
             }
@@ -3364,6 +3390,8 @@ mod tests {
                 cert: PathBuf::from("D:/scratch/host.der"),
                 remote_pid: None,
                 fake_rex: None,
+                remote_again: None,
+                local_again: None,
             })
         );
         let o = with(&[
@@ -3401,6 +3429,36 @@ mod tests {
                 "{e}"
             );
         }
+        // The restart phase is told how to have each test server start again.
+        let o = with(&[
+            "--phase",
+            "restart",
+            "--remote-again",
+            "D:/scratch/remote.again",
+            "--local-again",
+            "D:/scratch/local.again",
+        ])
+        .unwrap();
+        let args = o.remote.unwrap();
+        assert_eq!(args.phase, RemotePhase::Restart);
+        assert_eq!(
+            (args.remote_again, args.local_again),
+            (
+                Some(PathBuf::from("D:/scratch/remote.again")),
+                Some(PathBuf::from("D:/scratch/local.again"))
+            )
+        );
+        for extra in [
+            &["--phase", "restart"][..],
+            &["--phase", "restart", "--remote-again", "D:/scratch/a"],
+            &["--phase", "restart", "--local-again", "D:/scratch/a"],
+        ] {
+            let e = with(extra).unwrap_err();
+            assert!(
+                e.contains("--remote-again") && e.contains("--local-again"),
+                "{e}"
+            );
+        }
         let e = parse(&[
             "remote-lane-smoke",
             "--phase",
@@ -3421,6 +3479,8 @@ mod tests {
             cert: PathBuf::from("h.der"),
             remote_pid,
             fake_rex: fake_rex.map(PathBuf::from),
+            remote_again: None,
+            local_again: None,
         };
         assert_eq!(
             remote_smoke_rules(&args(RemotePhase::Open, None, None)),

@@ -5,12 +5,15 @@
 //! ```text
 //! cargo run -p keitora-rex --features test-support --example fake-rex -- [--endpoint ADDRESS] [--stay]
 //!     [--tls PORT --cert-out FILE] [--host LABEL=ADDRESS]... [--command NAME=PATH]...
+//!     [--missing-folder PATH]... [--again-file FILE]
 //! ```
 //!
 //! `--tls PORT` listens on this machine's loopback over TLS instead (`https://localhost:PORT`,
 //! `0` for a free port), standing for a server on another machine; `--cert-out` writes its
 //! certificate (DER) for the client to trust. `--host` adds a host to what `hosts.list`
 //! gives. `--command` makes the bare word `NAME`, typed at a terminal's shell, run `PATH`.
+//! `--again-file FILE` has the server stop and start again on its saved sessions each time
+//! `FILE` appears, as a real server that was restarted does; the file is removed when it has.
 //!
 //! It listens on `ADDRESS` (as `rex server status` prints one: `npipe:////./pipe/<name>` or
 //! `unix://<path>`), else on an endpoint named after its own process, and refuses an address
@@ -42,10 +45,12 @@ fn main() -> ExitCode {
     let mut hosts = Vec::new();
     let mut commands = Vec::new();
     let mut missing = Vec::new();
+    let mut again: Option<String> = None;
     let usage = || {
         eprintln!(
             "usage: fake-rex [--endpoint ADDRESS] [--stay] [--tls PORT --cert-out FILE] \
-             [--host LABEL=ADDRESS]... [--command NAME=PATH]... [--missing-folder PATH]..."
+             [--host LABEL=ADDRESS]... [--command NAME=PATH]... [--missing-folder PATH]... \
+             [--again-file FILE]"
         );
         ExitCode::from(2)
     };
@@ -72,6 +77,7 @@ fn main() -> ExitCode {
             },
             "--cert-out" => cert_out = Some(value),
             "--missing-folder" => missing.push(value),
+            "--again-file" => again = Some(value),
             "--host" | "--command" => {
                 let Some((name, to)) = value.split_once('=') else {
                     return usage();
@@ -128,9 +134,23 @@ fn main() -> ExitCode {
     let mut out = std::io::stdout();
     // Whoever started this may have stopped reading: the line is all it was owed.
     let _ = writeln!(out, "endpoint: {}", server.address()).and_then(|()| out.flush());
+    let again_due = |file: &str| {
+        let due = std::path::Path::new(file).exists();
+        if due {
+            server.start_again();
+            let _ = std::fs::remove_file(file);
+        }
+        due
+    };
     if stay {
         loop {
-            std::thread::park();
+            match &again {
+                Some(file) => {
+                    again_due(file);
+                    std::thread::sleep(std::time::Duration::from_millis(100));
+                }
+                None => std::thread::park(),
+            }
         }
     }
     for line in std::io::stdin().lock().lines() {

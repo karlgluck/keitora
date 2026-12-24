@@ -107,6 +107,16 @@ fn with_no_session_the_open_names_why_the_last_launch_failed() {
     assert!(src.lanes().is_empty());
 }
 
+/// The source gives the feed's reason for a lane without opening a pane on it.
+#[test]
+fn the_source_names_why_a_lane_has_no_session() {
+    let (feed, src, _timer) = source();
+    assert_eq!(src.failure(LANE), None);
+    feed.set_failure("proj", "alpha", Some("refused"));
+    assert_eq!(src.failure(LANE).as_deref(), Some("refused"));
+    assert_eq!(src.failure("nolane"), None);
+}
+
 /// A launch that settles having failed: the waiting open names the failure.
 #[test]
 fn a_launch_that_settles_failed_names_its_failure() {

@@ -298,3 +298,35 @@ fn a_server_that_started_again_has_no_agent_and_its_restored_session_is_ended() 
     assert_ne!(fresh, pane);
     assert_eq!(fake.labels().len(), 1);
 }
+
+// The same restart with the app running: the host tells its sessions the server started again,
+// and the start that follows ends the restored session, so the lane is resumed once.
+#[test]
+fn a_server_that_starts_again_under_a_running_host_is_told_as_gone() {
+    if rex_flow::in_a_pane() {
+        return;
+    }
+    let fake = FakeRex::start();
+    let server = on(&fake);
+    let w = rex_flow::world();
+    let mark = w.lane.parent().unwrap().join("rex-server-running");
+    let host = rex_flow::Home::noting(&server, &w, "live", Some(mark));
+    assert_eq!(host.start().unwrap().how, HostStart::Started);
+    let pane = host.create(&w.lane, &rex_flow::pane_vars(), None).unwrap();
+    let told = host.exited().expect("the host tells of its server");
+    assert!(told.recv_timeout(Duration::from_secs(3)).is_err());
+
+    fake.start_again();
+    let why = told
+        .recv_timeout(Duration::from_secs(20))
+        .expect("the restart is told");
+    assert!(why.contains("started again"), "{why}");
+    assert_eq!(fake.labels().len(), 1);
+
+    assert_eq!(host.start().unwrap().how, HostStart::Started);
+    assert_eq!(fake.labels(), Vec::<String>::new());
+    assert_eq!(host.adopt(std::slice::from_ref(&pane)).unwrap(), []);
+    // The run is noted now: the same server is not told as another again.
+    let told = host.exited().expect("the host tells of its server");
+    assert!(told.recv_timeout(Duration::from_secs(3)).is_err());
+}

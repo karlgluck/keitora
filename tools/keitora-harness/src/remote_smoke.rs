@@ -4,7 +4,8 @@
 //! on the loopback over TLS. Nothing here reaches a real rex server or any address but the
 //! loopback.
 //!
-//! It takes two runs of the app, because the second proves what a restart keeps:
+//! It takes two runs of the app, because the second proves what a restart keeps. The second is
+//! `return` or, on another home that ran `open`, `restart`:
 //!
 //! - `--phase open`: waits for the home's sessions; opens Settings and reads the Hosts
 //!   section; presses Add on the host and its confirm; waits for the host to connect;
@@ -18,12 +19,20 @@
 //!   ends the host's server and waits for "unreachable" with the lane kept; starts another
 //!   server at the same address and waits for "identity changed"; presses Accept and its
 //!   confirm and waits for the host to connect; ends the server it started.
+//! - `--phase restart`: finds the same lane, then has the host's server stop and start again
+//!   on its saved sessions, as a real rex server does; waits for the lane to read as ended and
+//!   for its pane to be told the host's server restarted; waits for the host to hold no
+//!   session (the shell it restored is closed); opens a new lane there and types into it.
+//!   Then launches a lane of the home's own, has this machine's server start again, and
+//!   waits for that lane's agent in one session that is not the earlier one, which is still
+//!   the only one a little later. Recovery waits out its memory check first, about a minute.
 //!
 //! The servers are the launcher's: it starts the host's (`fake-rex --tls PORT --cert-out
 //! FILE --command claude=<fake agent>`), then this machine's with `--host LABEL=ADDRESS`,
 //! and gives this run the host's certificate (`--remote-cert`). The second phase also takes
 //! the host server's process id (`--remote-pid`, which it ends) and the `fake-rex` binary
-//! (`--fake-rex`, which it starts again at the same port).
+//! (`--fake-rex`, which it starts again at the same port). The restart phase takes the file
+//! each server watches (`fake-rex --again-file`) as `--remote-again` and `--local-again`.
 //!
 //! The report (`--perf-out`) holds every step; any failure exits non-zero.
 
@@ -52,8 +61,8 @@ use serde_json::{json, Value};
 
 use crate::cli::{RemotePhase as Phase, RemoteSmokeArgs};
 use crate::session_smoke::{
-    backend_error, poll_for, rail_row, run_parts, token, write_report, SessionSmokeRun, SmokePlace,
-    STEP_TIMEOUT,
+    backend_error, choose_lane, poll_for, rail_row, run_parts, token, write_report, Lane,
+    SessionSmokeRun, SmokePlace, STEP_TIMEOUT,
 };
 use crate::stats::ms;
 
@@ -910,6 +919,300 @@ async fn return_phase(d: &mut Driver<'_>, steps: &mut Steps) -> Option<String> {
     Some(lane)
 }
 
+/// Make `file`, which a test server watches, and wait until the server has taken it: it has
+/// then stopped and started again on its saved sessions.
+async fn start_again(cx: &mut AsyncApp, file: Option<&Path>) -> Result<(), String> {
+    let file = file.ok_or("no file to make")?;
+    std::fs::write(file, b"again").map_err(|e| format!("{}: {e}", file.display()))?;
+    let taken = poll_for(cx, Duration::from_secs(10), |_| !file.exists()).await;
+    match taken {
+        true => Ok(()),
+        false => Err(format!("no server took {}", file.display())),
+    }
+}
+
+/// The ids of the sessions the server at `endpoint` holds.
+fn session_ids(endpoint: Endpoint) -> Result<Vec<String>, String> {
+    let listed = RexClient::new(endpoint)
+        .call("session.list", json!({}), Duration::from_secs(10))
+        .map_err(|e| format!("the session list: {e:?}"))?;
+    Ok((listed["sessions"].as_array().into_iter().flatten())
+        .filter_map(|s| s["session_id"].as_str().map(str::to_owned))
+        .collect())
+}
+
+/// This machine's rex server, as the run was told of it.
+fn local_endpoint() -> Result<Endpoint, String> {
+    let address = std::env::var(keitora_core::run::env_names::REX_ENDPOINT)
+        .map_err(|_| "the run names no rex server".to_string())?;
+    Endpoint::parse(&address).ok_or(format!("{address} is no local address"))
+}
+
+/// The second run when the servers start again under it. The host's first: its lane ends
+/// and says why, the shell the server restored is closed, and a new lane opens there. Then
+/// this machine's, with a lane of the home's own running: it is resumed once, in a session
+/// of its own.
+async fn restart_phase(d: &mut Driver<'_>, steps: &mut Steps) -> Option<String> {
+    let left: Option<Left> = std::fs::read(state_path(&d.run.place.home))
+        .ok()
+        .and_then(|bytes| serde_json::from_slice(&bytes).ok());
+    let mut row: Option<HostRow> = None;
+    step!(
+        steps,
+        "state_read",
+        left.as_ref()
+            .map(|_| None)
+            .ok_or_else(|| "the first run left no state: run --phase open first".to_string())
+    );
+    let (lane, typed) = left.map(|l| (l.lane, l.typed)).unwrap_or_default();
+    step!(steps, "server_ready", d.ready().await);
+    step!(
+        steps,
+        "lane_taken_back",
+        d.lane_in_rail(Some(&lane)).await.map(Some)
+    );
+    step!(
+        steps,
+        "pane_shows_the_first_run",
+        d.pane_shows(&lane, &typed).await.map(|_| None)
+    );
+    step!(
+        steps,
+        "host_connected",
+        match d
+            .row_is("connected", HOST_TIMEOUT, |h| h.link
+                == Some(HostLink::Connected))
+            .await
+        {
+            Ok(r) => {
+                row = Some(r);
+                Ok(None)
+            }
+            Err(e) => Err(e),
+        }
+    );
+    d.close_settings();
+    let host_ids = |row: &Option<HostRow>| -> Result<Vec<String>, String> {
+        let address = (row.as_ref().and_then(|r| r.endpoint.clone())).ok_or("no host address")?;
+        session_ids(Endpoint::parse_host(&address).map_err(|e| format!("{address}: {e:?}"))?)
+    };
+    let mut before: Vec<String> = Vec::new();
+    step!(steps, "one_session_on_the_host", {
+        match host_ids(&row) {
+            Ok(ids) if ids.len() == 1 => {
+                before = ids;
+                Ok(None)
+            }
+            Ok(ids) => Err(format!("the host holds {} sessions", ids.len())),
+            Err(e) => Err(e),
+        }
+    });
+    step!(
+        steps,
+        "host_server_started_again",
+        start_again(d.cx, d.args.remote_again.as_deref())
+            .await
+            .map(|()| None)
+    );
+    step!(
+        steps,
+        "lane_reads_ended",
+        d.reads(&lane, AgentPresence::Absent, SessionState::Offline)
+            .await
+            .map(|t| Some(format!("{} ms", ms(t))))
+    );
+    step!(steps, "pane_stopped_with_the_reason", {
+        // The pane no longer runs, and what the lane's pane is told is the restart.
+        let shell = d.shell.clone();
+        let want = format!("{}/{lane}", d.group);
+        let stopped = poll_for(d.cx, STEP_TIMEOUT, |cx| {
+            shown(&shell, cx).is_none_or(|p| {
+                p.read_with(cx, |p, _| p.lane() != want || p.status() != Status::Running)
+            })
+        })
+        .await;
+        let why = d.run.source.failure(&want);
+        match (stopped, why) {
+            (true, Some(why)) if why.contains("restarted") => Ok(Some(why)),
+            (true, why) => Err(format!("the lane's pane is told {why:?}")),
+            (false, _) => Err("the lane's pane still runs".into()),
+        }
+    });
+    step!(steps, "restored_shell_closed", {
+        // The server brought the session back as an empty shell; the home closes it.
+        let end = Instant::now() + STEP_TIMEOUT;
+        loop {
+            match host_ids(&row) {
+                Ok(ids) if ids.is_empty() => break Ok(None),
+                Ok(ids) if Instant::now() >= end => {
+                    break Err(format!("the host still holds {ids:?} (before: {before:?})"))
+                }
+                Err(e) if Instant::now() >= end => break Err(e),
+                _ => {}
+            }
+            d.cx.background_executor()
+                .timer(Duration::from_millis(200))
+                .await;
+        }
+    });
+    step!(
+        steps,
+        "new_lane_pressed",
+        match d
+            .row_is("connected", HOST_TIMEOUT, |h| h.link
+                == Some(HostLink::Connected))
+            .await
+        {
+            Ok(_) => d.press(RowAction::NewLane).map(|()| None),
+            Err(e) => Err(e),
+        }
+    );
+    step!(
+        steps,
+        "lane_dialog_filled",
+        d.fill_lane_dialog().await.map(|()| None)
+    );
+    d.close_settings();
+    let mut fresh: Option<String> = None;
+    step!(steps, "new_lane_in_rail", {
+        let end = Instant::now() + STEP_TIMEOUT;
+        loop {
+            let lanes = d.lanes().await.unwrap_or_default();
+            let new = lanes.iter().find(|l| **l != lane).cloned();
+            match new {
+                Some(new) if rail_row(&d.shell, d.cx, &d.group, &new).is_some() => {
+                    fresh = Some(new.clone());
+                    break Ok(Some(new));
+                }
+                _ if Instant::now() >= end => {
+                    break Err(format!("no new lane showed: the group lists {lanes:?}"))
+                }
+                _ => {}
+            }
+            d.cx.background_executor()
+                .timer(Duration::from_millis(100))
+                .await;
+        }
+    });
+    if let Some(fresh) = fresh.clone() {
+        let again = token();
+        step!(
+            steps,
+            "new_lane_echoes",
+            match d.pane_shows(&fresh, FAKE_AGENT_BANNER).await {
+                Ok(pane) => d
+                    .echo(&pane, &again)
+                    .await
+                    .map(|t| Some(format!("{} ms", ms(t)))),
+                Err(e) => Err(e),
+            }
+        );
+        step!(steps, "one_new_session_on_the_host", {
+            match host_ids(&row) {
+                Ok(ids) if ids.len() == 1 && ids != before => Ok(None),
+                Ok(ids) => Err(format!("the host holds {ids:?} (before: {before:?})")),
+                Err(e) => Err(e),
+            }
+        });
+    }
+
+    // This machine's server, with a lane of the home's own running on it.
+    let mut local: Option<Lane> = None;
+    let mut local_before: Vec<String> = Vec::new();
+    step!(steps, "local_lane_launched", {
+        let picked = async {
+            let projects = (d.run.keitora.projects.list_projects().await).map_err(backend_error)?;
+            let worktrees = (d.run.keitora.projects.worktrees().await).map_err(backend_error)?;
+            let projects: Vec<_> = (projects.into_iter())
+                .filter(|p| !keitora_surfaces::hosts::is_host_key(&p.name))
+                .collect();
+            // The active group is the host's: the home's own first project is named.
+            let want = (projects.first())
+                .and_then(|p| Some((p.name.clone(), p.worktrees.first()?.clone())))
+                .ok_or("the home has no project of its own")?;
+            let lane = choose_lane(&projects, &worktrees.worktrees, Some(&want))?;
+            (d.run.keitora.sessions)
+                .session_launch(&lane.resolved, &lane.worktree, false)
+                .await
+                .map_err(backend_error)?;
+            Ok::<Lane, String>(lane)
+        }
+        .await;
+        match picked {
+            Ok(lane) => {
+                let name = format!("{}/{}", lane.resolved, lane.worktree);
+                local = Some(lane);
+                Ok(Some(name))
+            }
+            Err(e) => Err(e),
+        }
+    });
+    let local_reads = |d: &mut Driver<'_>, lane: &Lane| {
+        let (shell, group, worktree) = (d.shell.clone(), lane.key.clone(), lane.worktree.clone());
+        move |cx: &mut AsyncApp| {
+            rail_row(&shell, cx, &group, &worktree)
+                .is_some_and(|r| r.agent == Some(AgentPresence::Present))
+        }
+    };
+    if let Some(lane) = local.as_ref() {
+        step!(steps, "local_lane_runs", {
+            let reads = local_reads(d, lane);
+            match poll_for(d.cx, STEP_TIMEOUT, |cx| reads(cx)).await {
+                true => match local_endpoint().and_then(session_ids) {
+                    Ok(ids) if ids.len() == 1 => {
+                        local_before = ids;
+                        Ok(None)
+                    }
+                    Ok(ids) => Err(format!("this machine's server holds {ids:?}")),
+                    Err(e) => Err(e),
+                },
+                false => Err("the rail never showed the lane's agent".into()),
+            }
+        });
+        step!(
+            steps,
+            "local_server_started_again",
+            start_again(d.cx, d.args.local_again.as_deref())
+                .await
+                .map(|()| None)
+        );
+        step!(steps, "local_lane_resumed_once", {
+            // The restored shell is gone and one new session runs the lane's agent.
+            let at = Instant::now();
+            let end = at + Duration::from_secs(90);
+            let reads = local_reads(d, lane);
+            loop {
+                let ids = local_endpoint().and_then(session_ids);
+                let resumed = matches!(&ids, Ok(ids) if ids.len() == 1 && *ids != local_before);
+                if resumed && reads(d.cx) {
+                    break Ok(Some(format!("{} ms", ms(at.elapsed()))));
+                }
+                if Instant::now() >= end {
+                    break Err(format!(
+                        "the lane was not resumed in a session of its own: the server holds \
+                         {ids:?} (before: {local_before:?})"
+                    ));
+                }
+                d.cx.background_executor()
+                    .timer(Duration::from_millis(250))
+                    .await;
+            }
+        });
+        step!(steps, "still_one_local_session", {
+            // A second resume would show as a second session a little later.
+            d.cx.background_executor()
+                .timer(Duration::from_secs(5))
+                .await;
+            match local_endpoint().and_then(session_ids) {
+                Ok(ids) if ids.len() == 1 && ids != local_before => Ok(None),
+                Ok(ids) => Err(format!("this machine's server holds {ids:?}")),
+                Err(e) => Err(e),
+            }
+        });
+    }
+    fresh.or(Some(lane))
+}
+
 fn start(shell: Entity<FocusShell>, run: SessionSmokeRun, args: RemoteSmokeArgs, cx: &mut App) {
     cx.spawn(async move |cx| {
         let wake = Wake::new(&shell, cx);
@@ -928,6 +1231,7 @@ fn start(shell: Entity<FocusShell>, run: SessionSmokeRun, args: RemoteSmokeArgs,
             match phase {
                 Phase::Open => open_phase(&mut d, &mut steps).await,
                 Phase::Return => return_phase(&mut d, &mut steps).await,
+                Phase::Restart => restart_phase(&mut d, &mut steps).await,
             }
         };
         let report = steps.report(phase, lane.as_deref());

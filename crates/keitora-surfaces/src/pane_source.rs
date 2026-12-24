@@ -196,6 +196,13 @@ impl PaneSource {
         PaneSource { wait, ..self }
     }
 
+    /// Why `lane` (`key/worktree`) has no session to show, when its feed says: what a pane
+    /// that opens on it is told.
+    pub fn failure(&self, lane: &str) -> Option<String> {
+        let (key, worktree) = lane_key(lane)?;
+        self.shared.feed.failure(key, worktree)
+    }
+
     /// The generation `lane`'s open pane attached to; `None` while it opens or has none.
     pub fn attached_gen(&self, lane: &str) -> Option<u64> {
         lock(&self.shared.lanes)
