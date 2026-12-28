@@ -96,6 +96,10 @@ pub enum WorktreeStatus {
 pub struct ResolvedWorktree {
     pub name: String,
     pub path: PathBuf,
+    /// The folder its agent starts in, where its hooks and conversations are: `path`
+    /// unless the registry names a start folder inside it
+    /// ([`crate::config::ProjectRef::agent_dir`]).
+    pub agent_dir: PathBuf,
     pub status: WorktreeStatus,
     /// The resolved default CLI for this worktree: the registry entry's
     /// `cli`, else the user default, else `claude` (via `resolve_cli`). Lets the

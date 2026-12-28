@@ -231,7 +231,7 @@ pub(crate) fn run_pass(
         key: key.clone(),
         targets: worktrees
             .iter()
-            .map(|w| Target::of(&w.path, w.cli))
+            .map(|w| Target::of(&w.agent_dir, w.cli))
             .collect(),
         sources: sources.clone(),
     };
@@ -259,8 +259,9 @@ pub(crate) fn run_pass(
     };
     let (mut pending, mut filled) = (false, 0);
     // A worktree whose folder is missing is skipped (a fill never creates one).
-    for wt in worktrees.iter().filter(|w| w.path.is_dir()) {
-        pending |= fill_worktree_hooks(&wt.path, wt.cli, &env).gone_pending;
+    // The hooks go where the agent starts: it reads no other folder's.
+    for wt in worktrees.iter().filter(|w| w.agent_dir.is_dir()) {
+        pending |= fill_worktree_hooks(&wt.agent_dir, wt.cli, &env).gone_pending;
         filled += 1;
     }
     state.gone_since = match (pending, state.gone_since) {
@@ -272,7 +273,7 @@ pub(crate) fn run_pass(
     state.last = Some(Fingerprint {
         targets: worktrees
             .iter()
-            .map(|w| Target::of(&w.path, w.cli))
+            .map(|w| Target::of(&w.agent_dir, w.cli))
             .collect(),
         ..print
     });
@@ -316,7 +317,7 @@ pub(crate) fn fill_one(
     };
     let Some(wt) = worktrees
         .iter()
-        .find(|w| w.name == worktree && w.path.is_dir())
+        .find(|w| w.name == worktree && w.agent_dir.is_dir())
     else {
         return Ok(false);
     };
@@ -326,7 +327,7 @@ pub(crate) fn fill_one(
         replace_gone: false,
         windows: cfg!(windows),
     };
-    fill_worktree_hooks(&wt.path, wt.cli, &env);
+    fill_worktree_hooks(&wt.agent_dir, wt.cli, &env);
     Ok(true)
 }
 
@@ -519,12 +520,12 @@ pub(crate) fn rewrite_with(view: &RegistryView, live: &LivePaths) -> Result<Hook
             }
         };
         for wt in worktrees {
-            if !wt.path.is_dir() {
+            if !wt.agent_dir.is_dir() {
                 out.missing += 1;
                 continue;
             }
             out.worktrees += 1;
-            match fill_checked(&wt.path, wt.cli, &env) {
+            match fill_checked(&wt.agent_dir, wt.cli, &env) {
                 Ok(f) => {
                     out.written += written(f.claude_file) + written(f.codex_file);
                     if f.agy_hooks != FileWrite::NotApplicable {
@@ -783,6 +784,42 @@ mod tests {
         );
         let again = pass(&w, &LivePaths::default(), &mut state, Instant::now());
         assert!(again.skipped, "nothing changed: no worktree file is read");
+    }
+
+    /// A worktree with a start folder gets its hooks there, where its agent reads them, and
+    /// none in its own folder.
+    #[test]
+    fn a_worktree_s_hooks_go_in_its_start_folder() {
+        let w = world(Some("{bin}"));
+        let mut user = UserConfig::load_from(&w.sb.registry()).unwrap();
+        let key = user.active.clone().unwrap();
+        let pc = view(&w).project_config(&key).unwrap();
+        let first = Config::from_project(pc)
+            .resolved_worktrees_with(&user)
+            .unwrap()
+            .into_iter()
+            .find(|wt| wt.path == w.wts[0].0)
+            .unwrap();
+        let sub = first.path.join("docs").join("notes");
+        std::fs::create_dir_all(&sub).unwrap();
+        user.set_agent_folder(&key, &first.name, Some("docs/notes"))
+            .unwrap();
+        #[allow(clippy::disallowed_methods)] // a Test home's own registry
+        user.save_to(&w.sb.registry()).unwrap();
+        let mut state = PassState::default();
+        let out = pass(&w, &LivePaths::default(), &mut state, Instant::now());
+        assert_eq!(out.filled, w.wts.len());
+        assert!(claude_file(&sub).is_file());
+        assert!(!claude_file(&first.path).exists());
+        for (wt, _) in &w.wts[1..] {
+            assert!(claude_file(wt).is_file(), "{}", wt.display());
+        }
+        // A start folder that is gone is skipped, never created.
+        std::fs::remove_dir_all(first.path.join("docs")).unwrap();
+        let out = pass(&w, &LivePaths::default(), &mut state, Instant::now());
+        assert_eq!(out.filled, w.wts.len() - 1);
+        assert!(!first.path.join("docs").exists());
+        assert!(!claude_file(&first.path).exists());
     }
 
     #[test]

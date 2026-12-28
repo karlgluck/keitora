@@ -45,8 +45,8 @@ pub mod test_env;
 pub(crate) mod backend_tests;
 
 pub use agent_command::{
-    check_agent_args, is_safe_agent_arg, parse_agent_command, AgentCommand, AGENT_ARGS_MAX,
-    AGENT_ARG_LEN_MAX,
+    check_agent_args, check_agent_folder, is_safe_agent_arg, parse_agent_command, AgentCommand,
+    AGENT_ARGS_MAX, AGENT_ARG_LEN_MAX,
 };
 pub use backend::{
     BackendError, BackendResult, BoardSnapshot, ClaimOutcome, Consistency, DoneOutcome,

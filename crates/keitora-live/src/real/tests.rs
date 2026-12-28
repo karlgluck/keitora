@@ -25,6 +25,37 @@ pub(crate) fn test_state(world: &World) -> (keitora_test_home::TempHome, Arc<Sta
     (th, state)
 }
 
+/// A worktree with a start folder has its lane there, where its agent runs; a start folder
+/// that is not on disk leaves the worktree without a lane, as a missing worktree is.
+#[test]
+fn a_lane_is_in_its_worktree_s_start_folder() {
+    let th = keitora_test_home::TestHome::temp(&World::standard());
+    let lanes = |th: &keitora_test_home::TempHome| {
+        let home = Home::new(&th.run_settings().unwrap()).unwrap();
+        home.server_lanes().unwrap().lanes
+    };
+    let first = lanes(&th).remove(0);
+    let set = |folder: &str| {
+        let mut user = UserConfig::load_from(&th.registry()).unwrap();
+        user.set_agent_folder(&first.key, &first.worktree, Some(folder))
+            .unwrap();
+        #[allow(clippy::disallowed_methods)] // a Test home's own registry
+        user.save_to(&th.registry()).unwrap();
+    };
+    let of = |lanes: Vec<LiveLane>| {
+        lanes
+            .into_iter()
+            .find(|l| l.key == first.key && l.worktree == first.worktree)
+            .map(|l| l.dir)
+    };
+    let sub = first.dir.join("docs").join("notes");
+    std::fs::create_dir_all(&sub).unwrap();
+    set("docs/notes");
+    assert_eq!(of(lanes(&th)), Some(sub));
+    set("docs/gone");
+    assert_eq!(of(lanes(&th)), None);
+}
+
 /// The app builds the home's terminal server from its lanes: every registered worktree on
 /// disk, what each pane carries and the sessions' own flag folder.
 #[test]

@@ -108,6 +108,43 @@ pub fn check_agent_args(cli: CliKind, args: &[impl AsRef<str>]) -> Result<(), St
     Ok(())
 }
 
+/// The longest start folder, in bytes.
+pub const AGENT_FOLDER_LEN_MAX: usize = 400;
+
+/// The folder inside a worktree its agent starts in, as the registry keeps it: `folder`
+/// with `/` between its parts and none at either end. It names a place inside the
+/// worktree and nowhere else: no drive or root, no `.` or `..` part, no control character
+/// and none of `" < > | ? *`. The reason when it is not one.
+pub fn check_agent_folder(folder: &str) -> Result<String, String> {
+    let refuse = |why: &str| Err(format!("`{folder}` {why}"));
+    if folder.len() > AGENT_FOLDER_LEN_MAX {
+        return refuse("is too long");
+    }
+    if folder.starts_with(['/', '\\']) || folder.contains(':') {
+        return refuse("is not inside the worktree: give a folder relative to it");
+    }
+    if folder
+        .chars()
+        .any(|c| c.is_control() || "\"<>|?*".contains(c))
+    {
+        return refuse("has a character a folder name can't hold");
+    }
+    let parts: Vec<&str> = folder
+        .trim_end_matches(['/', '\\'])
+        .split(['/', '\\'])
+        .collect();
+    if parts.iter().any(|p| p.is_empty()) {
+        return refuse("names no folder");
+    }
+    if parts
+        .iter()
+        .any(|p| matches!(p.trim(), "." | "..") || p.trim() != *p)
+    {
+        return refuse("has a `.` or `..` part, or a part with a space at its end");
+    }
+    Ok(parts.join("/"))
+}
+
 /// Parse a command line's words into an [`AgentCommand`]: the first names the CLI (its
 /// executable `claude`, `codex` or `agy`, or the provider's name `antigravity`; a path to
 /// one, and a `.exe`, `.cmd` or `.bat` suffix, are accepted), the rest pass
@@ -140,6 +177,42 @@ mod tests {
 
     fn words(s: &str) -> Vec<String> {
         s.split(' ').map(String::from).collect()
+    }
+
+    #[test]
+    fn a_start_folder_is_kept_with_forward_slashes() {
+        for (given, kept) in [
+            ("vault", "vault"),
+            ("vault/notes", "vault/notes"),
+            ("vault\\notes\\", "vault/notes"),
+            ("my notes/00 Index", "my notes/00 Index"),
+            (".config/tool", ".config/tool"),
+        ] {
+            assert_eq!(check_agent_folder(given).as_deref(), Ok(kept), "{given}");
+        }
+    }
+
+    #[test]
+    fn a_start_folder_outside_the_worktree_is_refused() {
+        let long = "a".repeat(AGENT_FOLDER_LEN_MAX + 1);
+        for bad in [
+            "",
+            "/",
+            "/abs",
+            "\\abs",
+            "D:/repos/proj",
+            "..",
+            "a/../b",
+            "./a",
+            "a//b",
+            "a/ b",
+            "a\tb",
+            "a|b",
+            "a\"b",
+            long.as_str(),
+        ] {
+            assert!(check_agent_folder(bad).is_err(), "{bad:?}");
+        }
     }
 
     #[test]

@@ -341,6 +341,23 @@ a restart, a wake, or the app starting it. Arguments are limited to letters, dig
 `- _ . : @ / =`, and the flags Keitora sets itself (`--resume`, `--continue`,
 `--dangerously-…`) are refused.
 
+### The folder a worktree's agent starts in
+
+A worktree's agent starts in the worktree's own folder. When the agent belongs in a folder inside
+it (a notes vault kept inside a larger repository, one package of a monorepo), name that folder,
+relative to the worktree:
+
+```sh
+keitora config agent-folder docs/notes
+# show it, or go back to the worktree's own folder
+keitora config agent-folder --project proj --worktree alpha
+keitora config agent-folder --clear
+```
+
+The lane's terminal opens there, Keitora writes the agent's hooks there, and the conversation it
+resumes is the one the agent kept for that folder. The folder has to exist. Restart Keitora after
+changing it.
+
 ## Contributing
 
 Bug reports and pull requests are welcome. [CONTRIBUTING.md](CONTRIBUTING.md) explains how to run

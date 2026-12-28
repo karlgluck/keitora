@@ -250,6 +250,8 @@ enum ConfigCmd {
     /// Show or set the command a worktree's agent sessions start with, or the one its
     /// next session starts with (`--next`)
     AgentCommand(agent_cmd::AgentCommandArgs),
+    /// Show or set the folder inside a worktree its agent starts in
+    AgentFolder(agent_cmd::AgentFolderArgs),
 }
 
 // ---- ANSI helpers ----
@@ -1626,6 +1628,16 @@ fn run_config(roots: &PathRoots, sub: &ConfigCmd, json: bool) -> Result<(), Box<
             }
             Ok(())
         }
+        ConfigCmd::AgentFolder(args) => {
+            let cwd = std::env::current_dir()?;
+            let (v, text) = agent_cmd::run_folder(roots, args, &cwd)?;
+            if json {
+                println!("{}", serde_json::to_string_pretty(&v)?);
+            } else {
+                println!("{text}");
+            }
+            Ok(())
+        }
     }
 }
 
@@ -1877,6 +1889,30 @@ mod tests {
         assert!(
             Cli::try_parse_from(["keitora", "session", "idle", "--if-fully-idle"]).is_err(),
             "--if-fully-idle requires --stdin-payload"
+        );
+    }
+
+    #[test]
+    fn parses_config_agent_folder() {
+        let cli = Cli::try_parse_from([
+            "keitora",
+            "config",
+            "agent-folder",
+            "--project",
+            "proj",
+            "docs/notes",
+        ])
+        .unwrap();
+        match cli.cmd {
+            Cmd::Config(ConfigCmd::AgentFolder(a)) => {
+                assert_eq!(a.project.as_deref(), Some("proj"));
+                assert_eq!(a.folder.as_deref(), Some("docs/notes"));
+                assert!(!a.clear);
+            }
+            _ => panic!("not the agent-folder command"),
+        }
+        assert!(
+            Cli::try_parse_from(["keitora", "config", "agent-folder", "--clear", "docs"]).is_err()
         );
     }
 

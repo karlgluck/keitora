@@ -389,9 +389,9 @@ impl HealthMonitor {
                     now < c.due && c.provider == wt.cli && c.launch_at == launch_at
                 });
                 if !fresh {
-                    let facts = wt.path.is_dir().then(|| {
+                    let facts = wt.agent_dir.is_dir().then(|| {
                         let last = launch.clone();
-                        hook_facts_in(&wt.path, wt.cli, &sources, last, &paths, &self.files)
+                        hook_facts_in(&wt.agent_dir, wt.cli, &sources, last, &paths, &self.files)
                     });
                     self.facts.insert(
                         id.clone(),

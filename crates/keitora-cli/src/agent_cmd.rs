@@ -1,6 +1,9 @@
 //! `keitora config agent-command`: show, set or clear a worktree's own agent launch
 //! command, the one every session there starts with, or a one-time one for its next start
 //! only. The running app reads it from the registry when it starts the worktree's agent.
+//!
+//! `keitora config agent-folder`: show, set or clear the folder inside a worktree its
+//! agent starts in. The app reads it when it starts, so a change needs a restart.
 
 use std::path::Path;
 
@@ -32,14 +35,33 @@ pub struct AgentCommandArgs {
     pub command: Vec<String>,
 }
 
-/// The registry key and worktree `args` name, `cwd` standing in for a missing folder.
+#[derive(Args, Debug, Clone, PartialEq)]
+pub struct AgentFolderArgs {
+    /// The project: its registered name or a folder in it (a worktree's folder picks that
+    /// worktree). Default: the project of the current folder
+    #[arg(long)]
+    pub project: Option<String>,
+    /// The worktree. Default: the one the folder is in, else the project's main checkout
+    #[arg(long)]
+    pub worktree: Option<String>,
+    /// Clear the folder: the agent starts in the worktree's own folder again
+    #[arg(long, conflicts_with = "folder")]
+    pub clear: bool,
+    /// The folder inside the worktree, relative to it, e.g. `docs/notes`
+    #[arg(value_name = "FOLDER")]
+    pub folder: Option<String>,
+}
+
+/// The registry key and worktree named by `project` and `worktree`, `cwd` standing in for
+/// a missing folder.
 fn locate(
     roots: &PathRoots,
     user: &UserConfig,
-    args: &AgentCommandArgs,
+    project: Option<&str>,
+    worktree: Option<&str>,
     cwd: &Path,
 ) -> Result<(String, String), String> {
-    let (key, found) = match args.project.as_deref() {
+    let (key, found) = match project {
         Some(name) if user.projects.contains_key(name) => (name.to_string(), None),
         Some(folder) => by_folder(roots, user, Path::new(folder))
             .ok_or_else(|| format!("no registered project named or holding {folder}"))?,
@@ -50,7 +72,7 @@ fn locate(
     let config = registry::project_in(roots, user, &key)
         .ok_or_else(|| format!("{key}: config won't load"))?;
     let pc = config.project_config();
-    let wt = match args.worktree.clone().or(found) {
+    let wt = match worktree.map(String::from).or(found) {
         Some(wt) => wt,
         None => pc.main_worktree(),
     };
@@ -108,7 +130,13 @@ pub fn run(
 ) -> Result<(Value, String), String> {
     let registry = roots.registry_path();
     let user = UserConfig::load_from(&registry).map_err(|e| e.to_string())?;
-    let (key, wt) = locate(roots, &user, args, cwd)?;
+    let (key, wt) = locate(
+        roots,
+        &user,
+        args.project.as_deref(),
+        args.worktree.as_deref(),
+        cwd,
+    )?;
     let which = if args.next { "next-start" } else { "own" };
     let command = match (args.clear, args.command.is_empty()) {
         (true, _) => Some(None),
@@ -138,6 +166,60 @@ pub fn run(
         next.as_deref().unwrap_or("(none)")
     );
     let v = json!({ "project": key, "worktree": wt, "command": own, "next_command": next });
+    Ok((v, text))
+}
+
+/// Show, set or clear the start folder `args` names in the registry at `roots`; gives the
+/// JSON answer and its human text. A folder that is not there inside the worktree is
+/// refused: the lane would have nowhere to start.
+pub fn run_folder(
+    roots: &PathRoots,
+    args: &AgentFolderArgs,
+    cwd: &Path,
+) -> Result<(Value, String), String> {
+    let registry = roots.registry_path();
+    let user = UserConfig::load_from(&registry).map_err(|e| e.to_string())?;
+    let (key, wt) = locate(
+        roots,
+        &user,
+        args.project.as_deref(),
+        args.worktree.as_deref(),
+        cwd,
+    )?;
+    if !args.clear && args.folder.is_none() {
+        let folder = user.projects[&key].agent_folder.get(&wt);
+        let text = format!(
+            "  {key}/{wt}\n    agent starts in: {}",
+            folder.map_or("(the worktree's own folder)", String::as_str)
+        );
+        let v = json!({ "project": key, "worktree": wt, "folder": folder });
+        return Ok((v, text));
+    }
+    if let Some(folder) = args.folder.as_deref() {
+        let kept = keitora_tasks::check_agent_folder(folder)?;
+        let root = registry::project_in(roots, &user, &key)
+            .ok_or_else(|| format!("{key}: config won't load"))?
+            .worktree_path(&wt)
+            .map_err(|e| e.to_string())?;
+        let dir = kept.split('/').fold(root.clone(), |d, part| d.join(part));
+        if !dir.is_dir() {
+            return Err(format!("{} has no folder {kept}", root.display()));
+        }
+    }
+    let kept = UserConfig::try_update_at(&registry, |u| {
+        u.set_agent_folder(&key, &wt, args.folder.as_deref())
+    })
+    .map_err(|e| e.to_string())??;
+    let text = match &kept {
+        Some(f) => {
+            format!("  {key}/{wt}: its agent starts in {f} (restart Keitora for it to take effect)")
+        }
+        None => format!(
+            "  {key}/{wt}: its agent starts in the worktree's own folder (restart Keitora for \
+             it to take effect)"
+        ),
+    };
+    let v = json!({ "ok": true, "project": key, "worktree": wt, "folder": kept });
     Ok((v, text))
 }
 
@@ -219,6 +301,56 @@ mod tests {
         run(&env, &args(Some("proj"), false, true, ""), dir.path()).unwrap();
         let (v, _) = run(&env, &args(Some("proj"), false, false, ""), dir.path()).unwrap();
         assert_eq!(v["command"], Value::Null);
+    }
+
+    fn folder_args(project: Option<&str>, clear: bool, folder: Option<&str>) -> AgentFolderArgs {
+        AgentFolderArgs {
+            project: project.map(String::from),
+            worktree: None,
+            clear,
+            folder: folder.map(String::from),
+        }
+    }
+
+    #[test]
+    fn a_start_folder_is_set_shown_and_cleared() {
+        let (env, dir) = setup();
+        std::fs::create_dir_all(dir.path().join("docs").join("notes")).unwrap();
+        let main = main_of(&env);
+        let (v, text) = run_folder(
+            &env,
+            &folder_args(None, false, Some("docs\\notes")),
+            dir.path(),
+        )
+        .unwrap();
+        assert_eq!(v["folder"], "docs/notes");
+        assert!(text.contains("starts in docs/notes"), "{text}");
+        let user = UserConfig::load_from(&env.registry_path()).unwrap();
+        assert_eq!(user.projects["proj"].agent_folder[&main], "docs/notes");
+        assert_eq!(
+            user.projects["proj"].agent_dir(&main, dir.path()),
+            dir.path().join("docs").join("notes")
+        );
+        let (v, _) = run_folder(&env, &folder_args(Some("proj"), false, None), dir.path()).unwrap();
+        assert_eq!(v["folder"], "docs/notes");
+        run_folder(&env, &folder_args(Some("proj"), true, None), dir.path()).unwrap();
+        let (v, text) =
+            run_folder(&env, &folder_args(Some("proj"), false, None), dir.path()).unwrap();
+        assert_eq!(v["folder"], Value::Null);
+        assert!(text.contains("the worktree's own folder"), "{text}");
+    }
+
+    #[test]
+    fn a_start_folder_that_is_missing_or_outside_is_refused_and_nothing_is_written() {
+        let (env, dir) = setup();
+        std::fs::create_dir_all(dir.path().join("docs")).unwrap();
+        std::fs::write(dir.path().join("file.txt"), "").unwrap();
+        for bad in ["nowhere", "file.txt", "../docs", "/docs", "docs/.."] {
+            let a = folder_args(Some("proj"), false, Some(bad));
+            assert!(run_folder(&env, &a, dir.path()).is_err(), "{bad}");
+        }
+        let user = UserConfig::load_from(&env.registry_path()).unwrap();
+        assert!(user.projects["proj"].agent_folder.is_empty());
     }
 
     #[test]

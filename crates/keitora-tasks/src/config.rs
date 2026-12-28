@@ -968,6 +968,11 @@ pub struct ProjectRef {
     /// Omitted when empty.
     #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
     pub next_agent_command: BTreeMap<String, crate::AgentCommand>,
+    /// The folder inside a worktree its agent starts in, by worktree name, relative to the
+    /// worktree with `/` between its parts ([`crate::check_agent_folder`]). A worktree
+    /// without one starts its agent in the worktree's own folder. Omitted when empty.
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub agent_folder: BTreeMap<String, String>,
 }
 
 impl ProjectRef {
@@ -986,6 +991,18 @@ impl ProjectRef {
         (of(&self.agent_command).unwrap_or_default(), false)
     }
 
+    /// The folder `worktree`'s agent starts in, and where its hooks and its conversations
+    /// are: its start folder inside `root` (the worktree's own folder) when it has one that
+    /// names a place inside it, else `root`.
+    pub fn agent_dir(&self, worktree: &str, root: &Path) -> PathBuf {
+        match self.agent_folder.get(worktree) {
+            Some(f) if crate::check_agent_folder(f).as_deref() == Ok(f.as_str()) => f
+                .split('/')
+                .fold(root.to_path_buf(), |dir, part| dir.join(part)),
+            _ => root.to_path_buf(),
+        }
+    }
+
     /// A bare registry entry for `path` with no overrides set (all fall back to the
     /// committed file / scaffold defaults).
     pub fn new(path: PathBuf) -> Self {
@@ -994,6 +1011,7 @@ impl ProjectRef {
             worktree_emoji: BTreeMap::new(),
             agent_command: BTreeMap::new(),
             next_agent_command: BTreeMap::new(),
+            agent_folder: BTreeMap::new(),
             path,
             worktrees: None,
             db_path: None,
@@ -1455,6 +1473,33 @@ impl UserConfig {
             }
         }
         Ok(())
+    }
+
+    /// Set (`Some`) or clear (`None`) the folder inside `worktree` its agent starts in, in
+    /// the project registered as `key`. Gives the folder as kept. Errors when no project
+    /// has that key or the folder names no place inside a worktree
+    /// ([`crate::check_agent_folder`]).
+    pub fn set_agent_folder(
+        &mut self,
+        key: &str,
+        worktree: &str,
+        folder: Option<&str>,
+    ) -> Result<Option<String>, String> {
+        let pref = self
+            .projects
+            .get_mut(key)
+            .ok_or_else(|| format!("no project named {key}"))?;
+        match folder {
+            Some(f) => {
+                let kept = crate::check_agent_folder(f)?;
+                pref.agent_folder.insert(worktree.to_string(), kept.clone());
+                Ok(Some(kept))
+            }
+            None => {
+                pref.agent_folder.remove(worktree);
+                Ok(None)
+            }
+        }
     }
 
     /// Clear the one-time launch command of `worktree` in the project registered as
@@ -2662,8 +2707,9 @@ impl Config {
         self.project.root.clone()
     }
 
-    /// Each worktree with its path, on-disk status and agent CLI; `user` (the registry,
-    /// already loaded) gives the `default_cli` fallback.
+    /// Each worktree with its path, on-disk status, agent CLI and the folder its agent
+    /// starts in; `user` (the registry, already loaded) gives the `default_cli` fallback
+    /// and the project's start folders.
     pub fn resolved_worktrees_with(
         &self,
         user: &UserConfig,
@@ -2672,6 +2718,7 @@ impl Config {
         // registry-only `cli` is available for `resolve_cli`.
         let mut seen = std::collections::HashSet::new();
         let mut out = Vec::new();
+        let pref = user.project_ref_by_root(&self.project.root);
         for entry in self.project.worktree_entries() {
             if !seen.insert(entry.name.clone()) {
                 continue; // duplicate name — keep first
@@ -2680,8 +2727,13 @@ impl Config {
             let status = classify_worktree(&path);
             let cli = resolve_cli(Some(&entry), user);
             let dispatch = self.project.in_dispatch_pool(&entry.name);
+            let agent_dir = match pref {
+                Some(p) => p.agent_dir(&entry.name, &path),
+                None => path.clone(),
+            };
             out.push(ResolvedWorktree {
                 name: entry.name,
+                agent_dir,
                 path,
                 status,
                 cli,
@@ -5127,6 +5179,48 @@ relay_url = \"https://relay.example\"
         // A trailing-slash / non-canonical form of the same dir still matches.
         assert!(reg.project_ref_by_root(&root.join(".")).is_some());
         assert!(reg.project_ref_by_root(tmp.path()).is_none());
+    }
+
+    #[test]
+    fn a_worktree_s_agent_starts_in_its_start_folder() {
+        let tmp = TempDir::new().unwrap();
+        let root = tmp.path().join("proj");
+        std::fs::create_dir_all(&root).unwrap();
+        let mut reg = UserConfig::default();
+        reg.register("proj", root.clone());
+        let roots = crate::TempRoots::new();
+        let resolved = |reg: &UserConfig| {
+            let pc = effective_config(&reg.projects["proj"], &roots).unwrap();
+            Config::from_project(pc)
+                .resolved_worktrees_with(reg)
+                .unwrap()
+                .remove(0)
+        };
+        let main = resolved(&reg);
+        assert_eq!(main.agent_dir, main.path, "no start folder: its own");
+        assert_eq!(
+            reg.set_agent_folder("proj", &main.name, Some("docs\\notes")),
+            Ok(Some("docs/notes".into()))
+        );
+        assert_eq!(
+            resolved(&reg).agent_dir,
+            main.path.join("docs").join("notes")
+        );
+        // Another worktree's name, and a folder a hand-edited registry points outside,
+        // change nothing.
+        let pref = reg.projects.get_mut("proj").unwrap();
+        assert_eq!(pref.agent_dir("bravo", &main.path), main.path);
+        pref.agent_folder
+            .insert(main.name.clone(), "../other-proj".into());
+        assert_eq!(resolved(&reg).agent_dir, main.path);
+        assert!(reg
+            .set_agent_folder("proj", &main.name, Some(".."))
+            .is_err());
+        assert!(reg
+            .set_agent_folder("other-proj", "main", Some("docs"))
+            .is_err());
+        assert_eq!(reg.set_agent_folder("proj", &main.name, None), Ok(None));
+        assert!(reg.projects["proj"].agent_folder.is_empty());
     }
 
     // --- effective_config: keitora.toml optional + registry overlay ---

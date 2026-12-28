@@ -320,6 +320,8 @@ fn create_worktree_in(
     Ok(ResolvedWorktree {
         name: name.to_string(),
         path: path.clone(),
+        // A new worktree has no start folder yet.
+        agent_dir: path.clone(),
         status: classify_worktree(&path),
         cli: crate::config::resolve_cli(None, &user),
         // A freshly created linked worktree is never the main checkout.
