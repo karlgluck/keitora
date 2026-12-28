@@ -483,7 +483,8 @@ fn real_pane_vars(
     vars
 }
 
-/// Every registered worktree, with its project key and folder, from one read of each
+/// Every registered worktree, with its project key and the folder its agent starts in (the
+/// worktree's own, or its start folder inside it), from one read of each
 /// project's config as `view` resolves it ([`RegistryView::resolve`]): a project whose
 /// config can't be read, or a worktree that can't be resolved, has none.
 fn worktree_dirs(view: &RegistryView, user: &UserConfig) -> Vec<LiveLane> {
@@ -496,8 +497,8 @@ fn worktree_dirs(view: &RegistryView, user: &UserConfig) -> Vec<LiveLane> {
             if let Ok(dir) = keitora_core::projects::open::configured_worktree_path(&config, &wt) {
                 out.push(LiveLane {
                     key: key.clone(),
+                    dir: pref.agent_dir(&wt, &dir),
                     worktree: wt,
-                    dir,
                 });
             }
         }

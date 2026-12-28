@@ -179,7 +179,8 @@ pub struct SessionPaths {
     pub agy_brain: Option<PathBuf>,
 }
 
-/// One of the home's shell lanes: its registry key, worktree and folder.
+/// One of the home's shell lanes: its registry key, worktree and the folder its session
+/// runs in (the worktree's own, or its start folder inside it).
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct LiveLane {
     pub key: String,
