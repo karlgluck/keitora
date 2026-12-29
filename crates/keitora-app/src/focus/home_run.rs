@@ -3,7 +3,8 @@
 //! them.
 //!
 //! The focus shell gets the backend's [`PaneSource`] (over the host's pane port and the
-//! backend's sessions), plus a [`RexRun`] that hears the connection lost for good. When the
+//! backend's sessions), plus a [`RexRun`] that hears the connection lost. The panes are kept
+//! through a loss: recovery connects again and resumes the lanes into them. When the
 //! app goes, the home's sessions stay for the next start, or are ended when the launch says
 //! the terminals end with the app. The rex server itself is never stopped.
 //!
@@ -33,8 +34,9 @@ pub fn rex_terminals(host: Arc<RexHost>, life: ServerLife, source: Arc<PaneSourc
     }
 }
 
-/// The user's rex server as the focus shell holds it: a connection lost for good fails the
-/// stage, and the app's end leaves the server running.
+/// The user's rex server as the focus shell holds it: a lost connection is waited out (the
+/// server is the user's and may be started again), and the app's end leaves the server
+/// running.
 pub struct RexRun {
     pub host: Arc<RexHost>,
     pub life: ServerLife,
@@ -79,6 +81,10 @@ impl ServerRun for RexRun {
             eprintln!("keitora-app: no watch on the rex server: {e}");
         }
         rx
+    }
+
+    fn comes_back(&self) -> bool {
+        true
     }
 
     /// The sessions stay for the next start unless the terminals end with the app; then

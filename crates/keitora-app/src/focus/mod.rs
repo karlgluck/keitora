@@ -132,6 +132,8 @@ pub const GRID_MIN_ROW: f32 = 200.;
 
 /// How long the font size readout stays after a zoom.
 pub const HUD_TIME: Duration = Duration::from_millis(900);
+/// How often a server that went away and may come back is asked whether it answers again.
+pub const SERVER_BACK_POLL: Duration = Duration::from_secs(1);
 
 gpui_kit::actions!(
     focus,
@@ -419,6 +421,8 @@ pub struct FocusShell {
     /// Why the stage shows no pane: the terminals did not start, or their server
     /// failed.
     stage_error: Option<String>,
+    /// How many times the server was heard to go away.
+    server_losses: u32,
     /// Waits for the server's exit.
     watch: Option<Task<()>>,
     /// Open panes by lane key, least recently used first.
@@ -604,10 +608,33 @@ impl FocusShell {
             .detach();
         let parts = opts.terminals.into_parts();
         let watch = parts.server.as_ref().map(|server| {
-            let exited = server.exited();
+            let server = server.clone();
             cx.spawn(async move |this, cx| {
-                if exited.recv().await.is_ok() {
-                    let _ = this.update(cx, |s, cx| s.server_exited(cx));
+                let mut exited = server.exited();
+                loop {
+                    if exited.recv().await.is_err() {
+                        return;
+                    }
+                    if this.update(cx, |s, cx| s.server_exited(cx)).is_err() {
+                        return;
+                    }
+                    if !server.comes_back() {
+                        return;
+                    }
+                    // Wait for it to answer again, then hear its next loss.
+                    loop {
+                        cx.background_executor().timer(SERVER_BACK_POLL).await;
+                        if server.report().is_some() {
+                            return;
+                        }
+                        if server.check().is_ok() {
+                            break;
+                        }
+                    }
+                    match server.watch_again() {
+                        Some(next) => exited = next,
+                        None => return,
+                    }
                 }
             })
         });
@@ -666,6 +693,7 @@ impl FocusShell {
             source: parts.source,
             server: parts.server,
             stage_error: parts.error,
+            server_losses: 0,
             watch,
             panes: Vec::new(),
             panes_added: 0,
@@ -1208,6 +1236,12 @@ impl FocusShell {
         self.stage_error.as_deref()
     }
 
+    /// How many times the served terminals' server was heard to go away.
+    #[cfg(test)]
+    pub fn server_losses(&self) -> u32 {
+        self.server_losses
+    }
+
     /// The served terminals' start, while the panes run on a server.
     #[cfg(any(test, feature = "perf"))]
     pub fn server_start(&self) -> Option<serde_json::Value> {
@@ -1221,7 +1255,8 @@ impl FocusShell {
     }
 
     /// The server exited: unless it was torn down on purpose, show the
-    /// error, close the panes and tear it down.
+    /// error, close the panes and tear it down. A server that may answer again keeps its
+    /// run and its panes: recovery says it is away and resumes the lanes once it is back.
     fn server_exited(&mut self, cx: &mut Context<Self>) {
         let Some(server) = &self.server else {
             return;
@@ -1235,6 +1270,11 @@ impl FocusShell {
             .unwrap_or_else(|| "the server exited".into());
         let label = server.label();
         eprintln!("keitora-app: the {label} failed: {e}");
+        self.server_losses += 1;
+        if server.comes_back() {
+            cx.notify();
+            return;
+        }
         let mut text = format!("The {label} failed: {e}");
         if let Some(first) = text.get(..1) {
             text.replace_range(..1, &first.to_uppercase());
