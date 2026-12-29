@@ -695,6 +695,8 @@ struct State {
     perf: PerfSampler,
     /// The other machines the Hosts Surface lists.
     hosts: Vec<keitora_surfaces::HostRow>,
+    /// What the Locks Surface answers.
+    machine_locks: keitora_surfaces::MachineLocks,
     /// Transfers and switches in flight, by `transfer_key`.
     transfers: BTreeMap<String, MockTransfer>,
     /// Transfers and switches whose end persisted, by `transfer_key`: the worktree stays
@@ -897,6 +899,7 @@ impl State {
             script_steps: 0,
             perf: PerfSampler::default(),
             hosts,
+            machine_locks: keitora_surfaces::MachineLocks::default(),
             transfers: BTreeMap::new(),
             marked: BTreeSet::new(),
             handoffs: BTreeSet::new(),
@@ -4223,6 +4226,7 @@ impl Demo {
             updates: d(),
             perf: d(),
             hosts: d(),
+            locks: d(),
             events: d(),
         }
     }

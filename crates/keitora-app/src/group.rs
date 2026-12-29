@@ -38,6 +38,7 @@ use crate::rail::group_view::{
 };
 use crate::rail::groups::{GroupModel, LaneModel};
 use crate::rail::layout::{header_height, lane_height, lane_rows, RailMetrics};
+use crate::rail::locks::{lock_chip, lock_title, LockTone};
 use crate::rail::menus::ProjectMenuItem;
 use crate::rail::titles::{
     ago_title, lane_name_title, live_count_title, stage_title, work_title, TERMINATED_LABEL,
@@ -309,16 +310,21 @@ struct LaneLabels {
     stage_tip: SharedString,
     /// The stage chip's title, when it has one.
     stage_title: Option<SharedString>,
+    /// The lock chip's text (upper-cased) and tone, while the lane's jobs hold or wait
+    /// for a machine lock; then its hover target and title.
+    lock: Option<(SharedString, LockTone)>,
+    lock_tip: SharedString,
+    lock_title: SharedString,
 }
 
 impl LaneLabels {
     /// Whether labels built from `a` are the ones `b` needs (with the same hint): the
-    /// name, task and activity branch and workflow are everything `new` reads.
+    /// name, task, locks and activity branch and workflow are everything `new` reads.
     fn same_source(a: &LaneModel, b: &LaneModel) -> bool {
         fn read(l: &LaneModel) -> Option<(&Option<String>, &Option<WorkflowState>)> {
             l.activity.as_ref().map(|x| (&x.branch, &x.workflow))
         }
-        a.name == b.name && a.task == b.task && read(a) == read(b)
+        a.name == b.name && a.task == b.task && read(a) == read(b) && a.locks == b.locks
     }
 
     fn new(key: &str, l: &LaneModel, hint: Option<usize>) -> Self {
@@ -357,6 +363,9 @@ impl LaneLabels {
                 .and_then(|a| a.workflow.as_ref())
                 .and_then(stage_title)
                 .map(Into::into),
+            lock: lock_chip(&l.locks).map(|(text, tone)| (text.to_uppercase().into(), tone)),
+            lock_tip: ids::lane_lock(key, n),
+            lock_title: lock_title(&l.locks).into(),
         }
     }
 }
@@ -2289,6 +2298,10 @@ fn lane_card(row: &LaneRow<'_>, c: &Ctx<'_>) -> Div {
                         }
                         None => chip.into_any_element(),
                     })
+                })
+                .when_some(l.lock.clone().filter(|_| ok), |d, (text, tone)| {
+                    let chip = lock_chip_view(text, tone, c);
+                    d.child(titled(chip, l.lock_tip.clone(), l.lock_title.clone()))
                 }),
         );
     }
@@ -2655,6 +2668,35 @@ fn stage_chip(w: &WorkflowState, text: SharedString, c: &Ctx<'_>) -> Div {
         .overflow_hidden()
         .text_ellipsis()
         // `text-transform: uppercase`; GPUI has no letter-spacing, so the 0.05em is lost.
+        .child(text)
+}
+
+/// The lock chip: what the lane's jobs hold of the machine's named locks, or wait for.
+/// `text` is its upper-cased label.
+fn lock_chip_view(text: SharedString, tone: LockTone, c: &Ctx<'_>) -> Div {
+    let (t, x) = (c.t, c.x);
+    let (fg, bg, border) = match tone {
+        LockTone::Waiting => (t.busy, x.warn_bg, x.warn_border),
+        LockTone::Holding => (t.tx2, TRANSPARENT, t.line),
+    };
+    div()
+        .flex_shrink(1.)
+        .min_w_0()
+        .h_full()
+        .flex()
+        .items_center()
+        .px(px(7.))
+        .rounded(px(4.))
+        .border_1()
+        .border_color(hsla(border))
+        .bg(hsla(bg))
+        .text_color(hsla(fg))
+        .text_size(px(9.5))
+        .line_height(px(12.))
+        .font_weight(FontWeight::SEMIBOLD)
+        .whitespace_nowrap()
+        .overflow_hidden()
+        .text_ellipsis()
         .child(text)
 }
 

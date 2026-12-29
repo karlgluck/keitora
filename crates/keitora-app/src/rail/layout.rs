@@ -89,7 +89,7 @@ impl Default for RailMetrics {
 /// Which optional rows a lane shows, in order under its name row.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Default)]
 pub struct LaneRows {
-    /// The stage chip.
+    /// The stage chip and the lock chip.
     pub meta: bool,
     pub task: bool,
     pub branch: bool,
@@ -101,7 +101,7 @@ pub fn lane_rows(lane: &LaneModel) -> LaneRows {
     let ok = lane.status == WorktreeStatus::Available;
     let act = lane.activity.as_ref();
     LaneRows {
-        meta: ok && act.is_some_and(|a| a.workflow.is_some()),
+        meta: ok && (act.is_some_and(|a| a.workflow.is_some()) || !lane.locks.is_empty()),
         task: lane.task.is_some(),
         branch: ok && act.is_some_and(|a| a.branch.is_some()),
         build: ok && show_build_bar(act),
@@ -186,6 +186,7 @@ mod tests {
             block_state: DotState::Idle,
             stale: false,
             emoji: None,
+            locks: Default::default(),
         }
     }
 
@@ -404,5 +405,28 @@ mod tests {
         assert_eq!(header_height(&stats(0), false, &M), 60.0);
         assert_eq!(header_height(&stats(3), false, &M), 76.0);
         assert_eq!(header_height(&stats(3), true, &M), 60.0);
+    }
+
+    #[test]
+    fn a_lane_holding_or_waiting_for_a_lock_shows_the_chip_row() {
+        use keitora_surfaces::machine_locks::{LaneHold, LaneLocks, LockMode};
+        let bare = lane("a");
+        assert!(!lane_rows(&bare).meta);
+        let mut locked = lane("a");
+        locked.locks = LaneLocks {
+            holds: vec![LaneHold {
+                name: "ubt".into(),
+                mode: LockMode::Alone,
+            }],
+            waits: vec![],
+        };
+        assert!(lane_rows(&locked).meta);
+        assert_eq!(
+            lane_height(&locked, &M),
+            lane_height(&bare, &M) + M.lane_gap + M.lane_meta_row
+        );
+        // A lane that is not available shows no chip.
+        locked.status = WorktreeStatus::Missing;
+        assert!(!lane_rows(&locked).meta);
     }
 }

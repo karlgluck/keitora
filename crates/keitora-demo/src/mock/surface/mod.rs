@@ -10,6 +10,7 @@ use super::Demo;
 mod agent_updates;
 mod diff;
 pub mod hosts;
+mod machine_locks;
 mod perf;
 mod projects;
 mod sessions;

@@ -4700,3 +4700,122 @@ fn the_view_button_opens_the_sort_menu(cx: &mut TestAppContext) {
     sorted.sort_by(|a, b| crate::rail::worktree_order::natural_cmp(a, b));
     assert_eq!(names, sorted);
 }
+
+// ── The machine's locks ─────────────────────────────────────────────────────
+
+/// `ubt` held by a job in `holder`'s folder and waited for by one in `waiter`'s.
+fn ubt_held(holder: &str, waiter: &str) -> keitora_surfaces::MachineLocks {
+    use keitora_surfaces::machine_locks::{LockMode, LockParty, LockResource};
+    let job = |pid, cwd: &str| LockParty {
+        pid,
+        mode: LockMode::Alone,
+        command: "build.bat".into(),
+        cwd: cwd.into(),
+        since: 100,
+    };
+    keitora_surfaces::MachineLocks::Known(vec![LockResource {
+        name: "ubt".into(),
+        limit: None,
+        holders: vec![job(1, holder)],
+        waiters: vec![job(2, waiter)],
+    }])
+}
+
+#[gpui::test]
+fn a_lane_shows_what_its_jobs_hold_and_wait_for(cx: &mut TestAppContext) {
+    let r = open(cx, "normal");
+    let path = |r: &Rig, cx: &mut TestAppContext, name: &str| {
+        let lanes = r.props_of(cx, "my-game").group.lanes.clone();
+        lanes.iter().find(|l| l.name == name).unwrap().path.clone()
+    };
+    let (alpha, bravo) = (path(&r, cx, "alpha"), path(&r, cx, "bravo"));
+    assert!(!r.exists(cx, ids::lane_lock("my-game", "alpha")));
+
+    r.apply(cx, vec![Update::Locks(ubt_held(&alpha, &bravo))]);
+    assert!(r.tooltip_shows(cx, ids::lane_lock("my-game", "alpha"), "Holds ubt alone."));
+    assert!(r.tooltip_shows(
+        cx,
+        ids::lane_lock("my-game", "bravo"),
+        "Waiting to have ubt alone, behind my-game/alpha."
+    ));
+
+    // The locks let go: the chips leave.
+    r.apply(
+        cx,
+        vec![Update::Locks(keitora_surfaces::MachineLocks::Known(vec![]))],
+    );
+    assert!(!r.exists(cx, ids::lane_lock("my-game", "alpha")));
+    assert!(!r.exists(cx, ids::lane_lock("my-game", "bravo")));
+}
+
+#[gpui::test]
+fn the_poll_reads_the_machines_locks(cx: &mut TestAppContext) {
+    cx.update(gpui_kit::init);
+    let timer: Arc<dyn Timer> = Arc::new(GpuiTimer(cx.executor()));
+    let mock = Demo::named("normal", Arc::clone(&timer)).unwrap();
+    let clock = Arc::new(FixedClock::new(mock.now_ms()));
+    let opts = RailOptions::in_memory(true);
+    let store = opts.store(clock);
+    let model = cx.new(|cx| AppModel::new(mock.keitora(), store, &opts, cx));
+    cx.run_until_parked();
+    let locks = |cx: &mut TestAppContext| cx.read(|cx| model.read(cx).store().snap.locks.clone());
+    assert_eq!(locks(cx), keitora_surfaces::MachineLocks::NotInstalled);
+
+    let held = ubt_held("D:/repos/proj", "D:/repos/other-proj");
+    mock.set_machine_locks(held.clone());
+    cx.run_until_parked();
+    assert_eq!(locks(cx), keitora_surfaces::MachineLocks::NotInstalled);
+    cx.executor().advance_clock(ACTIVITY_POLL);
+    cx.run_until_parked();
+    assert_eq!(locks(cx), held);
+}
+
+#[gpui::test]
+fn the_dock_lists_each_lock_with_its_holder_and_waiter(cx: &mut TestAppContext) {
+    use crate::rail::locks::DockLocks;
+    let r = open(cx, "normal");
+    let path = |r: &Rig, cx: &mut TestAppContext, name: &str| {
+        let lanes = r.props_of(cx, "my-game").group.lanes.clone();
+        lanes.iter().find(|l| l.name == name).unwrap().path.clone()
+    };
+    let (alpha, bravo) = (path(&r, cx, "alpha"), path(&r, cx, "bravo"));
+    assert!(!r.exists(cx, ids::DOCK_LOCKS));
+    let bare = r.dock_height(cx);
+
+    r.apply(cx, vec![Update::Locks(ubt_held(&alpha, &bravo))]);
+    let DockLocks::Shown { locks, more } = r.m(cx, |m| m.store().dock().locks.clone()) else {
+        panic!("the dock should show the locks");
+    };
+    assert_eq!(more, 0);
+    assert_eq!(locks[0].name, "ubt");
+    assert_eq!(locks[0].held, "my-game/alpha");
+    assert_eq!(locks[0].waiting.as_deref(), Some("waiting: my-game/bravo"));
+    assert!(r.exists(cx, ids::DOCK_LOCKS));
+    assert!(r.tooltip_shows(
+        cx,
+        ids::dock_lock("ubt"),
+        "ubt\nHeld alone by my-game/alpha: build.bat\nWaiting to have it alone: my-game/bravo: build.bat"
+    ));
+    // The dock grew to fit the card, and is laid out at its new height.
+    assert!(
+        r.dock_height(cx) > bare,
+        "{:?} > {bare:?}",
+        r.dock_height(cx)
+    );
+
+    // An answer that cannot be used says so; no locks takes the card away again.
+    r.apply(
+        cx,
+        vec![Update::Locks(keitora_surfaces::MachineLocks::Unreadable(
+            "timed out".into(),
+        ))],
+    );
+    assert!(r.exists(cx, ids::DOCK_LOCKS_ERROR));
+    assert!(!r.exists(cx, ids::DOCK_LOCKS));
+    r.apply(
+        cx,
+        vec![Update::Locks(keitora_surfaces::MachineLocks::Known(vec![]))],
+    );
+    assert!(!r.exists(cx, ids::DOCK_LOCKS_ERROR));
+    assert_eq!(r.dock_height(cx), bare);
+}

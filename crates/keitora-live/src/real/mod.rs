@@ -79,6 +79,9 @@ pub struct Home {
     ubt_log: Option<PathBuf>,
     /// Whether the activity engine may scan the process list for running builds.
     scan_processes: bool,
+    /// Whether the machine's named locks may be read. Off unless the run says so, as a
+    /// Test home must not show the real machine's state.
+    machine_locks: bool,
     /// Where the settings calls find the agent CLIs, rex and the user's home.
     tools: Tools,
     /// Where the sessions keep their flags and which shell lanes they run; `None` on a home
@@ -222,6 +225,7 @@ impl Home {
         let dirs = LiveDirs::from_settings(homes, &host);
         let mut home = Home::on_dirs(homes.registry(), dirs, &homes.data_dir, host)?;
         home.scan_processes = homes.scan_processes;
+        home.machine_locks = homes.scan_processes;
         if let Some(paths) = home.sessions.as_mut() {
             paths.sessions_dir = homes.sessions_dir.clone();
         }
@@ -306,6 +310,7 @@ impl Home {
                 .collect(),
             ubt_log: dirs.ubt_log,
             scan_processes: true,
+            machine_locks: false,
             tools: Tools {
                 user_home: dirs.user_home,
                 codex_home: dirs.codex_home,
@@ -1836,6 +1841,9 @@ impl Live {
             updates,
             perf: self.exec.clone(),
             hosts: Arc::new(keitora_surfaces::HostsOff),
+            locks: Arc::new(surface::locks::LiveLocks::new(
+                self.exec.state.home.machine_locks,
+            )),
             events: self.exec.clone(),
         }
     }

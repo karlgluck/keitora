@@ -32,9 +32,11 @@ use crate::rail::drop::{line_offset, step_slot, VSpan};
 use crate::rail::expand::{apply_expanded, ensure_expanded, ExpandedSet};
 use crate::rail::group_view::{header_pins, lane_hint_badges, last_activity_label_until, PinCard};
 use crate::rail::groups::{
-    active_registry_key, build_groups, share_groups, BuildGroupsInput, GroupModel, LaneModel,
+    active_registry_key, build_groups, lane_key, share_groups, BuildGroupsInput, GroupModel,
+    LaneModel,
 };
 use crate::rail::layout::{group_height, header_height, lane_height, RailMetrics};
+use crate::rail::locks::{dock_locks, DockLocks};
 use crate::rail::menus::{
     project_menu_rows, worktree_menu_rows, MenuRow, ProjectMenuItem, WorktreeMenuInput,
 };
@@ -47,14 +49,16 @@ use keitora_surfaces::clock::Clock;
 use keitora_surfaces::format::{
     format_bytes, format_cpu, format_uptime, short_path, tail_path, TAIL_LEVELS,
 };
+use keitora_surfaces::hosts::is_host_key;
 use keitora_surfaces::keys::activity_key;
+use keitora_surfaces::machine_locks::LanePlace;
 use keitora_surfaces::providers::{initial_availability, with_claude_available, ByCli};
 use keitora_surfaces::{
     ActiveTask, AttentionKind, DaemonInfo, DaemonRecovery, DaemonState, DaemonStats, HealthFinding,
     ProjectOverview, ProjectSummary, SessionHint, TaskRef, WorktreeActivity, WorktreeSession,
     WorktreeStatus,
 };
-use keitora_surfaces::{BackendError, Event, Keitora, ProjectWorktrees};
+use keitora_surfaces::{BackendError, Event, Keitora, MachineLocks, ProjectWorktrees};
 
 /// How many dots a collapsed header shows before "+N" (the earlier TypeScript rail's `maxDots`).
 pub const MAX_DOTS: usize = 8;
@@ -127,14 +131,16 @@ reads! {
     Health => settings.health_list as "read_health",
     Providers => settings.available_providers as "read_providers",
     ActiveTasks => tasks.active_tasks as "read_active_tasks",
+    Locks => locks.machine_locks as "read_locks",
 }
 
-/// The rail's first batch: every startup read but `Activity`, which follows in its own
-/// read so the rail can show before workflow states are known.
+/// The rail's first batch: every startup read but `Activity` and `Locks`, which follow in
+/// reads of their own so the rail can show before workflow states and the machine's locks
+/// are known.
 pub fn first_batch_reads() -> Vec<Read> {
     initial_reads()
         .into_iter()
-        .filter(|r| *r != Read::Activity)
+        .filter(|r| !matches!(r, Read::Activity | Read::Locks))
         .collect()
 }
 
@@ -154,6 +160,7 @@ pub enum Update {
     Health(Vec<HealthFinding>),
     Providers(ByCli<bool>),
     ActiveTasks(Vec<ActiveTask>),
+    Locks(MachineLocks),
 }
 
 /// The snapshot slot an update writes. What reads each slot decides what a changed slot
@@ -174,11 +181,12 @@ pub enum Slot {
     Health,
     Providers,
     ActiveTasks,
+    Locks,
 }
 
 impl Slot {
     #[cfg(test)]
-    pub const ALL: [Slot; 13] = [
+    pub const ALL: [Slot; 14] = [
         Slot::Projects,
         Slot::Current,
         Slot::Overview,
@@ -192,10 +200,11 @@ impl Slot {
         Slot::Health,
         Slot::Providers,
         Slot::ActiveTasks,
+        Slot::Locks,
     ];
 
     /// The groups read it: `build_input` (projects, the active project, its worktrees,
-    /// sessions and tasks, the overview, activity and the live
+    /// sessions and tasks, the overview, activity, the machine's locks and the live
     /// counts from the hints), `props_for` (health), and
     /// `settle_ui` (the active project and its worktrees).
     pub fn feeds_groups(self) -> bool {
@@ -242,6 +251,7 @@ impl Update {
             Update::Health(_) => Slot::Health,
             Update::Providers(_) => Slot::Providers,
             Update::ActiveTasks(_) => Slot::ActiveTasks,
+            Update::Locks(_) => Slot::Locks,
         }
     }
 }
@@ -343,6 +353,8 @@ pub struct Snapshot {
     pub home: Option<String>,
     pub providers: ByCli<bool>,
     pub active_tasks: Vec<ActiveTask>,
+    /// The machine's named locks: who holds each and who waits.
+    pub locks: MachineLocks,
     pub attention: HashMap<String, AttentionKind>,
 }
 
@@ -502,12 +514,44 @@ pub enum DaemonView {
     Offline { reason: Option<String> },
 }
 
-/// The dock: the terminal server's readout.
+/// The dock: the machine's locks, then the terminal server's readout.
 #[derive(Clone, Debug, PartialEq)]
 pub struct DockModel {
+    /// The machine's named locks: who holds each and who waits.
+    pub locks: DockLocks,
     pub daemon: DaemonView,
     /// Live sessions; closing the window asks first when there are any.
     pub session_count: u32,
+}
+
+/// Every lane on this machine and its folder, from the overview and the active project's
+/// own list: what ties a job to the lane it runs in. Another machine's lanes are left
+/// out, as their folders are not here.
+fn lane_places(s: &Snapshot) -> Vec<LanePlace> {
+    let place = |key: &str, w: &keitora_surfaces::WorktreeInfo| LanePlace {
+        lane: lane_key(key, &w.name),
+        path: w.path.clone(),
+    };
+    let mut places: Vec<LanePlace> = s
+        .overview
+        .iter()
+        .flatten()
+        .filter(|o| !is_host_key(&o.key))
+        .flat_map(|o| o.worktrees.iter().map(|w| place(&o.key, w)))
+        .collect();
+    // The active project's own list is the fresher one for its lanes.
+    let active = s.current.as_ref().zip(s.worktrees.as_ref());
+    if let Some((current, list)) = active.filter(|(c, _)| !is_host_key(&c.name)) {
+        if list.project.as_deref() == Some(current.resolved_name.as_str()) {
+            for w in &list.worktrees {
+                let p = place(&current.name, w);
+                if !places.contains(&p) {
+                    places.push(p);
+                }
+            }
+        }
+    }
+    places
 }
 
 /// The dock from a snapshot (`DaemonStatusBadge`, `DaemonCard`, `OfflineCard`).
@@ -538,6 +582,7 @@ pub fn dock_model(s: &Snapshot) -> DockModel {
         },
     };
     DockModel {
+        locks: dock_locks(&s.locks, &lane_places(s)),
         daemon,
         session_count: s.daemon.as_ref().map_or(0, |d| d.session_count),
     }
@@ -1513,6 +1558,7 @@ impl RailStore {
             Update::Health(v) => put(&mut s.health, v),
             Update::Providers(v) => put(&mut s.providers, with_claude_available(v)),
             Update::ActiveTasks(v) => put(&mut s.active_tasks, v),
+            Update::Locks(v) => put(&mut s.locks, v),
         }
     }
 
@@ -1684,6 +1730,7 @@ impl RailStore {
             max_dots: MAX_DOTS,
             view: self.ui.rail_view.clone(),
             worktree_orders: self.ui.worktree_orders.clone(),
+            locks: s.locks.resources().to_vec(),
         }
     }
 
@@ -2488,15 +2535,18 @@ mod tests {
     }
 
     #[test]
-    fn the_first_batch_is_every_startup_read_but_activity() {
+    fn the_first_batch_is_every_startup_read_but_activity_and_locks() {
+        let later = [Read::Activity, Read::Locks];
         let all = initial_reads();
-        assert!(all.contains(&Read::Activity));
         let first = first_batch_reads();
-        assert!(!first.contains(&Read::Activity));
-        for r in all.iter().filter(|r| **r != Read::Activity) {
+        for r in &later {
+            assert!(all.contains(r), "{r:?} is a startup read");
+            assert!(!first.contains(r), "{r:?} follows the first batch");
+        }
+        for r in all.iter().filter(|r| !later.contains(r)) {
             assert!(first.contains(r), "{r:?} is in the first batch");
         }
-        assert_eq!(first.len() + 1, all.len());
+        assert_eq!(first.len() + later.len(), all.len());
     }
 
     #[test]
@@ -3481,6 +3531,7 @@ mod tests {
             (Health, true, false, false),
             (Providers, false, false, false),
             (ActiveTasks, true, false, false),
+            (Locks, true, false, false),
         ];
         assert_eq!(table.map(|r| r.0), Slot::ALL);
         for (slot, groups, focus, board) in table {

@@ -12,6 +12,7 @@ use super::{failed, Exec};
 
 mod agent_updates;
 mod diff;
+pub(crate) mod locks;
 mod perf;
 mod projects;
 mod sessions;

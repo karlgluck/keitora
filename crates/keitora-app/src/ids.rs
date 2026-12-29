@@ -53,6 +53,9 @@ id_fns! {
     lane_status(key, worktree) => "lane-status";
     lane_work(key, worktree) => "lane-work";
     lane_stage(key, worktree) => "lane-stage";
+    lane_lock(key, worktree) => "lane-lock";
+    /// One of the machine's locks in the dock: it carries the lock's tooltip.
+    dock_lock(name) => "dock-lock";
     /// A lane's shell button.
     lane_shell(key, worktree) => "lane-shell";
     /// One row of the worktree picker.
@@ -348,6 +351,9 @@ pub const ADD_PROJECT: &str = "rail-add";
 pub const RAIL_VIEW_MENU: &str = "rail-view-menu";
 /// The emoji picker's "Remove emoji".
 pub const EMOJI_REMOVE: &str = "emoji-remove";
+/// The dock's readout of the machine's locks, and its line when they cannot be read.
+pub const DOCK_LOCKS: &str = "dock-locks";
+pub const DOCK_LOCKS_ERROR: &str = "dock-locks-error";
 pub const DAEMON_CARD: &str = "daemon-card";
 pub const DAEMON_PENDING: &str = "daemon-pending";
 pub const DAEMON_OFFLINE: &str = "daemon-offline";

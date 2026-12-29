@@ -28,6 +28,7 @@ pub mod expand;
 pub mod group_view;
 pub mod groups;
 pub mod layout;
+pub mod locks;
 pub mod menus;
 pub mod modifier_hint;
 pub mod order;
@@ -43,6 +44,7 @@ use crate::board::lane_state::{lane_menu_action, PendingAction, WorktreeMenuItem
 use crate::menu::{fill, OnPick};
 use crate::rail::drop::VSpan;
 use crate::rail::group_view::{clamp_view_top, reveal_target};
+use crate::rail::locks::DockLocks;
 use crate::rail::menus::{view_menu_rows, MenuRow, ProjectMenuItem, ViewMenuItem};
 use crate::rail::modifier_hint::{hint_reducer, HintAction, HintState, HINT_DELAY};
 use crate::rail::worktree_order::{emoji_choices, toggle_hidden, RailViewPrefs};
@@ -64,7 +66,7 @@ use keitora_surfaces::clock::Clock;
 use keitora_surfaces::{SettingsSection, Timer};
 
 use crate::a11y::A11yFlagsExt as _;
-use crate::assets::{icon, UI_FONT};
+use crate::assets::{icon, MONO_FONT, UI_FONT};
 use crate::drag::{autoscroll_step, cancel_orphan_drag, scrolled_offset, AutoScroll, GroupDrag};
 use crate::group::{DragPreview, GroupStop, GroupView};
 use crate::ids;
@@ -1694,6 +1696,111 @@ fn metric(label: &str, value: &str, t: &RailTheme) -> Div {
         )
 }
 
+/// The machine's named locks: a heading, then each lock with who holds it and, on a line
+/// of its own, who waits. Nothing while no lock is held or waited for.
+fn dock_locks_card(locks: &DockLocks, t: &RailTheme) -> Option<Div> {
+    let line = || {
+        div()
+            .flex()
+            .items_center()
+            .gap(px(7.))
+            .min_w_0()
+            .h(px(14.3))
+    };
+    let card = |id: &'static str| {
+        div()
+            .id(id)
+            .flex()
+            .flex_col()
+            .gap(px(3.))
+            .py(px(6.))
+            .px(px(2.))
+            .text_size(px(11.))
+            .line_height(px(14.3))
+            .text_color(hsla(t.tx2))
+    };
+    let heading = || {
+        line().child(
+            div()
+                .text_size(px(10.))
+                .text_color(hsla(t.tx3))
+                .font_weight(FontWeight::SEMIBOLD)
+                .child("LOCKS"),
+        )
+    };
+    Some(match locks {
+        DockLocks::Hidden => return None,
+        DockLocks::Unreadable(why) => div().flex().flex_col().px(px(4.)).child(
+            card(ids::DOCK_LOCKS_ERROR)
+                .child(heading())
+                .child(
+                    line().child(
+                        div()
+                            .flex_1()
+                            .min_w_0()
+                            .truncate()
+                            .text_color(hsla(t.busy))
+                            .child(format!("could not be read: {why}")),
+                    ),
+                )
+                .tooltip(crate::banners::tip(
+                    format!("syslockrun status could not be read: {why}").into(),
+                ))
+                .test_support(),
+        ),
+        DockLocks::Shown { locks, more } => {
+            let rows = locks.iter().map(|lock| {
+                div()
+                    .id(ids::dock_lock(&lock.name))
+                    .flex()
+                    .flex_col()
+                    .min_w_0()
+                    .child(
+                        line()
+                            .child(
+                                div()
+                                    .flex_none()
+                                    .font_family(MONO_FONT)
+                                    .text_color(hsla(t.tx1))
+                                    .font_weight(FontWeight::SEMIBOLD)
+                                    .child(lock.name.clone()),
+                            )
+                            .child(
+                                div()
+                                    .flex_1()
+                                    .min_w_0()
+                                    .truncate()
+                                    .text_right()
+                                    .child(lock.held.clone()),
+                            ),
+                    )
+                    .children(lock.waiting.clone().map(|waiting| {
+                        line().child(
+                            div()
+                                .flex_1()
+                                .min_w_0()
+                                .truncate()
+                                .text_right()
+                                .text_color(hsla(t.busy))
+                                .child(waiting),
+                        )
+                    }))
+                    .tooltip(crate::banners::tip(lock.title.clone().into()))
+                    .test_support()
+            });
+            div().flex().flex_col().px(px(4.)).child(
+                card(ids::DOCK_LOCKS)
+                    .child(heading())
+                    .children(rows)
+                    .children((*more > 0).then(|| {
+                        line().child(div().text_color(hsla(t.tx3)).child(format!("+{more} more")))
+                    }))
+                    .test_support(),
+            )
+        }
+    })
+}
+
 /// The daemon readout: the info card, the pending dot, or the offline card.
 fn daemon(
     model: &DockModel,
@@ -1880,7 +1987,8 @@ fn footer_button(
     crate::a11y::tab_stop(e, focus, hsla(t.accent_text))
 }
 
-/// The pinned dock: the daemon readout, then settings / perf / shortcuts.
+/// The pinned dock: the machine's locks, the daemon readout, then settings / perf /
+/// shortcuts.
 fn dock(
     model: &DockModel,
     perf_open: bool,
@@ -1899,6 +2007,7 @@ fn dock(
         .border_t_1()
         .border_color(hsla(t.line))
         .bg(hsla(t.bg0))
+        .children(dock_locks_card(&model.locks, t))
         .children(daemon(model, t, rail, focus))
         .child(
             div()
@@ -1986,8 +2095,8 @@ fn on_rail(
     }
 }
 
-/// What sizes the dock: its model without the daemon card's readings, which are each one
-/// line whatever they say.
+/// What sizes the dock: its model without the daemon card's readings and the locks' words,
+/// which are each one line whatever they say.
 fn dock_shape(m: &DockModel) -> DockModel {
     let mut s = m.clone();
     if let DaemonView::Card {
@@ -2005,6 +2114,21 @@ fn dock_shape(m: &DockModel) -> DockModel {
         *count = 0;
     }
     s.session_count = 0;
+    // A lock is one line, or two with waiters, whatever the lines say.
+    match &mut s.locks {
+        DockLocks::Hidden => {}
+        DockLocks::Unreadable(why) => why.clear(),
+        DockLocks::Shown { locks, .. } => {
+            for lock in locks {
+                lock.name.clear();
+                lock.held.clear();
+                lock.title.clear();
+                if let Some(waiting) = &mut lock.waiting {
+                    waiting.clear();
+                }
+            }
+        }
+    }
     s
 }
 
