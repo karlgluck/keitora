@@ -1,14 +1,49 @@
 # Keitora
 
-A desktop app for running several Claude Code sessions at once, one per git worktree, from a
-single window.
+A desktop app for running several coding agents at once, one per git worktree, from a single
+window. Its terminals run on [rex](https://www.superlogical.com/rex/docs/what-is-rex).
+
+This is a fork of [rudoi/keitora](https://github.com/rudoi/keitora) that is becoming a separate
+tool: it is being rewritten around rex and turned into a personal creation framework. Today it is
+still recognizably Keitora, name included. [Where the project is](#where-the-project-is) says what
+has changed and what hasn't.
 
 ![Keitora with a Claude Code session open, and each project's worktrees, tasks and status in the sidebar](docs/images/focus.png)
 
-If you keep a few worktrees of a repo and a Claude Code session in each, you probably also keep a
+If you keep a few worktrees of a repo and an agent session in each, you probably also keep a
 pile of terminal tabs and a rough idea in your head of which session is doing what. Keitora puts
 those sessions in one window next to a shared task list. You can see which ones are busy, which are
 waiting on you, and which are free for the next task.
+
+## Where the project is
+
+**Done**
+
+- **rex is the only terminal backend.** Upstream Keitora bundled and supervised its own terminal
+  server, herdr. That server, and the code to ship, start and upgrade it, is gone. Keitora is now a
+  client of the rex server you run.
+- **Drive is removed.** The `keitora drive` commands, which let one worktree's agent steer
+  another's, no longer exist. A replacement built on rex's own command line is intended but not
+  designed yet.
+- **A dispatch workflow of its own.** A dispatch pool, cards that send themselves when a lane is
+  free, a review hand-off and a Ready column (see [The `keitora` command](#the-keitora-command)).
+
+**Early**
+
+- **Lanes on other machines** work against a test server on the same machine, and have never been
+  run against a real second one (see [Lanes on other machines](#lanes-on-other-machines)).
+
+**Not done**
+
+- **The creation framework.** That is the direction, not something in the code yet: what is here
+  is the worktree, task and session workspace described below.
+- **A name and releases of its own.** The fork publishes no builds, and its updater still points at
+  upstream's releases (see [Turn off update checks](#5-turn-off-update-checks)).
+- **macOS on rex.** The Mac code is still here, but the rex version has not been run on a Mac.
+  Windows is where it is used and tested. Linux only compiles and runs the test suite in CI.
+
+[plans/rex-backend.md](plans/rex-backend.md) has the reasoning behind the move to rex and the
+questions still open.
 
 ## What you get
 
@@ -31,10 +66,8 @@ waiting on you, and which are free for the next task.
 
 ## Setup
 
-Keitora is released for Windows and for Macs with Apple silicon. The Windows installer and the Mac
-DMG are on the [Releases page](https://github.com/rudoi/keitora/releases). The Mac DMG is signed and
-notarized by Apple. You can also build from source; that means installing a couple of tools and
-building the app once.
+There is no installer to download for this fork: you build it from source, on Windows. The
+installers on upstream's Releases page are the original Keitora, not this version.
 
 ### 1. Install Claude Code
 
@@ -62,7 +95,7 @@ sidebar, the board, the diff view and Settings all work); each session pane says
 running, and **Settings > Dependencies** shows the rex row as not running. Start the server and the
 panes connect.
 
-An earlier Keitora ran its sessions in a terminal server of its own. Installing this version over it
+If you are coming from a Keitora that ran its own terminal server, installing this version over it
 stops that server, which ends the agents running in it; on the next start Keitora resumes their
 conversations on rex.
 
@@ -74,28 +107,29 @@ You need:
 - **Node.js** (current LTS) and **Yarn** 1.x (`npm install -g yarn`), only for the release scripts
   and the commit hook.
 - **git**.
-- On **macOS**, the Xcode Command Line Tools (`xcode-select --install`) to compile it.
-- On **Windows**, the Microsoft C++ Build Tools ("Desktop development with C++"), PowerShell 7
+- The Microsoft C++ Build Tools ("Desktop development with C++"), PowerShell 7
   (`pwsh`) and Git for Windows.
 
 ### 4. Build and install Keitora
 
 ```sh
-git clone https://github.com/rudoi/keitora.git
+git clone https://github.com/karlgluck/keitora.git
 cd keitora
 pwsh scripts/bundle.ps1
 ```
 
-The first build compiles a lot of Rust and can take several minutes. When it finishes:
+The first build compiles a lot of Rust and can take several minutes. When it finishes, run the
+installer in `target/keitora-bundle/<version>/`. It isn't code-signed, so SmartScreen may warn you;
+choose **More info**, then **Run anyway**. It installs as Keitora, replacing an upstream Keitora if
+you have one. [packaging/README.md](packaging/README.md) covers signing and bundling.
 
-- **Windows:** run the installer in `target/keitora-bundle/<version>/` (or the one you
-  downloaded). It isn't code-signed, so SmartScreen may warn you; choose **More info**, then
-  **Run anyway**. [packaging/README.md](packaging/README.md) covers signing and bundling.
-- **macOS:** download the DMG from the Releases page (or open the one the build made in
-  `target/keitora-bundle/<version>/`) and drag Keitora to Applications. Intel Macs are not
-  supported.
+### 5. Turn off update checks
 
-### 5. Add your first project
+In **Settings**, turn off **Automatically check for updates**. The updater still reads upstream's
+releases, so an update it offers is the original Keitora, and installing it would replace this
+version. To update the fork, pull and build again.
+
+### 6. Add your first project
 
 1. Open Keitora and click **+** next to *Projects*, then choose your repo's folder.
 2. Pick which of its git worktrees to track. You can create more from the sidebar later; new ones
@@ -176,7 +210,7 @@ on the PR's branch, is clean, and holds nothing past the PR's head; otherwise th
 was left alone. The GitHub task backend stores `pending` but can't move tasks to Ready yet.
 
 The dispatch pool, pending cards that send themselves, one-click Dispatch, the review hand-off
-and Ready are this fork's dispatch workflow. Turn it off in Settings (`[fork] dispatch_workflow =
+and Ready are the fork's own dispatch workflow. Turn it off in Settings (`[fork] dispatch_workflow =
 false` in the user config) to dispatch the way upstream Keitora does: a card is sent only to an idle
 session and otherwise stays queued until you dispatch it again, `task dispatch` needs `--worktree`,
 and agents finish with `task done`.
@@ -343,10 +377,13 @@ a restart, a wake, or the app starting it. Arguments are limited to letters, dig
 
 ## Contributing
 
-Bug reports and pull requests are welcome. [CONTRIBUTING.md](CONTRIBUTING.md) explains how to run
-a development build safely next to your installed copy, plus linting, tests and how releases are
-built. [docs/build-plan.md](docs/build-plan.md) covers the design in more depth.
+This is a personal project, so its direction follows what its author needs.
+[CONTRIBUTING.md](CONTRIBUTING.md) explains how to run a development build safely next to your
+installed copy, plus linting, tests and packaging; its release steps still describe upstream's
+setup. [docs/architecture.md](docs/architecture.md) covers how the code is put together today, and
+[docs/build-plan.md](docs/build-plan.md) is the historical design of the original app.
 
 ## License
 
-[MIT](LICENSE) © 2026 Andrew Rudoi
+[MIT](LICENSE) © 2026 Andrew Rudoi, who wrote the original
+[Keitora](https://github.com/rudoi/keitora).
