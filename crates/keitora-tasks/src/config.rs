@@ -12,7 +12,7 @@
 //! `~` paths under the [`PathRoots`] the run passes. A back-compat [`Config`] shim
 //! preserves the old public surface so existing consumers keep compiling.
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 use std::path::{Path, PathBuf};
 #[cfg(test)]
 use std::process::Command;
@@ -928,6 +928,11 @@ pub struct ProjectRef {
     /// strings deserialize to path-less entries (backfilled by the repair pass).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub worktrees: Option<Vec<WorktreeEntry>>,
+    /// The names of git worktrees the user took out of the list: the list follows git
+    /// (`crate::discovery::follow_git_worktrees`), and these are not put back. Omitted
+    /// when empty.
+    #[serde(default, skip_serializing_if = "BTreeSet::is_empty")]
+    pub left_out_worktrees: BTreeSet<String>,
     /// Per-machine `[tasks].db_path` override (raw; resolved against `path`).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub db_path: Option<PathBuf>,
@@ -1014,6 +1019,7 @@ impl ProjectRef {
             agent_folder: BTreeMap::new(),
             path,
             worktrees: None,
+            left_out_worktrees: BTreeSet::new(),
             db_path: None,
             worktrees_dir: None,
             archive_days: None,

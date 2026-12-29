@@ -275,3 +275,67 @@ fn a_sticky_note_round_trips_beside_the_task_db() {
         Err(keitora_surfaces::BackendError::NotFound(_))
     ));
 }
+
+/// The list follows git: a worktree made outside the app joins it (outside the dispatch
+/// pool), one the user then takes out in the picker stays out, and one git no longer has
+/// leaves and its session closes.
+#[test]
+fn the_worktree_list_follows_git_but_keeps_out_what_the_user_took_out() {
+    let host = Arc::new(FakeHost::default());
+    let (th, b) = test_backend(&World::standard(), Some(&host));
+    let state = b.exec.state();
+    let names = || config(&th, "proj").worktrees();
+    let has = |name: &str| names().contains(&name.to_string());
+    let pc = config(&th, "proj");
+    // Listed, but neither one of git's worktrees nor a folder on disk: it leaves.
+    assert!(has("charlie") && !pc.worktree_path("charlie").exists());
+    crate::setup::follow_git(state);
+    assert_eq!(names(), ["proj", "alpha"]);
+    // Nothing moved on disk since: nothing changes.
+    crate::setup::follow_git(state);
+    assert_eq!(names(), ["proj", "alpha"]);
+
+    // Made outside the app.
+    let outside = pc.worktree_path("alpha").with_file_name("made-outside");
+    git(
+        &pc.root,
+        &[
+            "worktree",
+            "add",
+            "-q",
+            "-b",
+            "made-outside",
+            outside.to_str().unwrap(),
+        ],
+    );
+    crate::setup::follow_git(state);
+    assert!(has("made-outside"), "{:?}", names());
+    let entry = registry(&th).projects["proj"]
+        .worktrees
+        .clone()
+        .unwrap()
+        .into_iter()
+        .find(|e| e.name == "made-outside")
+        .unwrap();
+    assert_eq!(entry.dispatch, Some(false), "nobody chose it for dispatch");
+
+    // Taken out in the picker: git still has it, and it stays out.
+    let pc = config(&th, "proj");
+    block_on(b.set_worktrees("proj", entries_without(&pc, "made-outside"))).unwrap();
+    crate::setup::follow_git(state);
+    assert!(!has("made-outside"), "{:?}", names());
+
+    // Removed outside the app, with a session running in it.
+    block_on(b.session_launch("proj-core", "alpha", false)).unwrap();
+    let map = b.session_map().unwrap();
+    assert!(map.get("proj", "alpha").is_some());
+    let alpha = pc.worktree_path("alpha");
+    git(
+        &pc.root,
+        &["worktree", "remove", "--force", alpha.to_str().unwrap()],
+    );
+    crate::setup::follow_git(state);
+    assert!(!has("alpha"), "{:?}", names());
+    assert!(map.get("proj", "alpha").is_none(), "its session closed");
+    assert!(!has("made-outside"), "still out");
+}

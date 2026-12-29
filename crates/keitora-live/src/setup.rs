@@ -126,6 +126,16 @@ pub(crate) fn set_worktrees(
     #[allow(clippy::disallowed_methods)] // through registry_for_write, the registry alone
     keitora_tasks::set_registered_worktrees_at(registry, &pc.root, &written)
         .map_err(|e| failed(e.to_string()))?;
+    // What the user's list leaves out of git's is remembered, so following git does not
+    // put it back. Without git's answer, what was remembered stands.
+    if let Ok(found) = keitora_tasks::discover_worktrees(&pc.root, &[]) {
+        let kept: Vec<String> = written.iter().map(|e| e.name.clone()).collect();
+        #[allow(clippy::disallowed_methods)] // through registry_for_write, the registry alone
+        if let Err(e) = keitora_tasks::note_left_out_worktrees_at(registry, &pc.root, &found, &kept)
+        {
+            eprintln!("keitora-app: the worktrees left out of {key} were not recorded: {e}");
+        }
+    }
     // Only once they have left: a failed write keeps every session.
     if let Some(sessions) = s.sessions() {
         for wt in &removed {
@@ -135,6 +145,47 @@ pub(crate) fn set_worktrees(
     registry::emit_worktrees_changed(s);
     s.send(Event::SessionsChanged);
     Ok(())
+}
+
+/// Bring every registered project's worktree list in line with git: a worktree git no
+/// longer reports leaves (and its session closes), and one that appeared joins, outside
+/// the dispatch pool. A project git cannot answer for, or a registry this build may not
+/// write, is left as it is. Tells the rail when anything changed.
+pub(crate) fn follow_git(s: &State) {
+    let (Ok(user), Ok(registry)) = (s.load(), s.registry_for_write()) else {
+        return;
+    };
+    let mut changed = false;
+    for (key, pc) in s.configs_by_key(&user) {
+        let Ok(found) = keitora_tasks::discover_worktrees(&pc.root, &[]) else {
+            continue;
+        };
+        #[allow(clippy::disallowed_methods)] // through registry_for_write, the registry alone
+        let followed =
+            keitora_tasks::follow_registered_worktrees_at(registry, &pc.root, &found, &|e| {
+                !pc.worktree_path(&e.name).exists()
+            });
+        match followed {
+            Ok(None) => {}
+            Ok(Some(followed)) => {
+                changed = true;
+                if let Some(sessions) = s.sessions() {
+                    for wt in &followed.dropped {
+                        if let Err(e) = sessions.release(s, &key, wt) {
+                            eprintln!(
+                                "keitora-app: {key}/{wt} left git but kept its session: {e:?}"
+                            );
+                        }
+                    }
+                }
+            }
+            Err(e) => eprintln!("keitora-app: {key}'s worktrees could not follow git: {e}"),
+        }
+    }
+    if changed {
+        registry::emit_worktrees_changed(s);
+        s.send(Event::SessionsChanged);
+    }
 }
 
 /// Put `worktree` of project `key` in or out of the dispatch pool (`dispatch = true | false`

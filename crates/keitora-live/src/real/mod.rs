@@ -82,6 +82,9 @@ pub struct Home {
     /// Whether the machine's named locks may be read. Off unless the run says so, as a
     /// Test home must not show the real machine's state.
     machine_locks: bool,
+    /// Whether each project's worktree list is kept in line with git. Off unless the run
+    /// says so: a Test home's projects are a fixture, kept as it was made.
+    follow_git: bool,
     /// Where the settings calls find the agent CLIs, rex and the user's home.
     tools: Tools,
     /// Where the sessions keep their flags and which shell lanes they run; `None` on a home
@@ -223,9 +226,22 @@ impl Home {
             .ok_or("a run without homes has no home to open")?;
         let host = HostEnv::from_settings(settings);
         let dirs = LiveDirs::from_settings(homes, &host);
-        let mut home = Home::on_dirs(homes.registry(), dirs, &homes.data_dir, host)?;
+        // The worktree lists follow git before the lanes are resolved, so a worktree made
+        // while the app was closed has its lane on this start. Only a registry this build
+        // saves whole is written; a failure leaves the lists as they were.
+        // Not on a Test home: its projects are a fixture, kept as it was made.
+        let follow_git = homes.scan_processes;
+        let registry = homes.registry();
+        if follow_git && keitora_tasks::registry_round_trips_at(&registry).is_ok() {
+            #[allow(clippy::disallowed_methods)] // behind the same check as the write funnel
+            if let Err(e) = keitora_tasks::follow_all_registered_worktrees_at(&registry) {
+                eprintln!("keitora-app: the worktree lists could not follow git: {e}");
+            }
+        }
+        let mut home = Home::on_dirs(registry, dirs, &homes.data_dir, host)?;
         home.scan_processes = homes.scan_processes;
         home.machine_locks = homes.scan_processes;
+        home.follow_git = follow_git;
         if let Some(paths) = home.sessions.as_mut() {
             paths.sessions_dir = homes.sessions_dir.clone();
         }
@@ -311,6 +327,7 @@ impl Home {
             ubt_log: dirs.ubt_log,
             scan_processes: true,
             machine_locks: false,
+            follow_git: false,
             tools: Tools {
                 user_home: dirs.user_home,
                 codex_home: dirs.codex_home,
@@ -406,6 +423,11 @@ impl Home {
         };
         let on_path = keitora_on_path(&self.host.spawn, self.host.login_tools());
         cli_is_shipped(on_path.as_deref(), &shipped)
+    }
+
+    /// Whether each project's worktree list follows git on this home.
+    pub(crate) fn follows_git(&self) -> bool {
+        self.follow_git
     }
 
     /// Whether dispatch requests may be served on this real-projects home now: no

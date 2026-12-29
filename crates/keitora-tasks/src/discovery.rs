@@ -7,6 +7,7 @@
 //! NOT serialize `ProjectConfig` back: its `db_path` is canonicalized to an
 //! absolute path on load, which must never be written to the committed file.)
 
+use std::collections::BTreeSet;
 use std::path::{Path, PathBuf};
 // Only the `#[cfg(test)]` git helpers spawn `git` directly; production code goes
 // through `crate::spawn::git_command()`.
@@ -87,6 +88,171 @@ pub fn discover_worktrees(
     }
     let text = String::from_utf8_lossy(&out.stdout);
     Ok(parse_worktree_porcelain(&text, tracked))
+}
+
+/// What following git changed in a project's worktree list.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Followed {
+    /// The list as it now stands.
+    pub entries: Vec<WorktreeEntry>,
+    /// The names of worktrees git reports that joined the list.
+    pub added: Vec<String>,
+    /// The names of worktrees git no longer reports, which left it.
+    pub dropped: Vec<String>,
+}
+
+/// Bring a project's worktree list in line with the worktrees git reports (`found`).
+/// `None` when nothing changes. Pure.
+///
+/// - An entry git still reports stays as it is, with everything it carries. One whose
+///   folder moved (same name, another path) takes the new path.
+/// - An entry git no longer reports leaves, once its folder is gone too (`gone` says so).
+///   A folder that is still there stays listed, whatever it is: a worktree whose folder
+///   is missing while git still lists it stays as well, as its drive may only be away.
+/// - A worktree git reports that the list lacks joins it, outside the dispatch pool, so
+///   no task is sent to a worktree nobody chose. One named in `left_out` (taken out of
+///   the list by the user) or sharing a listed name does not join.
+///
+/// An empty `found` changes nothing: git always reports the main worktree, so an empty
+/// answer is not one to act on.
+pub fn follow_git_worktrees(
+    entries: &[WorktreeEntry],
+    found: &[WorktreeCandidate],
+    left_out: &BTreeSet<String>,
+    gone: &dyn Fn(&WorktreeEntry) -> bool,
+) -> Option<Followed> {
+    if found.is_empty() {
+        return None;
+    }
+    let by_path = |path: &Path| {
+        let key = canonical_key(path);
+        found.iter().find(|c| canonical_key(&c.path) == key)
+    };
+    let mut kept: Vec<WorktreeEntry> = Vec::with_capacity(entries.len());
+    let mut dropped = Vec::new();
+    let mut changed = false;
+    for entry in entries {
+        let here = entry.path.as_deref().and_then(by_path);
+        let named = || found.iter().find(|c| c.name == entry.name);
+        match here.or_else(named) {
+            Some(candidate) => {
+                let mut entry = entry.clone();
+                if entry.path.is_some() && here.is_none() {
+                    entry.path = Some(candidate.path.clone());
+                    changed = true;
+                }
+                kept.push(entry);
+            }
+            None if gone(entry) => dropped.push(entry.name.clone()),
+            None => kept.push(entry.clone()),
+        }
+    }
+    let mut added = Vec::new();
+    for candidate in found {
+        let listed = kept.iter().any(|e| {
+            e.name == candidate.name
+                || e.path
+                    .as_deref()
+                    .is_some_and(|p| canonical_key(p) == canonical_key(&candidate.path))
+        });
+        if listed || left_out.contains(&candidate.name) {
+            continue;
+        }
+        let mut entry = WorktreeEntry::new(&candidate.name, candidate.path.clone());
+        entry.dispatch = Some(false);
+        kept.push(entry);
+        added.push(candidate.name.clone());
+    }
+    (changed || !added.is_empty() || !dropped.is_empty()).then_some(Followed {
+        entries: kept,
+        added,
+        dropped,
+    })
+}
+
+/// Whether an entry's own folder is gone. An entry with no path of its own is never taken
+/// for gone: where it is, is not known without its project's config.
+pub fn entry_folder_is_gone(entry: &WorktreeEntry) -> bool {
+    entry.path.as_deref().is_some_and(|p| !p.exists())
+}
+
+/// [`follow_git_worktrees`] for the registered project at `project_root`, saved to the
+/// registry at `registry` under one write lock. `None` when nothing changed, and for a
+/// project the registry does not list.
+pub fn follow_registered_worktrees_at(
+    registry: &Path,
+    project_root: &Path,
+    found: &[WorktreeCandidate],
+    gone: &dyn Fn(&WorktreeEntry) -> bool,
+) -> Result<Option<Followed>> {
+    let _registry = UserConfig::write_lock();
+    let mut reg = UserConfig::load_from(registry).map_err(|e| Error::Config(e.to_string()))?;
+    let Some(pref) = reg.project_ref_by_root(project_root) else {
+        return Ok(None);
+    };
+    let entries = match &pref.worktrees {
+        Some(list) => list.clone(),
+        None => crate::config::effective_worktree_entries(pref)
+            .map_err(|e| Error::Config(e.to_string()))?,
+    };
+    let Some(followed) = follow_git_worktrees(&entries, found, &pref.left_out_worktrees, gone)
+    else {
+        return Ok(None);
+    };
+    reg.set_project_worktrees_by_root(project_root, &followed.entries);
+    reg.save_to(registry)
+        .map_err(|e| Error::Config(e.to_string()))?;
+    Ok(Some(followed))
+}
+
+/// [`follow_registered_worktrees_at`] for every project the registry at `registry` lists,
+/// asking git in each project's folder: what changed, by registry key. A project git
+/// cannot answer for is left as it is.
+pub fn follow_all_registered_worktrees_at(registry: &Path) -> Result<Vec<(String, Followed)>> {
+    let reg = UserConfig::load_from(registry).map_err(|e| Error::Config(e.to_string()))?;
+    let mut changed = Vec::new();
+    for (key, pref) in &reg.projects {
+        let Ok(found) = discover_worktrees(&pref.path, &[]) else {
+            continue;
+        };
+        if let Some(followed) =
+            follow_registered_worktrees_at(registry, &pref.path, &found, &entry_folder_is_gone)?
+        {
+            changed.push((key.clone(), followed));
+        }
+    }
+    Ok(changed)
+}
+
+/// Record which of the worktrees git reports (`found`) the user's list (`kept`) leaves
+/// out, for the registered project at `project_root`: [`follow_git_worktrees`] does not
+/// put those back. Names git no longer reports are forgotten.
+pub fn note_left_out_worktrees_at(
+    registry: &Path,
+    project_root: &Path,
+    found: &[WorktreeCandidate],
+    kept: &[String],
+) -> Result<()> {
+    let left_out: BTreeSet<String> = found
+        .iter()
+        .map(|c| c.name.clone())
+        .filter(|name| !kept.contains(name))
+        .collect();
+    let _registry = UserConfig::write_lock();
+    let mut reg = UserConfig::load_from(registry).map_err(|e| Error::Config(e.to_string()))?;
+    let target = canonical_key(project_root);
+    let mut changed = false;
+    for pref in reg.projects.values_mut() {
+        if canonical_key(&pref.path) == target && pref.left_out_worktrees != left_out {
+            pref.left_out_worktrees = left_out.clone();
+            changed = true;
+        }
+    }
+    if changed {
+        reg.save_to(registry)
+            .map_err(|e| Error::Config(e.to_string()))?;
+    }
+    Ok(())
 }
 
 /// Persist a project's worktree list (name + path entries). The per-machine
@@ -1586,6 +1752,148 @@ detached
             std::fs::read_to_string(root.join("keitora.toml")).unwrap(),
             committed_before,
             "registry-authoritative repair must not touch the committed file"
+        );
+    }
+
+    fn found(name: &str, path: &str) -> WorktreeCandidate {
+        WorktreeCandidate {
+            name: name.into(),
+            path: PathBuf::from(path),
+            branch: None,
+            already_tracked: false,
+        }
+    }
+
+    #[test]
+    fn the_list_follows_git_and_keeps_what_its_entries_carry() {
+        let mut alpha = WorktreeEntry::new("alpha", "/r/wt/alpha");
+        alpha.claude_session_id = Some("sid".into());
+        let entries = vec![
+            WorktreeEntry::new("proj", "/r/proj"),
+            alpha.clone(),
+            WorktreeEntry::new("gone", "/r/wt/gone"),
+        ];
+        let git = [
+            found("proj", "/r/proj"),
+            found("alpha", "/r/wt/alpha"),
+            found("bravo", "/r/wt/bravo"),
+        ];
+        let followed = follow_git_worktrees(&entries, &git, &BTreeSet::new(), &|_| true).unwrap();
+        assert_eq!(followed.added, ["bravo"]);
+        assert_eq!(followed.dropped, ["gone"]);
+        let names: Vec<&str> = followed.entries.iter().map(|e| e.name.as_str()).collect();
+        assert_eq!(names, ["proj", "alpha", "bravo"]);
+        assert_eq!(followed.entries[1], alpha, "a kept entry is untouched");
+        // A worktree nobody chose takes no dispatched task.
+        assert_eq!(followed.entries[2].dispatch, Some(false));
+        assert_eq!(followed.entries[2].path, Some(PathBuf::from("/r/wt/bravo")));
+        // A folder that is still there stays listed, though git does not report it.
+        let followed = follow_git_worktrees(&entries, &git, &BTreeSet::new(), &|_| false).unwrap();
+        assert!(followed.dropped.is_empty());
+        assert_eq!(followed.entries.len(), 4);
+    }
+
+    #[test]
+    fn a_list_that_matches_git_is_left_alone() {
+        let entries = vec![
+            WorktreeEntry::new("proj", "/r/proj"),
+            WorktreeEntry::name_only("alpha"),
+        ];
+        let git = [found("proj", "/r/proj"), found("alpha", "/r/wt/alpha")];
+        assert_eq!(
+            follow_git_worktrees(&entries, &git, &BTreeSet::new(), &|_| true),
+            None
+        );
+        // No answer from git is not a reason to empty the list.
+        assert_eq!(
+            follow_git_worktrees(&entries, &[], &BTreeSet::new(), &|_| true),
+            None
+        );
+    }
+
+    #[test]
+    fn a_worktree_the_user_took_out_is_not_put_back() {
+        let entries = vec![WorktreeEntry::new("proj", "/r/proj")];
+        let git = [
+            found("proj", "/r/proj"),
+            found("alpha", "/r/wt/alpha"),
+            found("bravo", "/r/wt/bravo"),
+        ];
+        let left_out = BTreeSet::from(["alpha".to_string()]);
+        let followed = follow_git_worktrees(&entries, &git, &left_out, &|_| true).unwrap();
+        assert_eq!(followed.added, ["bravo"]);
+    }
+
+    #[test]
+    fn a_moved_worktree_keeps_its_entry_at_the_new_path() {
+        let mut alpha = WorktreeEntry::new("alpha", "/r/old/alpha");
+        alpha.codex_thread_id = Some("thread".into());
+        let git = [found("proj", "/r/proj"), found("alpha", "/r/new/alpha")];
+        let followed = follow_git_worktrees(
+            &[WorktreeEntry::new("proj", "/r/proj"), alpha],
+            &git,
+            &BTreeSet::new(),
+            &|_| true,
+        )
+        .unwrap();
+        assert!(followed.added.is_empty() && followed.dropped.is_empty());
+        assert_eq!(
+            followed.entries[1].path,
+            Some(PathBuf::from("/r/new/alpha"))
+        );
+        assert_eq!(
+            followed.entries[1].codex_thread_id.as_deref(),
+            Some("thread")
+        );
+    }
+
+    #[test]
+    fn following_git_is_saved_to_the_registry_and_left_out_names_are_remembered() {
+        let tmp = TempDir::new().unwrap();
+        let root = tmp.path().join("proj");
+        std::fs::create_dir_all(&root).unwrap();
+        let registry = tmp.path().join("keitora.toml");
+        let mut reg = UserConfig::default();
+        reg.register("repo", root.clone());
+        reg.projects.get_mut("repo").unwrap().worktrees = Some(vec![
+            WorktreeEntry::new("proj", root.clone()),
+            WorktreeEntry::new("gone", tmp.path().join("gone")),
+        ]);
+        reg.save_to(&registry).unwrap();
+        let git = [
+            found("proj", root.to_str().unwrap()),
+            found("alpha", tmp.path().join("alpha").to_str().unwrap()),
+            found("bravo", tmp.path().join("bravo").to_str().unwrap()),
+        ];
+
+        // The user keeps bravo out; alpha is new to them.
+        note_left_out_worktrees_at(
+            &registry,
+            &root,
+            &git[..1]
+                .iter()
+                .chain(&git[2..])
+                .cloned()
+                .collect::<Vec<_>>(),
+            &["proj".to_string()],
+        )
+        .unwrap();
+        let followed =
+            follow_registered_worktrees_at(&registry, &root, &git, &entry_folder_is_gone)
+                .unwrap()
+                .unwrap();
+        assert_eq!(followed.added, ["alpha"]);
+        assert_eq!(followed.dropped, ["gone"]);
+        assert_eq!(registered_names(&registry), ["proj", "alpha"]);
+        // A second look changes nothing, and an unregistered project is not touched.
+        assert_eq!(
+            follow_registered_worktrees_at(&registry, &root, &git, &entry_folder_is_gone).unwrap(),
+            None
+        );
+        assert_eq!(
+            follow_registered_worktrees_at(&registry, tmp.path(), &git, &entry_folder_is_gone)
+                .unwrap(),
+            None
         );
     }
 }
