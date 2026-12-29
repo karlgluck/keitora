@@ -115,6 +115,16 @@ pub fn run(o: &Options) -> Result<Summary, String> {
         ]);
         build.envs(plan::build_env(host));
         cmd::run(&mut build)?;
+        if host.ships_lock_tool() {
+            step(format!(
+                "building {} {}",
+                plan::LOCK_TOOL,
+                plan::LOCK_TOOL_TAG
+            ));
+            let mut install = Command::new("cargo");
+            install.args(plan::lock_tool_install_args(&paths, o.jobs));
+            cmd::run(&mut install)?;
+        }
     }
     let built = paths.built_exe(host);
     if !built.is_file() {
@@ -150,6 +160,23 @@ pub fn run(o: &Options) -> Result<Summary, String> {
     {
         step("signing the bundled keitora CLI");
         crate::authenticode::sign_file(auth, &signing.timestamp_url, &staged_cli)?;
+    }
+
+    if host.ships_lock_tool() {
+        let tool = paths.built_lock_tool(host);
+        if !tool.is_file() {
+            return Err(format!(
+                "no build of {} at {}",
+                plan::LOCK_TOOL,
+                tool.display()
+            ));
+        }
+        let staged_tool = paths.staged_lock_tool(host);
+        std::fs::copy(&tool, &staged_tool).map_err(|e| format!("copy {}: {e}", plan::LOCK_TOOL))?;
+        if let Some(auth) = signing.authenticode.as_ref() {
+            step("signing the bundled lock tool");
+            crate::authenticode::sign_file(auth, &signing.timestamp_url, &staged_tool)?;
+        }
     }
 
     // The marker that tells the app it is the installed build.
@@ -316,7 +343,8 @@ fn publish(
     }
     // The CLI the packager packed beside the app: named only when it was staged.
     let cli_staged = paths.staged_cli(host).is_file();
-    let s = summary::summary(host, version, signing, listed, cli_staged);
+    let tool_staged = paths.staged_lock_tool(host).is_file();
+    let s = summary::summary(host, version, signing, listed, cli_staged, tool_staged);
     let json = serde_json::to_string_pretty(&s).map_err(|e| e.to_string())?;
     std::fs::write(dir.join("bundle-summary.json"), json)
         .map_err(|e| format!("write the summary: {e}"))?;

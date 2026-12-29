@@ -100,6 +100,11 @@ pub fn shipped_cli() -> Option<PathBuf> {
     keitora_core::run::tools::bundled_cli(&exe)
 }
 
+/// The machine-lock tool shipped beside this app's CLI; `None` in a build without one.
+pub fn shipped_lock_tool() -> Option<PathBuf> {
+    keitora_core::run::tools::bundled_lock_tool(&shipped_cli()?)
+}
+
 /// The writer's timing and its live lookups (tests inject both).
 pub(crate) struct HookParts {
     /// Between passes when nothing asks for one.

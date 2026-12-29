@@ -32,20 +32,21 @@ pub struct Summary {
     pub platform: &'static str,
     pub files: Vec<File>,
     pub signing: Steps,
-    /// The executables staged beside the app's own (the `keitora` CLI).
+    /// The executables staged beside the app's own (the `keitora` CLI, the lock tool).
     pub binaries: Vec<&'static str>,
     /// What a release would expect but this bundle lacks, in words.
     pub notes: Vec<String>,
 }
 
 /// The summary for `files` published on `host` with `signing`, and the CLI when it was staged
-/// beside the app (`cli_staged`).
+/// and the lock tool when they were staged beside the app.
 pub fn summary(
     host: Host,
     version: &str,
     signing: &Signing,
     files: Vec<File>,
     cli_staged: bool,
+    tool_staged: bool,
 ) -> Summary {
     let mut notes = Vec::new();
     let on_windows = host == Host::Windows;
@@ -89,6 +90,7 @@ pub fn summary(
         binaries: cli_staged
             .then_some(crate::plan::CLI_BUNDLED)
             .into_iter()
+            .chain(tool_staged.then_some(crate::plan::LOCK_TOOL))
             .collect(),
         notes,
     }
@@ -133,6 +135,7 @@ mod tests {
             &Signing::default(),
             Vec::new(),
             false,
+            false,
         );
         assert_eq!(s.signing.authenticode, "unsigned");
         assert!(!s.signing.updater_signatures);
@@ -143,14 +146,28 @@ mod tests {
 
     #[test]
     fn an_unsigned_mac_bundle_lacks_its_updater_payload() {
-        let s = summary(Host::MacOs, "0.1.0", &Signing::default(), Vec::new(), false);
+        let s = summary(
+            Host::MacOs,
+            "0.1.0",
+            &Signing::default(),
+            Vec::new(),
+            false,
+            false,
+        );
         assert!(!s.signing.macos_codesign && !s.signing.notarized);
         assert!(s.notes.iter().any(|n| n.contains("app.tar.gz")));
     }
 
     #[test]
     fn a_bundle_names_keitora() {
-        let s = summary(Host::MacOs, "0.6.0", &Signing::default(), Vec::new(), false);
+        let s = summary(
+            Host::MacOs,
+            "0.6.0",
+            &Signing::default(),
+            Vec::new(),
+            false,
+            false,
+        );
         assert_eq!(
             (s.product, s.identifier),
             ("Keitora", "com.keitora.dispatch")
@@ -164,7 +181,7 @@ mod tests {
     #[test]
     fn a_fully_signed_bundle_has_no_notes_and_names_no_secret() {
         for host in [Host::Windows, Host::MacOs] {
-            let s = summary(host, "0.1.0", &signed(), Vec::new(), true);
+            let s = summary(host, "0.1.0", &signed(), Vec::new(), true, false);
             assert!(s.notes.is_empty(), "{host:?}: {:?}", s.notes);
             let json = serde_json::to_string(&s).unwrap();
             for secret in ["SECRET", "ts.example.com"] {
@@ -175,18 +192,20 @@ mod tests {
 
     #[test]
     fn steps_follow_the_host() {
-        let w = summary(Host::Windows, "0.1.0", &signed(), Vec::new(), true);
+        let w = summary(Host::Windows, "0.1.0", &signed(), Vec::new(), true, false);
         assert_eq!(w.signing.authenticode, "sign command");
         assert!(!w.signing.macos_codesign && !w.signing.notarized);
-        let m = summary(Host::MacOs, "0.1.0", &signed(), Vec::new(), true);
+        let m = summary(Host::MacOs, "0.1.0", &signed(), Vec::new(), true, false);
         assert_eq!(m.signing.authenticode, "unsigned");
         assert!(m.signing.macos_codesign && m.signing.notarized);
     }
 
     #[test]
     fn the_summary_names_the_staged_cli() {
-        let s = summary(Host::Windows, "0.1.0", &signed(), Vec::new(), true);
+        let s = summary(Host::Windows, "0.1.0", &signed(), Vec::new(), true, false);
         assert_eq!(s.binaries, ["keitora-cli"], "the staged CLI is named");
+        let s = summary(Host::Windows, "0.1.0", &signed(), Vec::new(), true, true);
+        assert_eq!(s.binaries, ["keitora-cli", "syslockrun"]);
         assert!(s.notes.is_empty(), "{:?}", s.notes);
         let json = serde_json::to_string(&s).unwrap();
         assert!(!json.contains("herdr"), "{json}");

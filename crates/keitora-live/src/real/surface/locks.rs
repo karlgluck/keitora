@@ -1,5 +1,6 @@
 //! The live Locks Surface: what the `syslockrun` tool says about the machine's locks.
 
+use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::time::Duration;
 
@@ -10,8 +11,8 @@ use keitora_surfaces::BackendFuture;
 
 use crate::real::on_thread;
 
-/// The tool, found on the `PATH`.
-const TOOL: &str = "syslockrun";
+/// The tool's name, for a build that ships none: the one on the `PATH` is asked.
+const TOOL: &str = keitora_core::run::tools::LOCK_TOOL;
 /// The tool only reads a few small files; one that takes longer is not answering.
 const TIMEOUT: Duration = Duration::from_secs(5);
 
@@ -19,13 +20,17 @@ const TIMEOUT: Duration = Duration::from_secs(5);
 pub struct LiveLocks {
     /// Off on a home that must not read the machine's state (a Test home).
     look: bool,
+    /// The copy shipped with the app, or the tool's bare name.
+    tool: PathBuf,
     proc: Arc<dyn Proc>,
 }
 
 impl LiveLocks {
-    pub fn new(look: bool) -> LiveLocks {
+    /// Asks `shipped`, the copy this build ships, or else the tool on the `PATH`.
+    pub fn new(look: bool, shipped: Option<PathBuf>) -> LiveLocks {
         LiveLocks {
             look,
+            tool: shipped.unwrap_or_else(|| PathBuf::from(TOOL)),
             proc: Arc::new(RealProc),
         }
     }
@@ -40,9 +45,9 @@ fn first_line(text: &str) -> String {
         .to_string()
 }
 
-/// Runs `syslockrun status --json` and reads its answer.
-pub(crate) fn read(proc: &dyn Proc) -> MachineLocks {
-    let spec = ProcSpec::new(TOOL, &["status", "--json"]);
+/// Runs `<tool> status --json` and reads its answer.
+pub(crate) fn read(proc: &dyn Proc, tool: &Path) -> MachineLocks {
+    let spec = ProcSpec::new(tool, &["status", "--json"]);
     match proc.run(&spec, TIMEOUT, &mut |_| {}) {
         Err(ProcError::NotFound) => MachineLocks::NotInstalled,
         Err(e) => MachineLocks::Unreadable(e.to_string()),
@@ -60,7 +65,8 @@ impl Locks for LiveLocks {
             return future::ready(Ok(MachineLocks::NotInstalled)).boxed();
         }
         let proc = Arc::clone(&self.proc);
-        on_thread(move || Ok(read(proc.as_ref())))
+        let tool = self.tool.clone();
+        on_thread(move || Ok(read(proc.as_ref(), &tool)))
     }
 }
 
@@ -77,7 +83,7 @@ mod tests {
                 r#"{"resources":[{"name":"ubt","limit":null,"holders":[{"pid":7,"mode":"alone","command":"build.bat","cwd":"D:/repos/proj","since":100,"seconds":3}],"waiters":[]}]}"#,
             ))
         });
-        let MachineLocks::Known(resources) = read(&proc) else {
+        let MachineLocks::Known(resources) = read(&proc, Path::new(TOOL)) else {
             panic!("expected the locks to be known");
         };
         assert_eq!(resources[0].name, "ubt");
@@ -92,13 +98,16 @@ mod tests {
     #[test]
     fn a_missing_tool_is_not_an_error() {
         let proc = FakeProc::new(|_| Err(ProcError::NotFound));
-        assert_eq!(read(&proc), MachineLocks::NotInstalled);
+        assert_eq!(read(&proc, Path::new(TOOL)), MachineLocks::NotInstalled);
     }
 
     #[test]
     fn an_answer_that_cannot_be_used_says_why() {
         let slow = FakeProc::new(|_| Err(ProcError::Timeout));
-        assert_eq!(read(&slow), MachineLocks::Unreadable("timed out".into()));
+        assert_eq!(
+            read(&slow, Path::new(TOOL)),
+            MachineLocks::Unreadable("timed out".into())
+        );
 
         let refused = FakeProc::new(|_| {
             Ok(ProcOutput {
@@ -108,12 +117,15 @@ mod tests {
             })
         });
         assert_eq!(
-            read(&refused),
+            read(&refused, Path::new(TOOL)),
             MachineLocks::Unreadable("syslockrun: status takes only --json".into())
         );
 
         let garbled = FakeProc::new(|_| Ok(ok("not json")));
-        assert!(matches!(read(&garbled), MachineLocks::Unreadable(_)));
+        assert!(matches!(
+            read(&garbled, Path::new(TOOL)),
+            MachineLocks::Unreadable(_)
+        ));
     }
 
     #[test]
@@ -121,14 +133,40 @@ mod tests {
         let proc = Arc::new(FakeProc::new(|_| Ok(ok(r#"{"resources":[]}"#))));
         let locks = LiveLocks {
             look: false,
+            tool: PathBuf::from(TOOL),
             proc: proc.clone(),
         };
         let read = futures::executor::block_on(locks.machine_locks());
         assert_eq!(read, Ok(MachineLocks::NotInstalled));
         assert!(proc.calls().is_empty());
 
-        let locks = LiveLocks { look: true, proc };
+        let locks = LiveLocks {
+            look: true,
+            tool: PathBuf::from(TOOL),
+            proc,
+        };
         let read = futures::executor::block_on(locks.machine_locks());
         assert_eq!(read, Ok(MachineLocks::Known(vec![])));
+    }
+
+    #[test]
+    fn the_shipped_copy_is_asked_before_the_one_on_the_path() {
+        let asked = |locks: &LiveLocks| {
+            let seen = Arc::new(std::sync::Mutex::new(None));
+            let keep = Arc::clone(&seen);
+            let proc = FakeProc::new(move |spec| {
+                *keep.lock().unwrap() = Some(spec.program.clone());
+                Err(ProcError::NotFound)
+            });
+            read(&proc, &locks.tool);
+            let program = seen.lock().unwrap().clone();
+            program.unwrap()
+        };
+        let shipped = PathBuf::from("C:/Users/x/AppData/Local/Keitora/syslockrun.exe");
+        assert_eq!(asked(&LiveLocks::new(true, Some(shipped.clone()))), shipped);
+        assert_eq!(
+            asked(&LiveLocks::new(true, None)),
+            PathBuf::from("syslockrun")
+        );
     }
 }
