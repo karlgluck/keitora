@@ -470,7 +470,7 @@ impl UpdatesConfig {
 pub struct ForkConfig {
     /// The fork's dispatch workflow: the dispatch pool, pending cards that send
     /// themselves when their lane frees up, one-click Dispatch, the `review` hand-off
-    /// (agents can't `task done`), and the Ready column. `None` (unset) means on;
+    /// (agents finish with `task review`), and the Ready column. `None` (unset) means on;
     /// `false` dispatches the way upstream does.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub dispatch_workflow: Option<bool>,
