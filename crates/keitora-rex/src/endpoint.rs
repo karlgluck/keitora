@@ -211,6 +211,29 @@ impl Endpoint {
             .and_then(Endpoint::parse)
     }
 
+    /// The address in what `rex server status` says when no server answers at it: the one
+    /// after `connecting to Rex server`.
+    pub fn from_refusal(refusal: &str) -> Option<Endpoint> {
+        const BEFORE: &str = "connecting to Rex server ";
+        refusal.lines().find_map(|line| {
+            let rest = &line[line.find(BEFORE)? + BEFORE.len()..];
+            // The address ends at the first `: ` (a pipe's and a socket's own colons are
+            // followed by a slash).
+            Endpoint::parse(rest.split(": ").next()?)
+        })
+    }
+
+    /// Where the local server listens, or would if it ran: [`Endpoint::local`], and with no
+    /// server running the address `rex` says it looked at. Starts no server.
+    pub fn local_or_expected() -> Result<Endpoint, EndpointError> {
+        match Endpoint::local() {
+            Err(EndpointError::Status(text)) => {
+                Endpoint::from_refusal(&text).ok_or(EndpointError::Status(text))
+            }
+            other => other,
+        }
+    }
+
     /// Asks `rex server status` where the local server listens. Starts no server: with none
     /// running this fails.
     pub fn local() -> Result<Endpoint, EndpointError> {
@@ -478,5 +501,32 @@ mod tests {
             Some(Endpoint::Unix("/tmp/rex.sock".into()))
         );
         assert_eq!(Endpoint::from_status("version: 1.0.1\n"), None);
+    }
+
+    // With no server running, rex still says where it looked: the app connects there once
+    // one starts.
+    #[test]
+    fn reads_the_address_out_of_a_refusal() {
+        let pipe = "Error: rex server is not running\nconnecting to Rex server \
+                    npipe:////./pipe/rex-x: connecting to API control: failed to WebSocket \
+                    dial: open \\\\.\\pipe\\rex-x: The system cannot find the file specified.";
+        assert_eq!(
+            Endpoint::from_refusal(pipe),
+            Some(Endpoint::Pipe(r"\\.\pipe\rex-x".into()))
+        );
+        let socket =
+            "connecting to Rex server unix:///run/user/1/rex.sock: dial unix: no such file";
+        assert_eq!(
+            Endpoint::from_refusal(socket),
+            Some(Endpoint::Unix("/run/user/1/rex.sock".into()))
+        );
+        assert_eq!(
+            Endpoint::from_refusal("Error: rex server is not running"),
+            None
+        );
+        assert_eq!(
+            Endpoint::from_refusal("connecting to Rex server https://example.com: refused"),
+            None
+        );
     }
 }

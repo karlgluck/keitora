@@ -1888,7 +1888,9 @@ pub fn rex_home_endpoint(homes: &keitora_core::run::Homes) -> Result<Endpoint, S
                 keitora_core::run::env_names::REX_ENDPOINT
             ))
         }
-        None => Endpoint::local().map_err(|e| {
+        // With no server running this is where one would listen: the host connects once it
+        // starts.
+        None => Endpoint::local_or_expected().map_err(|e| {
             format!("no rex server found ({e}); start it with `rex server start` and try again")
         })?,
     })
@@ -1897,7 +1899,7 @@ pub fn rex_home_endpoint(homes: &keitora_core::run::Homes) -> Result<Endpoint, S
 /// The rex host of the home `settings` run, for the lanes `lanes`: its panes start in this
 /// system's shell and carry the home's variables. The server's address is the one the run was
 /// given, else asked of `rex server status`, which starts nothing: with no server running
-/// this fails. A home that may not ask ([`keitora_core::run::Homes::rex_lookup`]) and was
+/// the host is for the address one would listen at, and connects once it does. A home that may not ask ([`keitora_core::run::Homes::rex_lookup`]) and was
 /// given no address fails too.
 pub fn rex_home_host(
     lanes: &crate::ServerLanes,
