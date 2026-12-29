@@ -3,7 +3,8 @@
 //!
 //! - **While running**, the shell waits on the server's exit ([`ServerRun::exited`]: one
 //!   message, no polling); if it goes, the stage shows the error, the panes close and the
-//!   run is torn down.
+//!   run is torn down. A run on a server that can come back ([`ServerRun::comes_back`])
+//!   is kept instead: its panes wait for the server, and its next loss is heard too.
 //! - **Teardown** ([`ServerHandle::teardown`]) runs once, after the panes are closed and
 //!   the source dropped. Dropping the last handle without a teardown still runs it.
 
@@ -44,12 +45,19 @@ pub trait ServerRun: Send {
     fn check(&self) -> Result<(), String>;
     /// One message once the server has exited.
     fn exited(&self) -> Exited;
+    /// Whether a server that went away may answer again during this run (one the app does
+    /// not own). Then [`ServerRun::check`] is `Ok` again once it does, and
+    /// [`ServerRun::exited`], asked again, hears its next loss.
+    fn comes_back(&self) -> bool {
+        false
+    }
     /// End the run and say what it left. Called once, after the source is dropped.
     fn teardown(self: Box<Self>) -> ServerReport;
 }
 
 struct Inner {
     label: &'static str,
+    comes_back: bool,
     run: Mutex<Option<Box<dyn ServerRun>>>,
     report: Mutex<Option<ServerReport>>,
     exited: Exited,
@@ -89,6 +97,7 @@ impl ServerHandle {
     pub fn new(run: Box<dyn ServerRun>) -> Self {
         ServerHandle(Arc::new(Inner {
             label: run.label(),
+            comes_back: run.comes_back(),
             #[cfg(any(test, feature = "perf"))]
             start: run.start_json(),
             exited: run.exited(),
@@ -121,6 +130,17 @@ impl ServerHandle {
         self.0.exited.clone()
     }
 
+    /// Whether the server may answer again after it went away.
+    pub fn comes_back(&self) -> bool {
+        self.0.comes_back
+    }
+
+    /// One message at the server's next loss, for a server that came back. `None` once the
+    /// run is torn down.
+    pub fn watch_again(&self) -> Option<Exited> {
+        lock(&self.0.run).as_ref().map(|run| run.exited())
+    }
+
     /// Tear down (the first call) and return the report (every call).
     pub fn teardown(&self) -> Option<ServerReport> {
         self.0.teardown()
@@ -145,6 +165,8 @@ pub mod fakes {
         pub teardowns: Arc<AtomicUsize>,
         /// Set to make the next check fail.
         pub fail: Arc<Mutex<Option<String>>>,
+        /// A server the app does not own: it may answer again.
+        pub comes_back: bool,
         exit: (async_channel::Sender<Option<i32>>, Exited),
     }
 
@@ -153,6 +175,7 @@ pub mod fakes {
             Self {
                 teardowns: Arc::default(),
                 fail: Arc::default(),
+                comes_back: false,
                 exit: async_channel::bounded(1),
             }
         }
@@ -167,6 +190,11 @@ pub mod fakes {
         pub fn kill(&self, why: &str) {
             *lock(&self.fail) = Some(why.into());
             let _ = self.exit.0.try_send(Some(1));
+        }
+
+        /// The server answers again: checks pass.
+        pub fn revive(&self) {
+            *lock(&self.fail) = None;
         }
     }
 
@@ -184,6 +212,9 @@ pub mod fakes {
         }
         fn exited(&self) -> Exited {
             self.0.exit.1.clone()
+        }
+        fn comes_back(&self) -> bool {
+            self.0.comes_back
         }
         fn teardown(self: Box<Self>) -> ServerReport {
             self.0.teardowns.fetch_add(1, Ordering::SeqCst);

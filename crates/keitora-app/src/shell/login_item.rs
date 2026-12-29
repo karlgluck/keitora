@@ -9,6 +9,9 @@
 //! never point at a development build or open a home given on the command line. The app is
 //! entered with no arguments, so a start at sign-in is a plain start.
 
+// Only Windows has an entry so far; elsewhere the helpers are met by the tests alone.
+#![cfg_attr(not(windows), allow(dead_code))]
+
 use std::io;
 use std::path::Path;
 use std::sync::Arc;

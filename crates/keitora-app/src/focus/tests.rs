@@ -35,7 +35,7 @@ use super::overlay::{OverlayButton, REATTACHED_PILL, SPINNER_DELAY};
 use super::pane::{PaneObserver, TerminalPane};
 use super::probe::{eligible_lanes, open_load_panes, typing_start, TypingProbe, Wake};
 use super::served::fakes::{served, FakeServer};
-use super::{FocusOptions, FocusShell, Terminals, HUD_TIME, MAX_PANES};
+use super::{FocusOptions, FocusShell, Terminals, HUD_TIME, MAX_PANES, SERVER_BACK_POLL};
 use crate::ids;
 use crate::model::AppModel;
 use crate::rail::{RailOptions, RailView};
@@ -2614,6 +2614,41 @@ fn a_failed_server_check_shows_the_error_closes_the_panes_and_tears_down(cx: &mu
     cx.executor().advance_clock(Duration::from_secs(3));
     cx.run_until_parked();
     assert!(r.visible(cx).is_none());
+    assert_eq!(server.teardowns(), 1);
+}
+
+#[gpui::test]
+fn a_server_that_may_come_back_keeps_its_panes_and_its_next_loss_is_heard(cx: &mut TestAppContext) {
+    let mut server = FakeServer::default();
+    server.comes_back = true;
+    let r = open_served(cx, &server, None);
+    r.settle(cx);
+    let losses = |cx: &mut TestAppContext| cx.read(|cx| r.shell.read(cx).server_losses());
+    server.kill("no server answers");
+    cx.run_until_parked();
+    r.frame(cx);
+    assert_eq!(losses(cx), 1);
+    assert_eq!(server.teardowns(), 0, "the run is kept");
+    assert!(!r.exists(cx, ids::STAGE_ERROR));
+    assert!(r.visible(cx).is_some(), "the pane stays");
+    assert!(!r.term.lanes().is_empty());
+    // While it is away nothing more is heard, however long that lasts.
+    cx.executor().advance_clock(SERVER_BACK_POLL * 5);
+    cx.run_until_parked();
+    assert_eq!(losses(cx), 1);
+    // It answers again: a pane still opens, and the next loss is heard as the first was.
+    server.revive();
+    cx.executor().advance_clock(SERVER_BACK_POLL);
+    cx.run_until_parked();
+    r.click(cx, ids::lane("my-game", "alpha"));
+    r.frame(cx);
+    assert!(r.visible(cx).is_some());
+    server.kill("no server answers");
+    cx.run_until_parked();
+    assert_eq!(losses(cx), 2);
+    assert!(!r.exists(cx, ids::STAGE_ERROR));
+    // The app's end still tears the run down, once.
+    cx.update(|cx| r.shell.update(cx, |s, cx| s.shutdown(cx)));
     assert_eq!(server.teardowns(), 1);
 }
 

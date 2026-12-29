@@ -173,7 +173,8 @@ decide which (`keitora_core::run`). There are no sign-offs and no switches in Se
   `status.db`; while one does, they stay pending for it.
 - **If it can't start** (a data folder that overlaps a project, no worktree on disk), the app opens
   on the demo data instead, so Settings stays reachable. With no rex server answering, each pane
-  says so in the terminal area.
+  says so in the terminal area. A rex server that goes away while the app is open is waited
+  for: the panes stay, and once it answers again the lanes that were running resume in them.
 
 ## Updates
 
