@@ -442,3 +442,22 @@ fn the_installer_never_says_preview() {
         );
     }
 }
+
+/// Uninstalling removes the entry that opens the app at sign-in (written by the app's
+/// Settings, under the name the app uses), so no sign-in runs a program that is gone.
+#[test]
+fn the_uninstaller_removes_the_sign_in_entry() {
+    let script = rendered();
+    let un = section(&script, "Section Uninstall");
+    for key in [
+        r"Software\Microsoft\Windows\CurrentVersion\Run",
+        r"Software\Microsoft\Windows\CurrentVersion\Explorer\StartupApproved\Run",
+    ] {
+        let key = key.replace(r"\\", r"\");
+        let line = format!(r#"DeleteRegValue HKCU "{key}" "Keitora""#);
+        assert!(un.iter().any(|l| l.trim() == line), "{line}\n{un:#?}");
+    }
+    // The install section never writes it: only the user's own switch does.
+    let install = section(&script, "Section Install");
+    assert!(!install.iter().any(|l| l.contains(r"CurrentVersion\Run")));
+}

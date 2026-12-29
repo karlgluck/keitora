@@ -241,6 +241,7 @@ fn homes(
         defer_attention: own_home,
         managed_cli_base,
         cli_notice: own_home,
+        login_item: own_home,
         origins,
     })
 }

@@ -759,6 +759,14 @@ pub fn run_app(
                     let open_diff = config.diff.clone();
                     // When the settings ask for it: a word about the keitora CLI if it isn't on
                     // PATH (computed before the window, from cheap file checks).
+                    // Opening at sign-in is offered only by the installed build on the
+                    // user's own home.
+                    let own_home = settings.homes.as_ref().is_some_and(|h| h.login_item);
+                    let sign_in = crate::shell::login_item::for_app(
+                        installed,
+                        own_home,
+                        std::env::current_exe().ok().as_deref(),
+                    );
                     let cli_notice = settings
                         .homes
                         .as_ref()
@@ -774,6 +782,9 @@ pub fn run_app(
                             // The app's perf lease and the updater's one store, read by the
                             // shell's overlays and banners.
                             updates::init(Arc::clone(&keitora.updates), cx);
+                            if let Some(item) = sign_in {
+                                crate::shell::login_item::init(item, cx);
+                            }
                             pane_overlay_store::init(overlay_keitora, overlay_clock, cx);
                             let shell = cx.new(|cx| {
                                 FocusShell::new(shell_model, rail, focus_opts, window, cx)
@@ -1045,6 +1056,7 @@ mod home_choice_tests {
         let homes = app(Some(&root), &env).homes.expect("a home");
         assert!(homes.data_dir.starts_with(&root));
         assert!(!homes.first_run_import && !homes.defer_attention && !homes.cli_notice);
+        assert!(!homes.login_item, "no sign-in opens a given home");
         assert_eq!(homes.managed_cli_base, None);
     }
 

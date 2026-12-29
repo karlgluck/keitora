@@ -616,6 +616,10 @@ Section Uninstall
   ; Copies of keitora-cli.exe moved aside by an update (see the install section).
   Delete /REBOOTOK "$INSTDIR\keitora-cli.exe.old"
   Delete /REBOOTOK "$INSTDIR\keitora-cli.exe.old2"
+  ; The entry Settings writes to open the app at sign-in, and the user's own on/off choice
+  ; for it under Startup apps: neither may outlive the app it opens.
+  DeleteRegValue HKCU "Software\Microsoft\Windows\CurrentVersion\Run" "Keitora"
+  DeleteRegValue HKCU "Software\Microsoft\Windows\CurrentVersion\Explorer\StartupApproved\Run" "Keitora"
   ; keitora: end
 
   ; Delete the app directory and its content from disk

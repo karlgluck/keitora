@@ -548,6 +548,8 @@ pub const SETTINGS_DEPS_RECHECK: &str = "settings-deps-recheck";
 pub const SETTINGS_DAEMON: &str = "settings-daemon";
 pub const SETTINGS_DAEMON_REVEAL: &str = "settings-daemon-reveal";
 /// The Updates section and its controls.
+pub const SETTINGS_STARTUP: &str = "settings-startup";
+pub const SETTINGS_STARTUP_SIGN_IN: &str = "settings-startup-sign-in";
 pub const SETTINGS_UPDATES: &str = "settings-updates";
 pub const SETTINGS_UPDATES_AUTO: &str = "settings-updates-auto";
 pub const SETTINGS_UPDATES_CHECK: &str = "settings-updates-check";

@@ -243,6 +243,16 @@ are not shown as ended, because the agent may still be running there. If a host'
 answered by a different machine than the one you added, Keitora stops using it until you
 accept the new identity in Settings, where it shows the old and the new one.
 
+## Opening when you sign in
+
+On Windows, **Settings → Startup → Open Keitora when I sign in** opens Keitora each time you sign
+in to the computer. The switch is the per-user entry Windows lists under *Startup apps*; turning it
+off there turns it off in Settings too, and uninstalling Keitora removes it. Only the installed
+app offers the switch, never a build from source or a run on a home you named.
+
+Keitora still never starts rex. For sessions to come back after a restart, have rex start by
+itself as well (`rex server install`).
+
 ## Machine locks
 
 When several lanes build, test and capture on one machine, their jobs can take turns through

@@ -128,6 +128,9 @@ server and ships no terminal server. A bundle is the app, the `keitora` CLI besi
   ship a newer release. It is signed like the CLI. The app asks the shipped copy for the
   machine's locks, and copies it beside `keitora.exe` in the folder that goes first on a
   pane's `PATH`. The Mac bundle ships none.
+- **The sign-in entry.** The installer writes none. The app's own Settings switch writes the
+  per-user `Run` value named `Keitora` (`shell::login_item`); the uninstaller deletes it, and the
+  user's on/off choice for it under Startup apps, so no sign-in runs a program that is gone.
 - **The installed-build marker.** Every bundle carries `installed-build` (one line, the product and
   version): in the install folder on Windows, in `Contents/Resources` in the Mac app. A release
   build with the marker beside it is the installed build (`keitora_core::run::installed_build`);
