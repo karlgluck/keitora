@@ -123,13 +123,39 @@ pub(crate) fn mirror_for_panes(dir: &Path, bundled: &Path) -> Option<PathBuf> {
     }
 }
 
+/// Mirrors a tool shipped beside the CLI into the panes' folder `dir` under its own name,
+/// when the copy there is missing or stale, so jobs in the panes find it on their `PATH`.
+/// `dir` is one [`mirror_for_panes`] accepted. The panes open either way: a failure is
+/// logged, and a copy already there stays.
+#[cfg_attr(not(windows), allow(dead_code))]
+pub(crate) fn mirror_tool_for_panes(dir: &Path, tool: &Path) {
+    let Some(name) = tool.file_name() else {
+        return;
+    };
+    let target = dir.join(name);
+    if !mirror_is_stale(tool, &target) {
+        return;
+    }
+    if let Err(e) = keitora_core::run::tools::mirror_file(tool, &target) {
+        eprintln!(
+            "keitora-app: couldn't copy {} for the panes: {e}",
+            name.to_string_lossy()
+        );
+    }
+}
+
 /// [`mirror_for_panes`] for this build: in a build that ships its CLI (see [`managed_dir`]
-/// under `base`); `None` without one, so the panes' `PATH` is unchanged. Windows only.
+/// under `base`); `None` without one, so the panes' `PATH` is unchanged. The lock tool the
+/// build ships goes into the same folder. Windows only.
 #[cfg(windows)]
 pub fn pane_cli_dir(base: Option<PathBuf>) -> Option<PathBuf> {
     let dir = managed_dir(cfg!(windows), base)?;
     let bundled = crate::hooks::shipped_cli()?;
-    mirror_for_panes(&dir, &bundled)
+    let dir = mirror_for_panes(&dir, &bundled)?;
+    if let Some(tool) = keitora_core::run::tools::bundled_lock_tool(&bundled) {
+        mirror_tool_for_panes(&dir, &tool);
+    }
+    Some(dir)
 }
 
 /// The folder in a run's data folder whose `keitora` links to the shipped CLI, on Unix.

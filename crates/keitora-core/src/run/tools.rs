@@ -526,6 +526,16 @@ pub fn bundled_cli(current_exe: &Path) -> Option<PathBuf> {
     None
 }
 
+/// The machine-lock tool's file name, without the platform's exe suffix.
+pub const LOCK_TOOL: &str = "syslockrun";
+
+/// The lock tool shipped beside the shipped CLI `cli`; `None` in a bundle without one.
+pub fn bundled_lock_tool(cli: &Path) -> Option<PathBuf> {
+    let exe = std::env::consts::EXE_SUFFIX;
+    let tool = cli.parent()?.join(format!("{LOCK_TOOL}{exe}"));
+    is_executable_file(&tool).then_some(tool)
+}
+
 /// True if the mirror at `dst` is missing or differs from `src` by length or modified time.
 /// Stat-only (no hashing): [`mirror_file`] copies the source's modified time onto the copy,
 /// so equal stats mean the copy came from this source. Unreadable `dst` → true; unreadable
@@ -1259,6 +1269,17 @@ mod tests {
             .unwrap()
             .set_modified(t)
             .unwrap();
+    }
+
+    #[test]
+    fn the_lock_tool_is_found_beside_the_shipped_cli_when_it_ships() {
+        let tmp = TempDir::new().unwrap();
+        let cli = named(tmp.path(), "keitora-cli");
+        mk_exe(&cli);
+        assert_eq!(bundled_lock_tool(&cli), None);
+        let tool = named(tmp.path(), LOCK_TOOL);
+        mk_exe(&tool);
+        assert_eq!(bundled_lock_tool(&cli), Some(tool));
     }
 
     // Prefer the bundled `keitora-cli`, fall back to a dev `keitora` ONLY behind the

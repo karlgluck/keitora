@@ -46,6 +46,14 @@ pub const CLI_BUILT: &str = "keitora";
 /// The CLI's name beside the app exe: the Tauri app's sidecar name, so the CLI is found
 /// the same way (`keitora_core::run::tools::bundled_cli`) and session hooks embed one path shape.
 pub const CLI_BUNDLED: &str = "keitora-cli";
+/// The machine-lock tool shipped beside the app on Windows, under its own name: jobs in the
+/// lanes run it, and the app asks it who holds and who waits. It is another project's
+/// program, built here from its source at [`LOCK_TOOL_TAG`].
+pub const LOCK_TOOL: &str = "syslockrun";
+/// Where the lock tool's source is published.
+pub const LOCK_TOOL_REPO: &str = "https://github.com/karlgluck/syslockrun";
+/// The release of the lock tool every bundle ships. Raise it to ship a newer one.
+pub const LOCK_TOOL_TAG: &str = "v0.1.0";
 /// The file every bundle carries to say it is the installed build: beside the app exe on
 /// Windows, in `Contents/Resources` in a macOS app. The app reads it
 /// (`keitora_core::run::installed_build`); a `cargo` build has none.
@@ -110,6 +118,11 @@ impl Host {
         } else {
             None
         }
+    }
+
+    /// Whether a bundle here ships the lock tool: it is built for Windows only.
+    pub fn ships_lock_tool(self) -> bool {
+        self == Host::Windows
     }
 
     /// An executable's file extension here.
@@ -302,6 +315,26 @@ pub fn vars_to_clear(s: &Signing) -> Vec<&'static str> {
     v
 }
 
+/// The `cargo` arguments that build the lock tool at its pinned tag into
+/// [`Paths::lock_tool_root`], with the dependency versions its own lock file names.
+pub fn lock_tool_install_args(paths: &Paths, jobs: u32) -> Vec<String> {
+    [
+        "install",
+        "--git",
+        LOCK_TOOL_REPO,
+        "--tag",
+        LOCK_TOOL_TAG,
+        "--locked",
+        "--root",
+        &paths.lock_tool_root().to_string_lossy(),
+        "-j",
+        &jobs.max(1).to_string(),
+        LOCK_TOOL,
+    ]
+    .map(String::from)
+    .to_vec()
+}
+
 /// What the release build's environment sets on `host`: the macOS the binaries target.
 pub fn build_env(host: Host) -> Vec<(&'static str, &'static str)> {
     match host {
@@ -429,6 +462,25 @@ impl Paths {
             .join(format!("{CLI_BUNDLED}{}", host.exe_suffix()))
     }
 
+    /// Where cargo installs the lock tool: kept between bundles, so one already built at
+    /// the pinned tag is not built again.
+    pub fn lock_tool_root(&self) -> PathBuf {
+        self.root().join("tools")
+    }
+
+    /// The lock tool as cargo installed it.
+    pub fn built_lock_tool(&self, host: Host) -> PathBuf {
+        self.lock_tool_root()
+            .join("bin")
+            .join(format!("{LOCK_TOOL}{}", host.exe_suffix()))
+    }
+
+    /// The lock tool's copy as it ships, beside the app's in [`Paths::bin_dir`].
+    pub fn staged_lock_tool(&self, host: Host) -> PathBuf {
+        self.bin_dir()
+            .join(format!("{LOCK_TOOL}{}", host.exe_suffix()))
+    }
+
     /// The app's macOS icon, also its DMG's volume icon.
     pub fn icns(&self) -> PathBuf {
         self.icons().join("icon.icns")
@@ -452,6 +504,9 @@ pub fn config(host: Host, version: &str, paths: &Paths, signing: &Signing) -> Co
     // The CLI lands beside the app exe: in the install folder on Windows, in
     // `Contents/MacOS` on macOS (signed there with the app).
     c.binaries = vec![Binary::new(BINARY).main(true), Binary::new(CLI_BUNDLED)];
+    if host.ships_lock_tool() {
+        c.binaries.push(Binary::new(LOCK_TOOL));
+    }
     c.formats = Some(host.formats());
     c.out_dir = paths.out_dir();
     c.binaries_dir = Some(paths.bin_dir());

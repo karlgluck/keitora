@@ -243,7 +243,17 @@ When several lanes build, test and capture on one machine, their jobs can take t
 `syslockrun --alone ubt --share machine -- build.bat` and waits while another job has what
 it needs.
 
-Keitora shows the locks and takes none itself. With `syslockrun` on the `PATH`:
+The Windows installer ships `syslockrun` with Keitora: every session Keitora starts finds
+it on its `PATH`, so an agent can run it with nothing more to install. A copy you installed
+yourself works with it, as every copy uses the same machine-wide lock folder. On a Mac, or
+in a build from source, install it from its own repository.
+
+Run `syslockrun doctor` for a check of the machine and a block to paste into a project's
+instructions for agents. A script that takes a lock, works and lets go, with no one command
+to wrap, uses `syslockrun hold`.
+
+Keitora shows the locks and takes none itself. With the shipped copy, or with `syslockrun`
+on the `PATH`:
 
 - a lane whose job holds a lock shows a `HOLDS UBT` chip, and one whose job waits shows
   `WAITING · UBT`; hover it for what is held and how, and which lane it waits behind;
@@ -251,7 +261,7 @@ Keitora shows the locks and takes none itself. With `syslockrun` on the `PATH`:
   who waits. Hover a lock for each job's command.
 
 A job belongs to the lane whose worktree folder it runs in; a job run from anywhere else is
-named by its process id. Without `syslockrun` installed, nothing is shown.
+named by its process id. Without `syslockrun`, nothing is shown.
 
 ## Health
 

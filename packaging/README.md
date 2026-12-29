@@ -119,8 +119,15 @@ same way), or use `Start-Process -Wait` with `-RedirectStandardOutput`, and pref
 
 Keitora runs its sessions on the user's own [rex](https://www.superlogical.com/rex/docs/what-is-rex)
 server and ships no terminal server. A bundle is the app, the `keitora` CLI beside it
-(`keitora-cli`) and one marker file.
+(`keitora-cli`), on Windows the lock tool (`syslockrun`), and one marker file.
 
+- **The lock tool.** A Windows bundle ships [syslockrun](https://github.com/karlgluck/syslockrun),
+  another project's program, beside the app. The bundle builds it from source with
+  `cargo install --git … --tag <tag> --locked` at `plan::LOCK_TOOL_TAG`, into
+  `target/keitora-bundle/tools`, so bundling needs the network once per tag. Raise the tag to
+  ship a newer release. It is signed like the CLI. The app asks the shipped copy for the
+  machine's locks, and copies it beside `keitora.exe` in the folder that goes first on a
+  pane's `PATH`. The Mac bundle ships none.
 - **The installed-build marker.** Every bundle carries `installed-build` (one line, the product and
   version): in the install folder on Windows, in `Contents/Resources` in the Mac app. A release
   build with the marker beside it is the installed build (`keitora_core::run::installed_build`);

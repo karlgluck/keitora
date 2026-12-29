@@ -509,3 +509,44 @@ mod unix {
         assert!(!f.data().exists());
     }
 }
+
+// ── The lock tool beside it ─────────────────────────────────────────────────
+
+#[test]
+fn the_shipped_lock_tool_is_mirrored_beside_the_cli_and_refreshed_when_it_changes() {
+    let tmp = tempfile::tempdir().unwrap();
+    let bundled = shipped(tmp.path(), b"cli");
+    let tool = bundled.with_file_name("syslockrun.exe");
+    std::fs::write(&tool, b"tool one").unwrap();
+    set_mtime(&tool, 2_000_000_000);
+    let dir = tmp.path().join("local").join("Keitora").join("bin");
+    std::fs::create_dir_all(dir.parent().unwrap()).unwrap();
+
+    let dir = mirror_for_panes(&dir, &bundled).expect("the panes' folder");
+    mirror_tool_for_panes(&dir, &tool);
+    assert_eq!(names(&dir), ["keitora.exe", "syslockrun.exe"]);
+    assert_eq!(
+        std::fs::read(dir.join("syslockrun.exe")).unwrap(),
+        b"tool one"
+    );
+
+    // A newer shipped tool replaces the copy; an unchanged one is left alone.
+    std::fs::write(&tool, b"tool two!").unwrap();
+    set_mtime(&tool, 2_000_000_100);
+    mirror_tool_for_panes(&dir, &tool);
+    assert_eq!(
+        std::fs::read(dir.join("syslockrun.exe")).unwrap(),
+        b"tool two!"
+    );
+    let before = std::fs::metadata(dir.join("syslockrun.exe"))
+        .unwrap()
+        .modified()
+        .unwrap();
+    mirror_tool_for_panes(&dir, &tool);
+    let after = std::fs::metadata(dir.join("syslockrun.exe"))
+        .unwrap()
+        .modified()
+        .unwrap();
+    assert_eq!(before, after);
+    assert_eq!(names(&dir), ["keitora.exe", "syslockrun.exe"]);
+}

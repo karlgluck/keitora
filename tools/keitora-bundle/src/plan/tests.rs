@@ -346,7 +346,11 @@ fn the_cli_ships_beside_the_app_under_the_tauri_sidecar_name() {
             .iter()
             .map(|b| (b.path.to_str().unwrap(), b.main))
             .collect();
-        assert_eq!(names, [("keitora-app", true), ("keitora-cli", false)]);
+        let mut expected = vec![("keitora-app", true), ("keitora-cli", false)];
+        if host == Host::Windows {
+            expected.push(("syslockrun", false));
+        }
+        assert_eq!(names, expected);
     }
     let p = paths();
     assert_eq!(
@@ -535,4 +539,40 @@ fn the_marker_is_the_one_the_app_and_the_updater_look_for() {
         format!("Contents/Resources/{INSTALLED_MARKER}")
     );
     assert!(keitora_updater::bundle::REQUIRED.contains(&keitora_updater::bundle::INSTALLED_MARKER));
+}
+
+#[test]
+fn the_lock_tool_is_built_at_its_pinned_tag_and_ships_on_windows_only() {
+    assert!(Host::Windows.ships_lock_tool());
+    assert!(!Host::MacOs.ships_lock_tool());
+    let p = paths();
+    assert_eq!(
+        lock_tool_install_args(&p, 0),
+        [
+            "install",
+            "--git",
+            "https://github.com/karlgluck/syslockrun",
+            "--tag",
+            LOCK_TOOL_TAG,
+            "--locked",
+            "--root",
+            p.lock_tool_root().to_str().unwrap(),
+            "-j",
+            "1",
+            "syslockrun",
+        ]
+    );
+    assert_eq!(p.lock_tool_root(), abs("target/keitora-bundle/tools"));
+    // A released version, never a branch.
+    let version = LOCK_TOOL_TAG.strip_prefix('v').expect("a version tag");
+    assert_eq!(version.split('.').count(), 3, "{LOCK_TOOL_TAG}");
+    assert!(version.split('.').all(|n| n.parse::<u32>().is_ok()));
+    assert_eq!(
+        p.built_lock_tool(Host::Windows),
+        abs("target/keitora-bundle/tools/bin/syslockrun.exe")
+    );
+    assert_eq!(
+        p.staged_lock_tool(Host::Windows),
+        abs("target/keitora-bundle/bin/syslockrun.exe")
+    );
 }

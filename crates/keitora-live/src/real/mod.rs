@@ -1843,6 +1843,7 @@ impl Live {
             hosts: Arc::new(keitora_surfaces::HostsOff),
             locks: Arc::new(surface::locks::LiveLocks::new(
                 self.exec.state.home.machine_locks,
+                crate::hooks::shipped_lock_tool(),
             )),
             events: self.exec.clone(),
         }
