@@ -73,8 +73,10 @@ pub use config_edit::{
     set_user_provider_path_at, set_worktrees_dir, write_project_settings, ProviderWrite,
 };
 pub use discovery::{
-    create_registered_worktree, create_worktree, discover_worktrees, repair_project_worktree_paths,
-    set_project_worktrees_at, set_registered_worktrees_at,
+    create_registered_worktree, create_worktree, discover_worktrees, entry_folder_is_gone,
+    follow_all_registered_worktrees_at, follow_git_worktrees, follow_registered_worktrees_at,
+    note_left_out_worktrees_at, repair_project_worktree_paths, set_project_worktrees_at,
+    set_registered_worktrees_at, Followed,
 };
 pub use factory::open_backend;
 pub use home::{is_blank, unusable_reason, usable_override, KEITORA_HOME_ENV};

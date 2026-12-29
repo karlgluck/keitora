@@ -286,6 +286,8 @@ pub(crate) struct Poller {
     quiet: AtomicBool,
     /// Set once the first tick has been stamped (perf builds only).
     ticked: AtomicBool,
+    /// How many ticks have run, for what runs only now and again.
+    ticks: AtomicUsize,
     /// The status file each tick publishes presence to (held by the backend).
     status: Mutex<Option<Weak<crate::status::StatusLink>>>,
     /// The health monitor each tick gives a turn; `None` without one.
@@ -297,6 +299,14 @@ pub(crate) struct Poller {
     health_list: Mutex<Option<crate::health::HealthList>>,
 }
 
+/// How many ticks pass between two looks at git's worktrees: about a minute.
+const FOLLOW_GIT_EVERY: usize = 24;
+
+/// Whether tick number `tick` (from 0) looks at git's worktrees.
+fn follows_git_on(tick: usize) -> bool {
+    tick.is_multiple_of(FOLLOW_GIT_EVERY)
+}
+
 impl Poller {
     pub(crate) fn new() -> Arc<Poller> {
         Arc::new(Poller {
@@ -304,6 +314,7 @@ impl Poller {
             panics: AtomicUsize::new(0),
             quiet: AtomicBool::new(false),
             ticked: AtomicBool::new(false),
+            ticks: AtomicUsize::new(0),
             status: Mutex::new(None),
             health: Mutex::new(None),
             health_list: Mutex::new(None),
@@ -336,6 +347,17 @@ impl Poller {
                 }
                 if moved.tasks {
                     state.send(Event::TasksChanged);
+                }
+                // The worktree lists follow git on the first tick and then now and again:
+                // a worktree made or removed outside the app moves nothing this poll stamps.
+                let tick = self.ticks.fetch_add(1, Ordering::Relaxed);
+                if follows_git_on(tick) && state.home().follows_git() {
+                    let followed =
+                        catch_unwind(AssertUnwindSafe(|| crate::setup::follow_git(state)));
+                    if followed.is_err() {
+                        self.panics.fetch_add(1, Ordering::Relaxed);
+                        eprintln!("keitora-app: following git's worktrees hit a bug");
+                    }
                 }
                 let names = moved.names;
                 // Whether no other Keitora app holds the status.db, read once for the serve

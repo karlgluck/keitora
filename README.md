@@ -102,6 +102,12 @@ The first build compiles a lot of Rust and can take several minutes. When it fin
    go in `~/.keitora/<project>` unless you choose another folder in **Settings**.
 3. Click a worktree to open its Claude Code session (or its Codex / Antigravity equivalent), and add tasks with **New** on the board.
 
+After that the list follows git. A worktree you make outside Keitora (`git worktree add`) shows up
+by itself, within about a minute or at the next start, and one you remove with git leaves once its
+folder is gone. A worktree that joins this way starts outside the dispatch pool, so no task is sent
+to it until you put it in from its menu, and one that joins while Keitora is open gets its terminal
+at the next start. A worktree you take out of the list in the picker stays out.
+
 Keitora saves a project's settings in a `keitora.toml` at the repo root and installs the hooks
 for each agent that report each session's status. Antigravity's hook lives in the global
 `~/.gemini/config/hooks.json` and only acts inside Keitora panes. If the `keitora` command isn't on your `PATH`, Keitora
