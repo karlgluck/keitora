@@ -649,3 +649,40 @@ fn the_interrupt_confirm_is_a_named_alert_dialog(cx: &mut TestAppContext) {
         "the dialog is named by its title"
     );
 }
+
+// ── Startup ───────────────────────────────────────────────────────────────────
+
+/// The sign-in switch shows the system's entry and writes it; a refused write keeps the
+/// old value and says so. A run with no entry draws no Startup section.
+#[gpui::test]
+fn the_sign_in_switch_reads_and_writes_the_systems_entry(cx: &mut TestAppContext) {
+    use crate::settings::startup::OPEN_AT_SIGN_IN;
+    use crate::shell::login_item::{self, fake::Memory, Entry as _, LoginItem};
+    use std::sync::atomic::Ordering;
+
+    let entry = Arc::new(Memory::default());
+    cx.update(|cx| login_item::init(LoginItem::new(entry.clone()), cx));
+    let r = open_drawer(cx, StateFile::memory());
+    assert!(r.exists(cx, ids::SETTINGS_STARTUP));
+    assert!(r.shows(cx, OPEN_AT_SIGN_IN) && r.shows(cx, "Startup"));
+    assert!(!entry.is_on());
+
+    r.click(cx, ids::SETTINGS_STARTUP_SIGN_IN);
+    assert!(entry.is_on(), "the entry was written");
+    assert!(r.actions().is_empty(), "nothing reaches the backend");
+
+    entry.refuse.store(true, Ordering::SeqCst);
+    r.click(cx, ids::SETTINGS_STARTUP_SIGN_IN);
+    assert!(entry.is_on(), "a refused write changes nothing");
+    assert_eq!(
+        r.notice_body(cx).as_deref(),
+        Some("Could not save setting: refused")
+    );
+}
+
+#[gpui::test]
+fn a_run_with_no_sign_in_entry_draws_no_startup_section(cx: &mut TestAppContext) {
+    let r = open_drawer(cx, StateFile::memory());
+    assert!(!r.exists(cx, ids::SETTINGS_STARTUP));
+    assert!(r.exists(cx, ids::SETTINGS_UPDATES));
+}

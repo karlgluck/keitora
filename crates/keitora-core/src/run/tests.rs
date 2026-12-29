@@ -57,18 +57,19 @@ fn homes_of(s: RunSettings) -> Homes {
 }
 
 /// The settings on by default only on the user's own home: the first run's import,
-/// deferred attention, the managed CLI base, the CLI notice.
-fn own_home_settings(h: &Homes) -> [bool; 4] {
+/// deferred attention, the managed CLI base, the CLI notice, opening at sign-in.
+fn own_home_settings(h: &Homes) -> [bool; 5] {
     [
         h.first_run_import,
         h.defer_attention,
         h.managed_cli_base.is_some(),
         h.cli_notice,
+        h.login_item,
     ]
 }
 
-const ON: [bool; 4] = [true; 4];
-const OFF: [bool; 4] = [false; 4];
+const ON: [bool; 5] = [true; 5];
+const OFF: [bool; 5] = [false; 5];
 
 #[test]
 fn an_uninstalled_build_without_a_home_is_refused_and_names_what_is_missing() {

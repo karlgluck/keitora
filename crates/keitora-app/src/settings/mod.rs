@@ -47,6 +47,7 @@ pub const HOST_PROJECT_NOTE: &str =
 pub mod intents;
 pub mod project;
 pub mod provider;
+pub mod startup;
 pub mod updates;
 pub mod user;
 
@@ -88,6 +89,7 @@ use health::HealthSection;
 use hosts::HostsSection;
 use project::ProjectSection;
 use provider::{ProviderGroup, RestartPrompt};
+use startup::StartupSection;
 use updates::UpdatesSection;
 use user::UserSection;
 
@@ -197,6 +199,8 @@ pub struct SettingsDrawer {
     providers: ByCli<Entity<ProviderGroup>>,
     restart: Entity<RestartPrompt>,
     daemon: Entity<DaemonSection>,
+    /// Only in a run that may open at sign-in.
+    startup: Option<Entity<StartupSection>>,
     updates: Entity<UpdatesSection>,
     agents: Entity<AgentsSection>,
     deps: Entity<DepsSection>,
@@ -260,6 +264,8 @@ impl SettingsDrawer {
         let restart = cx.new(|cx| RestartPrompt::new(&form, cx));
         let sessions = Arc::clone(&keitora.sessions);
         let daemon = cx.new(|cx| DaemonSection::new(model, sessions, cx));
+        let startup =
+            crate::shell::login_item::of(cx).map(|item| cx.new(|_| StartupSection::new(item)));
         let updates = cx.new(|cx| UpdatesSection::new(state, cx));
         let agent_updates = Arc::clone(&keitora.agent_updates);
         let agents = cx.new(|cx| AgentsSection::new(agent_updates, &banners, &form, window, cx));
@@ -298,6 +304,7 @@ impl SettingsDrawer {
             providers,
             restart,
             daemon,
+            startup,
             updates,
             agents,
             deps,
@@ -707,6 +714,9 @@ impl Render for SettingsDrawer {
         }
         let daemon_at = sections.len();
         sections.push(divided(false, self.daemon.clone(), &t).into_any_element());
+        if let Some(startup) = &self.startup {
+            sections.push(divided(false, startup.clone(), &t).into_any_element());
+        }
         sections.push(divided(false, self.updates.clone(), &t).into_any_element());
         sections.push(divided(false, self.agents.clone(), &t).into_any_element());
         let deps_at = sections.len();

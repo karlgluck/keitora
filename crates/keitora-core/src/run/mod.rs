@@ -111,6 +111,9 @@ pub struct Homes {
     /// Whether the app says so when the keitora CLI the session hooks use isn't on `PATH`;
     /// on by default only on the user's own home.
     pub cli_notice: bool,
+    /// Whether the app may offer to open itself when the user signs in to the computer; on
+    /// by default only on the user's own home, so no sign-in ever opens a given home.
+    pub login_item: bool,
     origins: Origins,
 }
 
