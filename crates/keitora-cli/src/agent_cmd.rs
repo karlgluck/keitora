@@ -4,6 +4,9 @@
 //!
 //! `keitora config agent-folder`: show, set or clear the folder inside a worktree its
 //! agent starts in. The app reads it when it starts, so a change needs a restart.
+//!
+//! `keitora config resume-text`: show, set or clear the line typed into a worktree's agent
+//! after Keitora resumes its session by itself. The running app reads it when it types.
 
 use std::path::Path;
 
@@ -50,6 +53,23 @@ pub struct AgentFolderArgs {
     /// The folder inside the worktree, relative to it, e.g. `docs/notes`
     #[arg(value_name = "FOLDER")]
     pub folder: Option<String>,
+}
+
+/// `keitora config resume-text`.
+#[derive(clap::Args, Debug, Clone, PartialEq, Eq)]
+pub struct ResumeTextArgs {
+    /// The project: its registered name or a folder in it (a worktree's folder picks that
+    /// worktree). Default: the project of the current folder
+    #[arg(long)]
+    pub project: Option<String>,
+    /// The worktree. Default: the one the folder is in, else the project's main checkout
+    #[arg(long)]
+    pub worktree: Option<String>,
+    /// Clear the text: nothing is typed after a resume
+    #[arg(long, conflicts_with = "text")]
+    pub clear: bool,
+    /// The one line to type, e.g. "/workflow resume". Quote it
+    pub text: Option<String>,
 }
 
 /// The registry key and worktree named by `project` and `worktree`, `cwd` standing in for
@@ -223,6 +243,46 @@ pub fn run_folder(
     Ok((v, text))
 }
 
+/// Show, set or clear the line typed into the worktree `args` names once Keitora has
+/// resumed its session by itself, in the registry at `roots`; gives the JSON answer and its
+/// human text.
+pub fn run_resume_text(
+    roots: &PathRoots,
+    args: &ResumeTextArgs,
+    cwd: &Path,
+) -> Result<(Value, String), String> {
+    let registry = roots.registry_path();
+    let user = UserConfig::load_from(&registry).map_err(|e| e.to_string())?;
+    let (key, wt) = locate(
+        roots,
+        &user,
+        args.project.as_deref(),
+        args.worktree.as_deref(),
+        cwd,
+    )?;
+    if !args.clear && args.text.is_none() {
+        let text = user.projects[&key].resume_text.get(&wt);
+        let shown = format!(
+            "  {key}/{wt}\n    typed after a resume: {}",
+            text.map_or("(nothing)", String::as_str)
+        );
+        let v = json!({ "project": key, "worktree": wt, "text": text });
+        return Ok((v, shown));
+    }
+    let kept = UserConfig::try_update_at(&registry, |u| {
+        u.set_resume_text(&key, &wt, args.text.as_deref())
+    })
+    .map_err(|e| e.to_string())??;
+    let shown = match &kept {
+        Some(t) => {
+            format!("  {key}/{wt}: after Keitora resumes its session by itself, it types: {t}")
+        }
+        None => format!("  {key}/{wt}: nothing is typed after a resume"),
+    };
+    let v = json!({ "ok": true, "project": key, "worktree": wt, "text": kept });
+    Ok((v, shown))
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -338,6 +398,36 @@ mod tests {
             run_folder(&env, &folder_args(Some("proj"), false, None), dir.path()).unwrap();
         assert_eq!(v["folder"], Value::Null);
         assert!(text.contains("the worktree's own folder"), "{text}");
+    }
+
+    #[test]
+    fn a_resume_text_is_set_shown_and_cleared_and_a_bad_one_is_refused() {
+        let (env, dir) = setup();
+        let main = main_of(&env);
+        let args = |clear: bool, text: Option<&str>| ResumeTextArgs {
+            project: Some("proj".into()),
+            worktree: None,
+            clear,
+            text: text.map(String::from),
+        };
+        let (v, text) =
+            run_resume_text(&env, &args(false, Some(" /workflow resume ")), dir.path()).unwrap();
+        assert_eq!(v["text"], "/workflow resume");
+        assert!(text.contains("it types: /workflow resume"), "{text}");
+        let user = UserConfig::load_from(&env.registry_path()).unwrap();
+        assert_eq!(user.projects["proj"].resume_text[&main], "/workflow resume");
+        let (v, _) = run_resume_text(&env, &args(false, None), dir.path()).unwrap();
+        assert_eq!(v["text"], "/workflow resume");
+        // A text that can't be typed is refused, and the one kept stays.
+        for bad in ["two\nlines", "-x", "  "] {
+            assert!(run_resume_text(&env, &args(false, Some(bad)), dir.path()).is_err());
+        }
+        let user = UserConfig::load_from(&env.registry_path()).unwrap();
+        assert_eq!(user.projects["proj"].resume_text[&main], "/workflow resume");
+        run_resume_text(&env, &args(true, None), dir.path()).unwrap();
+        let (v, text) = run_resume_text(&env, &args(false, None), dir.path()).unwrap();
+        assert_eq!(v["text"], Value::Null);
+        assert!(text.contains("(nothing)"), "{text}");
     }
 
     #[test]

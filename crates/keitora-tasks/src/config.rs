@@ -978,6 +978,11 @@ pub struct ProjectRef {
     /// without one starts its agent in the worktree's own folder. Omitted when empty.
     #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
     pub agent_folder: BTreeMap<String, String>,
+    /// The line typed into a worktree's agent once Keitora has resumed its session by
+    /// itself (after the terminal server was lost), by worktree name
+    /// ([`crate::check_resume_text`]). Omitted when empty.
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub resume_text: BTreeMap<String, String>,
 }
 
 impl ProjectRef {
@@ -1017,6 +1022,7 @@ impl ProjectRef {
             agent_command: BTreeMap::new(),
             next_agent_command: BTreeMap::new(),
             agent_folder: BTreeMap::new(),
+            resume_text: BTreeMap::new(),
             path,
             worktrees: None,
             left_out_worktrees: BTreeSet::new(),
@@ -1503,6 +1509,33 @@ impl UserConfig {
             }
             None => {
                 pref.agent_folder.remove(worktree);
+                Ok(None)
+            }
+        }
+    }
+
+    /// Set (`Some`) or clear (`None`) the line typed into `worktree`'s agent after Keitora
+    /// resumes its session, in the project registered as `key`. Gives the text as kept.
+    /// Errors when no project has that key or the text can't be typed
+    /// ([`crate::check_resume_text`]).
+    pub fn set_resume_text(
+        &mut self,
+        key: &str,
+        worktree: &str,
+        text: Option<&str>,
+    ) -> Result<Option<String>, String> {
+        let pref = self
+            .projects
+            .get_mut(key)
+            .ok_or_else(|| format!("no project named {key}"))?;
+        match text {
+            Some(t) => {
+                let kept = crate::check_resume_text(t)?;
+                pref.resume_text.insert(worktree.to_string(), kept.clone());
+                Ok(Some(kept))
+            }
+            None => {
+                pref.resume_text.remove(worktree);
                 Ok(None)
             }
         }

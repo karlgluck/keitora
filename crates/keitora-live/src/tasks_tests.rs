@@ -382,6 +382,81 @@ mod launched {
         Rig { b, host, sb }
     }
 
+    /// Keep `text` as MAIN's resume text, and owe it to MAIN's running session as a
+    /// recovery resume does.
+    fn owe_resume_text(r: &Rig, text: &str) {
+        let s = r.b.state();
+        let registry = s.registry_for_write().unwrap();
+        #[allow(clippy::disallowed_methods)] // the registry from State::registry_for_write
+        keitora_tasks::UserConfig::try_update_at(registry, |u| {
+            u.set_resume_text(KEY, MAIN, Some(text))
+        })
+        .unwrap()
+        .unwrap();
+        let gen = s.session_gen(KEY, MAIN).expect("a running session");
+        s.resume_texts.owe(P, MAIN, gen, std::time::Instant::now());
+    }
+
+    fn type_resume_texts(r: &Rig) {
+        let s = r.b.state();
+        crate::resume_text::type_owed(s, &s.load().unwrap());
+    }
+
+    #[test]
+    fn a_resumed_lane_gets_its_resume_text_once_when_its_agent_is_idle() {
+        let r = rig();
+        // Its agent is still in a turn: nothing is typed, and the line stays owed.
+        r.running(MAIN, Some(SessionState::Busy));
+        owe_resume_text(&r, "/workflow resume");
+        type_resume_texts(&r);
+        assert_eq!(r.typed(), Vec::<String>::new());
+        assert!(r.b.state().resume_texts.owed(P, MAIN).is_some());
+        // Idle: typed, once.
+        r.sb.write_hook(KEY, MAIN, SessionState::Idle).unwrap();
+        type_resume_texts(&r);
+        let pane = &r.host.panes()[0].pane_id;
+        assert_eq!(
+            r.typed(),
+            vec![
+                format!("send-text {pane} /workflow resume"),
+                format!("send-keys {pane} Enter"),
+            ]
+        );
+        assert_eq!(r.b.state().resume_texts.owed(P, MAIN), None);
+        r.host.clear();
+        type_resume_texts(&r);
+        assert_eq!(r.typed(), Vec::<String>::new());
+        // A task for the lane waits for that turn, as for another task's.
+        let out = block_on(r.b.dispatch_apply(MAIN, 1)).unwrap();
+        assert!(!out.dispatched, "{out:?}");
+        assert_eq!(r.typed(), Vec::<String>::new());
+    }
+
+    #[test]
+    fn a_session_the_user_started_again_is_not_typed_into() {
+        let r = rig();
+        r.running(MAIN, Some(SessionState::Idle));
+        owe_resume_text(&r, "/workflow resume");
+        block_on(r.b.session_restart(P, MAIN, false)).unwrap();
+        r.sb.write_hook(KEY, MAIN, SessionState::Idle).unwrap();
+        r.host.clear();
+        type_resume_texts(&r);
+        assert_eq!(r.typed(), Vec::<String>::new());
+        assert_eq!(r.b.state().resume_texts.owed(P, MAIN), None);
+    }
+
+    #[test]
+    fn a_worktree_with_no_resume_text_is_owed_nothing() {
+        let r = rig();
+        r.running(MAIN, Some(SessionState::Idle));
+        let s = r.b.state();
+        let gen = s.session_gen(KEY, MAIN).unwrap();
+        s.resume_texts.owe(P, MAIN, gen, std::time::Instant::now());
+        type_resume_texts(&r);
+        assert_eq!(r.typed(), Vec::<String>::new());
+        assert_eq!(s.resume_texts.owed(P, MAIN), None);
+    }
+
     #[test]
     fn an_idle_running_lane_gets_the_task_typed_in() {
         let r = rig();

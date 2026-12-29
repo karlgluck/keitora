@@ -253,6 +253,9 @@ enum ConfigCmd {
     AgentCommand(agent_cmd::AgentCommandArgs),
     /// Show or set the folder inside a worktree its agent starts in
     AgentFolder(agent_cmd::AgentFolderArgs),
+    /// Show or set the line typed into a worktree's agent after Keitora resumes its
+    /// session by itself (the terminal server was lost, e.g. the computer restarted)
+    ResumeText(agent_cmd::ResumeTextArgs),
 }
 
 // ---- ANSI helpers ----
@@ -1619,6 +1622,16 @@ fn run_config(roots: &PathRoots, sub: &ConfigCmd, json: bool) -> Result<(), Box<
             }
             Ok(())
         }
+        ConfigCmd::ResumeText(args) => {
+            let cwd = std::env::current_dir()?;
+            let (v, text) = agent_cmd::run_resume_text(roots, args, &cwd)?;
+            if json {
+                println!("{}", serde_json::to_string_pretty(&v)?);
+            } else {
+                println!("{text}");
+            }
+            Ok(())
+        }
     }
 }
 
@@ -1860,6 +1873,27 @@ mod tests {
             Cli::try_parse_from(["keitora", "session", "idle", "--if-fully-idle"]).is_err(),
             "--if-fully-idle requires --stdin-payload"
         );
+    }
+
+    #[test]
+    fn parses_config_resume_text() {
+        let cli = Cli::try_parse_from([
+            "keitora",
+            "config",
+            "resume-text",
+            "--worktree",
+            "alpha",
+            "/workflow resume",
+        ])
+        .unwrap();
+        match cli.cmd {
+            Cmd::Config(ConfigCmd::ResumeText(a)) => {
+                assert_eq!(a.worktree.as_deref(), Some("alpha"));
+                assert_eq!(a.text.as_deref(), Some("/workflow resume"));
+            }
+            _ => panic!("not the resume-text command"),
+        }
+        assert!(Cli::try_parse_from(["keitora", "config", "resume-text", "--clear", "x"]).is_err());
     }
 
     #[test]
