@@ -1,7 +1,7 @@
 //! Keitora's Surfaces: every read and action the app makes, and the events it folds.
 //!
 //! - The Surface traits ([`Sessions`], [`Tasks`], [`Projects`], [`Diff`], [`Settings`],
-//!   [`AgentUpdates`], [`Perf`], and the updater's [`Updates`]): every read and action the
+//!   [`AgentUpdates`], [`Perf`], [`Locks`], and the updater's [`Updates`]): every read and action the
 //!   app makes, as boxed `'static` futures, one trait per thing acted on.
 //! - [`Keitora`]: one world's Surfaces and its one stream of [`Event`]s.
 //! - [`BackendError`] and [`BackendFuture`]: how every call fails and what it returns.
@@ -42,6 +42,7 @@ pub mod hosts;
 mod keitora;
 pub mod keys;
 pub mod launch_error;
+pub mod machine_locks;
 pub mod pane_source;
 pub mod perf;
 pub mod providers;
@@ -60,6 +61,7 @@ pub use error::{BackendError, BackendFuture};
 pub use event::{Event, EventReceiver, ACTIVITY_POLL};
 pub use hosts::{HostLink, HostRow, Hosts, HostsOff, RemoteLane};
 pub use keitora::{Events, Keitora};
+pub use machine_locks::{Locks, LocksOff, MachineLocks};
 pub use pane_source::{BindingFeed, PaneBinding, PaneSource, StaticFeed};
 pub use perf::PerfLease;
 pub use settings::SettingsSection;

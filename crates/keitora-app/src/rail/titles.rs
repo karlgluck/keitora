@@ -111,6 +111,7 @@ mod tests {
             block_state: crate::board::lane_state::DotState::Idle,
             stale: false,
             emoji: None,
+            locks: Default::default(),
         }
     }
 

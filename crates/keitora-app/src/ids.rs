@@ -53,6 +53,7 @@ id_fns! {
     lane_status(key, worktree) => "lane-status";
     lane_work(key, worktree) => "lane-work";
     lane_stage(key, worktree) => "lane-stage";
+    lane_lock(key, worktree) => "lane-lock";
     /// A lane's shell button.
     lane_shell(key, worktree) => "lane-shell";
     /// One row of the worktree picker.

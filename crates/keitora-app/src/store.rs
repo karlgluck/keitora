@@ -54,7 +54,7 @@ use keitora_surfaces::{
     ProjectOverview, ProjectSummary, SessionHint, TaskRef, WorktreeActivity, WorktreeSession,
     WorktreeStatus,
 };
-use keitora_surfaces::{BackendError, Event, Keitora, ProjectWorktrees};
+use keitora_surfaces::{BackendError, Event, Keitora, MachineLocks, ProjectWorktrees};
 
 /// How many dots a collapsed header shows before "+N" (the earlier TypeScript rail's `maxDots`).
 pub const MAX_DOTS: usize = 8;
@@ -127,14 +127,16 @@ reads! {
     Health => settings.health_list as "read_health",
     Providers => settings.available_providers as "read_providers",
     ActiveTasks => tasks.active_tasks as "read_active_tasks",
+    Locks => locks.machine_locks as "read_locks",
 }
 
-/// The rail's first batch: every startup read but `Activity`, which follows in its own
-/// read so the rail can show before workflow states are known.
+/// The rail's first batch: every startup read but `Activity` and `Locks`, which follow in
+/// reads of their own so the rail can show before workflow states and the machine's locks
+/// are known.
 pub fn first_batch_reads() -> Vec<Read> {
     initial_reads()
         .into_iter()
-        .filter(|r| *r != Read::Activity)
+        .filter(|r| !matches!(r, Read::Activity | Read::Locks))
         .collect()
 }
 
@@ -154,6 +156,7 @@ pub enum Update {
     Health(Vec<HealthFinding>),
     Providers(ByCli<bool>),
     ActiveTasks(Vec<ActiveTask>),
+    Locks(MachineLocks),
 }
 
 /// The snapshot slot an update writes. What reads each slot decides what a changed slot
@@ -174,11 +177,12 @@ pub enum Slot {
     Health,
     Providers,
     ActiveTasks,
+    Locks,
 }
 
 impl Slot {
     #[cfg(test)]
-    pub const ALL: [Slot; 13] = [
+    pub const ALL: [Slot; 14] = [
         Slot::Projects,
         Slot::Current,
         Slot::Overview,
@@ -192,10 +196,11 @@ impl Slot {
         Slot::Health,
         Slot::Providers,
         Slot::ActiveTasks,
+        Slot::Locks,
     ];
 
     /// The groups read it: `build_input` (projects, the active project, its worktrees,
-    /// sessions and tasks, the overview, activity and the live
+    /// sessions and tasks, the overview, activity, the machine's locks and the live
     /// counts from the hints), `props_for` (health), and
     /// `settle_ui` (the active project and its worktrees).
     pub fn feeds_groups(self) -> bool {
@@ -242,6 +247,7 @@ impl Update {
             Update::Health(_) => Slot::Health,
             Update::Providers(_) => Slot::Providers,
             Update::ActiveTasks(_) => Slot::ActiveTasks,
+            Update::Locks(_) => Slot::Locks,
         }
     }
 }
@@ -343,6 +349,8 @@ pub struct Snapshot {
     pub home: Option<String>,
     pub providers: ByCli<bool>,
     pub active_tasks: Vec<ActiveTask>,
+    /// The machine's named locks: who holds each and who waits.
+    pub locks: MachineLocks,
     pub attention: HashMap<String, AttentionKind>,
 }
 
@@ -1513,6 +1521,7 @@ impl RailStore {
             Update::Health(v) => put(&mut s.health, v),
             Update::Providers(v) => put(&mut s.providers, with_claude_available(v)),
             Update::ActiveTasks(v) => put(&mut s.active_tasks, v),
+            Update::Locks(v) => put(&mut s.locks, v),
         }
     }
 
@@ -1684,6 +1693,7 @@ impl RailStore {
             max_dots: MAX_DOTS,
             view: self.ui.rail_view.clone(),
             worktree_orders: self.ui.worktree_orders.clone(),
+            locks: s.locks.resources().to_vec(),
         }
     }
 
@@ -2488,15 +2498,18 @@ mod tests {
     }
 
     #[test]
-    fn the_first_batch_is_every_startup_read_but_activity() {
+    fn the_first_batch_is_every_startup_read_but_activity_and_locks() {
+        let later = [Read::Activity, Read::Locks];
         let all = initial_reads();
-        assert!(all.contains(&Read::Activity));
         let first = first_batch_reads();
-        assert!(!first.contains(&Read::Activity));
-        for r in all.iter().filter(|r| **r != Read::Activity) {
+        for r in &later {
+            assert!(all.contains(r), "{r:?} is a startup read");
+            assert!(!first.contains(r), "{r:?} follows the first batch");
+        }
+        for r in all.iter().filter(|r| !later.contains(r)) {
             assert!(first.contains(r), "{r:?} is in the first batch");
         }
-        assert_eq!(first.len() + 1, all.len());
+        assert_eq!(first.len() + later.len(), all.len());
     }
 
     #[test]
@@ -3481,6 +3494,7 @@ mod tests {
             (Health, true, false, false),
             (Providers, false, false, false),
             (ActiveTasks, true, false, false),
+            (Locks, true, false, false),
         ];
         assert_eq!(table.map(|r| r.0), Slot::ALL);
         for (slot, groups, focus, board) in table {

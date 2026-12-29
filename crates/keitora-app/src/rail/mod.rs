@@ -28,6 +28,7 @@ pub mod expand;
 pub mod group_view;
 pub mod groups;
 pub mod layout;
+pub mod locks;
 pub mod menus;
 pub mod modifier_hint;
 pub mod order;

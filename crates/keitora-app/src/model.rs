@@ -114,6 +114,8 @@ pub struct AppModel {
     activity_applied: bool,
     /// The activity read in flight, if any, and whether another was asked for meanwhile.
     activity_read: ActivityRead,
+    /// A read of the machine's locks is in flight: the next tick skips its own.
+    locks_reading: bool,
     /// The window's dialogs; without one (a screenshot), nothing that asks first runs.
     dialogs: Option<dialog::Host>,
     _tasks: Vec<Task<()>>,
@@ -149,6 +151,7 @@ impl AppModel {
                 keitora_probe_counters::stamps::stamp("first_rail_apply");
                 cx.notify();
                 m.read_activity(cx);
+                m.read_locks(cx);
             });
             while let Some(ev) = events.next().await {
                 // An activity re-read is a whole-home compute: it runs off this loop and is
@@ -169,7 +172,11 @@ impl AppModel {
         if opts.poll {
             tasks.push(cx.spawn(async move |this, cx| loop {
                 cx.background_executor().timer(ACTIVITY_POLL).await;
-                if this.update(cx, |m, cx| m.read_activity(cx)).is_err() {
+                let tick = this.update(cx, |m, cx| {
+                    m.read_activity(cx);
+                    m.read_locks(cx);
+                });
+                if tick.is_err() {
                     break;
                 }
             }));
@@ -182,6 +189,7 @@ impl AppModel {
             loaded: false,
             activity_applied: false,
             activity_read: ActivityRead::default(),
+            locks_reading: false,
             dialogs: None,
             _tasks: tasks,
         }
@@ -885,6 +893,15 @@ impl AppModel {
                 v.read_activity(cx);
             }
         });
+    }
+
+    /// Read the machine's locks, unless a read is still in flight (the tool is asked on a
+    /// thread of its own, and a slow answer must not pile up reads behind it).
+    pub(crate) fn read_locks(&mut self, cx: &mut Context<Self>) {
+        if std::mem::replace(&mut self.locks_reading, true) {
+            return;
+        }
+        self.read(vec![Read::Locks], cx, |v, _| v.locks_reading = false);
     }
 
     /// Remove a project once its confirm says so, then forget its open state; the list

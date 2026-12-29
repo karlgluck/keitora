@@ -17,7 +17,9 @@ use keitora_surfaces::types::{
     WorktreeActivity, WorktreeInfo, WorktreeSession, WorktreeStatus,
 };
 
+use keitora_surfaces::hosts::is_host_key;
 use keitora_surfaces::keys::activity_key;
+use keitora_surfaces::machine_locks::{lane_locks, LaneLocks, LanePlace, LockResource};
 
 use crate::rail::worktree_order::{is_hidden, sort_worktrees, RailViewPrefs};
 
@@ -48,6 +50,8 @@ pub struct LaneModel {
     pub stale: bool,
     /// The worktree's emoji; always `None` while emoji are off.
     pub emoji: Option<String>,
+    /// What the lane's jobs hold of the machine's named locks, and wait for.
+    pub locks: LaneLocks,
 }
 
 /// A group's collapsed-header summary.
@@ -120,6 +124,8 @@ pub struct BuildGroupsInput {
     pub view: RailViewPrefs,
     /// Dropped worktree orders by registry key, not yet reported by the project list.
     pub worktree_orders: HashMap<String, Vec<String>>,
+    /// The machine's named locks that are held or waited for.
+    pub locks: Vec<LockResource>,
 }
 
 /// One lane's model. `attention` applies only to an available worktree.
@@ -164,6 +170,7 @@ pub fn build_lane(
         stale: session.is_some_and(|s| s.stale),
         activity,
         emoji: None,
+        locks: LaneLocks::default(),
     }
 }
 
@@ -244,6 +251,44 @@ pub fn active_registry_key(
 
 /// One `GroupModel` per project, in `projects` order.
 pub fn build_groups(i: &BuildGroupsInput) -> Vec<GroupModel> {
+    let mut groups = build_groups_without_locks(i);
+    set_lane_locks(&mut groups, &i.locks);
+    groups
+}
+
+/// A lane's key among every project's lanes.
+pub fn lane_key(group: &str, lane: &str) -> String {
+    format!("{group}/{lane}")
+}
+
+/// Gives each lane what its jobs hold and wait for. A job is tied to a lane by its folder,
+/// across every project here, so a lane can name the lane it waits behind. Another
+/// machine's lanes take no part: their folders are not on this machine.
+fn set_lane_locks(groups: &mut [GroupModel], locks: &[LockResource]) {
+    if locks.is_empty() {
+        return;
+    }
+    let places: Vec<LanePlace> = groups
+        .iter()
+        .filter(|g| !is_host_key(&g.key))
+        .flat_map(|g| {
+            g.lanes.iter().map(|l| LanePlace {
+                lane: lane_key(&g.key, &l.name),
+                path: l.path.clone(),
+            })
+        })
+        .collect();
+    let mut by_lane = lane_locks(locks, &places);
+    for g in groups.iter_mut() {
+        for l in &mut g.lanes {
+            if let Some(found) = by_lane.remove(&lane_key(&g.key, &l.name)) {
+                l.locks = found;
+            }
+        }
+    }
+}
+
+fn build_groups_without_locks(i: &BuildGroupsInput) -> Vec<GroupModel> {
     let view = i.view.effective();
     i.projects
         .iter()
@@ -536,6 +581,7 @@ mod tests {
             max_dots: 8,
             view: RailViewPrefs::default(),
             worktree_orders: HashMap::new(),
+            locks: Vec::new(),
         }
     }
 
@@ -1288,5 +1334,51 @@ mod tests {
         });
         assert_eq!(names(&g[0]), ["a1", "a2"]);
         assert_eq!(g[0].lanes[0].emoji.as_deref(), Some("💤"));
+    }
+
+    // ── machine locks ───────────────────────────────────────────────────────────
+
+    use keitora_surfaces::machine_locks::{LockMode, LockParty};
+
+    fn job(pid: u32, mode: LockMode, cwd: &str) -> LockParty {
+        LockParty {
+            pid,
+            mode,
+            command: "build.bat".into(),
+            cwd: cwd.into(),
+            since: 100,
+        }
+    }
+
+    #[test]
+    fn a_lane_gets_the_locks_of_the_jobs_in_its_folder_across_projects() {
+        let mut i = input();
+        i.locks = vec![LockResource {
+            name: "ubt".into(),
+            limit: None,
+            holders: vec![job(1, LockMode::Alone, "/w/a1/Source")],
+            waiters: vec![job(2, LockMode::Alone, "/w/b1")],
+        }];
+        let groups = build_groups(&i);
+        let lane = |group: &str, name: &str| {
+            let g = groups.iter().find(|g| g.key == group).unwrap();
+            g.lanes.iter().find(|l| l.name == name).unwrap().clone()
+        };
+        let a1 = lane("alpha", "a1");
+        assert_eq!(a1.locks.holds.len(), 1);
+        assert_eq!(a1.locks.holds[0].name, "ubt");
+        assert!(lane("alpha", "a2").locks.is_empty());
+        // The waiter in another project names the lane it is behind.
+        let b1 = lane("beta", "b1");
+        assert_eq!(b1.locks.waits[0].behind, ["alpha/a1"]);
+    }
+
+    #[test]
+    fn with_no_locks_held_no_lane_has_any() {
+        let groups = build_groups(&input());
+        assert!(groups
+            .iter()
+            .flat_map(|g| &g.lanes)
+            .all(|l| l.locks.is_empty()));
     }
 }
