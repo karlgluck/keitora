@@ -133,11 +133,12 @@ enum TaskCmd {
     Claim { id: i64 },
     /// Release a claim
     Unclaim { id: i64 },
-    /// Mark a task done: a human's step, after review. An agent finishes with `review`
+    /// Mark a task done. An agent finishes with `review`, and marks a task done only when
+    /// a human has told it to
     Done {
         id: i64,
-        /// Mark it done from inside an agent session anyway
-        #[arg(long)]
+        /// No longer needed: accepted so that older prompts and scripts keep working
+        #[arg(long, hide = true)]
         force: bool,
     },
     /// Hand a finished task over for review; it stays in this worktree's lane until a
@@ -869,11 +870,7 @@ async fn run_task(
             backend.unclaim(id, &me).await?;
             emit_ok(json, &format!("  Released task #{id}"))?;
         }
-        TaskCmd::Done { id, force } => {
-            let agent = keitora_tasks::in_agent_session(|k| std::env::var(k).ok());
-            if done_refused(force, fork_dispatch_workflow(roots), agent) {
-                return Err(agent_done_refusal(id).into());
-            }
+        TaskCmd::Done { id, force: _ } => {
             let outcome = backend.set_done(id, &me).await?;
             if json {
                 println!(
@@ -1359,34 +1356,18 @@ fn current_branch() -> Option<String> {
 }
 
 /// Whether the fork's dispatch workflow is on (`[fork] dispatch_workflow` in the user
-/// registry; on when unset or unreadable). Off, the CLI behaves as upstream's: agents
-/// may `task done`, and `task dispatch` needs `--worktree` and ignores the pool.
+/// registry; on when unset or unreadable). Off, the CLI behaves as upstream's:
+/// `task dispatch` needs `--worktree` and ignores the pool.
 fn fork_dispatch_workflow(roots: &PathRoots) -> bool {
     UserConfig::load_from(&roots.registry_path())
         .map(|u| u.fork.dispatch_workflow())
         .unwrap_or(true)
 }
 
-/// Pure: whether `task done` is refused: only inside an agent session without
-/// `--force`, and only while the fork's dispatch workflow (its review hand-off) is on.
-fn done_refused(force: bool, workflow: bool, agent: bool) -> bool {
-    !force && workflow && agent
-}
-
 /// Why `task dispatch` without `--worktree` is refused while the fork's dispatch
 /// workflow is off.
 const AUTO_PICK_OFF: &str = "pass --worktree: picking one for you is part of the fork's \
      dispatch workflow, which is off (`[fork] dispatch_workflow = false`)";
-
-/// Why `task done` refuses inside an agent session: the agent's work goes to review,
-/// and a human marks it done.
-fn agent_done_refusal(id: i64) -> String {
-    format!(
-        "this looks like an agent session, and agents don't mark tasks done: run \
-         `./keitora task review {id}` and stop. A human marks it done after review \
-         (a human running this from an agent session can pass --force)"
-    )
-}
 
 /// The error for a `task dispatch` from a project the app hasn't registered.
 fn unregistered_message(root: &std::path::Path) -> String {
@@ -1831,17 +1812,6 @@ mod tests {
     use super::*;
 
     #[test]
-    fn done_is_refused_only_to_agents_while_the_fork_workflow_is_on() {
-        assert!(done_refused(false, true, true));
-        assert!(!done_refused(true, true, true), "--force");
-        assert!(
-            !done_refused(false, false, true),
-            "workflow off: upstream's done"
-        );
-        assert!(!done_refused(false, true, false), "a human");
-    }
-
-    #[test]
     fn parse_tags_trims_and_drops_empties_and_repeats() {
         assert_eq!(parse_tags(" ui, backend,,ui ,"), vec!["ui", "backend"]);
         assert!(parse_tags("").is_empty());
@@ -2055,6 +2025,7 @@ mod tests {
                 force: false
             })
         ));
+        // An older prompt's `--force` is still taken, and changes nothing.
         assert!(matches!(
             Cli::try_parse_from(["keitora", "task", "done", "7", "--force"])
                 .unwrap()
@@ -2931,13 +2902,6 @@ mod tests {
         let upd = review_update(Some("feat/old"), Some("feat/x"), Some("  ".into()));
         assert!(upd.is_empty(), "{upd:?}");
         assert!(review_update(None, None, None).is_empty());
-    }
-
-    #[test]
-    fn agent_done_refusal_points_at_review() {
-        let msg = agent_done_refusal(7);
-        assert!(msg.contains("./keitora task review 7"), "{msg}");
-        assert!(msg.contains("--force"), "{msg}");
     }
 
     #[test]

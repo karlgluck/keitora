@@ -39,8 +39,7 @@ fn line(id: i64, title: &str) -> String {
         "Please pick up Keitora task #{id}. Run `./keitora task claim {id}` to claim it, then \
          implement it: {title}. . When your work is ready for review, commit it on a branch, \
          push the branch to origin and open a pull request (unless the task says otherwise), \
-         then run `./keitora task review {id} --pr <PR URL>` and stop. Don't run `task done`; \
-         a human does that after review."
+         then run `./keitora task review {id} --pr <PR URL>` and stop. Don't run `task done` unless a human has told you to; they usually do it after review."
     )
 }
 

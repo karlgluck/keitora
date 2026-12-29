@@ -157,8 +157,9 @@ the task.
 An agent finishes by pushing its branch, opening a PR and running `task review` with the PR's URL
 (the current branch is recorded too): the task keeps its worktree's lane on the board, showing its
 branch and PR, until a human marks it done in the Inspector or with `task done`.
-`task reopen` brings a done task back to open. Inside an agent session
-`task done` refuses without `--force`, so a habit or an old prompt can't skip the review.
+`task reopen` brings a done task back to open. Nothing stops an agent running `task done`, but
+it should only do so when you have told it to: the prompt it is handed says so. `--force` is
+still accepted, and no longer needed.
 
 A task whose work in its worktree is paused on a next step goes to **Ready**: drag its card from
 the worktree onto the Ready column, use **Move to Ready** in the card menu, or run `task ready`.

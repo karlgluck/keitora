@@ -200,7 +200,7 @@ pub fn collapse(s: &str) -> String {
 pub fn default_line(ctx: &DispatchContext) -> String {
     let id = ctx.task.id;
     format!(
-        "Please pick up Keitora task #{id}. Run `./keitora task claim {id}` to claim it, then implement it: {title}. {desc}. When your work is ready for review, commit it on a branch, push the branch to origin and open a pull request (unless the task says otherwise), then run `./keitora task review {id} --pr <PR URL>` and stop. Don't run `task done`; a human does that after review.",
+        "Please pick up Keitora task #{id}. Run `./keitora task claim {id}` to claim it, then implement it: {title}. {desc}. When your work is ready for review, commit it on a branch, push the branch to origin and open a pull request (unless the task says otherwise), then run `./keitora task review {id} --pr <PR URL>` and stop. Don't run `task done` unless a human has told you to; they usually do it after review.",
         title = ctx.task.title,
         desc = ctx.task.description,
     )
@@ -989,7 +989,7 @@ mod tests {
                  implement it: Fix it. It broke. When your work is ready for review, commit \
                  it on a branch, push the branch to origin and open a pull request (unless \
                  the task says otherwise), then run `./keitora task review 7 --pr <PR URL>` \
-                 and stop. Don't run `task done`; a human does that after review."
+                 and stop. Don't run `task done` unless a human has told you to; they usually do it after review."
                     .to_string()
             ]
         );
