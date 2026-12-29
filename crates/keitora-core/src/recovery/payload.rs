@@ -142,7 +142,10 @@ pub fn paused_text(reason: &PauseReason, p: &RecoveryParams) -> String {
             "Not enough free memory after {}. Resume now ignores the memory check.",
             count(p.headroom_cap.as_secs() / 60, "minute", "minutes")
         ),
-        PauseReason::StartFailed => "rex could not be reached.".to_string(),
+        PauseReason::StartFailed => {
+            "rex is not running. Keitora keeps looking for it; start it with `rex server start`."
+                .to_string()
+        }
         PauseReason::ReconcileFailed => {
             "Could not restore sessions after rex came back.".to_string()
         }
@@ -235,7 +238,7 @@ mod tests {
             ),
             (
                 PauseReason::StartFailed,
-                "rex could not be reached.",
+                "rex is not running. Keitora keeps looking for it; start it with `rex server start`.",
                 "start_failed",
             ),
             (

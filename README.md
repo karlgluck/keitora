@@ -60,7 +60,9 @@ Keitora connects to the rex server that is running for your user. It never insta
 or reconfigures rex: that server is yours. When no rex server answers, Keitora still opens (the
 sidebar, the board, the diff view and Settings all work); each session pane says that rex isn't
 running, and **Settings > Dependencies** shows the rex row as not running. Start the server and the
-panes connect.
+panes connect: Keitora looks for it again every few seconds for as long as it is open, and resumes
+the sessions that were running once it answers. So the two can start in either order, as they do
+when both open as you sign in.
 
 An earlier Keitora ran its sessions in a terminal server of its own. Installing this version over it
 stops that server, which ends the agents running in it; on the next start Keitora resumes their

@@ -29,6 +29,8 @@ pub const START_TIMEOUT: Duration = Duration::from_secs(30);
 pub const RECONCILE_TIMEOUT: Duration = Duration::from_secs(60);
 /// Consecutive failed starts that pause recovery.
 pub const MAX_START_FAILURES: u32 = 3;
+/// How long recovery, paused because rex never answered, waits before it looks for rex again.
+pub const LOOK_AGAIN: Duration = Duration::from_secs(10);
 
 /// Where server recovery stands. Serialized by variant name on the wire.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, serde::Serialize)]
@@ -515,6 +517,11 @@ pub struct RecoveryMachine {
     awaiting_sample: bool,
     step_deadline: Option<Instant>,
     start_failures: u32,
+    /// Paused because rex never answered: when to look for it again, or when a look that is
+    /// under way has taken too long.
+    look_again_at: Option<Instant>,
+    /// A look for rex from the pause is under way.
+    looking: bool,
     queue: Vec<QueueEntry>,
     /// Keys whose resume is running; never more than `resume_cap`.
     inflight: HashSet<SessionKey>,
@@ -572,6 +579,8 @@ impl RecoveryMachine {
             awaiting_sample: false,
             step_deadline: None,
             start_failures: 0,
+            look_again_at: None,
+            looking: false,
             queue: Vec::new(),
             inflight: HashSet::new(),
             last_attempt: 0,
@@ -618,7 +627,7 @@ impl RecoveryMachine {
                 .min(),
             Phase::Restarting | Phase::Reconciling => self.step_deadline,
             Phase::Resuming => self.stagger_until,
-            Phase::Paused => None,
+            Phase::Paused => self.look_again_at,
         }
     }
 
@@ -647,6 +656,14 @@ impl RecoveryMachine {
             }
             Event::ServerStartFailed(_) if self.phase == Phase::Restarting => {
                 self.start_failed(now)
+            }
+            // The answers to a look from the pause: rex is there now, or still is not.
+            Event::ServerStarted(i) if self.phase == Phase::Paused && self.looking => {
+                self.server_started(i, now)
+            }
+            Event::ServerStartFailed(_) if self.phase == Phase::Paused && self.looking => {
+                self.looking = false;
+                self.look_again_at = Some(now + LOOK_AGAIN);
             }
             Event::ReconcileDone(r) if self.phase == Phase::Reconciling => self.reconciled(r, now),
             // Accepted in every phase: `resume_result` drops a result whose
@@ -743,6 +760,8 @@ impl RecoveryMachine {
         self.step_deadline = None;
         self.stagger_until = None;
         self.healthy_reset_at = None;
+        self.look_again_at = None;
+        self.looking = false;
     }
 
     fn observe(&mut self, obs: Vec<Observation>, now: Instant) {
@@ -951,6 +970,8 @@ impl RecoveryMachine {
         self.start_failures += 1;
         if self.start_failures >= MAX_START_FAILURES {
             self.pause(PauseReason::StartFailed);
+            // rex may only be late (it starts after the app at sign-in): keep looking.
+            self.look_again_at = Some(now + LOOK_AGAIN);
         } else {
             self.enter_await_headroom(now);
         }
@@ -1243,8 +1264,24 @@ impl RecoveryMachine {
                     self.pump(now);
                 }
             }
-            Phase::Paused => {}
+            Phase::Paused => {
+                if self.pause == Some(PauseReason::StartFailed) && due(self.look_again_at) {
+                    self.look_for_server(now);
+                }
+            }
         }
+    }
+
+    /// Paused because rex never answered: ask for it once more, with the pause and its
+    /// banner left as they are. A look that got no answer in time is asked again.
+    fn look_for_server(&mut self, now: Instant) {
+        self.looking = true;
+        self.look_again_at = Some(now + START_TIMEOUT);
+        let how = self.start_how();
+        self.push(Command::StartServer {
+            stop_first: false,
+            how,
+        });
     }
 
     /// Continuously healthy long enough: forget past deaths, start failures and the
@@ -2019,7 +2056,13 @@ mod tests {
         m.pause = Some(PauseReason::StartFailed);
         let s = m.snapshot();
         assert_eq!(s.reason_code, Some("start_failed"));
-        assert_eq!(s.reason.as_deref(), Some("rex could not be reached."));
+        assert_eq!(
+            s.reason.as_deref(),
+            Some(
+                "rex is not running. Keitora keeps looking for it; start it with `rex server \
+                 start`."
+            )
+        );
     }
 
     #[test]
@@ -2176,8 +2219,8 @@ mod tests {
         let bypass_before = m.gate_bypass;
         let cmds = m.step(ev.clone(), now);
         // The server is only ever started after a passing memory check, a user
-        // action, boot recovery, or a retry inside an episode the user already
-        // exempted from the check.
+        // action, boot recovery, a retry inside an episode the user already
+        // exempted from the check, or a look from a pause for no rex.
         if has_start(&cmds) {
             let allowed = match &ev {
                 // The memory wait checks one session; a boot that skips the
@@ -2186,6 +2229,9 @@ mod tests {
                 Event::UserResumeNow | Event::UserRestart { .. } | Event::BootRecovery { .. } => {
                     true
                 }
+                // A look from the pause only connects to a rex that someone else started;
+                // each resume after it is still checked against memory.
+                Event::TimerFired if before == Phase::Paused => true,
                 Event::ServerStartFailed(_) | Event::TimerFired => bypass_before,
                 _ => false,
             };
@@ -2840,8 +2886,92 @@ mod tests {
         // Each retry waits for memory again (a fresh 60 s sustain).
         assert_eq!(s.starts_at(), vec![60, 120, 180]);
         assert!(notifies(&c).contains(&NotifyKind::Paused {
-            reason: "rex could not be reached.".into()
+            reason: payload::paused_text(&PauseReason::StartFailed, &RecoveryParams::default())
         }));
+    }
+
+    /// Fire the pause's next timer.
+    fn look_again(s: &mut Sim) -> Vec<Command> {
+        s.now = s.m.next_deadline().expect("the pause looks again");
+        s.feed(Event::TimerFired)
+    }
+
+    #[test]
+    fn a_pause_for_no_rex_keeps_looking_and_resumes_when_rex_answers() {
+        let mut s = Sim::new();
+        s.to_resume = vec![key("p", "a")];
+        // rex stays away for the three starts and four looks after them.
+        s.fail_starts = 7;
+        s.kill();
+        s.settle();
+        assert_eq!(s.m.pause, Some(PauseReason::StartFailed));
+        let paused_at = s.now;
+        for n in 1..=4 {
+            let c = look_again(&mut s);
+            // Each look asks once, quietly: the pause and its banner stay as they are.
+            assert_eq!(s.m.phase, Phase::Paused, "look {n}");
+            assert_eq!(s.m.pause, Some(PauseReason::StartFailed));
+            assert!(c.contains(&Command::StartServer {
+                stop_first: false,
+                how: ServerStartHow::Restart,
+            }));
+            assert!(notifies(&c).is_empty(), "look {n} told the user again");
+            assert!(!c.iter().any(|c| matches!(c, Command::Record { .. })));
+            assert_eq!(s.now, paused_at + LOOK_AGAIN * n);
+        }
+        // rex is there for the next look: the sessions come back with no click.
+        look_again(&mut s);
+        s.settle();
+        assert_eq!(s.m.phase, Phase::Healthy);
+        assert_eq!(s.m.pause, None);
+        assert!(s.m.settled.contains(&key("p", "a")));
+        assert_eq!(
+            s.m.next_deadline().is_some(),
+            s.m.healthy_reset_at.is_some()
+        );
+    }
+
+    #[test]
+    fn a_look_that_gets_no_answer_is_asked_again() {
+        let mut s = Sim::new();
+        s.fail_starts = 3;
+        s.kill();
+        s.settle();
+        s.answer_starts = false;
+        let c = look_again(&mut s);
+        assert!(c.iter().any(|c| matches!(c, Command::StartServer { .. })));
+        assert_eq!(s.m.next_deadline(), Some(s.now + START_TIMEOUT));
+        let c = look_again(&mut s);
+        assert!(c.iter().any(|c| matches!(c, Command::StartServer { .. })));
+        assert_eq!(s.m.phase, Phase::Paused);
+    }
+
+    #[test]
+    fn only_a_pause_for_no_rex_looks_again() {
+        let mut s = Sim::new();
+        s.reconcile_err = true;
+        s.kill();
+        s.settle();
+        assert_eq!(s.m.pause, Some(PauseReason::ReconcileFailed));
+        assert_eq!(s.m.next_deadline(), None);
+        assert!(s.feed(Event::TimerFired).is_empty());
+        // A start's answer that no look asked for changes nothing either.
+        assert!(s.feed(Event::ServerStarted(inst(9))).is_empty());
+        assert_eq!(s.m.phase, Phase::Paused);
+    }
+
+    #[test]
+    fn resume_now_during_the_wait_for_rex_stops_the_looking() {
+        let mut s = Sim::new();
+        s.fail_starts = 3;
+        s.kill();
+        s.settle();
+        assert!(s.m.next_deadline().is_some());
+        s.feed(Event::UserResumeNow);
+        s.settle();
+        assert_eq!(s.m.phase, Phase::Healthy);
+        assert!(!s.m.looking);
+        assert_eq!(s.m.look_again_at, None);
     }
 
     #[test]
