@@ -34,6 +34,7 @@ mod poll;
 pub mod real;
 mod registry_view;
 pub mod remote;
+mod resume_text;
 pub mod rex_deps;
 pub mod rex_host;
 pub mod sessions;

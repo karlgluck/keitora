@@ -772,6 +772,8 @@ pub(crate) struct State {
     pub(crate) launcher: Arc<dyn CodexLauncher>,
     /// The lanes a dispatch just typed into, held until their agent's turn is seen.
     pub(crate) dispatch_holds: crate::tasks::SendHolds,
+    /// The lanes recovery resumed that are owed their worktree's resume text.
+    pub(crate) resume_texts: crate::resume_text::ResumeTexts,
     /// The lanes whose front card's last send failed, so the lane pump waits for the
     /// session to report again before it tries that card again.
     pub(crate) send_misses: crate::tasks::SendMisses,
@@ -848,6 +850,7 @@ impl State {
                 panes,
                 launcher: parts.launcher,
                 dispatch_holds: Default::default(),
+                resume_texts: Default::default(),
                 send_misses: Default::default(),
                 send_gate: Mutex::new(()),
                 live: AtomicBool::new(true),

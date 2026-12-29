@@ -145,6 +145,30 @@ pub fn check_agent_folder(folder: &str) -> Result<String, String> {
     Ok(parts.join("/"))
 }
 
+/// The longest text typed into a lane after its session is resumed, in bytes.
+pub const RESUME_TEXT_LEN_MAX: usize = 2000;
+
+/// The text typed into a worktree's agent once Keitora has resumed its session, as the
+/// registry keeps it: `text` without the spaces around it. It is one line the pane can be
+/// given as typed input: not empty, no control character (so no line break), not starting
+/// with `-`, and at most [`RESUME_TEXT_LEN_MAX`] bytes. The reason when it is not one.
+pub fn check_resume_text(text: &str) -> Result<String, String> {
+    let kept = text.trim();
+    if kept.is_empty() {
+        return Err("the text is empty".into());
+    }
+    if kept.len() > RESUME_TEXT_LEN_MAX {
+        return Err(format!("the text is over {RESUME_TEXT_LEN_MAX} bytes"));
+    }
+    if kept.chars().any(char::is_control) {
+        return Err("the text must be one line with no control characters".into());
+    }
+    if kept.starts_with('-') {
+        return Err("the text can't start with `-`".into());
+    }
+    Ok(kept.to_string())
+}
+
 /// Parse a command line's words into an [`AgentCommand`]: the first names the CLI (its
 /// executable `claude`, `codex` or `agy`, or the provider's name `antigravity`; a path to
 /// one, and a `.exe`, `.cmd` or `.bat` suffix, are accepted), the rest pass
@@ -174,6 +198,19 @@ pub fn parse_agent_command(words: &[String]) -> Result<AgentCommand, String> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_resume_text_is_one_typed_line() {
+        assert_eq!(
+            check_resume_text("  /workflow resume  "),
+            Ok("/workflow resume".into())
+        );
+        for bad in ["", "   ", "-x", "two\nlines", "a\u{1b}[b"] {
+            assert!(check_resume_text(bad).is_err(), "{bad:?}");
+        }
+        assert!(check_resume_text(&"a".repeat(RESUME_TEXT_LEN_MAX)).is_ok());
+        assert!(check_resume_text(&"a".repeat(RESUME_TEXT_LEN_MAX + 1)).is_err());
+    }
 
     fn words(s: &str) -> Vec<String> {
         s.split(' ').map(String::from).collect()

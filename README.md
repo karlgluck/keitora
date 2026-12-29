@@ -404,6 +404,25 @@ The lane's terminal opens there, Keitora writes the agent's hooks there, and the
 resumes is the one the agent kept for that folder. The folder has to exist. Restart Keitora after
 changing it.
 
+### A line typed after Keitora resumes a session
+
+When the rex server is lost (the computer restarts, say), Keitora resumes the sessions that were
+running, each in its conversation. A worktree can keep one line for Keitora to type into its agent
+after such a resume, so the agent picks its work up again without you:
+
+```sh
+keitora config resume-text "/workflow resume"
+# show it, or type nothing again
+keitora config resume-text --project proj --worktree alpha
+keitora config resume-text --clear
+```
+
+The line is typed once, when the resumed agent is up and idle, before any task is sent to the lane.
+It is typed only after a resume Keitora makes by itself: never when you start, restart or start a
+session fresh, and never into a session that was still running when Keitora opened. An agent that
+is not idle within ten minutes of its resume gets nothing. The line is one line of plain text, and
+it can't start with `-`.
+
 ## Contributing
 
 Bug reports and pull requests are welcome. [CONTRIBUTING.md](CONTRIBUTING.md) explains how to run

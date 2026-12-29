@@ -616,18 +616,18 @@ pub(crate) fn injection_detail(result: &Result<(), PaneError>, terminated: bool)
 }
 
 /// A lane as a dispatch reads it, before anything is reserved.
-struct Lane {
-    gate: Gate,
+pub(crate) struct Lane {
+    pub(crate) gate: Gate,
     terminated: bool,
     /// Its session row, as the rail shows it.
-    row: Option<WorktreeSession>,
+    pub(crate) row: Option<WorktreeSession>,
 }
 
 impl State {
     /// `worktree` of the active project `config` as a dispatch reads it now. Only a home with
     /// its own shell lanes ever has a lane that may be typed into, and only one whose pane
     /// runs the worktree's agent.
-    fn dispatch_lane(&self, config: &ProjectConfig, worktree: &str) -> Lane {
+    pub(crate) fn dispatch_lane(&self, config: &ProjectConfig, worktree: &str) -> Lane {
         let project = &config.project.name;
         let reg = self.project_by_name(project).map(|(key, _)| key);
         let terminated = reg

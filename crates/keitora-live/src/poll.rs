@@ -363,6 +363,17 @@ impl Poller {
                 // Whether no other Keitora app holds the status.db, read once for the serve
                 // and the pump (each reads it again before a row it takes).
                 let open = state.home().live_requests_open();
+                // The resume text of each lane recovery brought back, before any task is
+                // sent: it is the first thing the resumed agent reads.
+                let typed = catch_unwind(AssertUnwindSafe(|| {
+                    if let Some(parsed) = &moved.parsed {
+                        crate::resume_text::type_owed(state, &parsed.user);
+                    }
+                }));
+                if typed.is_err() {
+                    self.panics.fetch_add(1, Ordering::Relaxed);
+                    eprintln!("keitora-app: typing the resume texts hit a bug");
+                }
                 // CLI dispatch requests, here on the worker so none races a board dispatch.
                 // Every tick: a filed request moves no revision this poll reads. Served for
                 // the home's lanes whose pane runs an agent while no other Keitora app holds

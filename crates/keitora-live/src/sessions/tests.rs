@@ -2803,16 +2803,24 @@ fn a_resume_comes_back_in_its_conversation_and_a_fresh_one_clears_it() {
     let map = b.session_map().unwrap();
     // The server went: its panes are forgotten.
     map.unbind("proj", W);
+    // A session the user starts owes no resume text; one recovery brings back does, for
+    // the session it started.
+    let owed = || b.state().resume_texts.owed(P, W).map(|o| o.gen);
+    assert_eq!(owed(), None);
     assert_eq!(
         outcome(resume_as_runner(&b, W, ResumeMode::Stored)),
         (ResumeOutcomeKind::Resumed, false)
     );
+    let resumed = map.get("proj", W).unwrap().gen;
+    assert_eq!(owed(), Some(resumed));
     map.unbind("proj", W);
     assert_eq!(
         outcome(resume_as_runner(&b, W, ResumeMode::Fresh)),
         (ResumeOutcomeKind::StartedFresh, false)
     );
     assert_eq!(stored(&b), (None, Some(fake_conversation(1))));
+    // One the user asked to start fresh is not owed it anew.
+    assert_eq!(owed(), Some(resumed));
 }
 
 /// The resume stamps bracket only a resume that won its lane's claim and launches, keyed by

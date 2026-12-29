@@ -990,7 +990,15 @@ impl Sessions {
         match self.launch_target(s, t, wt, false, fresh, Some(hold)) {
             // A launch that fell back to a weaker decision came up: a missing
             // transcript is not evidence of load, so the cap stays.
-            Ok(l) => report(l.outcome.into(), false),
+            Ok(l) => {
+                // Recovery brought the session back by itself: it is owed the worktree's
+                // resume text. One the user asked to start fresh is theirs to start off.
+                if let (false, Some(b)) = (fresh, self.map.get(&t.key, wt)) {
+                    let now = std::time::Instant::now();
+                    s.resume_texts.owe(&t.resolved, wt, b.gen, now);
+                }
+                report(l.outcome.into(), false)
+            }
             Err(LaunchFail::Stopped(_)) => report(ResumeOutcomeKind::Cancelled, false),
             Err(LaunchFail::Error(e)) => {
                 let text = e.message().to_string();
