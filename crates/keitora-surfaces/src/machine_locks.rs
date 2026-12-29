@@ -138,24 +138,25 @@ fn key(path: &str) -> String {
     normalize_path(path, cfg!(windows), FOLD_CASE)
 }
 
-/// Lanes by folder, deepest first, so a worktree nested in another checkout wins.
-struct Places<'a> {
+/// Finds the lane a job runs in. Lanes are kept by folder, deepest first, so a worktree
+/// nested in another checkout wins.
+pub struct LaneFinder<'a> {
     by_path: Vec<(String, &'a str)>,
 }
 
-impl<'a> Places<'a> {
-    fn new(lanes: &'a [LanePlace]) -> Places<'a> {
+impl<'a> LaneFinder<'a> {
+    pub fn new(lanes: &'a [LanePlace]) -> LaneFinder<'a> {
         let mut by_path: Vec<(String, &str)> = lanes
             .iter()
             .filter(|l| !l.path.trim().is_empty())
             .map(|l| (key(&l.path), l.lane.as_str()))
             .collect();
         by_path.sort_by(|a, b| b.0.len().cmp(&a.0.len()).then(a.1.cmp(b.1)));
-        Places { by_path }
+        LaneFinder { by_path }
     }
 
     /// The lane whose worktree holds `cwd`.
-    fn lane_of(&self, cwd: &str) -> Option<&'a str> {
+    pub fn lane_of(&self, cwd: &str) -> Option<&'a str> {
         if cwd.trim().is_empty() {
             return None;
         }
@@ -167,7 +168,7 @@ impl<'a> Places<'a> {
     }
 
     /// How a job is named to a person: its lane, or its process id.
-    fn name(&self, party: &LockParty) -> String {
+    pub fn name(&self, party: &LockParty) -> String {
         match self.lane_of(&party.cwd) {
             Some(lane) => lane.to_string(),
             None => format!("pid {}", party.pid),
@@ -177,7 +178,7 @@ impl<'a> Places<'a> {
 
 /// Who is in the way of `waiter` on `resource`: the holders, or with none on record the
 /// other jobs waiting to have it alone.
-fn in_the_way(resource: &LockResource, waiter: &LockParty, places: &Places) -> Vec<String> {
+fn in_the_way(resource: &LockResource, waiter: &LockParty, places: &LaneFinder) -> Vec<String> {
     let mut behind: Vec<String> = resource.holders.iter().map(|h| places.name(h)).collect();
     if behind.is_empty() {
         behind = resource
@@ -194,7 +195,7 @@ fn in_the_way(resource: &LockResource, waiter: &LockParty, places: &Places) -> V
 /// What each lane's jobs hold and wait for, by lane key. A lane with nothing is left out,
 /// and so is a job that runs outside every lane.
 pub fn lane_locks(resources: &[LockResource], lanes: &[LanePlace]) -> HashMap<String, LaneLocks> {
-    let places = Places::new(lanes);
+    let places = LaneFinder::new(lanes);
     let mut out: HashMap<String, LaneLocks> = HashMap::new();
     for resource in resources {
         for holder in &resource.holders {
@@ -283,7 +284,7 @@ mod tests {
     #[test]
     fn a_job_belongs_to_the_deepest_lane_that_holds_its_folder() {
         let lanes = lanes();
-        let places = Places::new(&lanes);
+        let places = LaneFinder::new(&lanes);
         assert_eq!(places.lane_of("D:/repos/proj"), Some("proj/main"));
         assert_eq!(places.lane_of("D:/repos/proj/Source/x"), Some("proj/main"));
         assert_eq!(
@@ -301,7 +302,7 @@ mod tests {
     #[test]
     fn folders_match_whatever_their_slashes_and_case() {
         let lanes = lanes();
-        let places = Places::new(&lanes);
+        let places = LaneFinder::new(&lanes);
         assert_eq!(
             places.lane_of(r"d:\Repos\Proj\.wt\Alpha"),
             Some("proj/alpha")

@@ -236,6 +236,23 @@ are not shown as ended, because the agent may still be running there. If a host'
 answered by a different machine than the one you added, Keitora stops using it until you
 accept the new identity in Settings, where it shows the old and the new one.
 
+## Machine locks
+
+When several lanes build, test and capture on one machine, their jobs can take turns through
+[syslockrun](https://github.com/karlgluck/syslockrun), a separate tool: a job runs as
+`syslockrun --alone ubt --share machine -- build.bat` and waits while another job has what
+it needs.
+
+Keitora shows the locks and takes none itself. With `syslockrun` on the `PATH`:
+
+- a lane whose job holds a lock shows a `HOLDS UBT` chip, and one whose job waits shows
+  `WAITING · UBT`; hover it for what is held and how, and which lane it waits behind;
+- the sidebar's dock lists every lock that is held or waited for, with who holds it and
+  who waits. Hover a lock for each job's command.
+
+A job belongs to the lane whose worktree folder it runs in; a job run from anywhere else is
+named by its process id. Without `syslockrun` installed, nothing is shown.
+
 ## Health
 
 Keitora checks its own plumbing as it runs: whether each session's hooks report, whether the project's

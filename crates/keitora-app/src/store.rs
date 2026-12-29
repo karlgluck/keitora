@@ -32,9 +32,11 @@ use crate::rail::drop::{line_offset, step_slot, VSpan};
 use crate::rail::expand::{apply_expanded, ensure_expanded, ExpandedSet};
 use crate::rail::group_view::{header_pins, lane_hint_badges, last_activity_label_until, PinCard};
 use crate::rail::groups::{
-    active_registry_key, build_groups, share_groups, BuildGroupsInput, GroupModel, LaneModel,
+    active_registry_key, build_groups, lane_key, share_groups, BuildGroupsInput, GroupModel,
+    LaneModel,
 };
 use crate::rail::layout::{group_height, header_height, lane_height, RailMetrics};
+use crate::rail::locks::{dock_locks, DockLocks};
 use crate::rail::menus::{
     project_menu_rows, worktree_menu_rows, MenuRow, ProjectMenuItem, WorktreeMenuInput,
 };
@@ -47,7 +49,9 @@ use keitora_surfaces::clock::Clock;
 use keitora_surfaces::format::{
     format_bytes, format_cpu, format_uptime, short_path, tail_path, TAIL_LEVELS,
 };
+use keitora_surfaces::hosts::is_host_key;
 use keitora_surfaces::keys::activity_key;
+use keitora_surfaces::machine_locks::LanePlace;
 use keitora_surfaces::providers::{initial_availability, with_claude_available, ByCli};
 use keitora_surfaces::{
     ActiveTask, AttentionKind, DaemonInfo, DaemonRecovery, DaemonState, DaemonStats, HealthFinding,
@@ -510,12 +514,44 @@ pub enum DaemonView {
     Offline { reason: Option<String> },
 }
 
-/// The dock: the terminal server's readout.
+/// The dock: the machine's locks, then the terminal server's readout.
 #[derive(Clone, Debug, PartialEq)]
 pub struct DockModel {
+    /// The machine's named locks: who holds each and who waits.
+    pub locks: DockLocks,
     pub daemon: DaemonView,
     /// Live sessions; closing the window asks first when there are any.
     pub session_count: u32,
+}
+
+/// Every lane on this machine and its folder, from the overview and the active project's
+/// own list: what ties a job to the lane it runs in. Another machine's lanes are left
+/// out, as their folders are not here.
+fn lane_places(s: &Snapshot) -> Vec<LanePlace> {
+    let place = |key: &str, w: &keitora_surfaces::WorktreeInfo| LanePlace {
+        lane: lane_key(key, &w.name),
+        path: w.path.clone(),
+    };
+    let mut places: Vec<LanePlace> = s
+        .overview
+        .iter()
+        .flatten()
+        .filter(|o| !is_host_key(&o.key))
+        .flat_map(|o| o.worktrees.iter().map(|w| place(&o.key, w)))
+        .collect();
+    // The active project's own list is the fresher one for its lanes.
+    let active = s.current.as_ref().zip(s.worktrees.as_ref());
+    if let Some((current, list)) = active.filter(|(c, _)| !is_host_key(&c.name)) {
+        if list.project.as_deref() == Some(current.resolved_name.as_str()) {
+            for w in &list.worktrees {
+                let p = place(&current.name, w);
+                if !places.contains(&p) {
+                    places.push(p);
+                }
+            }
+        }
+    }
+    places
 }
 
 /// The dock from a snapshot (`DaemonStatusBadge`, `DaemonCard`, `OfflineCard`).
@@ -546,6 +582,7 @@ pub fn dock_model(s: &Snapshot) -> DockModel {
         },
     };
     DockModel {
+        locks: dock_locks(&s.locks, &lane_places(s)),
         daemon,
         session_count: s.daemon.as_ref().map_or(0, |d| d.session_count),
     }

@@ -4769,3 +4769,53 @@ fn the_poll_reads_the_machines_locks(cx: &mut TestAppContext) {
     cx.run_until_parked();
     assert_eq!(locks(cx), held);
 }
+
+#[gpui::test]
+fn the_dock_lists_each_lock_with_its_holder_and_waiter(cx: &mut TestAppContext) {
+    use crate::rail::locks::DockLocks;
+    let r = open(cx, "normal");
+    let path = |r: &Rig, cx: &mut TestAppContext, name: &str| {
+        let lanes = r.props_of(cx, "my-game").group.lanes.clone();
+        lanes.iter().find(|l| l.name == name).unwrap().path.clone()
+    };
+    let (alpha, bravo) = (path(&r, cx, "alpha"), path(&r, cx, "bravo"));
+    assert!(!r.exists(cx, ids::DOCK_LOCKS));
+    let bare = r.dock_height(cx);
+
+    r.apply(cx, vec![Update::Locks(ubt_held(&alpha, &bravo))]);
+    let DockLocks::Shown { locks, more } = r.m(cx, |m| m.store().dock().locks.clone()) else {
+        panic!("the dock should show the locks");
+    };
+    assert_eq!(more, 0);
+    assert_eq!(locks[0].name, "ubt");
+    assert_eq!(locks[0].held, "my-game/alpha");
+    assert_eq!(locks[0].waiting.as_deref(), Some("waiting: my-game/bravo"));
+    assert!(r.exists(cx, ids::DOCK_LOCKS));
+    assert!(r.tooltip_shows(
+        cx,
+        ids::dock_lock("ubt"),
+        "ubt\nHeld alone by my-game/alpha: build.bat\nWaiting to have it alone: my-game/bravo: build.bat"
+    ));
+    // The dock grew to fit the card, and is laid out at its new height.
+    assert!(
+        r.dock_height(cx) > bare,
+        "{:?} > {bare:?}",
+        r.dock_height(cx)
+    );
+
+    // An answer that cannot be used says so; no locks takes the card away again.
+    r.apply(
+        cx,
+        vec![Update::Locks(keitora_surfaces::MachineLocks::Unreadable(
+            "timed out".into(),
+        ))],
+    );
+    assert!(r.exists(cx, ids::DOCK_LOCKS_ERROR));
+    assert!(!r.exists(cx, ids::DOCK_LOCKS));
+    r.apply(
+        cx,
+        vec![Update::Locks(keitora_surfaces::MachineLocks::Known(vec![]))],
+    );
+    assert!(!r.exists(cx, ids::DOCK_LOCKS_ERROR));
+    assert_eq!(r.dock_height(cx), bare);
+}
