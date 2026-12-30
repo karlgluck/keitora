@@ -1640,6 +1640,37 @@ mod tests {
     static COUNTER: AtomicU32 = AtomicU32::new(0);
 
     #[test]
+    fn a_read_only_backend_reads_tasks_from_a_db_without_the_later_columns() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("tasks.db");
+        let rw = SqliteBackend::open(&path.to_string_lossy()).unwrap();
+        let id = rw
+            .create_blocking("keitora", "first", "", "normal", &[], None)
+            .unwrap()
+            .id;
+        // As an older build left it: the columns added since are not there.
+        {
+            let conn = rw.lock().unwrap();
+            for col in ["pending", "last_worktree", "source"] {
+                conn.execute_batch(&format!("ALTER TABLE tasks DROP COLUMN {col}"))
+                    .unwrap();
+            }
+        }
+        drop(rw);
+
+        let ro = SqliteBackend::open_read_only(&path).unwrap();
+        let task = ro.get_blocking(id).unwrap().unwrap().task;
+        assert_eq!(task.title, "first");
+        assert_eq!(
+            (task.pending, task.last_worktree, task.source),
+            (None, None, None)
+        );
+        let listed = ro.list_blocking(&ListFilter::default()).unwrap();
+        assert_eq!(listed.len(), 1);
+        assert_eq!(ro.find_blocking("first", 30).unwrap().len(), 1);
+    }
+
+    #[test]
     fn a_read_only_backend_reads_never_creates_and_refuses_writes() {
         let dir = tempfile::tempdir().unwrap();
         let path = dir.path().join("nested").join("tasks.db");
