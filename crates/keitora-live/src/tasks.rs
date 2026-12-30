@@ -606,18 +606,36 @@ impl SendHolds {
     }
 }
 
-/// The file dispatches typed into a lane and not yet closed, by (project, task id), each
-/// with the lane's heartbeat as it read when the line was typed. In memory only: after an
-/// app restart a sent note closes the next time its lane is free.
+/// A file dispatch typed into a lane: the lane's heartbeat as it read then, and whether
+/// its agent has been seen in a turn since.
+#[derive(Clone, Debug, Default)]
+struct FileSend {
+    heartbeat: String,
+    turn_seen: bool,
+}
+
+/// The file dispatches typed into a lane and not yet closed, by (project, task id). In
+/// memory only: after an app restart a sent note closes the next time its lane is free.
 #[derive(Default)]
-pub(crate) struct FileSends(Mutex<HashMap<(String, i64), String>>);
+pub(crate) struct FileSends(Mutex<HashMap<(String, i64), FileSend>>);
 
 impl FileSends {
     fn mark(&self, project: &str, task_id: i64, heartbeat: &str) {
-        lock(&self.0).insert((project.to_string(), task_id), heartbeat.to_string());
+        let sent = FileSend {
+            heartbeat: heartbeat.to_string(),
+            turn_seen: false,
+        };
+        lock(&self.0).insert((project.to_string(), task_id), sent);
     }
 
-    fn sent_at(&self, project: &str, task_id: i64) -> Option<String> {
+    /// The lane's agent was seen in a turn after the line was typed.
+    fn saw_turn(&self, project: &str, task_id: i64) {
+        if let Some(sent) = lock(&self.0).get_mut(&(project.to_string(), task_id)) {
+            sent.turn_seen = true;
+        }
+    }
+
+    fn sent(&self, project: &str, task_id: i64) -> Option<FileSend> {
         lock(&self.0).get(&(project.to_string(), task_id)).cloned()
     }
 
@@ -994,10 +1012,15 @@ impl State {
         };
         let project = &config.project.name;
         for (id, source, asked_by) in open {
-            let sent_at = self.file_sends.sent_at(project, id);
+            // A session that reads busy or waiting is in the turn the line started.
+            if matches!(lane.gate, Gate::NotIdle(_)) {
+                self.file_sends.saw_turn(project, id);
+            }
+            let sent = self.file_sends.sent(project, id);
             if !file_turn_ended(
                 lane.gate == Gate::Go,
-                sent_at.as_deref(),
+                sent.as_ref().is_some_and(|s| s.turn_seen),
+                sent.as_ref().map(|s| s.heartbeat.as_str()),
                 &row.last_heartbeat,
             ) {
                 continue;

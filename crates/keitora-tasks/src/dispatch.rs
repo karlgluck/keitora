@@ -272,11 +272,17 @@ pub fn file_finished_line(source: &TaskSource, worktree: &str) -> String {
 }
 
 /// Pure: whether a lane that was sent a file dispatch has ended that turn: its session is
-/// free to take a send again (`free`), and its agent's hook has written since the line was
-/// typed (the row's heartbeat then was `sent_heartbeat`; unknown after an app restart,
-/// which counts as written).
-pub fn file_turn_ended(free: bool, sent_heartbeat: Option<&str>, heartbeat: &str) -> bool {
-    free && sent_heartbeat != Some(heartbeat)
+/// free to take a send again (`free`), and since the line was typed its agent was seen in a
+/// turn (`turn_seen`) or its hook has written (the row's heartbeat then was
+/// `sent_heartbeat`; unknown after an app restart, which counts as written). The heartbeat
+/// alone would miss a turn that starts and ends within the one second it resolves.
+pub fn file_turn_ended(
+    free: bool,
+    turn_seen: bool,
+    sent_heartbeat: Option<&str>,
+    heartbeat: &str,
+) -> bool {
+    free && (turn_seen || sent_heartbeat != Some(heartbeat))
 }
 
 /// Pure: upstream's built-in dispatch prompt, used while the fork's dispatch workflow is
@@ -831,14 +837,16 @@ mod tests {
     #[test]
     fn a_file_turn_has_ended_once_the_lane_is_free_and_its_hook_wrote_since() {
         // Just typed: the row is as it was.
-        assert!(!file_turn_ended(true, Some("hb1"), "hb1"));
+        assert!(!file_turn_ended(true, false, Some("hb1"), "hb1"));
         // Working.
-        assert!(!file_turn_ended(false, Some("hb1"), "hb2"));
+        assert!(!file_turn_ended(false, true, Some("hb1"), "hb2"));
         // Idle again after a hook write.
-        assert!(file_turn_ended(true, Some("hb1"), "hb3"));
+        assert!(file_turn_ended(true, false, Some("hb1"), "hb3"));
+        // Idle again within the heartbeat's own second, after a turn that was seen.
+        assert!(file_turn_ended(true, true, Some("hb1"), "hb1"));
         // Nothing remembered (the app restarted): free is enough.
-        assert!(file_turn_ended(true, None, "hb1"));
-        assert!(!file_turn_ended(false, None, "hb1"));
+        assert!(file_turn_ended(true, false, None, "hb1"));
+        assert!(!file_turn_ended(false, false, None, "hb1"));
     }
 
     #[test]
