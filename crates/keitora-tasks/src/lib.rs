@@ -147,6 +147,15 @@ fn non_empty(v: Option<String>) -> Option<String> {
     v.filter(|s| !s.is_empty())
 }
 
+/// A text column a later build added, read as unset from a DB that doesn't have it yet:
+/// a read-only open migrates nothing, so a DB no one has written to since stays as it was.
+fn later_column(row: &Row, name: &str) -> rusqlite::Result<Option<String>> {
+    match row.get(name) {
+        Err(rusqlite::Error::InvalidColumnName(_)) => Ok(None),
+        read => read,
+    }
+}
+
 pub(crate) fn row_to_task(row: &Row) -> rusqlite::Result<Task> {
     let tags_str: String = row.get("tags")?;
     let tags: Vec<String> = serde_json::from_str(&tags_str).unwrap_or_default();
@@ -161,10 +170,10 @@ pub(crate) fn row_to_task(row: &Row) -> rusqlite::Result<Task> {
         tags,
         branch: row.get("branch")?,
         pr_url: row.get("pr_url")?,
-        pending: non_empty(row.get("pending")?),
-        last_worktree: non_empty(row.get("last_worktree")?),
+        pending: non_empty(later_column(row, "pending")?),
+        last_worktree: non_empty(later_column(row, "last_worktree")?),
         // Unreadable text reads as no source: the task is then an ordinary one.
-        source: non_empty(row.get("source")?).and_then(|s| serde_json::from_str(&s).ok()),
+        source: non_empty(later_column(row, "source")?).and_then(|s| serde_json::from_str(&s).ok()),
         created_at: row.get("created_at")?,
         updated_at: row.get("updated_at")?,
     })
