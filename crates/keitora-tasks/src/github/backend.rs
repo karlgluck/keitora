@@ -338,6 +338,7 @@ impl<A: GhApi> GitHubBackend<A> {
             pr_url: meta.pr_url.clone(),
             pending: meta.pending.clone(),
             last_worktree: None,
+            source: None,
             created_at: issue.created_at.clone(),
             updated_at: issue.updated_at.clone(),
         }

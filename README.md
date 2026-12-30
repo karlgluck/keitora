@@ -192,6 +192,33 @@ and agents finish with `task done`.
 
 If `keitora` isn't on your `PATH`, the app offers to install it for you.
 
+### Dispatching one of the project's own files
+
+A project that keeps its work in committed files (a workflow's dispatch file, a plan) can send a
+lane straight to one, with no Keitora task behind it:
+
+```bash
+keitora task dispatch --file work/dispatches/d-7.md --worktree alpha --wait 30
+keitora task dispatch --file work/dispatches/d-7.md --id d-7     # name the dispatch; the app picks a lane
+```
+
+- **The file must be committed as it stands.** Keitora reads where it is in the repository and
+  the commit it is at, and refuses a file that is untracked or has changes not committed. It
+  never writes the file.
+- **The lane is told where to read.** One line is typed into the lane's agent, when the lane is
+  free, as for any dispatch: the dispatch's id, the file and the commit. The file says what to
+  do and how to report it; the agent is told not to run `keitora task` commands for it.
+- **Keitora keeps only a delivery note.** It shows as a card titled `Dispatch <id>` on the lane.
+  Nobody claims or reviews it: when the lane's agent ends that turn the note closes by itself
+  and the lane's next card goes out. Your project's records stay the only record of the work.
+- **The lane that asked is told.** If the dispatch was asked for from another worktree of the
+  project, one line is typed into that worktree's agent once it is idle, saying which lane ended
+  its turn on which dispatch. It says what Keitora saw, not that the work is done. A notice not
+  typed within an hour, or pending when the app closes, is dropped.
+
+The id defaults to the file's name without its extension. A file dispatch needs the dispatch
+workflow on and a task store kept beside the project (SQLite).
+
 ### When a request isn't picked up
 
 `task dispatch` files a request in the project's task DB for the running app, which serves it when

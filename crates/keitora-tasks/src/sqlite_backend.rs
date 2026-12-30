@@ -25,7 +25,7 @@ use crate::backend::{
     Reservation, TaskBackend,
 };
 use crate::model::{
-    DepNode, DispatchLogEntry, ListFilter, LogEntry, Task, TaskUpdate, TaskWithDeps,
+    DepNode, DispatchLogEntry, ListFilter, LogEntry, Task, TaskSource, TaskUpdate, TaskWithDeps,
 };
 use crate::rules;
 use crate::{row_to_dispatch_log_entry, row_to_task};
@@ -140,6 +140,7 @@ const TASKS_DDL: &str = "
           pr_url TEXT DEFAULT NULL,
           pending TEXT DEFAULT NULL,
           last_worktree TEXT DEFAULT NULL,
+          source TEXT DEFAULT NULL,
           created_at TEXT NOT NULL DEFAULT (datetime('now')),
           updated_at TEXT NOT NULL DEFAULT (datetime('now'))
         );
@@ -151,7 +152,7 @@ fn tasks_ddl(name: &str) -> String {
 
 /// Every `tasks` column, copied by name when its CHECK is upgraded.
 const TASKS_COLUMN_NAMES: &str = "id, title, description, status, priority, assigned_to, \
-     created_by, tags, branch, pr_url, pending, last_worktree, created_at, updated_at";
+     created_by, tags, branch, pr_url, pending, last_worktree, source, created_at, updated_at";
 
 /// Create the full schema if absent. Shared by both [`SqliteBackend::open`] and
 /// `LocalStore::open` so each handle sees every table when pointed at the same DB
@@ -164,6 +165,7 @@ pub(crate) fn init_schema(conn: &Connection) -> rusqlite::Result<()> {
     for (col, decl) in [
         ("pending", "TEXT DEFAULT NULL"),
         ("last_worktree", "TEXT DEFAULT NULL"),
+        ("source", "TEXT DEFAULT NULL"),
     ] {
         ensure_column(conn, "tasks", col, decl)?;
     }
@@ -743,6 +745,25 @@ impl SqliteBackend {
         .map_err(map_sqlite)?;
         let id = conn.last_insert_rowid();
         Self::log_locked(&conn, id, actor, "created", title)?;
+        Self::require_locked(&conn, id)
+    }
+
+    pub(crate) fn set_source_blocking(
+        &self,
+        id: i64,
+        actor: &str,
+        source: &TaskSource,
+    ) -> BackendResult<Task> {
+        let text = serde_json::to_string(source)?;
+        let conn = self.lock()?;
+        Self::require_locked(&conn, id)?;
+        conn.execute(
+            "UPDATE tasks SET source = ?2 WHERE id = ?1",
+            params![id, text],
+        )
+        .map_err(map_sqlite)?;
+        let detail = format!("{} at {}", source.file, source.commit);
+        Self::log_locked(&conn, id, actor, "source_set", &detail)?;
         Self::require_locked(&conn, id)
     }
 
@@ -1442,6 +1463,10 @@ impl TaskBackend for SqliteBackend {
         self.create_blocking(actor, title, description, priority, tags, idempotency_key)
     }
 
+    async fn set_source(&self, id: i64, actor: &str, source: &TaskSource) -> BackendResult<Task> {
+        self.set_source_blocking(id, actor, source)
+    }
+
     async fn claim(&self, id: i64, actor: &str) -> BackendResult<ClaimOutcome> {
         self.claim_blocking(id, actor)
     }
@@ -1701,6 +1726,43 @@ mod tests {
         let db = TempDb::new();
         let b = db.open();
         assert!(matches!(b.consistency(), Consistency::Strong));
+    }
+
+    #[tokio::test]
+    async fn a_task_keeps_the_file_it_stands_for() {
+        let db = TempDb::new();
+        let b = db.open();
+        let plain = b
+            .create("alpha", "plain", "", "normal", &[], None)
+            .await
+            .unwrap();
+        assert_eq!(plain.source, None);
+        let source = TaskSource {
+            file: "work/dispatches/d-7.md".into(),
+            commit: "0123abcd".into(),
+            dispatch_id: "d-7".into(),
+        };
+        let note = b
+            .create("alpha", "Dispatch d-7", "", "normal", &[], None)
+            .await
+            .unwrap();
+        let set = b.set_source(note.id, "alpha", &source).await.unwrap();
+        assert_eq!(set.source.as_ref(), Some(&source));
+        // Read back by another handle, and beside a task with none.
+        let again = db.open();
+        assert_eq!(
+            again.get(note.id).await.unwrap().unwrap().task.source,
+            Some(source.clone())
+        );
+        assert_eq!(
+            again.get(plain.id).await.unwrap().unwrap().task.source,
+            None
+        );
+        // No such task.
+        assert!(matches!(
+            b.set_source(999, "alpha", &source).await,
+            Err(BackendError::NotFound(999))
+        ));
     }
 
     #[tokio::test]

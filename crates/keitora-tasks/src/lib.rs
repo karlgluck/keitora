@@ -15,6 +15,7 @@ mod discovery;
 pub mod dispatch;
 pub mod existing;
 mod factory;
+pub mod file_dispatch;
 pub mod git;
 mod github;
 mod home;
@@ -89,7 +90,7 @@ pub use local_store::{LocalStore, ResumeRow};
 pub use migration::{find_legacy_config, legacy_migration_paths, migrate_legacy};
 pub use model::{
     ActiveTask, DepNode, DispatchLogEntry, DispatchRequest, ListFilter, LogEntry, ResolvedWorktree,
-    Task, TaskUpdate, TaskWithDeps, WorktreeCandidate, WorktreeSession, WorktreeStatus,
+    Task, TaskSource, TaskUpdate, TaskWithDeps, WorktreeCandidate, WorktreeSession, WorktreeStatus,
     DISPATCH_REQUEST_OUTCOMES, DISPATCH_REQUEST_STATUSES, PENDING, PRIORITIES, SESSION_STATES,
     STATUSES, TASK_DETAIL_LOG_LIMIT,
 };
@@ -162,6 +163,8 @@ pub(crate) fn row_to_task(row: &Row) -> rusqlite::Result<Task> {
         pr_url: row.get("pr_url")?,
         pending: non_empty(row.get("pending")?),
         last_worktree: non_empty(row.get("last_worktree")?),
+        // Unreadable text reads as no source: the task is then an ordinary one.
+        source: non_empty(row.get("source")?).and_then(|s| serde_json::from_str(&s).ok()),
         created_at: row.get("created_at")?,
         updated_at: row.get("updated_at")?,
     })

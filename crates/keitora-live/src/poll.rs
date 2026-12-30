@@ -368,11 +368,12 @@ impl Poller {
                 let typed = catch_unwind(AssertUnwindSafe(|| {
                     if let Some(parsed) = &moved.parsed {
                         crate::resume_text::type_owed(state, &parsed.user);
+                        crate::lane_notice::type_owed(state, &parsed.user);
                     }
                 }));
                 if typed.is_err() {
                     self.panics.fetch_add(1, Ordering::Relaxed);
-                    eprintln!("keitora-app: typing the resume texts hit a bug");
+                    eprintln!("keitora-app: typing the resume texts and notices hit a bug");
                 }
                 // CLI dispatch requests, here on the worker so none races a board dispatch.
                 // Every tick: a filed request moves no revision this poll reads. Served for
