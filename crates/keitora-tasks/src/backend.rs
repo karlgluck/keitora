@@ -3,7 +3,7 @@ use std::time::Duration;
 
 use crate::dispatch::already_dispatched;
 use crate::model::{
-    DepNode, DispatchLogEntry, ListFilter, LogEntry, Task, TaskUpdate, TaskWithDeps,
+    DepNode, DispatchLogEntry, ListFilter, LogEntry, Task, TaskSource, TaskUpdate, TaskWithDeps,
 };
 
 // ---- Support types -------------------------------------------------------
@@ -339,6 +339,14 @@ pub trait TaskBackend: Send + Sync {
         tags: &[String],
         idempotency_key: Option<&str>,
     ) -> BackendResult<Task>;
+
+    /// Make task `id` a file dispatch's delivery note for `source`. Only a store that
+    /// lives beside the project's checkout keeps one; the default refuses.
+    async fn set_source(&self, id: i64, _actor: &str, _source: &TaskSource) -> BackendResult<Task> {
+        Err(BackendError::Config(format!(
+            "task #{id}: this task store keeps no file dispatches"
+        )))
+    }
 
     /// Atomically claim `id` for `actor`. Sets `assigned_to = actor` and `status =
     /// 'active'` in a single conditional write.

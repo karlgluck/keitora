@@ -28,6 +28,7 @@ pub mod flows;
 mod health;
 pub mod hooks;
 pub use keitora_core::run::login_env;
+mod lane_notice;
 mod managed_cli;
 pub mod opener;
 mod poll;

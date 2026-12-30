@@ -20,7 +20,7 @@ use std::collections::HashSet;
 
 use serde::{Deserialize, Serialize};
 
-use crate::{DispatchLogEntry, Task, TaskWithDeps};
+use crate::{DispatchLogEntry, Task, TaskSource, TaskWithDeps};
 
 /// Pause between a step's text and its submit byte. The pause matters: a contiguous
 /// `text\r` burst reads to the TUI as a paste (embedded newline, no submit), so the Enter
@@ -206,6 +206,85 @@ pub fn default_line(ctx: &DispatchContext) -> String {
     )
 }
 
+/// The tag a file dispatch's delivery note carries.
+pub const FILE_DISPATCH_TAG: &str = "file-dispatch";
+
+/// The longest dispatch id taken.
+pub const DISPATCH_ID_LEN_MAX: usize = 80;
+
+/// Pure: `id` as a dispatch id, or why it is refused: one word of letters, digits, `.`,
+/// `_` and `-`, so it reads the same in a typed line, a title and a file name.
+pub fn check_dispatch_id(id: &str) -> Result<String, String> {
+    let id = id.trim();
+    let ok = |c: char| c.is_ascii_alphanumeric() || matches!(c, '.' | '_' | '-');
+    if id.is_empty() {
+        return Err("the dispatch id is empty".into());
+    }
+    if id.len() > DISPATCH_ID_LEN_MAX {
+        return Err(format!(
+            "the dispatch id is longer than {DISPATCH_ID_LEN_MAX} characters"
+        ));
+    }
+    if !id.chars().all(ok) || id.starts_with('-') {
+        return Err(format!(
+            "the dispatch id \"{id}\" may hold only letters, digits, `.`, `_` and `-`, and not start with `-`"
+        ));
+    }
+    Ok(id.to_string())
+}
+
+/// Pure: the dispatch id a file gives when none is named: its name without the extension.
+pub fn dispatch_id_of(file: &str) -> String {
+    let name = file.rsplit(['/', '\\']).next().unwrap_or(file);
+    match name.rsplit_once('.') {
+        Some((stem, _)) if !stem.is_empty() => stem.to_string(),
+        _ => name.to_string(),
+    }
+}
+
+/// Pure: the title of a file dispatch's delivery note.
+pub fn file_dispatch_title(source: &TaskSource) -> String {
+    format!("Dispatch {}", source.dispatch_id)
+}
+
+/// Pure: the one line typed into a lane for a file dispatch. It only points: the file says
+/// what the work is and how to report it, and the project's records say how it went, so the
+/// agent is told to leave the note alone.
+pub fn file_line(source: &TaskSource) -> String {
+    format!(
+        "Dispatch {id}: read `{file}` as committed at {commit} (fetch first if this checkout doesn't have that commit) and carry it out. The file says what to do and how to report it. Don't run `keitora task` commands for this dispatch: Keitora only delivered it.",
+        id = source.dispatch_id,
+        file = source.file,
+        commit = source.commit,
+    )
+}
+
+/// Pure: the one line typed into the lane that asked for a file dispatch, once the lane it
+/// went to has ended its turn. It says only what Keitora saw; the project's records say
+/// whether the work is done.
+pub fn file_finished_line(source: &TaskSource, worktree: &str) -> String {
+    format!(
+        "Keitora: @{worktree} ended its turn on dispatch {id} (`{file}` at {commit}). Read its report in the project's records.",
+        id = source.dispatch_id,
+        file = source.file,
+        commit = source.commit,
+    )
+}
+
+/// Pure: whether a lane that was sent a file dispatch has ended that turn: its session is
+/// free to take a send again (`free`), and since the line was typed its agent was seen in a
+/// turn (`turn_seen`) or its hook has written (the row's heartbeat then was
+/// `sent_heartbeat`; unknown after an app restart, which counts as written). The heartbeat
+/// alone would miss a turn that starts and ends within the one second it resolves.
+pub fn file_turn_ended(
+    free: bool,
+    turn_seen: bool,
+    sent_heartbeat: Option<&str>,
+    heartbeat: &str,
+) -> bool {
+    free && (turn_seen || sent_heartbeat != Some(heartbeat))
+}
+
 /// Pure: upstream's built-in dispatch prompt, used while the fork's dispatch workflow is
 /// off: the agent finishes with `task done`, with no review hand-off.
 pub fn upstream_default_line(ctx: &DispatchContext) -> String {
@@ -232,6 +311,10 @@ pub fn render_steps(steps: &[String], ctx: &DispatchContext) -> Vec<String> {
 /// [`render_steps`], falling back to [`upstream_default_line`] instead while the fork's
 /// dispatch workflow is off (`workflow` false).
 pub fn render_steps_for(steps: &[String], ctx: &DispatchContext, workflow: bool) -> Vec<String> {
+    // A file dispatch is never a project's task steps: those tell the agent to claim it.
+    if let Some(source) = &ctx.task.source {
+        return vec![collapse(&file_line(source))];
+    }
     let rendered: Vec<String> = steps
         .iter()
         .map(|s| collapse(&interpolate(s, ctx)))
@@ -699,6 +782,73 @@ pub fn dispatch_failures(tasks: &[TaskWithDeps], log: &[DispatchLogEntry]) -> Ve
 mod tests {
     use super::*;
 
+    fn file_source() -> TaskSource {
+        TaskSource {
+            file: "work/dispatches/d-7.md".into(),
+            commit: "0123abcd".into(),
+            dispatch_id: "d-7".into(),
+        }
+    }
+
+    #[test]
+    fn a_file_dispatch_types_one_pointing_line_whatever_steps_are_configured() {
+        let source = file_source();
+        let mut t = task();
+        t.source = Some(source.clone());
+        let ctx = DispatchContext {
+            task: &t,
+            worktree: "alpha",
+        };
+        let steps = vec!["/clear".to_string(), "claim {task_id}".to_string()];
+        for workflow in [true, false] {
+            let lines = render_steps_for(&steps, &ctx, workflow);
+            assert_eq!(lines, vec![collapse(&file_line(&source))]);
+        }
+        let line = file_line(&source);
+        assert!(line
+            .starts_with("Dispatch d-7: read `work/dispatches/d-7.md` as committed at 0123abcd"));
+        assert!(!line.contains("task claim") && !line.contains("task review"));
+        assert_eq!(file_dispatch_title(&source), "Dispatch d-7");
+        let told = file_finished_line(&source, "alpha");
+        assert!(
+            told.contains("@alpha ended its turn on dispatch d-7"),
+            "{told}"
+        );
+    }
+
+    #[test]
+    fn a_dispatch_id_is_one_plain_word_and_defaults_to_the_files_name() {
+        assert_eq!(check_dispatch_id(" d-7 ").as_deref(), Ok("d-7"));
+        assert_eq!(
+            check_dispatch_id("stage_2.alpha").as_deref(),
+            Ok("stage_2.alpha")
+        );
+        for bad in ["", "  ", "two words", "-flag", "a/b", "a`b", "é"] {
+            assert!(check_dispatch_id(bad).is_err(), "{bad:?}");
+        }
+        assert!(check_dispatch_id(&"a".repeat(DISPATCH_ID_LEN_MAX)).is_ok());
+        assert!(check_dispatch_id(&"a".repeat(DISPATCH_ID_LEN_MAX + 1)).is_err());
+        assert_eq!(dispatch_id_of("work/dispatches/d-7.md"), "d-7");
+        assert_eq!(dispatch_id_of("work\\d-8.alpha.md"), "d-8.alpha");
+        assert_eq!(dispatch_id_of("README"), "README");
+        assert_eq!(dispatch_id_of(".hidden"), ".hidden");
+    }
+
+    #[test]
+    fn a_file_turn_has_ended_once_the_lane_is_free_and_its_hook_wrote_since() {
+        // Just typed: the row is as it was.
+        assert!(!file_turn_ended(true, false, Some("hb1"), "hb1"));
+        // Working.
+        assert!(!file_turn_ended(false, true, Some("hb1"), "hb2"));
+        // Idle again after a hook write.
+        assert!(file_turn_ended(true, false, Some("hb1"), "hb3"));
+        // Idle again within the heartbeat's own second, after a turn that was seen.
+        assert!(file_turn_ended(true, true, Some("hb1"), "hb1"));
+        // Nothing remembered (the app restarted): free is enough.
+        assert!(file_turn_ended(true, false, None, "hb1"));
+        assert!(!file_turn_ended(false, false, None, "hb1"));
+    }
+
     #[test]
     fn resume_worktree_prefers_the_last_worktree_in_the_pool() {
         let pool = vec![pool("alpha", true, 0, None), pool("bravo", false, 3, None)];
@@ -724,6 +874,7 @@ mod tests {
             pr_url: None,
             pending: None,
             last_worktree: None,
+            source: None,
             created_at: "2026-06-21".to_string(),
             updated_at: "2026-06-21".to_string(),
         }

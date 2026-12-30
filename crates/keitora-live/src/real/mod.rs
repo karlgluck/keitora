@@ -774,6 +774,11 @@ pub(crate) struct State {
     pub(crate) dispatch_holds: crate::tasks::SendHolds,
     /// The lanes recovery resumed that are owed their worktree's resume text.
     pub(crate) resume_texts: crate::resume_text::ResumeTexts,
+    /// One-line notices owed to lanes (a file dispatch's lane ended its turn).
+    pub(crate) lane_notices: crate::lane_notice::LaneNotices,
+    /// The file dispatches typed into a lane and not yet closed, with the lane's
+    /// heartbeat as it read then.
+    pub(crate) file_sends: crate::tasks::FileSends,
     /// The lanes whose front card's last send failed, so the lane pump waits for the
     /// session to report again before it tries that card again.
     pub(crate) send_misses: crate::tasks::SendMisses,
@@ -851,6 +856,8 @@ impl State {
                 launcher: parts.launcher,
                 dispatch_holds: Default::default(),
                 resume_texts: Default::default(),
+                lane_notices: Default::default(),
+                file_sends: Default::default(),
                 send_misses: Default::default(),
                 send_gate: Mutex::new(()),
                 live: AtomicBool::new(true),

@@ -123,6 +123,19 @@ pub struct WorktreeCandidate {
     pub already_tracked: bool,
 }
 
+/// The project's own file a task stands for, when the task is a file dispatch: the work is
+/// described in `file` as committed at `commit`, and the project's records (not this
+/// task) say how it went. The task is then only a delivery note on a lane.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct TaskSource {
+    /// The file, relative to the repository's top folder, with `/` between its parts.
+    pub file: String,
+    /// The commit the file is read at.
+    pub commit: String,
+    /// What the project calls this dispatch.
+    pub dispatch_id: String,
+}
+
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct Task {
     pub id: i64,
@@ -141,6 +154,9 @@ pub struct Task {
     /// The worktree the task last left for Ready; dispatching it again prefers it.
     #[serde(default)]
     pub last_worktree: Option<String>,
+    /// Set when the task is a file dispatch's delivery note.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub source: Option<TaskSource>,
     pub created_at: String,
     pub updated_at: String,
 }

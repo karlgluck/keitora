@@ -457,6 +457,113 @@ mod launched {
         assert_eq!(s.resume_texts.owed(P, MAIN), None);
     }
 
+    /// A file dispatch's delivery note in the project's store, asked for by `asker`.
+    fn file_note(r: &Rig, asker: &str) -> (i64, keitora_tasks::TaskSource) {
+        let source = keitora_tasks::TaskSource {
+            file: "work/dispatches/d-7.md".into(),
+            commit: "0123abcd".into(),
+            dispatch_id: "d-7".into(),
+        };
+        #[allow(clippy::disallowed_methods)] // the Test home's own temp DB
+        let store = SqliteBackend::open(&r.sb.task_db(KEY).to_string_lossy()).unwrap();
+        let note = block_on(store.create(asker, "Dispatch d-7", "", "normal", &[], None)).unwrap();
+        block_on(store.set_source(note.id, asker, &source)).unwrap();
+        (note.id, source)
+    }
+
+    fn status_of(r: &Rig, id: i64) -> String {
+        block_on(r.store().get(id)).unwrap().unwrap().task.status
+    }
+
+    #[test]
+    fn a_file_dispatch_types_a_pointer_closes_when_the_turn_ends_and_tells_the_asker() {
+        use keitora_tasks::dispatch::{collapse, file_finished_line, file_line};
+        const ASKER: &str = "alpha";
+        let r = rig();
+        r.running(MAIN, Some(SessionState::Idle));
+        r.running(ASKER, Some(SessionState::Busy));
+        let (note, source) = file_note(&r, ASKER);
+        // The lane is told where the file is, and nothing about claiming a task.
+        let out = block_on(r.b.dispatch_apply(MAIN, note)).unwrap();
+        assert!(out.dispatched, "{out:?}");
+        let main = r.b.session_map().unwrap().get(KEY, MAIN).unwrap().pane();
+        let line = collapse(&file_line(&source));
+        assert!(line.contains("work/dispatches/d-7.md") && line.contains("0123abcd"));
+        assert!(!line.contains("task claim"));
+        assert_eq!(
+            r.typed(),
+            vec![
+                format!("send-text {} {line}", main.pane_id),
+                format!("send-keys {} Enter", main.pane_id),
+            ]
+        );
+        r.host.clear();
+        // Until the agent's hook writes again the turn has not been seen: the note stays.
+        r.b.poll_sessions_once();
+        assert_eq!(status_of(&r, note), "open");
+        // Its turn: still open while it works.
+        r.sb.write_hook(KEY, MAIN, SessionState::Busy).unwrap();
+        r.b.poll_sessions_once();
+        assert_eq!(status_of(&r, note), "open");
+        assert!(r.b.state().lane_notices.owed(P, ASKER).is_empty());
+        // The turn ends: the note closes by itself and the asker is owed one line, which
+        // waits for the asker to be idle.
+        r.sb.write_hook(KEY, MAIN, SessionState::Idle).unwrap();
+        r.b.poll_sessions_once();
+        assert_eq!(status_of(&r, note), "done");
+        let told = collapse(&file_finished_line(&source, MAIN));
+        assert_eq!(r.b.state().lane_notices.owed(P, ASKER), vec![told.clone()]);
+        assert!(r.typed().is_empty(), "the asker is busy: {:?}", r.typed());
+        r.sb.write_hook(KEY, ASKER, SessionState::Idle).unwrap();
+        r.b.poll_sessions_once();
+        let asker = r.b.session_map().unwrap().get(KEY, ASKER).unwrap().pane();
+        assert_eq!(
+            r.typed(),
+            vec![
+                format!("send-text {} {told}", asker.pane_id),
+                format!("send-keys {} Enter", asker.pane_id),
+            ]
+        );
+        assert!(r.b.state().lane_notices.owed(P, ASKER).is_empty());
+        // Once: nothing more is typed anywhere.
+        r.host.clear();
+        r.b.poll_sessions_once();
+        assert!(r.typed().is_empty(), "{:?}", r.typed());
+    }
+
+    #[test]
+    fn a_file_dispatch_frees_its_lane_for_the_next_card_and_tells_no_one_who_is_not_a_lane() {
+        let r = rig();
+        r.running(MAIN, Some(SessionState::Idle));
+        // Asked for by someone who is no worktree of the project.
+        let (note, _) = file_note(&r, "someone");
+        assert!(block_on(r.b.dispatch_apply(MAIN, note)).unwrap().dispatched);
+        let out = block_on(r.b.dispatch_apply(MAIN, 1)).unwrap();
+        assert!(
+            !out.dispatched,
+            "it waits behind the file dispatch: {out:?}"
+        );
+        r.host.clear();
+        r.sb.write_hook(KEY, MAIN, SessionState::Busy).unwrap();
+        r.b.poll_sessions_once();
+        r.sb.write_hook(KEY, MAIN, SessionState::Idle).unwrap();
+        r.b.poll_sessions_once();
+        assert_eq!(status_of(&r, note), "done");
+        // The same pass sent the card that waited.
+        assert_eq!(
+            r.last_log(1, MAIN),
+            Some(("dispatched".into(), String::new()))
+        );
+        let pane = r.b.session_map().unwrap().get(KEY, MAIN).unwrap().pane();
+        assert_eq!(
+            r.typed(),
+            vec![
+                format!("send-text {} {LINE_1}", pane.pane_id),
+                format!("send-keys {} Enter", pane.pane_id),
+            ]
+        );
+    }
+
     #[test]
     fn an_idle_running_lane_gets_the_task_typed_in() {
         let r = rig();

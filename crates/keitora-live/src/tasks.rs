@@ -52,13 +52,14 @@ use keitora_surfaces::ActiveTask;
 use keitora_surfaces::{BackendError, APP_ACTOR};
 use keitora_tasks::{
     dispatch::{
-        auto_pick, board_refusal, dispatch_failures, failed_send_reason, inject_steps,
-        injection_outcome, lane_hold, lane_queue, last_dispatched, not_ready_refusal,
-        pending_reason, pool_refusal, queued_reason, render_steps_for, request_miss_reason,
-        request_outcome, request_refusal, transfer_refusal, unknown_worktree_refusal,
-        upstream_request_outcome, upstream_request_refusal, DispatchContext, Injection, LaneHold,
-        PoolLane, EMPTY_POOL_REFUSAL, FAILURE_SCAN, INTER_STEP_DELAY, REQUEST_MAX_AGE_SECS,
-        SUBMIT_DELAY, TERMINATED_DETAIL,
+        auto_pick, board_refusal, collapse, dispatch_failures, failed_send_reason,
+        file_finished_line, file_turn_ended, inject_steps, injection_outcome, lane_hold,
+        lane_queue, last_dispatched, not_ready_refusal, pending_reason, pool_refusal,
+        queued_reason, render_steps_for, request_miss_reason, request_outcome, request_refusal,
+        transfer_refusal, unknown_worktree_refusal, upstream_request_outcome,
+        upstream_request_refusal, DispatchContext, Injection, LaneHold, PoolLane,
+        EMPTY_POOL_REFUSAL, FAILURE_SCAN, INTER_STEP_DELAY, REQUEST_MAX_AGE_SECS, SUBMIT_DELAY,
+        TERMINATED_DETAIL,
     },
     BackendError as StoreError, ClaimOutcome as StoreClaim, ListFilter, LocalStore, ProjectConfig,
     ReserveOutcome, SqliteBackend, TaskBackend, TaskUpdate, TaskWithDeps, WorktreeSession,
@@ -605,6 +606,44 @@ impl SendHolds {
     }
 }
 
+/// A file dispatch typed into a lane: the lane's heartbeat as it read then, and whether
+/// its agent has been seen in a turn since.
+#[derive(Clone, Debug, Default)]
+struct FileSend {
+    heartbeat: String,
+    turn_seen: bool,
+}
+
+/// The file dispatches typed into a lane and not yet closed, by (project, task id). In
+/// memory only: after an app restart a sent note closes the next time its lane is free.
+#[derive(Default)]
+pub(crate) struct FileSends(Mutex<HashMap<(String, i64), FileSend>>);
+
+impl FileSends {
+    fn mark(&self, project: &str, task_id: i64, heartbeat: &str) {
+        let sent = FileSend {
+            heartbeat: heartbeat.to_string(),
+            turn_seen: false,
+        };
+        lock(&self.0).insert((project.to_string(), task_id), sent);
+    }
+
+    /// The lane's agent was seen in a turn after the line was typed.
+    fn saw_turn(&self, project: &str, task_id: i64) {
+        if let Some(sent) = lock(&self.0).get_mut(&(project.to_string(), task_id)) {
+            sent.turn_seen = true;
+        }
+    }
+
+    fn sent(&self, project: &str, task_id: i64) -> Option<FileSend> {
+        lock(&self.0).get(&(project.to_string(), task_id)).cloned()
+    }
+
+    fn clear(&self, project: &str, task_id: i64) {
+        lock(&self.0).remove(&(project.to_string(), task_id));
+    }
+}
+
 /// Pure: the detail recorded for an injection's final write result: empty on success; for
 /// a terminated lane, how to recover; else the refusal's own words.
 pub(crate) fn injection_detail(result: &Result<(), PaneError>, terminated: bool) -> String {
@@ -908,6 +947,9 @@ impl State {
         if injected.dispatched {
             self.dispatch_holds
                 .mark(&project, worktree, row, Instant::now());
+            if task.source.is_some() {
+                self.file_sends.mark(&project, task_id, &row.last_heartbeat);
+            }
         }
         if let Err(e) =
             block_on(store.dispatch_log_add(task_id, worktree, injected.decision, &detail))
@@ -933,6 +975,80 @@ impl State {
                 reason: injected
                     .reason
                     .unwrap_or_else(|| failed_send_reason(worktree, &detail)),
+            }
+        }
+    }
+
+    /// Close the file dispatches `worktree`'s agent has ended its turn on: the lane is free
+    /// again and its hook has written since the line was typed ([`file_turn_ended`]). The
+    /// note is marked done (nobody claims or reviews it: the project's records say how the
+    /// work went), and the lane that asked is owed one line saying so.
+    fn close_file_notes(
+        &self,
+        store: &SqliteBackend,
+        config: &ProjectConfig,
+        lanes: &mut Lanes,
+        worktree: &str,
+    ) {
+        let open: Vec<(i64, keitora_tasks::TaskSource, Option<String>)> = lanes
+            .tasks
+            .iter()
+            .filter(|t| {
+                t.task.status == "open"
+                    && t.task.assigned_to.as_deref() == Some(worktree)
+                    && lanes.sent.contains(&t.task.id)
+            })
+            .filter_map(|t| {
+                let source = t.task.source.clone()?;
+                Some((t.task.id, source, t.task.created_by.clone()))
+            })
+            .collect();
+        if open.is_empty() {
+            return;
+        }
+        let lane = self.dispatch_lane(config, worktree);
+        let Some(row) = &lane.row else {
+            return;
+        };
+        let project = &config.project.name;
+        for (id, source, asked_by) in open {
+            // A session that reads busy or waiting is in the turn the line started.
+            if matches!(lane.gate, Gate::NotIdle(_)) {
+                self.file_sends.saw_turn(project, id);
+            }
+            let sent = self.file_sends.sent(project, id);
+            if !file_turn_ended(
+                lane.gate == Gate::Go,
+                sent.as_ref().is_some_and(|s| s.turn_seen),
+                sent.as_ref().map(|s| s.heartbeat.as_str()),
+                &row.last_heartbeat,
+            ) {
+                continue;
+            }
+            let done = match block_on(store.force_done(id, APP_ACTOR)) {
+                Ok(done) => done,
+                Err(e) => {
+                    eprintln!(
+                        "keitora-app: couldn't close dispatch {} (#{id}): {e}",
+                        source.dispatch_id
+                    );
+                    continue;
+                }
+            };
+            self.file_sends.clear(project, id);
+            lanes.sent.remove(&id);
+            if let Some(t) = lanes.tasks.iter_mut().find(|t| t.task.id == id) {
+                t.task = done.task;
+            }
+            eprintln!(
+                "keitora-app: {project}/{worktree} ended its turn on dispatch {}",
+                source.dispatch_id
+            );
+            // Only a lane of this project can be told, and never the lane itself.
+            let asker = asked_by.filter(|a| a != worktree && config.worktrees().contains(a));
+            if let Some(asker) = asker {
+                let line = collapse(&file_finished_line(&source, worktree));
+                self.lane_notices.owe(project, &asker, line, Instant::now());
             }
         }
     }
@@ -1275,6 +1391,7 @@ fn pump_project(s: &State, parsed: &Parsed, name: &str) -> Result<(), BackendErr
         if s.transfers.is_transferring(name, &worktree) {
             continue;
         }
+        s.close_file_notes(&store, &config, &mut lanes, &worktree);
         if let FrontSend::Sent { task_id, .. } =
             s.send_front(&store, &config, &mut lanes, &worktree, true)
         {

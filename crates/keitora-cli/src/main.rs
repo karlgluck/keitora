@@ -210,8 +210,23 @@ enum TaskCmd {
     /// Without --worktree the app picks one from the dispatch pool: an idle session
     /// first, else the shortest queue. Needs the app running, with this project
     /// registered in it.
+    ///
+    /// With --file the dispatch points at one of the project's own files instead of a
+    /// Keitora task: the lane's agent is told to read that file as committed and carry it
+    /// out, and the project's records stay the only record. Keitora keeps a delivery note
+    /// on the lane, closes it when that agent ends its turn, and then tells the lane that
+    /// asked.
     Dispatch {
-        id: i64,
+        /// The task to dispatch (leave out with --file)
+        #[arg(required_unless_present = "file", conflicts_with = "file")]
+        id: Option<i64>,
+        /// Dispatch this committed file of the project instead of a task
+        #[arg(long)]
+        file: Option<std::path::PathBuf>,
+        /// With --file: what the project calls this dispatch (default: the file's name
+        /// without its extension)
+        #[arg(long = "id", requires = "file", value_name = "DISPATCH_ID")]
+        dispatch_id: Option<String>,
         /// The worktree to dispatch onto (default: auto-pick from the dispatch pool)
         #[arg(long)]
         worktree: Option<String>,
@@ -1097,11 +1112,39 @@ async fn run_task(
         }
         TaskCmd::Dispatch {
             id,
+            file,
+            dispatch_id,
             worktree,
             wait,
             until_claimed,
         } => {
-            cmd_task_dispatch(
+            // The parser lets a task's number waive this, so it is said here.
+            if dispatch_id.is_some() && file.is_none() {
+                return Err("--id names a file dispatch: pass --file with it".into());
+            }
+            if file.is_some() && !fork_dispatch_workflow(roots) {
+                return Err(
+                    "a file dispatch needs the dispatch workflow, which is off in Settings".into(),
+                );
+            }
+            if until_claimed && file.is_some() {
+                return Err(
+                    "--until-claimed is for a task: a file dispatch is never claimed".into(),
+                );
+            }
+            // A file dispatch rides the lane as a delivery note made here.
+            let note = match &file {
+                Some(file) => {
+                    Some(file_dispatch_note(backend, &me, file, dispatch_id.as_deref()).await?)
+                }
+                None => None,
+            };
+            let id = match (id, &note) {
+                (_, Some(note)) => note.id,
+                (Some(id), None) => id,
+                (None, None) => return Err("name a task, or a file with --file".into()),
+            };
+            let sent = cmd_task_dispatch(
                 roots,
                 backend,
                 local,
@@ -1113,7 +1156,20 @@ async fn run_task(
                 until_claimed,
                 json,
             )
-            .await?
+            .await;
+            // A note the dispatch never put on a lane would only sit on the board.
+            if let (Err(_), Some(note)) = (&sent, &note) {
+                let unplaced = backend
+                    .get(note.id)
+                    .await
+                    .ok()
+                    .flatten()
+                    .is_some_and(|t| t.task.status == "open" && t.task.assigned_to.is_none());
+                if unplaced {
+                    let _ = backend.cancel(note.id, &me).await;
+                }
+            }
+            sent?
         }
         TaskCmd::Watch {
             worktree,
@@ -1136,6 +1192,30 @@ async fn run_task(
 }
 
 // ---- task dispatch / watch ----
+
+/// The delivery note of a dispatch of `file`: a task that only points at the file as it
+/// is committed. The project's own records stay the record of the work.
+async fn file_dispatch_note(
+    backend: &dyn TaskBackend,
+    me: &str,
+    file: &std::path::Path,
+    dispatch_id: Option<&str>,
+) -> Result<Task, Box<dyn Error>> {
+    use keitora_tasks::dispatch::{file_dispatch_title, FILE_DISPATCH_TAG};
+    let source = keitora_tasks::file_dispatch::source_of(file, dispatch_id)?;
+    let description = format!("{} at {}", source.file, source.commit);
+    let note = backend
+        .create(
+            me,
+            &file_dispatch_title(&source),
+            &description,
+            "normal",
+            &[FILE_DISPATCH_TAG.to_string()],
+            None,
+        )
+        .await?;
+    Ok(backend.set_source(note.id, me, &source).await?)
+}
 
 /// `keitora task dispatch`: write a dispatch request into the project's `tasks.db`
 /// for the running app to execute through its own dispatch path (the CLI never types
@@ -2518,16 +2598,53 @@ mod tests {
         {
             Cmd::Task(TaskCmd::Dispatch {
                 id,
+                file,
+                dispatch_id,
                 worktree,
                 wait,
                 until_claimed,
             }) => {
                 assert_eq!(
                     (id, worktree.as_deref(), wait, until_claimed),
-                    (7, Some("alpha"), 0, false)
+                    (Some(7), Some("alpha"), 0, false)
                 );
+                assert_eq!((file, dispatch_id), (None, None));
             }
             _ => panic!("expected `task dispatch`"),
+        }
+        // A file dispatch names a file in place of a task, and may name its id.
+        match Cli::try_parse_from([
+            "keitora",
+            "task",
+            "dispatch",
+            "--file",
+            "work/d-7.md",
+            "--id",
+            "d-7",
+            "--worktree",
+            "alpha",
+        ])
+        .unwrap()
+        .cmd
+        {
+            Cmd::Task(TaskCmd::Dispatch {
+                id,
+                file,
+                dispatch_id,
+                ..
+            }) => {
+                assert_eq!(id, None);
+                assert_eq!(file, Some(std::path::PathBuf::from("work/d-7.md")));
+                assert_eq!(dispatch_id.as_deref(), Some("d-7"));
+            }
+            _ => panic!("expected `task dispatch`"),
+        }
+        // A task and a file together, or neither: refused.
+        for bad in [
+            vec!["keitora", "task", "dispatch", "7", "--file", "a.md"],
+            vec!["keitora", "task", "dispatch"],
+        ] {
+            assert!(Cli::try_parse_from(bad.clone()).is_err(), "{bad:?}");
         }
         match Cli::try_parse_from([
             "keitora",
@@ -2918,6 +3035,7 @@ mod tests {
             pr_url: None,
             pending: None,
             last_worktree: None,
+            source: None,
             created_at: "2026-01-01 00:00:00".into(),
             updated_at: "2026-01-01 00:00:00".into(),
         }
