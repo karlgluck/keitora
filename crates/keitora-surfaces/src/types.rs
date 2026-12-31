@@ -323,6 +323,12 @@ pub struct WorktreeActivity {
     #[serde(default)]
     pub build: Option<BuildProgress>,
     pub working: bool,
+    /// The worktree's role in the staged agent workflow, if it plays one.
+    #[serde(default)]
+    pub role: Option<WorkflowRole>,
+    /// Its own open question batches: a coordinator's, or the concierge's own.
+    #[serde(default)]
+    pub questions: Vec<QuestionBatch>,
 }
 
 impl WorktreeActivity {
@@ -336,8 +342,60 @@ impl WorktreeActivity {
             workflow: None,
             build: None,
             working: false,
+            role: None,
+            questions: Vec::new(),
         }
     }
+}
+
+/// A worktree's role in the staged agent workflow, read from its files.
+#[derive(Serialize, Deserialize, Clone, Debug, PartialEq, Eq)]
+#[serde(
+    tag = "kind",
+    rename_all = "snake_case",
+    rename_all_fields = "camelCase"
+)]
+pub enum WorkflowRole {
+    /// Brings the user every coordinator's questions (answered with `/judge`).
+    Concierge,
+    /// Runs one task over its lanes.
+    Coordinator,
+    /// One of a coordinator's lanes.
+    Lane {
+        /// The coordinator's project (resolved name) and worktree.
+        #[serde(alias = "coordinator_project")]
+        coordinator_project: String,
+        #[serde(alias = "coordinator_worktree")]
+        coordinator_worktree: String,
+        /// The lane's name in the coordinator's ledger.
+        lane: String,
+        #[serde(default)]
+        stage: Option<String>,
+        #[serde(default)]
+        status: Option<String>,
+    },
+}
+
+/// One open question batch of the staged agent workflow (a questions file with no answers
+/// file beside it).
+#[derive(Serialize, Deserialize, Clone, Debug, PartialEq, Eq)]
+#[serde(rename_all = "camelCase")]
+pub struct QuestionBatch {
+    pub id: String,
+    #[serde(default)]
+    pub coordinator: Option<String>,
+    /// Something stops until the answer.
+    #[serde(default)]
+    pub blocking: bool,
+    /// What waits on it.
+    #[serde(default)]
+    pub waits: Option<String>,
+    /// The deadline as written.
+    #[serde(default)]
+    pub deadline: Option<String>,
+    /// The deadline's leading `yyyy-mm-dd hh:mm`, which sorts as text.
+    #[serde(default, alias = "deadline_at")]
+    pub deadline_at: Option<String>,
 }
 
 // ── Daemon ───────────────────────────────────────────────────────────────────
@@ -667,6 +725,40 @@ mod tests {
         assert_eq!(normalised["workflow"]["prUrl"], "u");
         let again: WorktreeActivity = serde_json::from_value(normalised).unwrap();
         assert_eq!(again, raw);
+        assert_eq!(again.role, None);
+        assert!(again.questions.is_empty());
+    }
+
+    #[test]
+    fn workflow_roles_and_questions_read_both_raw_and_normalised_shapes() {
+        let raw: WorktreeActivity = serde_json::from_value(json!({
+            "project": "proj", "worktree": "alpha", "cli": "claude", "working": false,
+            "role": {"kind": "lane", "coordinator_project": "proj",
+                     "coordinator_worktree": "main", "lane": "core", "stage": "s2"},
+            "questions": [{"id": "main-1", "blocking": true, "deadline_at": "2026-12-30 18:00"}]
+        }))
+        .unwrap();
+        assert_eq!(
+            raw.role,
+            Some(WorkflowRole::Lane {
+                coordinator_project: "proj".into(),
+                coordinator_worktree: "main".into(),
+                lane: "core".into(),
+                stage: Some("s2".into()),
+                status: None,
+            })
+        );
+        assert_eq!(
+            raw.questions[0].deadline_at.as_deref(),
+            Some("2026-12-30 18:00")
+        );
+        let normalised = serde_json::to_value(&raw).unwrap();
+        assert_eq!(normalised["role"]["coordinatorWorktree"], "main");
+        assert_eq!(normalised["questions"][0]["deadlineAt"], "2026-12-30 18:00");
+        let again: WorktreeActivity = serde_json::from_value(normalised).unwrap();
+        assert_eq!(again, raw);
+        let c: WorkflowRole = serde_json::from_value(json!({"kind": "concierge"})).unwrap();
+        assert_eq!(c, WorkflowRole::Concierge);
     }
 
     #[test]
