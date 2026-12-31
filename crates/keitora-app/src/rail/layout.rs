@@ -89,7 +89,7 @@ impl Default for RailMetrics {
 /// Which optional rows a lane shows, in order under its name row.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Default)]
 pub struct LaneRows {
-    /// The stage chip and the lock chip.
+    /// The stage chip, the lock chip, and the workflow role chip and questions badge.
     pub meta: bool,
     pub task: bool,
     pub branch: bool,
@@ -101,7 +101,10 @@ pub fn lane_rows(lane: &LaneModel) -> LaneRows {
     let ok = lane.status == WorktreeStatus::Available;
     let act = lane.activity.as_ref();
     LaneRows {
-        meta: ok && (act.is_some_and(|a| a.workflow.is_some()) || !lane.locks.is_empty()),
+        meta: ok
+            && (act.is_some_and(|a| a.workflow.is_some())
+                || !lane.locks.is_empty()
+                || lane.workflow.is_some()),
         task: lane.task.is_some(),
         branch: ok && act.is_some_and(|a| a.branch.is_some()),
         build: ok && show_build_bar(act),
@@ -187,6 +190,7 @@ mod tests {
             stale: false,
             emoji: None,
             locks: Default::default(),
+            workflow: None,
         }
     }
 
@@ -313,6 +317,29 @@ mod tests {
         assert_eq!(open_head + 2.0 * d.head_border, 60.0);
         assert!((d.lane_task_row - 15.525).abs() < 1e-4);
         assert!((d.lane_branch_row - 12.35).abs() < 1e-4);
+    }
+
+    #[test]
+    fn a_workflow_role_alone_shows_the_meta_row() {
+        use crate::rail::workflow_roles::{LaneWorkflow, RoleTag};
+        let role = LaneModel {
+            workflow: Some(LaneWorkflow {
+                tag: RoleTag::Coordinator,
+                chip: "coordinator".into(),
+                chip_title: String::new(),
+                questions: None,
+            }),
+            ..lane("a")
+        };
+        assert!(lane_rows(&role).meta);
+        assert!(!lane_rows(&lane("a")).meta);
+        // A bare lane (44) plus the meta row: gap 5 + row 16.
+        assert_eq!(lane_height(&role, &M), 44.0 + 5.0 + 16.0);
+        let missing = LaneModel {
+            status: WorktreeStatus::Missing,
+            ..role
+        };
+        assert!(!lane_rows(&missing).meta);
     }
 
     #[test]

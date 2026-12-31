@@ -54,6 +54,10 @@ id_fns! {
     lane_work(key, worktree) => "lane-work";
     lane_stage(key, worktree) => "lane-stage";
     lane_lock(key, worktree) => "lane-lock";
+    /// A lane's workflow role chip (concierge, coordinator, or a coordinator's lane).
+    lane_role(key, worktree) => "lane-role";
+    /// A lane's open-questions badge: a click opens the concierge.
+    lane_questions(key, worktree) => "lane-questions";
     /// One of the machine's locks in the dock: it carries the lock's tooltip.
     dock_lock(name) => "dock-lock";
     /// A lane's shell button.
