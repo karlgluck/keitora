@@ -703,7 +703,11 @@ mod tests {
         assert_eq!(a1.chip, "coordinator");
         let q = a1.questions.unwrap();
         assert_eq!((q.open, q.blocking), (1, 1));
-        assert_eq!(q.target, Some(("beta".into(), "b1".into())), "by registry key");
+        assert_eq!(
+            q.target,
+            Some(("beta".into(), "b1".into())),
+            "by registry key"
+        );
         assert_eq!(lane(&g[0], "a2").workflow.unwrap().chip, "lane of a1");
         let b1 = lane(&g[1], "b1").workflow.unwrap();
         let total = b1.questions.unwrap();
