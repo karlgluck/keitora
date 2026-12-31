@@ -53,8 +53,10 @@ pub fn has_concierge_file(path: &Path, branch: Option<&str>) -> bool {
         && path.join(CONCIERGE_FILE).is_file()
 }
 
-/// Each input's role, in input order. A lane whose branch several coordinators list goes
-/// to one in its own project first, then to the first by project and worktree name. A
+/// Each input's role, in input order. A lane belongs only to a coordinator in its own
+/// project (a coordinator's lanes are linked worktrees of its checkout), so a worktree of
+/// another project on a branch of the same name (`main`, say) is never taken for one; when
+/// several coordinators of the project list the branch, the first by worktree name wins. A
 /// coordinator's own branch is never one of its lanes (a ledger may list its integration
 /// line there).
 pub fn resolve_roles(inputs: &[RoleInput<'_>]) -> Vec<Option<WorkflowRole>> {
@@ -84,8 +86,7 @@ pub fn resolve_roles(inputs: &[RoleInput<'_>]) -> Vec<Option<WorkflowRole>> {
             let owner = coordinators
                 .iter()
                 .filter(|c| c.project == i.project)
-                .find(lists)
-                .or_else(|| coordinators.iter().find(lists))?;
+                .find(lists)?;
             let lane = owner.workflow?.lanes.iter().find(|l| l.branch == branch)?;
             Some(WorkflowRole::Lane {
                 coordinator_project: owner.project.to_string(),
@@ -193,7 +194,7 @@ mod tests {
     }
 
     #[test]
-    fn a_shared_lane_branch_goes_to_its_own_project_first() {
+    fn a_lane_belongs_only_to_a_coordinator_of_its_own_project() {
         let a = coordinator(&[("core", "lane-x")]);
         let b = coordinator(&[("core", "lane-x")]);
         let inputs = [
@@ -203,15 +204,17 @@ mod tests {
             input("other", "alpha", Some("lane-x"), None),
         ];
         let roles = resolve_roles(&inputs);
-        let owner = |r: &Option<WorkflowRole>| match r {
+        match &roles[2] {
             Some(WorkflowRole::Lane {
                 coordinator_project,
                 ..
-            }) => coordinator_project.clone(),
+            }) => assert_eq!(coordinator_project, "zzz"),
             other => panic!("{other:?}"),
-        };
-        assert_eq!(owner(&roles[2]), "zzz");
-        assert_eq!(owner(&roles[3]), "aaa", "else the first by name");
+        }
+        assert_eq!(
+            roles[3], None,
+            "a same-named branch in another project is not a lane"
+        );
     }
 
     #[test]

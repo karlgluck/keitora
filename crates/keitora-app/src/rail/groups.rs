@@ -268,11 +268,15 @@ fn set_lane_workflows(groups: &mut [GroupModel], i: &BuildGroupsInput) {
     if !i.activity.values().any(|a| a.role.is_some()) {
         return;
     }
-    let mut by_key = lane_workflows(&i.activity, &i.projects);
+    // `get`, not `remove`: two registry keys can resolve to one project, and each twin's
+    // group shows the same lanes' roles.
+    let by_key = lane_workflows(&i.activity, &i.projects);
     for g in groups.iter_mut() {
         for l in &mut g.lanes {
             if l.status == WorktreeStatus::Available {
-                l.workflow = by_key.remove(&activity_key(&g.resolved_name, &l.name));
+                l.workflow = by_key
+                    .get(&activity_key(&g.resolved_name, &l.name))
+                    .cloned();
             }
         }
     }
@@ -715,6 +719,36 @@ mod tests {
             .iter()
             .flat_map(|g| &g.lanes)
             .all(|l| l.workflow.is_none()));
+    }
+
+    #[test]
+    fn both_twin_groups_show_a_lanes_workflow_role() {
+        use keitora_surfaces::types::WorkflowRole;
+        let twin = summary("alpha-twin", "alpha-res");
+        let twin_overview = ProjectOverview {
+            key: "alpha-twin".into(),
+            resolved_name: "alpha-res".into(),
+            worktrees: vec![wt("a1")],
+            sessions: Vec::new(),
+            active_tasks: Vec::new(),
+        };
+        let (k, mut a) = activity("alpha-res", "a1", Act::default());
+        a.role = Some(WorkflowRole::Coordinator);
+        let g = build_groups(&BuildGroupsInput {
+            projects: vec![alpha(), twin],
+            overview: Some(vec![alpha_overview(), twin_overview]),
+            activity: acts([(k, a)]),
+            ..input()
+        });
+        for group in &g[..2] {
+            let a1 = group.lanes.iter().find(|l| l.name == "a1").unwrap();
+            assert_eq!(
+                a1.workflow.as_ref().map(|w| w.chip.as_str()),
+                Some("coordinator"),
+                "group {}",
+                group.key
+            );
+        }
     }
 
     #[test]

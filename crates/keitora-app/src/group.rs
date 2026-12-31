@@ -2719,7 +2719,8 @@ fn stage_chip(w: &WorkflowState, text: SharedString, c: &Ctx<'_>) -> Div {
 }
 
 /// The open-questions badge: urgent while a batch is blocking. A click selects the
-/// concierge's lane (switching project if need be); it never types into any session.
+/// concierge's lane (switching project if need be, but never between twins of the active
+/// project); it never types into any session.
 fn questions_badge(q: QuestionsLabel, tip: SharedString, c: &Ctx<'_>) -> AnyElement {
     let tone = if q.urgent {
         LockTone::Waiting
@@ -2734,7 +2735,7 @@ fn questions_badge(q: QuestionsLabel, tip: SharedString, c: &Ctx<'_>) -> AnyElem
     match q.target {
         Some((k, n)) => chip
             .cursor_pointer()
-            .on_click(c.h.act(move |m, cx| m.select_lane(&k, &n, cx)))
+            .on_click(c.h.act(move |m, cx| m.jump_to(&k, &n, cx)))
             .test_support()
             .into_any_element(),
         None => chip.test_support().into_any_element(),
