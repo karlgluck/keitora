@@ -4,9 +4,10 @@
 //! concierge keeps its own batches in `state/questions/`. **Strictly read-only**: Keitora
 //! never writes, renames or deletes any of these files.
 //!
-//! Only a batch's header lines are read (`Coordinator:`, `Waits:`, `Deadline:`). Anything
-//! malformed still counts as an open, non-blocking batch: a question Keitora can't parse is
-//! still a question.
+//! Only a batch's header lines are read (`Coordinator:`, `Waits:`, `Deadline:`, `Status:`).
+//! A `Status:` that says the batch was withdrawn, superseded, answered or closed takes it out
+//! of the open ones without an answers file. Anything else malformed still counts as an
+//! open, non-blocking batch: a question Keitora can't parse is still a question.
 
 use std::collections::{HashMap, HashSet};
 use std::path::{Path, PathBuf};
@@ -87,6 +88,28 @@ pub fn parse_batch(id: &str, text: &str) -> QuestionBatch {
     batch
 }
 
+/// The `Status:` words that close a batch that has no answers file.
+const CLOSED_STATUSES: [&str; 4] = ["withdrawn", "superseded", "answered", "closed"];
+
+/// Whether a batch's header has a `Status:` line that closes it (`Status: withdrawn …`).
+pub fn closed_by_status(text: &str) -> bool {
+    let text = text.strip_prefix('\u{FEFF}').unwrap_or(text);
+    for line in text.lines().take(HEADER_LINES) {
+        let line = line.trim();
+        if line.starts_with("## ") {
+            return false; // the first question: the header is over
+        }
+        let Some((key, value)) = line.split_once(':') else {
+            continue;
+        };
+        if key.trim().eq_ignore_ascii_case("status") {
+            let value = value.trim().to_ascii_lowercase();
+            return CLOSED_STATUSES.iter().any(|w| value.starts_with(w));
+        }
+    }
+    false
+}
+
 /// The leading `yyyy-mm-dd hh:mm` of a deadline, if it starts with one.
 fn deadline_at(value: &str) -> Option<String> {
     let head: String = value.chars().take(16).collect();
@@ -152,8 +175,9 @@ fn list_open(dir: &Path) -> Vec<(String, PathBuf)> {
 struct DirCache {
     mtime: Option<i64>,
     listed: Instant,
-    /// Open batches: path, the file's mtime when parsed, the parse.
-    open: Vec<(PathBuf, Option<i64>, QuestionBatch)>,
+    /// Batches with no answers file: path, the file's mtime when parsed, the parse (`None`
+    /// when its `Status:` closed it).
+    open: Vec<(PathBuf, Option<i64>, Option<QuestionBatch>)>,
 }
 
 /// Cached reads of question folders, keyed by folder. A folder is listed again when its
@@ -205,7 +229,7 @@ impl QuestionsCache {
             {
                 self.listings += 1;
             }
-            let old: HashMap<PathBuf, (Option<i64>, QuestionBatch)> = self
+            let old: HashMap<PathBuf, (Option<i64>, Option<QuestionBatch>)> = self
                 .dirs
                 .remove(dir)
                 .map(|c| c.open.into_iter().map(|(p, m, b)| (p, (m, b))).collect())
@@ -238,7 +262,7 @@ impl QuestionsCache {
                 let now = mtime_ms(path);
                 if now != *m {
                     *m = now;
-                    *b = self.parse(&b.id.clone(), path);
+                    *b = self.parse(&batch_id(path), path);
                 }
             }
             self.dirs.get_mut(dir).expect("fresh").open = open;
@@ -246,17 +270,26 @@ impl QuestionsCache {
         self.dirs[dir]
             .open
             .iter()
-            .map(|(_, _, b)| b.clone())
+            .filter_map(|(_, _, b)| b.clone())
             .collect()
     }
 
-    fn parse(&mut self, id: &str, path: &Path) -> QuestionBatch {
+    /// The batch's header, or `None` when its `Status:` closed it.
+    fn parse(&mut self, id: &str, path: &Path) -> Option<QuestionBatch> {
         #[cfg(test)]
         {
             self.parses += 1;
         }
-        parse_batch(id, &read_head(path).unwrap_or_default())
+        let text = read_head(path).unwrap_or_default();
+        (!closed_by_status(&text)).then(|| parse_batch(id, &text))
     }
+}
+
+/// A batch file's id: its name without `.md`.
+fn batch_id(path: &Path) -> String {
+    path.file_stem()
+        .map(|s| s.to_string_lossy().into_owned())
+        .unwrap_or_default()
 }
 
 /// The question folders for a coordinator: `questions/` beside its ledger, and under the
@@ -429,6 +462,52 @@ mod tests {
         assert_eq!(open.len(), 1);
         assert_eq!(cache.listings, 2);
         assert_eq!(cache.parses, 3, "the kept batch reuses its parse");
+    }
+
+    #[test]
+    fn a_closing_status_closes_a_batch() {
+        for status in [
+            "withdrawn 2026-12-30; UI-2 replaced UI-1",
+            "Superseded by atlas-20261230-1000",
+            "answered in atlas-20261230-1000 (UI-1 = 1)",
+            "CLOSED",
+        ] {
+            let text = format!("Batch: a-1\nStatus: {status}\n\n## Q-1: t\n");
+            assert!(closed_by_status(&text), "{status:?}");
+        }
+        for text in [
+            "Batch: a-1\nStatus: open\n",
+            "Batch: a-1\nStatus: waiting on the playtest\n",
+            "Batch: a-1\nWaits: blocking\n",
+            // A status after the first question is that question's, not the batch's.
+            "Batch: a-1\n## Q-1: t\nStatus: answered\n",
+            "",
+        ] {
+            assert!(!closed_by_status(text), "{text:?}");
+        }
+    }
+
+    #[test]
+    fn a_batch_whose_status_closes_it_is_not_open_and_comes_back_when_it_reopens() {
+        let tmp = tempfile::tempdir().unwrap();
+        let q = tmp.path().join("questions");
+        write(&q, "a-1.md", "Batch: a-1\nStatus: withdrawn\n");
+        write(&q, "a-2.md", "Batch: a-2\n");
+        let mut cache = QuestionsCache::default();
+        let ids = |c: &mut QuestionsCache| -> Vec<String> {
+            c.open_in(std::slice::from_ref(&q))
+                .into_iter()
+                .map(|b| b.id)
+                .collect()
+        };
+        assert_eq!(ids(&mut cache), ["a-2"]);
+        // The closed batch is re-read when its file changes, without a new listing.
+        write(&q, "a-1.md", "Batch: a-1\nStatus: open again\n");
+        bump(&q.join("a-1.md"));
+        assert_eq!(ids(&mut cache), ["a-1", "a-2"]);
+        write(&q, "a-2.md", "Batch: a-2\nStatus: superseded by a-3\n");
+        bump(&q.join("a-2.md"));
+        assert_eq!(ids(&mut cache), ["a-1"]);
     }
 
     #[test]
