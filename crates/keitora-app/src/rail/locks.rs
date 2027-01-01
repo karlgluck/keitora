@@ -1,7 +1,7 @@
 //! A lane's lock chip: what its jobs hold of the machine's named locks, or wait for.
 
 use keitora_surfaces::machine_locks::{
-    LaneFinder, LaneLocks, LanePlace, LockMode, LockParty, LockResource, MachineLocks,
+    LaneFinder, LaneHold, LaneLocks, LanePlace, LockMode, LockParty, LockResource, MachineLocks,
 };
 
 /// The lock chip's tone.
@@ -23,13 +23,22 @@ fn first_and_more<'a>(mut names: impl Iterator<Item = &'a str>) -> Option<String
 }
 
 /// Compact chip text, and its tone: `waiting · ubt` while any job waits, else
-/// `holds ubt +1`. `None` when the lane's jobs neither hold nor wait.
+/// `holds ubt +1` when a lock is held alone (named first), or `shares machine` when
+/// every lock is shared. `None` when the lane's jobs neither hold nor wait.
 pub fn lock_chip(locks: &LaneLocks) -> Option<(String, LockTone)> {
     if let Some(names) = first_and_more(locks.waits.iter().map(|w| w.name.as_str())) {
         return Some((format!("waiting · {names}"), LockTone::Waiting));
     }
-    first_and_more(locks.holds.iter().map(|h| h.name.as_str()))
-        .map(|names| (format!("holds {names}"), LockTone::Holding))
+    let alone = |h: &&LaneHold| h.mode == LockMode::Alone;
+    let verb = if locks.holds.iter().any(|h| alone(&h)) {
+        "holds"
+    } else {
+        "shares"
+    };
+    let shared = locks.holds.iter().filter(|h| !alone(h));
+    let names = locks.holds.iter().filter(alone).chain(shared);
+    first_and_more(names.map(|h| h.name.as_str()))
+        .map(|names| (format!("{verb} {names}"), LockTone::Holding))
 }
 
 /// `a`, `a and b`, `a, b and c`.
@@ -168,7 +177,7 @@ pub fn dock_locks(locks: &MachineLocks, lanes: &[LanePlace]) -> DockLocks {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use keitora_surfaces::machine_locks::{LaneHold, LaneWait};
+    use keitora_surfaces::machine_locks::LaneWait;
 
     fn hold(name: &str, mode: LockMode) -> LaneHold {
         LaneHold {
@@ -212,6 +221,40 @@ mod tests {
         assert_eq!(
             lock_title(&locks),
             "Holds ubt alone, machine shared and desktop alone."
+        );
+    }
+
+    #[test]
+    fn a_lane_that_only_shares_says_shares() {
+        let mut locks = LaneLocks {
+            holds: vec![hold("machine", LockMode::Share)],
+            waits: vec![],
+        };
+        assert_eq!(
+            lock_chip(&locks),
+            Some(("shares machine".into(), LockTone::Holding))
+        );
+        assert_eq!(lock_title(&locks), "Holds machine shared.");
+
+        locks.holds.push(hold("ubt", LockMode::Share));
+        assert_eq!(
+            lock_chip(&locks),
+            Some(("shares machine +1".into(), LockTone::Holding))
+        );
+    }
+
+    #[test]
+    fn a_lock_held_alone_makes_it_holds_and_comes_first() {
+        let locks = LaneLocks {
+            holds: vec![
+                hold("machine", LockMode::Share),
+                hold("ubt", LockMode::Alone),
+            ],
+            waits: vec![],
+        };
+        assert_eq!(
+            lock_chip(&locks),
+            Some(("holds ubt +1".into(), LockTone::Holding))
         );
     }
 
