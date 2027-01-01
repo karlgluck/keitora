@@ -34,6 +34,7 @@ pub mod modifier_hint;
 pub mod order;
 pub mod stage;
 pub mod titles;
+pub mod workflow_roles;
 pub mod worktree_order;
 
 use std::collections::HashMap;

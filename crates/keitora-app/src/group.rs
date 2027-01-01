@@ -315,6 +315,23 @@ struct LaneLabels {
     lock: Option<(SharedString, LockTone)>,
     lock_tip: SharedString,
     lock_title: SharedString,
+    /// The workflow role chip's text (upper-cased) and title, and its hover target.
+    role: Option<(SharedString, SharedString)>,
+    role_tip: SharedString,
+    /// The open-questions badge: its text, title, whether it is urgent, and the concierge
+    /// lane a click selects; then its hover target.
+    questions: Option<QuestionsLabel>,
+    questions_tip: SharedString,
+}
+
+/// The open-questions badge as a lane draws it.
+#[derive(Clone)]
+#[cfg_attr(test, derive(Debug, PartialEq))]
+struct QuestionsLabel {
+    text: SharedString,
+    title: SharedString,
+    urgent: bool,
+    target: Option<(SharedString, SharedString)>,
 }
 
 impl LaneLabels {
@@ -324,7 +341,11 @@ impl LaneLabels {
         fn read(l: &LaneModel) -> Option<(&Option<String>, &Option<WorkflowState>)> {
             l.activity.as_ref().map(|x| (&x.branch, &x.workflow))
         }
-        a.name == b.name && a.task == b.task && read(a) == read(b) && a.locks == b.locks
+        a.name == b.name
+            && a.task == b.task
+            && read(a) == read(b)
+            && a.locks == b.locks
+            && a.workflow == b.workflow
     }
 
     fn new(key: &str, l: &LaneModel, hint: Option<usize>) -> Self {
@@ -366,6 +387,25 @@ impl LaneLabels {
             lock: lock_chip(&l.locks).map(|(text, tone)| (text.to_uppercase().into(), tone)),
             lock_tip: ids::lane_lock(key, n),
             lock_title: lock_title(&l.locks).into(),
+            role: l
+                .workflow
+                .as_ref()
+                .map(|w| (w.chip.to_uppercase().into(), w.chip_title.clone().into())),
+            role_tip: ids::lane_role(key, n),
+            questions: l
+                .workflow
+                .as_ref()
+                .and_then(|w| w.questions.as_ref())
+                .map(|q| QuestionsLabel {
+                    text: q.text().into(),
+                    title: q.title.clone().into(),
+                    urgent: q.urgent(),
+                    target: q
+                        .target
+                        .as_ref()
+                        .map(|(k, n)| (k.clone().into(), n.clone().into())),
+                }),
+            questions_tip: ids::lane_questions(key, n),
         }
     }
 }
@@ -2302,6 +2342,13 @@ fn lane_card(row: &LaneRow<'_>, c: &Ctx<'_>) -> Div {
                 .when_some(l.lock.clone().filter(|_| ok), |d, (text, tone)| {
                     let chip = lock_chip_view(text, tone, c);
                     d.child(titled(chip, l.lock_tip.clone(), l.lock_title.clone()))
+                })
+                .when_some(l.role.clone().filter(|_| ok), |d, (text, title)| {
+                    let chip = lock_chip_view(text, LockTone::Holding, c);
+                    d.child(titled(chip, l.role_tip.clone(), title))
+                })
+                .when_some(l.questions.clone().filter(|_| ok), |d, q| {
+                    d.child(questions_badge(q, l.questions_tip.clone(), c))
                 }),
         );
     }
@@ -2669,6 +2716,30 @@ fn stage_chip(w: &WorkflowState, text: SharedString, c: &Ctx<'_>) -> Div {
         .text_ellipsis()
         // `text-transform: uppercase`; GPUI has no letter-spacing, so the 0.05em is lost.
         .child(text)
+}
+
+/// The open-questions badge: urgent while a batch is blocking. A click selects the
+/// concierge's lane (switching project if need be, but never between twins of the active
+/// project); it never types into any session.
+fn questions_badge(q: QuestionsLabel, tip: SharedString, c: &Ctx<'_>) -> AnyElement {
+    let tone = if q.urgent {
+        LockTone::Waiting
+    } else {
+        LockTone::Holding
+    };
+    let chip = lock_chip_view(q.text, tone, c)
+        .flex_none()
+        .when(q.urgent, |d| d.text_color(hsla(c.t.urgent)))
+        .id(tip)
+        .tooltip(crate::banners::tip(q.title));
+    match q.target {
+        Some((k, n)) => chip
+            .cursor_pointer()
+            .on_click(c.h.act(move |m, cx| m.jump_to(&k, &n, cx)))
+            .test_support()
+            .into_any_element(),
+        None => chip.test_support().into_any_element(),
+    }
 }
 
 /// The lock chip: what the lane's jobs hold of the machine's named locks, or wait for.

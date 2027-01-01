@@ -4770,6 +4770,61 @@ fn the_poll_reads_the_machines_locks(cx: &mut TestAppContext) {
     assert_eq!(locks(cx), held);
 }
 
+// ── The staged agent workflow ───────────────────────────────────────────────
+
+#[gpui::test]
+fn workflow_lanes_show_their_role_and_open_questions(cx: &mut TestAppContext) {
+    let r = open(cx, "workflow");
+    let lanes = r.props_of(cx, "my-game").group.lanes.clone();
+    let lane = |n: &str| lanes.iter().find(|l| l.name == n).unwrap().clone();
+    let main = lane("main").workflow.expect("the coordinator's role");
+    assert_eq!(main.chip, "coordinator");
+    let q = main.questions.clone().expect("its open batches");
+    assert_eq!((q.open, q.blocking), (2, 1));
+    assert_eq!(q.target, Some(("desk".into(), "main".into())));
+    assert!(
+        q.title.contains("waits: the alpha lane's next dispatch"),
+        "{}",
+        q.title
+    );
+    assert_eq!(lane("alpha").workflow.unwrap().chip, "lane of main");
+    assert!(lane("charlie").workflow.is_none());
+
+    assert!(r.exists(cx, ids::lane_role("my-game", "main")));
+    assert!(r.exists(cx, ids::lane_questions("my-game", "main")));
+    assert!(!r.exists(cx, ids::lane_questions("my-game", "alpha")));
+    assert!(r.tooltip_shows(cx, ids::lane_role("my-game", "main"), &main.chip_title));
+
+    // The concierge's badge totals every coordinator's batches and its own.
+    r.toggle(cx, "desk");
+    let desk = r.props_of(cx, "desk").group.lanes[0]
+        .workflow
+        .clone()
+        .unwrap();
+    assert_eq!(desk.chip, "concierge");
+    let total = desk.questions.unwrap();
+    assert_eq!((total.open, total.blocking), (3, 1));
+    assert!(r.exists(cx, ids::lane_questions("desk", "main")));
+}
+
+#[gpui::test]
+fn a_coordinator_s_questions_badge_opens_the_concierge_and_types_nothing(cx: &mut TestAppContext) {
+    let r = open(cx, "workflow");
+    r.mock.clear_log();
+    r.click(cx, ids::lane_questions("my-game", "main"));
+    assert_eq!(
+        r.actions(),
+        [Action::SetActiveProject { key: "desk".into() }],
+        "a switch to the concierge's project, and nothing sent to any session"
+    );
+    for _ in 0..2 {
+        r.mock.tick();
+        cx.run_until_parked();
+    }
+    assert_eq!(r.selected(cx).as_deref(), Some("main"));
+    assert!(r.props_of(cx, "desk").group.is_active);
+}
+
 #[gpui::test]
 fn the_dock_lists_each_lock_with_its_holder_and_waiter(cx: &mut TestAppContext) {
     use crate::rail::locks::DockLocks;

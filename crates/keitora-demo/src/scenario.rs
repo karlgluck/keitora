@@ -17,7 +17,7 @@ use keitora_surfaces::format::format_utc;
 use keitora_surfaces::SCALE_WORKTREE_COUNTS;
 
 /// The named scenarios, as the app's `--scenario` flag spells them.
-pub const SCENARIOS: [&str; 8] = [
+pub const SCENARIOS: [&str; 9] = [
     "normal",
     "large",
     "offline",
@@ -26,6 +26,7 @@ pub const SCENARIOS: [&str; 8] = [
     "scale",
     "scale-2x",
     "hosts",
+    "workflow",
 ];
 
 /// Worktrees per project in the large scenario: the board project, then eleven of eight.
@@ -382,6 +383,7 @@ impl Scenario {
             "scale" => return Some(Scenario::scale()),
             "scale-2x" => return Some(Scenario::scale_2x()),
             "hosts" => return Some(Scenario::hosts()),
+            "workflow" => return Some(Scenario::workflow()),
             _ => {}
         }
         let (_, json) = FIXTURES.iter().find(|(n, _)| *n == name)?;
@@ -403,6 +405,68 @@ impl Scenario {
             group.add_lane("proj-3fa9", "/home/me/proj", state, connected);
             s.projects.push(group);
         }
+        s
+    }
+
+    /// The normal scenario run by the staged agent workflow: `my-game`'s main worktree
+    /// coordinates a task over its `alpha` and `bravo` lanes and has two open question
+    /// batches, one blocking; a `desk` project holds the concierge, with one batch of its
+    /// own.
+    pub fn workflow() -> Scenario {
+        use keitora_surfaces::{QuestionBatch, WorkflowRole};
+        let mut s = Scenario::named("normal").expect("the normal fixture");
+        let batch =
+            |id: &str, blocking: bool, waits: Option<&str>, deadline: Option<&str>| QuestionBatch {
+                id: id.to_string(),
+                coordinator: None,
+                blocking,
+                waits: waits.map(str::to_string),
+                deadline: deadline.map(|d| format!("{d} before the playtest")),
+                deadline_at: deadline.map(str::to_string),
+            };
+        let game = s
+            .projects
+            .iter_mut()
+            .find(|p| p.key == "my-game")
+            .expect("the normal fixture has my-game");
+        for a in &mut game.activity {
+            match a.worktree.as_str() {
+                "main" => {
+                    a.role = Some(WorkflowRole::Coordinator);
+                    a.questions = vec![
+                        batch(
+                            "main-20261230-0900",
+                            true,
+                            Some("the alpha lane's next dispatch"),
+                            Some("2026-12-30 18:00"),
+                        ),
+                        batch("main-20261230-1015", false, None, None),
+                    ];
+                }
+                "alpha" | "bravo" => {
+                    a.role = Some(WorkflowRole::Lane {
+                        coordinator_project: "my-game".to_string(),
+                        coordinator_worktree: "main".to_string(),
+                        lane: if a.worktree == "alpha" {
+                            "inventory"
+                        } else {
+                            "saves"
+                        }
+                        .to_string(),
+                        stage: Some("s2".to_string()),
+                        status: Some("tests written; implementing".to_string()),
+                    });
+                }
+                _ => {}
+            }
+        }
+        let mut desk = ProjectFixture::registered("desk", "D:/repos/desk", "main");
+        let mut a = WorktreeActivity::new("desk", "main");
+        a.branch = Some("concierge/host-a".to_string());
+        a.role = Some(WorkflowRole::Concierge);
+        a.questions = vec![batch("concierge-20261230-0800", false, None, None)];
+        desk.activity.push(a);
+        s.projects.push(desk);
         s
     }
 
@@ -758,6 +822,34 @@ mod tests {
     }
 
     #[test]
+    fn the_workflow_scenario_has_a_concierge_a_coordinator_and_its_lanes() {
+        use keitora_surfaces::WorkflowRole;
+        let s = Scenario::named("workflow").unwrap();
+        let roles: Vec<(&str, &str, &WorkflowRole, usize)> = s
+            .projects
+            .iter()
+            .flat_map(|p| p.activity.iter())
+            .filter_map(|a| {
+                a.role.as_ref().map(|r| {
+                    (
+                        a.project.as_str(),
+                        a.worktree.as_str(),
+                        r,
+                        a.questions.len(),
+                    )
+                })
+            })
+            .collect();
+        assert_eq!(roles.len(), 4, "{roles:?}");
+        assert!(roles.contains(&("desk", "main", &WorkflowRole::Concierge, 1)));
+        assert!(roles.contains(&("my-game", "main", &WorkflowRole::Coordinator, 2)));
+        assert!(roles
+            .iter()
+            .filter(|r| matches!(r.2, WorkflowRole::Lane { .. }))
+            .all(|r| r.0 == "my-game" && r.3 == 0));
+    }
+
+    #[test]
     fn every_named_scenario_loads() {
         for name in SCENARIOS {
             assert!(Scenario::named(name).is_some(), "{name}");
@@ -860,7 +952,7 @@ mod tests {
         let rendered = format!("{:#?}", Scenario::large());
         assert_eq!(
             fnv1a(rendered.as_bytes()),
-            0x9018_a55a_71c1_3ffe,
+            0xb4c1_6f4f_b914_409e,
             "len {}",
             rendered.len()
         );

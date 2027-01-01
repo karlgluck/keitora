@@ -72,6 +72,79 @@ pub struct WorkflowState {
     pub stale: bool,
     /// Serving a last-good value because the most recent read failed (malformed/partial).
     pub unreadable: bool,
+    /// The ledger's `execution.mode` (`single`, `coordinated`, …), trimmed and lowercased.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub execution_mode: Option<String>,
+    /// The ledger belongs to a coordinator: `execution.mode` is `coordinated`, or (an older
+    /// ledger without `execution`) `coordinator.session` or `coordinator.record` is filled.
+    pub coordinated: bool,
+    /// The ledger's committed `task_workspace` folder, as written.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub task_workspace: Option<String>,
+    /// The coordinator's lanes from `lanes`, sorted by name; only entries naming a branch.
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    pub lanes: Vec<LedgerLane>,
+}
+
+/// One lane a coordinator's ledger lists.
+#[derive(Serialize, Clone, Debug, PartialEq)]
+pub struct LedgerLane {
+    pub name: String,
+    pub branch: String,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub stage: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub status: Option<String>,
+}
+
+/// A trimmed, non-empty string value.
+fn nonempty(v: Option<&Value>) -> Option<String> {
+    v.and_then(Value::as_str)
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(str::to_string)
+}
+
+/// `(execution_mode, coordinated)` from a ledger object.
+fn execution(obj: &serde_json::Map<String, Value>) -> (Option<String>, bool) {
+    let mode = obj
+        .get("execution")
+        .and_then(Value::as_object)
+        .and_then(|e| nonempty(e.get("mode")))
+        .map(|m| m.to_lowercase());
+    let coordinated = match &mode {
+        Some(m) => m == "coordinated",
+        // An older ledger: an empty `coordinator` block means nothing (the template has one).
+        None => obj
+            .get("coordinator")
+            .and_then(Value::as_object)
+            .is_some_and(|c| {
+                nonempty(c.get("session")).is_some() || nonempty(c.get("record")).is_some()
+            }),
+    };
+    (mode, coordinated)
+}
+
+/// The ledger's `lanes` map as a sorted list; entries without a branch are dropped.
+fn ledger_lanes(obj: &serde_json::Map<String, Value>) -> Vec<LedgerLane> {
+    let Some(Value::Object(lanes)) = obj.get("lanes") else {
+        return Vec::new();
+    };
+    let mut out: Vec<LedgerLane> = lanes
+        .iter()
+        .filter_map(|(name, v)| {
+            let lane = v.as_object()?;
+            Some(LedgerLane {
+                name: name.trim().to_string(),
+                branch: nonempty(lane.get("branch"))?,
+                stage: nonempty(lane.get("stage")),
+                status: nonempty(lane.get("status")),
+            })
+        })
+        .filter(|l| !l.name.is_empty())
+        .collect();
+    out.sort_by(|a, b| a.name.cmp(&b.name));
+    out
 }
 
 /// Normalize a raw stage string to `(display_stage, ordinal)`. A canonical or aliased
@@ -229,8 +302,13 @@ pub fn parse_workflow(
     };
 
     let str_field = |k: &str| obj.get(k).and_then(Value::as_str).map(|s| s.to_string());
+    let (execution_mode, coordinated) = execution(obj);
 
     Some(WorkflowState {
+        execution_mode,
+        coordinated,
+        task_workspace: nonempty(obj.get("task_workspace")),
+        lanes: ledger_lanes(obj),
         stage,
         stage_ordinal,
         stage_total: CANONICAL_STAGES.len() as u32,
@@ -396,6 +474,11 @@ pub struct WorkflowSlot {
 }
 
 impl WorkflowSlot {
+    /// The state file currently selected for this worktree, if any.
+    pub fn selected(&self) -> Option<&Path> {
+        self.path.as_deref()
+    }
+
     /// Forget the selection (it no longer matches, or vanished).
     fn clear(&mut self) {
         self.path = None;
@@ -786,6 +869,75 @@ mod tests {
                 .unwrap()
                 .branch_mismatch
         );
+    }
+
+    #[test]
+    fn execution_mode_marks_a_coordinator() {
+        let c = parse(
+            json!({"stage":"x","execution":{"mode":" Coordinated "},"task_workspace":"docs/work/t"}),
+            0,
+            0,
+        )
+        .unwrap();
+        assert_eq!(c.execution_mode.as_deref(), Some("coordinated"));
+        assert!(c.coordinated);
+        assert_eq!(c.task_workspace.as_deref(), Some("docs/work/t"));
+        let single = parse(
+            json!({"stage":"x","execution":{"mode":"single"},"coordinator":{"session":"s"}}),
+            0,
+            0,
+        )
+        .unwrap();
+        assert!(
+            !single.coordinated,
+            "an explicit mode wins over the fallback"
+        );
+        assert!(!parse(json!({"stage":"x"}), 0, 0).unwrap().coordinated);
+    }
+
+    #[test]
+    fn an_older_ledger_is_a_coordinator_only_with_a_filled_coordinator_block() {
+        let empty = json!({"stage":"x","coordinator":{"session":"","record":"  "}});
+        assert!(!parse(empty, 0, 0).unwrap().coordinated);
+        let session = json!({"stage":"x","coordinator":{"session":"link"}});
+        assert!(parse(session, 0, 0).unwrap().coordinated);
+        let record = json!({"stage":"x","coordinator":{"record":"docs/log.md"}});
+        assert!(parse(record, 0, 0).unwrap().coordinated);
+        let junk = json!({"stage":"x","coordinator":"nope","execution":5});
+        assert!(!parse(junk, 0, 0).unwrap().coordinated);
+    }
+
+    #[test]
+    fn ledger_lanes_need_a_branch_and_sort_by_name() {
+        let v = json!({"stage":"x","lanes":{
+            "core": {"branch":"feat-core","stage":"s2","status":"testing"},
+            "art": {"branch":"feat-art"},
+            "integration": {"role":"integration"},
+            "bad": 5,
+            "blank": {"branch":"  "}
+        }});
+        let lanes = parse(v, 0, 0).unwrap().lanes;
+        assert_eq!(
+            lanes,
+            vec![
+                LedgerLane {
+                    name: "art".into(),
+                    branch: "feat-art".into(),
+                    stage: None,
+                    status: None
+                },
+                LedgerLane {
+                    name: "core".into(),
+                    branch: "feat-core".into(),
+                    stage: Some("s2".into()),
+                    status: Some("testing".into())
+                },
+            ]
+        );
+        assert!(parse(json!({"stage":"x","lanes":[1]}), 0, 0)
+            .unwrap()
+            .lanes
+            .is_empty());
     }
 
     #[test]

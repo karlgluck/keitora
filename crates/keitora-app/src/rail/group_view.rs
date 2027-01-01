@@ -209,6 +209,7 @@ mod tests {
             stale: false,
             emoji: None,
             locks: Default::default(),
+            workflow: None,
         }
     }
 

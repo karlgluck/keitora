@@ -21,6 +21,7 @@ use keitora_surfaces::hosts::is_host_key;
 use keitora_surfaces::keys::activity_key;
 use keitora_surfaces::machine_locks::{lane_locks, LaneLocks, LanePlace, LockResource};
 
+use crate::rail::workflow_roles::{lane_workflows, LaneWorkflow};
 use crate::rail::worktree_order::{is_hidden, sort_worktrees, RailViewPrefs};
 
 /// One worktree lane.
@@ -52,6 +53,8 @@ pub struct LaneModel {
     pub emoji: Option<String>,
     /// What the lane's jobs hold of the machine's named locks, and wait for.
     pub locks: LaneLocks,
+    /// The lane's role in the staged agent workflow, and its open-questions badge.
+    pub workflow: Option<LaneWorkflow>,
 }
 
 /// A group's collapsed-header summary.
@@ -171,6 +174,7 @@ pub fn build_lane(
         activity,
         emoji: None,
         locks: LaneLocks::default(),
+        workflow: None,
     }
 }
 
@@ -253,7 +257,29 @@ pub fn active_registry_key(
 pub fn build_groups(i: &BuildGroupsInput) -> Vec<GroupModel> {
     let mut groups = build_groups_without_locks(i);
     set_lane_locks(&mut groups, &i.locks);
+    set_lane_workflows(&mut groups, i);
     groups
+}
+
+/// Gives each lane its workflow role chip and questions badge. The concierge's total is
+/// over every project's activity, so a coordinator in a collapsed or hidden group still
+/// counts.
+fn set_lane_workflows(groups: &mut [GroupModel], i: &BuildGroupsInput) {
+    if !i.activity.values().any(|a| a.role.is_some()) {
+        return;
+    }
+    // `get`, not `remove`: two registry keys can resolve to one project, and each twin's
+    // group shows the same lanes' roles.
+    let by_key = lane_workflows(&i.activity, &i.projects);
+    for g in groups.iter_mut() {
+        for l in &mut g.lanes {
+            if l.status == WorktreeStatus::Available {
+                l.workflow = by_key
+                    .get(&activity_key(&g.resolved_name, &l.name))
+                    .cloned();
+            }
+        }
+    }
 }
 
 /// A lane's key among every project's lanes.
@@ -622,6 +648,112 @@ mod tests {
     }
 
     // ── buildGroups ─────────────────────────────────────────────────────────────
+
+    #[test]
+    fn lanes_carry_their_workflow_role_and_the_concierge_counts_every_coordinator() {
+        use keitora_surfaces::types::{QuestionBatch, WorkflowRole};
+        let batch = |id: &str, blocking| QuestionBatch {
+            id: id.into(),
+            coordinator: None,
+            blocking,
+            waits: None,
+            deadline: None,
+            deadline_at: None,
+        };
+        let role = |key: (String, WorktreeActivity), r: WorkflowRole, q: Vec<QuestionBatch>| {
+            let (k, mut a) = key;
+            a.role = Some(r);
+            a.questions = q;
+            (k, a)
+        };
+        let g = build_groups(&BuildGroupsInput {
+            activity: acts([
+                role(
+                    activity("alpha-res", "a1", Act::default()),
+                    WorkflowRole::Coordinator,
+                    vec![batch("a1-1", true)],
+                ),
+                role(
+                    activity("alpha-res", "a2", Act::default()),
+                    WorkflowRole::Lane {
+                        coordinator_project: "alpha-res".into(),
+                        coordinator_worktree: "a1".into(),
+                        lane: "core".into(),
+                        stage: None,
+                        status: None,
+                    },
+                    vec![],
+                ),
+                role(
+                    activity("beta-res", "b1", Act::default()),
+                    WorkflowRole::Concierge,
+                    vec![batch("c-1", false)],
+                ),
+                // A missing worktree's role never reaches a lane.
+                role(
+                    activity("beta-res", "b3", Act::default()),
+                    WorkflowRole::Coordinator,
+                    vec![batch("b3-1", false)],
+                ),
+            ]),
+            ..input()
+        });
+        let lane = |g: &GroupModel, n: &str| g.lanes.iter().find(|l| l.name == n).unwrap().clone();
+        let a1 = lane(&g[0], "a1").workflow.unwrap();
+        assert_eq!(a1.chip, "coordinator");
+        let q = a1.questions.unwrap();
+        assert_eq!((q.open, q.blocking), (1, 1));
+        assert_eq!(
+            q.target,
+            Some(("beta".into(), "b1".into())),
+            "by registry key"
+        );
+        assert_eq!(lane(&g[0], "a2").workflow.unwrap().chip, "lane of a1");
+        let b1 = lane(&g[1], "b1").workflow.unwrap();
+        let total = b1.questions.unwrap();
+        assert_eq!(
+            (total.open, total.blocking),
+            (3, 1),
+            "the concierge's own, a1's, and the missing b3's batch: every coordinator counts"
+        );
+        assert!(lane(&g[1], "b3").workflow.is_none());
+        assert!(lane(&g[1], "b2").workflow.is_none());
+        // No role anywhere: nothing is set.
+        assert!(build_groups(&input())
+            .iter()
+            .flat_map(|g| &g.lanes)
+            .all(|l| l.workflow.is_none()));
+    }
+
+    #[test]
+    fn both_twin_groups_show_a_lanes_workflow_role() {
+        use keitora_surfaces::types::WorkflowRole;
+        let twin = summary("alpha-twin", "alpha-res");
+        let twin_overview = ProjectOverview {
+            key: "alpha-twin".into(),
+            resolved_name: "alpha-res".into(),
+            worktrees: vec![wt("a1")],
+            sessions: Vec::new(),
+            active_tasks: Vec::new(),
+        };
+        let (k, mut a) = activity("alpha-res", "a1", Act::default());
+        a.role = Some(WorkflowRole::Coordinator);
+        let g = build_groups(&BuildGroupsInput {
+            projects: vec![alpha(), twin],
+            overview: Some(vec![alpha_overview(), twin_overview]),
+            activity: acts([(k, a)]),
+            ..input()
+        });
+        for group in &g[..2] {
+            let a1 = group.lanes.iter().find(|l| l.name == "a1").unwrap();
+            assert_eq!(
+                a1.workflow.as_ref().map(|w| w.chip.as_str()),
+                Some("coordinator"),
+                "group {}",
+                group.key
+            );
+        }
+    }
 
     #[test]
     fn live_lanes_only_for_the_active_registry_key_when_two_resolve_alike() {

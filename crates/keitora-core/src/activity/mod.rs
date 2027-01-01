@@ -5,6 +5,8 @@
 //! - [`workflow`] — tolerant reader for a worktree's `WORKFLOW_STATE.json`.
 //! - [`branch`] — a worktree's current git branch, read from `.git` with no subprocess.
 //! - [`progress`] — a log-driven Unreal Build Tool build-progress engine.
+//! - [`roles`] — which role a worktree plays in the staged agent workflow.
+//! - [`questions`] — the workflow's open question batches, read from their files.
 //!
 //! [`ActivityEngine`] fuses them: over the worktrees a host enumerates (cached), it returns
 //! each one's workflow stage, branch, any attributed UBT build, and a
@@ -15,12 +17,12 @@
 
 pub mod branch;
 pub mod progress;
+pub mod questions;
+pub mod roles;
 pub mod workflow;
 
 use std::collections::{HashMap, HashSet};
-#[cfg(test)]
-use std::path::Path;
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{mpsc, Arc, Condvar, Mutex, OnceLock, Weak};
 use std::thread::JoinHandle;
@@ -29,6 +31,8 @@ use std::time::{Duration, Instant};
 use serde::Serialize;
 
 use progress::BuildProgress;
+use questions::{QuestionBatch, QuestionsCache};
+use roles::{RoleInput, WorkflowRole};
 use workflow::{DiscoveryJob, WorkflowSlot, WorkflowState};
 
 /// Activity mutexes recover from a panicked holder: everything behind them is a cache
@@ -68,6 +72,12 @@ pub struct WorktreeActivity {
     /// The worktree is doing something now: a build is running, or a rex pane in it is
     /// busy. (Internal Claude Task subagents are OS-invisible and never counted.)
     pub working: bool,
+    /// The worktree's role in the staged agent workflow, if it plays one.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub role: Option<WorkflowRole>,
+    /// Its own open question batches: a coordinator's, or the concierge's own.
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    pub questions: Vec<QuestionBatch>,
 }
 
 /// One enumerated worktree (resolved from the registry).
@@ -98,6 +108,8 @@ struct Prepared {
     wt: WtRef,
     branch: Option<String>,
     workflow: Option<WorkflowState>,
+    /// The selected ledger file, when `workflow` is read from one.
+    ledger: Option<PathBuf>,
 }
 
 /// How long dropping the engine waits for the discovery thread to exit before detaching
@@ -140,6 +152,8 @@ pub struct ActivityEngine {
     inner: Arc<Mutex<Inner>>,
     worktrees: Mutex<Option<(Vec<WtRef>, Instant)>>,
     ubt: progress::UbtEngine,
+    /// The workflow's question folders, cached by folder and file mtime (its own lock).
+    questions: Mutex<QuestionsCache>,
     /// Set by the first [`ActivityEngine::compute`], the one whose two ends are stamped.
     computed: AtomicBool,
     discovery: Mutex<Option<Discovery>>,
@@ -178,6 +192,7 @@ impl ActivityEngine {
             inner: Arc::default(),
             worktrees: Mutex::default(),
             ubt,
+            questions: Mutex::default(),
             computed: AtomicBool::new(false),
             discovery: Mutex::default(),
             in_flight: Arc::default(),
@@ -570,10 +585,15 @@ impl ActivityEngine {
                 let slot = inner.workflow_slots.entry(w.path.clone()).or_default();
                 jobs.extend(workflow::queue_discovery(slot, &w.path, branch.as_deref()));
                 let workflow = workflow::read_workflow(slot, &w.path, branch.as_deref(), now_ms);
+                let ledger = workflow
+                    .as_ref()
+                    .and(slot.selected())
+                    .map(Path::to_path_buf);
                 prepared.push(Prepared {
                     wt: w,
                     branch,
                     workflow,
+                    ledger,
                 });
             }
             prepared
@@ -591,10 +611,12 @@ impl ActivityEngine {
             })
             .collect();
         let build = self.ubt.tick(&wt_paths, now_ms); // Option<(composite, BuildProgress)>
+        let (roles, questions) = self.roles_and_questions(&prepared);
 
         prepared
             .into_iter()
-            .map(|p| {
+            .zip(roles.into_iter().zip(questions))
+            .map(|(p, (role, questions))| {
                 let key = composite(&p.wt.project, &p.wt.worktree);
                 let bp = build
                     .as_ref()
@@ -615,9 +637,54 @@ impl ActivityEngine {
                     workflow: p.workflow,
                     build: bp,
                     working,
+                    role,
+                    questions,
                 }
             })
             .collect()
+    }
+
+    /// Each prepared worktree's workflow role and its own open question batches: a
+    /// coordinator's beside its ledger, the concierge's under `state/questions`. Folders
+    /// no worktree names any more leave the cache.
+    fn roles_and_questions(
+        &self,
+        prepared: &[Prepared],
+    ) -> (Vec<Option<WorkflowRole>>, Vec<Vec<QuestionBatch>>) {
+        let inputs: Vec<RoleInput<'_>> = prepared
+            .iter()
+            .map(|p| RoleInput {
+                project: &p.wt.project,
+                worktree: &p.wt.worktree,
+                branch: p.branch.as_deref(),
+                workflow: p.workflow.as_ref(),
+                concierge_file: roles::has_concierge_file(&p.wt.path, p.branch.as_deref()),
+            })
+            .collect();
+        let roles = roles::resolve_roles(&inputs);
+        let mut cache = lock(&self.questions);
+        let mut kept = HashSet::new();
+        let questions = prepared
+            .iter()
+            .zip(&roles)
+            .map(|(p, role)| {
+                let dirs = match role {
+                    Some(WorkflowRole::Concierge) => vec![questions::concierge_dir(&p.wt.path)],
+                    Some(WorkflowRole::Coordinator) => questions::coordinator_dirs(
+                        &p.wt.path,
+                        p.ledger.as_deref(),
+                        p.workflow
+                            .as_ref()
+                            .and_then(|w| w.task_workspace.as_deref()),
+                    ),
+                    _ => return Vec::new(),
+                };
+                kept.extend(dirs.iter().cloned());
+                cache.open_in(&dirs)
+            })
+            .collect();
+        cache.retain(&kept);
+        (roles, questions)
     }
 }
 
@@ -790,6 +857,102 @@ mod tests {
     }
 
     const WAIT: Duration = Duration::from_secs(10);
+
+    /// A worktree under `parent/name` on `branch`, with `files` written relative to it.
+    fn worktree_with(
+        parent: &Path,
+        project: &str,
+        name: &str,
+        branch: &str,
+        files: &[(&str, &str)],
+    ) -> WtRef {
+        let path = parent.join(project).join(name);
+        std::fs::create_dir_all(path.join(".git")).unwrap();
+        std::fs::write(
+            path.join(".git").join("HEAD"),
+            format!("ref: refs/heads/{branch}\n"),
+        )
+        .unwrap();
+        for (rel, text) in files {
+            let f = path.join(rel);
+            std::fs::create_dir_all(f.parent().unwrap()).unwrap();
+            std::fs::write(f, text).unwrap();
+        }
+        WtRef {
+            project: project.into(),
+            worktree: name.into(),
+            path,
+            cli: keitora_tasks::CliKind::Claude,
+            db_path: parent.join("tasks.db"),
+        }
+    }
+
+    #[test]
+    fn roles_and_open_questions_are_read_for_every_worktree() {
+        let tmp = tempfile::tempdir().unwrap();
+        let ledger = r#"{"stage":"implementing","branch":"feat","execution":{"mode":"coordinated"},
+            "task_workspace":"docs/work/t","lanes":{"core":{"branch":"feat-core","stage":"s2"}}}"#;
+        let coord = worktree_with(
+            tmp.path(),
+            "proj",
+            "main",
+            "feat",
+            &[
+                ("WORKFLOW_STATE.json", ledger),
+                (
+                    "questions/main-20261230-0900.md",
+                    "Coordinator: main\nWaits: blocking: core lane\n",
+                ),
+                ("questions/main-20261229-0900.md", "Waits: not blocking\n"),
+                (
+                    "questions/main-20261229-0900.answers.md",
+                    "End of answers.\n",
+                ),
+                (
+                    "docs/work/t/questions/main-20261230-1000.md",
+                    "Deadline: 2026-12-30 18:00 playtest\n",
+                ),
+            ],
+        );
+        let lane = worktree_with(tmp.path(), "proj", "alpha", "feat-core", &[]);
+        let desk = worktree_with(
+            tmp.path(),
+            "desk",
+            "main",
+            "concierge/host-a",
+            &[
+                ("concierge.md", "# Concierge"),
+                (
+                    "state/questions/concierge-20261230-0800.md",
+                    "Waits: not blocking\n",
+                ),
+            ],
+        );
+        let plain = worktree_with(
+            tmp.path(),
+            "other",
+            "main",
+            "main",
+            &[("questions/stray.md", "Waits: blocking\n")],
+        );
+        let rows = engine().compute(vec![coord, lane, desk, plain], &HashSet::new());
+        assert_eq!(rows[0].role, Some(WorkflowRole::Coordinator));
+        let ids: Vec<&str> = rows[0].questions.iter().map(|q| q.id.as_str()).collect();
+        assert_eq!(ids, ["main-20261230-0900", "main-20261230-1000"]);
+        assert!(rows[0].questions[0].blocking);
+        assert!(
+            matches!(&rows[1].role, Some(WorkflowRole::Lane { lane, coordinator_worktree, .. })
+            if lane == "core" && coordinator_worktree == "main")
+        );
+        assert!(rows[1].questions.is_empty());
+        assert_eq!(rows[2].role, Some(WorkflowRole::Concierge));
+        assert_eq!(rows[2].questions.len(), 1);
+        assert_eq!(rows[3].role, None);
+        assert!(
+            rows[3].questions.is_empty(),
+            "only a role's folders are read"
+        );
+    }
 
     #[test]
     fn compute_never_walks_and_the_nested_stage_follows_the_drain() {
